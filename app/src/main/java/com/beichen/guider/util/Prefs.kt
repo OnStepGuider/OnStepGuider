@@ -1,0 +1,481 @@
+﻿package com.beichen.guider.util
+
+import android.content.Context
+
+/**
+ * 轻量参数存储。全部是非敏感参量，用 SharedPreferences 就够，不引 DataStore。
+ * 用法：Prefs(context).let { it.host = "192.168.0.1" }
+ */
+class Prefs(context: Context) {
+
+    private val sp = context.applicationContext.getSharedPreferences("guider_prefs", Context.MODE_PRIVATE)
+
+    // ---- 连接参数 ----
+    var host: String
+        get() = sp.getString("host", "192.168.0.1") ?: "192.168.0.1"
+        set(v) = sp.edit().putString("host", v).apply()
+
+    /** 端口：OnStep 命令通道默认 9999 */
+    var port: Int
+        get() = sp.getInt("port", 9999)
+        set(v) = sp.edit().putInt("port", v).apply()
+
+    /** USB 串口波特率（固件 SERIAL_A_BAUD_DEFAULT 默认 9600） */
+    var baud: Int
+        get() = sp.getInt("baud", 9600)
+        set(v) = sp.edit().putInt("baud", v).apply()
+
+    var bleAddress: String
+        get() = sp.getString("ble_addr", "") ?: ""
+        set(v) = sp.edit().putString("ble_addr", v).apply()
+
+    // ---- 导星参数 ----
+    /** 导星镜焦距（毫米） */
+    var focalMm: Double
+        get() = sp.getFloat("focal_mm", 200f).toDouble()
+        set(v) = sp.edit().putFloat("focal_mm", v.toFloat()).apply()
+
+    /** 导星相机 CMOS 像元尺寸（微米，例如 ASI120MM = 3.75、ASI290MM = 2.9） */
+    var pixelUm: Double
+        get() = sp.getFloat("pixel_um", 3.75f).toDouble()
+        set(v) = sp.edit().putFloat("pixel_um", v.toFloat()).apply()
+
+    /** 相机 binning（1=不合并，2=2×2 合并，等效像元翻倍） */
+    var binning: Int
+        get() = sp.getInt("binning", 1)
+        set(v) = sp.edit().putInt("binning", v).apply()
+
+    /**
+     * 像元比例，角秒 / 像素 = 206.265 × 像元(μm) × binning / 焦距(mm)。
+     * 导星的全部物理换算全靠它：像素误差 × 这个值 = 星点偏了多少角秒。
+     */
+    val pixelScale: Double
+        get() {
+            val f = focalMm
+            val p = pixelUm * binning.coerceIn(1, 4)
+            if (f <= 1.0 || p <= 0.1) return 2.0
+            return 206.2648 * p / f
+        }
+
+    /**
+     * 赤道仪脉冲导星速率，单位「倍恒星时」。
+     *
+     * 这个值不猜、也不让用户填：连上赤道仪后读 :GX90# 读回来（Guide.command.cpp:16-19
+     * 返回 rateSelectToRate(pulseRateSelect)，Guide.cpp:246-266 里 1X 就是 1.0），
+     * 读不到时沿用上次读到的值，默认 1X。
+     */
+    var pulseRateX: Double
+        get() = sp.getFloat("pulse_rate_x", 1.0f).toDouble()
+        set(v) = sp.edit().putFloat("pulse_rate_x", v.toFloat()).apply()
+
+    /** 赤道仪导星速率，角秒/秒（1 倍恒星时 = 15.041″/s） */
+    val guideArcsecPerSec: Double
+        get() = 15.041 * pulseRateX
+
+    /** 赤道仪每毫秒移动多少角秒 */
+    val guideArcsecPerMs: Double
+        get() = guideArcsecPerSec / 1000.0
+
+    /** 画界面用的短文本，例如「1.00×（15.04″/s）」 */
+    fun pulseRateText(): String = "%.2f×（%.2f″/s）".format(pulseRateX, guideArcsecPerSec)
+
+    // ---- 校准存盘 / 导星行为（对应 PHD2「高级设置 → 导星」页）----
+
+    /**
+     * 校准记录（序列化）。
+     * PHD2 把校准结果写进 profile，设备没变就自动加载（guider.cpp:1194-1208、myframe.cpp:864-865）。
+     * 我们这边只存一份，配一个「指纹」，设备/光学一变就作废。
+     */
+    var calibrationRecord: String
+        get() = sp.getString("calib_record", "") ?: ""
+        set(v) = sp.edit().putString("calib_record", v).apply()
+
+    /** 校准指纹：焦距、像元、binning、导星速率、相机分辨率任何一项变了，旧校准就不再生效 */
+    fun calibrationFingerprint(): String =
+        "%.1f|%.2f|%d|%.3f|%d|%d".format(focalMm, pixelUm, binning, pulseRateX, camWidth, camHeight)
+
+    /** 「自动使用上一次校准数据」：关掉就每次都重新校准 */
+    var autoLoadCalibration: Boolean
+        get() = sp.getBoolean("auto_load_calib", true)
+        set(v) = sp.edit().putBoolean("auto_load_calib", v).apply()
+
+    /** 赤纬补偿：RA 脉冲按 1/cos(赤纬) 拉长（scope.cpp:109 的 UseDecComp 默认 true） */
+    var decCompensation: Boolean
+        get() = sp.getBoolean("dec_comp", true)
+        set(v) = sp.edit().putBoolean("dec_comp", v).apply()
+
+    /** 星点质心变化检测开关（PHD2 MassChecker，guider_multistar.cpp:72-182） */
+    var massChangeDetect: Boolean
+        get() = sp.getBoolean("mass_change_detect", true)
+        set(v) = sp.edit().putBoolean("mass_change_detect", v).apply()
+
+    /** 质心变化容差（%），PHD2 默认 50 = 0.5 */
+    var massChangePct: Double
+        get() = sp.getFloat("mass_change_pct", 50f).toDouble()
+        set(v) = sp.edit().putFloat("mass_change_pct", v.toFloat()).apply()
+
+    /** 校准步长毫秒（scope.cpp:44 DefaultCalibrationDuration = 750）；填 0 = 按导星速率自动反算 */
+    var calDurationMs: Int
+        get() = sp.getInt("cal_duration_ms", 750)
+        set(v) = sp.edit().putInt("cal_duration_ms", v.coerceIn(0, 4000)).apply()
+
+    /** 「启用导星输出」：关掉就只算误差、不出脉冲（台架调试/纯监控用） */
+    var guideOutput: Boolean
+        get() = sp.getBoolean("guide_output", true)
+        set(v) = sp.edit().putBoolean("guide_output", v).apply()
+
+    /** 赤道仪 Goto/回转时自动停下导星（PHD2 同名选项） */
+    var stopOnGoto: Boolean
+        get() = sp.getBoolean("stop_on_goto", true)
+        set(v) = sp.edit().putBoolean("stop_on_goto", v).apply()
+
+    /** 中天翻转（子午线侧变化）后反过来输出赤纬方向（PHD2 同名选项） */
+    var reverseDecAfterFlip: Boolean
+        get() = sp.getBoolean("reverse_dec_flip", true)
+        set(v) = sp.edit().putBoolean("reverse_dec_flip", v).apply()
+
+    /**
+     * 读数是否落在脉冲导星的常规范围（0.25×–1.00×）。
+     *
+     * 依据两端源码：OnStep 只在 1 倍及以下才把这个速率用于毫秒脉冲
+     * （Guide.command.cpp:183 `(GuideRateSelect)r <= GR_1X` 才写 pulseRateSelect），
+     * PHD2 只在 0.1×–1.20× 之间认这个值合法（scope.cpp:1926-1931 ValidGuideRates）。
+     */
+    val pulseRateInRange: Boolean
+        get() = pulseRateX >= 0.249 && pulseRateX <= 1.001
+
+    /** 判定词，直接显示在读数旁边：正常 / 偏慢 / 过慢 / 超出脉冲上限 */
+    fun pulseRateVerdict(): String = when {
+        pulseRateX > 1.001 -> "超出脉冲上限"
+        pulseRateX < 0.249 -> "过慢"
+        pulseRateX < 0.499 -> "偏慢"
+        else -> "正常"
+    }
+
+    /** 单帧间隔（毫秒） */
+    var exposureMs: Int
+        get() = sp.getInt("expo_ms", 2000)
+        set(v) = sp.edit().putInt("expo_ms", v).apply()
+
+    var kp: Double
+        get() = sp.getFloat("kp", 0.45f).toDouble()
+        set(v) = sp.edit().putFloat("kp", v.toFloat()).apply()
+
+    var ki: Double
+        get() = sp.getFloat("ki", 0.02f).toDouble()
+        set(v) = sp.edit().putFloat("ki", v.toFloat()).apply()
+
+    var kd: Double
+        get() = sp.getFloat("kd", 0.08f).toDouble()
+        set(v) = sp.edit().putFloat("kd", v.toFloat()).apply()
+
+    /** 死区，像素（小于该偏差不发脉冲） */
+    var deadbandPx: Double
+        get() = sp.getFloat("deadband", 0.35f).toDouble()
+        set(v) = sp.edit().putFloat("deadband", v.toFloat()).apply()
+
+    /**
+     * 单次脉冲上限（毫秒）= PHD2 的「RA 限长 / DEC 限长」。
+     * 源码 src/scope.cpp:45-51：默认都是 2500，可设范围 50–8000；
+     * 夹紧逻辑在 scope.cpp:748-796，只作用于算法输出的导星脉冲。
+     */
+    var maxRaPulseMs: Int
+        get() = sp.getInt("max_ra_pulse", 2500).coerceIn(50, 8000)
+        set(v) = sp.edit().putInt("max_ra_pulse", v.coerceIn(50, 8000)).apply()
+
+    var maxDecPulseMs: Int
+        get() = sp.getInt("max_dec_pulse", 2500).coerceIn(50, 8000)
+        set(v) = sp.edit().putInt("max_dec_pulse", v.coerceIn(50, 8000)).apply()
+
+    /**
+     * 相机预览分辨率；0×0 = 自动（在 640×480 以内挑最合适的那一档）。
+     *
+     * 为什么卡在 640×480：USB2 的 UVC 摄像头在 1920×1080 上几乎必然掉帧 + 加重压缩，
+     * 导星只要几十个像素的星点，分辨率越大越吃亏（见 UvcFragment 里的说明）。
+     */
+    var camWidth: Int
+        get() = sp.getInt("cam_w", 0).coerceIn(0, 4096)
+        set(v) = sp.edit().putInt("cam_w", v.coerceIn(0, 4096)).apply()
+
+    var camHeight: Int
+        get() = sp.getInt("cam_h", 0).coerceIn(0, 4096)
+        set(v) = sp.edit().putInt("cam_h", v.coerceIn(0, 4096)).apply()
+
+    /** 相机分辨率标签（设置页显示用） */
+    fun camModeText(): String =
+        if (camWidth <= 0 || camHeight <= 0) "自动（≤640×480）" else "${camWidth}×${camHeight}"
+
+    /** 发完脉冲后的静置时间，毫秒 */
+    var settleMs: Int
+        get() = sp.getInt("settle_ms", 700)
+        set(v) = sp.edit().putInt("settle_ms", v).apply()
+
+    /** Dec 空程补偿，毫秒（换向时先补这么多再走） */
+    var decBacklashMs: Int
+        get() = sp.getInt("dec_backlash", 0)
+        set(v) = sp.edit().putInt("dec_backlash", v).apply()
+
+    // ---- PHD2 导星算法（见 guide/PHD2Algorithms.kt + PHD2MoreAlgorithms.kt）----
+    // PHD2 一共 6 档（src/mount.cpp:163-204），两轴共用同一套编号：
+    //   0 不修正(None) 1 滞后(Hysteresis) 2 低通(Lowpass) 3 低通2(Lowpass2)
+    //   4 抵抗切换(ResistSwitch) 5 预测PEC(Predictive PEC) 6 ZFilter
+    /** RA 算法（默认 1 = 滞后） */
+    var raAlgo: Int
+        get() = sp.getInt("ra_algo2", 1).coerceIn(0, 6)
+        set(v) = sp.edit().putInt("ra_algo2", v.coerceIn(0, 6)).apply()
+
+    /** Dec 算法（默认 4 = 抵抗切换） */
+    var decAlgo: Int
+        get() = sp.getInt("dec_algo2", 4).coerceIn(0, 6)
+        set(v) = sp.edit().putInt("dec_algo2", v.coerceIn(0, 6)).apply()
+
+    /** Dec 导星方向：0=双向 1=仅北 2=仅南 3=关闭 */
+    var decGuideMode: Int
+        get() = sp.getInt("dec_mode", 0)
+        set(v) = sp.edit().putInt("dec_mode", v).apply()
+
+    /** RA 最小移动（像素，PHD2 默认 0.2） */
+    var raMinMove: Double
+        get() = sp.getFloat("ra_minmove", 0.2f).toDouble()
+        set(v) = sp.edit().putFloat("ra_minmove", v.toFloat()).apply()
+
+    /** RA 修正强度（0..1，PHD2 里是 Aggressiveness，默认 0.7） */
+    var raAggression: Double
+        get() = sp.getFloat("ra_aggr", 0.7f).toDouble()
+        set(v) = sp.edit().putFloat("ra_aggr", v.toFloat()).apply()
+
+    /** RA 迟滞（0..0.99，PHD2 默认 0.1） */
+    var raHysteresis: Double
+        get() = sp.getFloat("ra_hys", 0.1f).toDouble()
+        set(v) = sp.edit().putFloat("ra_hys", v.toFloat()).apply()
+
+    /** Dec 最小移动（像素，PHD2 默认 0.2） */
+    var decMinMove: Double
+        get() = sp.getFloat("dec_minmove", 0.2f).toDouble()
+        set(v) = sp.edit().putFloat("dec_minmove", v.toFloat()).apply()
+
+    /** Dec 修正强度（0..1，ResistSwitch/Hysteresis 默认 1.0/0.7） */
+    var decAggression: Double
+        get() = sp.getFloat("dec_aggr", 1.0f).toDouble()
+        set(v) = sp.edit().putFloat("dec_aggr", v.toFloat()).apply()
+
+    /** Dec 迟滞（仅 Hysteresis 用） */
+    var decHysteresis: Double
+        get() = sp.getFloat("dec_hys", 0.1f).toDouble()
+        set(v) = sp.edit().putFloat("dec_hys", v.toFloat()).apply()
+
+    /** ResistSwitch 的快速换向开关 */
+    var decFastSwitch: Boolean
+        get() = sp.getBoolean("dec_fastswitch", true)
+        set(v) = sp.edit().putBoolean("dec_fastswitch", v).apply()
+
+    /** Lowpass2 的修正强度（百分比，PHD2 默认 80） */
+    var lowpassAggr: Double
+        get() = sp.getFloat("lowpass_aggr", 80f).toDouble()
+        set(v) = sp.edit().putFloat("lowpass_aggr", v.toFloat()).apply()
+
+    /** 低通（Lowpass1）的斜率权重，PHD2 默认 5.0（guide_algorithm_lowpass.cpp:43） */
+    var lowpassSlopeWeight: Double
+        get() = sp.getFloat("lowpass_slope_w", 5.0f).toDouble()
+        set(v) = sp.edit().putFloat("lowpass_slope_w", v.toFloat()).apply()
+
+    /** ZFilter 的等效曝光倍数，PHD2 默认 2.0（guide_algorithm_zfilter.cpp:37） */
+    var zfilterExpFactor: Double
+        get() = sp.getFloat("zfilter_exp", 2.0f).toDouble()
+        set(v) = sp.edit().putFloat("zfilter_exp", v.toFloat()).apply()
+
+    /** 预测PEC 的蜗轮周期（秒），PHD2 默认 200 */
+    var pecPeriodSec: Double
+        get() = sp.getFloat("pec_period", 200f).toDouble()
+        set(v) = sp.edit().putFloat("pec_period", v.toFloat()).apply()
+
+    /** 预测PEC 的预测权重（0..1，PHD2 默认 0.5） */
+    var pecPredictionGain: Double
+        get() = sp.getFloat("pec_pred_gain", 0.5f).toDouble()
+        set(v) = sp.edit().putFloat("pec_pred_gain", v.toFloat()).apply()
+
+    /** 预测PEC 自动估计周期（PHD2 DefaultComputePeriod=true） */
+    var pecComputePeriod: Boolean
+        get() = sp.getBoolean("pec_compute_period", true)
+        set(v) = sp.edit().putBoolean("pec_compute_period", v).apply()
+
+    /**
+     * 每轴、每算法自己一套参数（PHD2 给每个算法单独存 profile 路径，切算法就换一套值）。
+     * 格式 "v0|v1|v2"，单位是界面上的显示单位（百分比就存 0..100）。
+     * 空串表示还没改过，取 AlgoSpecs 里的 PHD2 默认值。
+     */
+    fun algoParams(axis: String, algo: Int): String =
+        sp.getString("algo_p_${axis.lowercase()}_$algo", "") ?: ""
+
+    fun setAlgoParams(axis: String, algo: Int, v: String) {
+        sp.edit().putString("algo_p_${axis.lowercase()}_$algo", v).apply()
+    }
+
+    // ---- 星点侦测（PHD2 guider_multistar.h 的配置项）----
+
+    /**
+     * 搜索区域，像素（上下左右各查这么多）。
+     * 源码：guider_multistar.cpp:186-188 `MIN_SEARCH_REGION=7 / DEFAULT_SEARCH_REGION=15 / MAX_SEARCH_REGION=50`
+     */
+    var searchRegionPx: Int
+        get() = sp.getInt("search_region", 15).coerceIn(7, 50)
+        set(v) = sp.edit().putInt("search_region", v.coerceIn(7, 50)).apply()
+
+    /** 最多用几颗星。源码：guider_multistar.cpp:189 `DEFAULT_MAX_STAR_COUNT = 9` */
+    var maxStars: Int
+        get() = sp.getInt("max_stars", 9).coerceIn(1, 12)
+        set(v) = sp.edit().putInt("max_stars", v.coerceIn(1, 12)).apply()
+
+    /** 多星导星开关（PHD2 SetMultiStarMode） */
+    var useMultiStar: Boolean
+        get() = sp.getBoolean("multi_star", true)
+        set(v) = sp.edit().putBoolean("multi_star", v).apply()
+
+    /** 星点最低 SNR（低于它的候选不算星） */
+    /**
+     * 检星时的像素合并倍数（1 = 原分辨率）。>1 时 App 先把画面按 bin×bin 求平均再检星：
+     * 星点峰值不变、噪声降到 1/bin，于是大分辨率下也能检出暗星、质心更稳，而且**视场不变**。
+     * 注意它只影响检星，不改相机分辨率、也不改像元比例（pixelScale 还是按单像素算）。
+     */
+    var detectBin: Int
+        get() = sp.getInt("detect_bin", 1).coerceIn(1, 4)
+        set(v) = sp.edit().putInt("detect_bin", v.coerceIn(1, 4)).apply()
+
+    var minStarSnr: Double
+        get() = sp.getFloat("min_snr", 6f).toDouble()
+        set(v) = sp.edit().putFloat("min_snr", v.toFloat()).apply()
+
+    /** 星点 HFD 下限（太小是热像素，PHD2 MinHFD） */
+    var minStarHfd: Double
+        get() = sp.getFloat("min_hfd", 1.5f).toDouble()
+        set(v) = sp.edit().putFloat("min_hfd", v.toFloat()).apply()
+
+    /** 星点 HFD 上限（太大是星云/拖线，PHD2 MaxHFD） */
+    var maxStarHfd: Double
+        get() = sp.getFloat("max_hfd", 10f).toDouble()
+        set(v) = sp.edit().putFloat("max_hfd", v.toFloat()).apply()
+
+    /** 丢星提示音（对应 PHD2 的 Beep for lost star） */
+    var beepLostStar: Boolean
+        get() = sp.getBoolean("beep_lost", true)
+        set(v) = sp.edit().putBoolean("beep_lost", v).apply()
+
+    /**
+     * 连续多少帧找不到主星就停止导星；**0 = 一直等（PHD2 的行为：只提示不停）**。
+     * 缺省 12 帧，给手机端一个保护值。
+     */
+    var lostStopFrames: Int
+        get() = sp.getInt("lost_stop_frames", 12).coerceIn(0, 60)
+        set(v) = sp.edit().putInt("lost_stop_frames", v.coerceIn(0, 60)).apply()
+
+    /**
+     * 演示模式：用合成的星场 + 模拟赤道仪跑整套流程，不接相机也不接赤道仪。
+     * 给没设备的时候熟悉界面、核对参数用；正式观测关掉。
+     */
+    var demoMode: Boolean
+        get() = sp.getBoolean("demo_mode", false)
+        set(v) = sp.edit().putBoolean("demo_mode", v).apply()
+
+    // ---- 显示开关（对应 PHD2「查看」「导星」菜单里的勾选项）----
+
+    /** 显示工具栏（连接 / 校准 / 导星 / 停止 那一行） */
+    var showToolbar: Boolean
+        get() = sp.getBoolean("show_toolbar", true)
+        set(v) = sp.edit().putBoolean("show_toolbar", v).apply()
+
+    /** 显示图形（误差曲线） */
+    var showGraph: Boolean
+        get() = sp.getBoolean("show_graph", true)
+        set(v) = sp.edit().putBoolean("show_graph", v).apply()
+
+    /** 显示散点图 */
+    var showScatter: Boolean
+        get() = sp.getBoolean("show_scatter", true)
+        set(v) = sp.edit().putBoolean("show_scatter", v).apply()
+
+    /** 显示星点图（100×100 星点放大窗） */
+    var showStarImage: Boolean
+        get() = sp.getBoolean("show_starimage", true)
+        set(v) = sp.edit().putBoolean("show_starimage", v).apply()
+
+    /** 靶心线（贯穿画面的十字 + 同心圆） */
+    var showBullseye: Boolean
+        get() = sp.getBoolean("show_bullseye", true)
+        set(v) = sp.edit().putBoolean("show_bullseye", v).apply()
+
+    /** 启用服务器模式（PHD2 兼容 JSON-RPC，端口 4400） */
+    var serverMode: Boolean
+        get() = sp.getBoolean("server_mode", true)
+        set(v) = sp.edit().putBoolean("server_mode", v).apply()
+
+    // ---- 对时 ----
+    /** 写入赤道仪的时间在「手机时间」基础上再加多少分钟（可负），用于修正电脑/手表走时偏差 */
+    var timeOffsetMin: Int
+        get() = sp.getInt("time_offset_min", 0)
+        set(v) = sp.edit().putInt("time_offset_min", v).apply()
+
+    /** 时区偏移，分钟；默认取系统时区（中国 = 480） */
+    var tzOffsetMin: Int
+        get() = sp.getInt("tz_offset_min", systemTzOffsetMin())
+        set(v) = sp.edit().putInt("tz_offset_min", v).apply()
+
+    private fun systemTzOffsetMin(): Int =
+        java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000
+
+    // ---- 控制中心本地显示 ----
+    /** 控制页保持屏幕常亮 */
+    var keepScreenOn: Boolean
+        get() = sp.getBoolean("keep_screen_on", true)
+        set(v) = sp.edit().putBoolean("keep_screen_on", v).apply()
+
+    /**
+     * 手动移动档位：OnStep 的 :Rn# 选档，n=0..9（Guide.command.cpp:165）。
+     * 对应倍率来自 Guide.cpp:246-266：0=0.25×、1=0.5×、2=1×、3=2×、4=4×、5=8×、6=20×、7=48×。
+     * 默认 4（4×），适合找星时微调构图。
+     */
+    var moveGearSelect: Int
+        get() = sp.getInt("move_gear", 4).coerceIn(0, 7)
+        set(v) = sp.edit().putInt("move_gear", v.coerceIn(0, 7)).apply()
+
+    /** 手动移动档位的倍率文本，例如「4×」 */
+    fun moveGearText(): String = moveGearLabel(moveGearSelect)
+
+    /**
+     * 方向键锁：锁定后北/南/东/西四个键按下不再发 :Mn/e/s/w#，
+     * 只留「停」可用。黑摸摸操作、或者导星中怕手指蹭到，用这个当保险。
+     * 和 PHD2 一样，手动移动一旦误触就是真打脉冲，所以给一把明锁。
+     */
+    var padLocked: Boolean
+        get() = sp.getBoolean("pad_locked", false)
+        set(v) = sp.edit().putBoolean("pad_locked", v).apply()
+
+    /** 这个档位会不会同时改写脉冲导星速率（:R 里 r ≤ GR_1X 才写 pulseRateSelect，Guide.command.cpp:183-186） */
+    fun moveGearTouchesPulseRate(): Boolean = moveGearSelect <= 2
+
+    /** 锁定竖屏 */
+    var lockRotation: Boolean
+        get() = sp.getBoolean("lock_rotation", true)
+        set(v) = sp.edit().putBoolean("lock_rotation", v).apply()
+
+    /** 天文夜间红光护眼模式（保护暗适应视力） */
+    var nightRedMode: Boolean
+        get() = sp.getBoolean("night_red_mode", false)
+        set(v) = sp.edit().putBoolean("night_red_mode", v).apply()
+
+}
+
+/**
+ * :R 档号 → 倍率文本。
+ * 档号语义出固件 Guide.command.cpp:165（`:Rn# Set guide rate to n, n=0..9`），
+ * 与 Guide.cpp:246-266 的 rateSelectToRate()：0=0.25× 1=0.5× 2=1× 3=2× 4=4× 5=8× 6=20× 7=48×。
+ */
+fun moveGearLabel(select: Int): String = when (select) {
+    0 -> "0.25×"
+    1 -> "0.5×"
+    2 -> "1×"
+    3 -> "2×"
+    4 -> "4×"
+    5 -> "8×"
+    6 -> "20×"
+    else -> "48×"
+}

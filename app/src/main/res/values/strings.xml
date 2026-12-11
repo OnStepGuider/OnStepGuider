@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">北辰导星</string>
+    <string name="title_connect">连接赤道仪</string>
+
+    <string name="conn_none">未连接</string>
+    <string name="connect">连接</string>
+    <string name="disconnect">断开</string>
+    <string name="cancel">取消</string>
+    <string name="ok">确定</string>
+    <string name="save">保存</string>
+
+    <string name="transport_wifi">WiFi (TCP)</string>
+    <string name="transport_usb">USB 串口</string>
+    <string name="transport_bt_spp">蓝牙 SPP（经典）</string>
+    <string name="transport_bt_ble">蓝牙 BLE（透传）</string>
+
+    <string name="guide_start">开始导星</string>
+    <string name="guide_stop">停止导星</string>
+    <string name="calibrate">校准</string>
+    <string name="settings">参数</string>
+    <string name="tools">工具</string>
+    <string name="mount_control">赤道仪控制</string>
+    <string name="sky_chart">星图</string>
+    <string name="dslr_control">单反</string>
+
+    <string name="hint_host">赤道仪 IP，例如 192.168.0.1</string>
+    <string name="hint_port">端口（OnStep 默认 9999）</string>
+    <string name="hint_baud">波特率</string>
+</resources>

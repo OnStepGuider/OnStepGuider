@@ -1,0 +1,1084 @@
+package com.beichen.guider.ui.components
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.NightlightRound
+import androidx.compose.material.icons.rounded.WbTwilight
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.beichen.guider.ui.theme.Beichen
+import com.beichen.guider.ui.theme.BeichenThemeState
+
+/**
+ * 深空控制台通用根容器：纯平哑光深蓝底色（无渐变）+ 刘海安全边距。
+ */
+@Composable
+fun BeichenScreenCanvas(
+    modifier: Modifier = Modifier,
+    padding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val c = Beichen.colors
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(c.bgCanvas)
+            .windowInsetsPadding(WindowInsets.displayCutout)
+            .padding(padding),
+        content = content,
+    )
+}
+
+/**
+ * 极简无框顶栏：透明无缝融入底色，用圆形亮灭图标与简洁状态点保持视觉通透。
+ */
+@Composable
+fun BeichenTopBar(
+    title: String,
+    subtitle: String? = null,
+    onBack: (() -> Unit)? = null,
+    statusText: String? = null,
+    statusColor: Color? = null,
+    statusPulsing: Boolean = false,
+    showNightToggle: Boolean = true,
+    modifier: Modifier = Modifier,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    val c = Beichen.colors
+    val ctx = LocalContext.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(40.dp)
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (onBack != null) {
+            IconChipButton(
+                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = "返回",
+                onClick = onBack,
+            )
+            Spacer(Modifier.width(10.dp))
+        }
+
+        Column(verticalArrangement = Arrangement.Center) {
+            Text(
+                text = title,
+                color = c.textPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrEmpty()) {
+                Text(
+                    text = subtitle,
+                    color = c.textMuted,
+                    fontSize = 9.sp,
+                    letterSpacing = 0.6.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        if (!statusText.isNullOrEmpty()) {
+            Spacer(Modifier.width(12.dp))
+            StatusPill(
+                text = statusText,
+                dotColor = statusColor ?: c.textMuted,
+                pulsing = statusPulsing,
+            )
+        }
+
+        Spacer(Modifier.weight(1f))
+
+        actions()
+
+        if (showNightToggle) {
+            Spacer(Modifier.width(8.dp))
+            IconChipButton(
+                icon = if (BeichenThemeState.nightRed) Icons.Rounded.WbTwilight else Icons.Rounded.NightlightRound,
+                contentDescription = "夜间红光模式",
+                active = BeichenThemeState.nightRed,
+                onClick = { BeichenThemeState.toggle(ctx) },
+            )
+        }
+    }
+}
+
+/**
+ * 状态胶囊（呼吸指示点 + 单行文字）。
+ */
+@Composable
+fun StatusPill(
+    text: String,
+    dotColor: Color,
+    pulsing: Boolean = false,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val c = Beichen.colors
+    val alpha = if (pulsing) {
+        val transition = rememberInfiniteTransition(label = "pulse")
+        val a by transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+            label = "dotAlpha",
+        )
+        a
+    } else 1f
+
+    Surface(
+        modifier = modifier
+            .height(26.dp)
+            .let { m -> if (onClick != null) m.clip(RoundedCornerShape(999.dp)).clickable(onClick = onClick) else m },
+        shape = RoundedCornerShape(999.dp),
+        color = c.surface,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotColor.copy(alpha = alpha))
+            )
+            Text(
+                text = text,
+                color = c.textSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * 现代纯平哑光深蓝卡片容器（无多余描边，靠纯净明度拉开层级）。
+ */
+@Composable
+fun BeichenCard(
+    modifier: Modifier = Modifier,
+    elevated: Boolean = false,
+    accentBorder: Boolean = false,
+    padding: PaddingValues = PaddingValues(13.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val c = Beichen.colors
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        color = if (elevated) c.surfaceElevated else c.surface,
+        border = if (accentBorder) BorderStroke(1.dp, c.borderAccent) else null,
+    ) {
+        Column(
+            modifier = Modifier.padding(padding),
+            content = content,
+        )
+    }
+}
+
+/**
+ * 分区标题行（左侧主题色短竖条 + 标题 + 右侧可选内容）。
+ */
+@Composable
+fun SectionHeader(
+    title: String,
+    subtitle: String? = null,
+    modifier: Modifier = Modifier,
+    trailing: @Composable RowScope.() -> Unit = {},
+) {
+    val c = Beichen.colors
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height(14.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(c.accent)
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = c.textPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrEmpty()) {
+                Text(
+                    text = subtitle,
+                    color = c.textMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        trailing()
+    }
+}
+
+/**
+ * 按钮样式枚举。
+ */
+enum class BeichenButtonVariant { Primary, Tonal, Outlined, Danger, Ghost }
+
+/**
+ * 统一按钮（高质感圆角、可选图标与加载态）。
+ */
+@Composable
+fun BeichenButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    variant: BeichenButtonVariant = BeichenButtonVariant.Tonal,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    height: Dp = 36.dp,
+    fontSize: TextUnit = 12.sp,
+    horizontalPadding: Dp = 11.dp,
+) {
+    val c = Beichen.colors
+    val bgColor = when (variant) {
+        BeichenButtonVariant.Primary -> c.accent
+        BeichenButtonVariant.Tonal -> c.surfaceElevated
+        BeichenButtonVariant.Outlined -> Color.Transparent
+        BeichenButtonVariant.Danger -> c.danger
+        BeichenButtonVariant.Ghost -> Color.Transparent
+    }
+    val fgColor = when (variant) {
+        BeichenButtonVariant.Primary -> c.onAccent
+        BeichenButtonVariant.Tonal -> c.textPrimary
+        BeichenButtonVariant.Outlined -> c.accent
+        BeichenButtonVariant.Danger -> Color(0xFF28090C)
+        BeichenButtonVariant.Ghost -> c.textSecondary
+    }
+    val border = when (variant) {
+        BeichenButtonVariant.Outlined -> BorderStroke(1.dp, c.borderAccent)
+        else -> null
+    }
+    val alpha = if (enabled && !loading) 1f else 0.45f
+
+    Surface(
+        modifier = modifier
+            .height(height)
+            .clip(RoundedCornerShape(11.dp))
+            .clickable(enabled = enabled && !loading, onClick = onClick),
+        shape = RoundedCornerShape(11.dp),
+        color = bgColor.copy(alpha = bgColor.alpha * alpha),
+        border = border,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = horizontalPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = fgColor,
+                )
+                Spacer(Modifier.width(6.dp))
+            } else if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = fgColor.copy(alpha = alpha),
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+            }
+            Text(
+                text = text,
+                color = fgColor.copy(alpha = alpha),
+                fontSize = fontSize,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * 圆形亮灭图标按钮（参考 TRITON GOTO：熄灭时哑光深蓝底 + 柔灰图标，点亮时主体亮色）。
+ */
+@Composable
+fun IconChipButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    active: Boolean = false,
+    size: Dp = 34.dp,
+) {
+    val c = Beichen.colors
+    val bg by animateColorAsState(if (active) c.accent else c.surfaceElevated, label = "chipBg")
+    val tint by animateColorAsState(if (active) c.onAccent else c.textPrimary, label = "chipTint")
+
+    Surface(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        shape = CircleShape,
+        color = bg,
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 按住触发、松手/取消必停的安全点动按钮（赤道仪手动微调 / 电调焦伸出缩回专用）。
+ */
+@Composable
+fun HoldActionButton(
+    text: String,
+    onHoldStart: () -> Unit,
+    onHoldEnd: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+    height: Dp = 38.dp,
+) {
+    val c = Beichen.colors
+    var pressed by remember { mutableStateOf(false) }
+    val bg by animateColorAsState(if (pressed) c.accent else c.surfaceElevated, label = "holdBg")
+    val fg by animateColorAsState(if (pressed) c.onAccent else c.textPrimary, label = "holdFg")
+
+    Surface(
+        modifier = modifier
+            .height(height)
+            .clip(RoundedCornerShape(11.dp))
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    pressed = true
+                    onHoldStart()
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        pressed = false
+                        onHoldEnd()
+                    }
+                }
+            },
+        shape = RoundedCornerShape(11.dp),
+        color = bg.copy(alpha = if (enabled) 1f else 0.4f),
+        border = BorderStroke(1.dp, if (pressed) c.accent else c.border),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = fg.copy(alpha = if (enabled) 1f else 0.5f),
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+            }
+            Text(
+                text = text,
+                color = fg.copy(alpha = if (enabled) 1f else 0.5f),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * 类 Flutter 分段选择器（平滑颜色过渡 + 可选图标）。
+ */
+@Composable
+fun BeichenSegmentedControl(
+    items: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    icons: List<ImageVector>? = null,
+    height: Dp = 36.dp,
+) {
+    val c = Beichen.colors
+    Surface(
+        modifier = modifier.height(height),
+        shape = RoundedCornerShape(12.dp),
+        color = c.surfaceInput,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            items.forEachIndexed { idx, label ->
+                val selected = idx == selectedIndex
+                val bg by animateColorAsState(
+                    if (selected) c.accent else Color.Transparent,
+                    tween(160),
+                    label = "segBg",
+                )
+                val fg by animateColorAsState(
+                    if (selected) c.onAccent else c.textSecondary,
+                    tween(160),
+                    label = "segFg",
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(bg)
+                        .clickable { onSelect(idx) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                    ) {
+                        icons?.getOrNull(idx)?.let { ic ->
+                            Icon(
+                                imageVector = ic,
+                                contentDescription = null,
+                                tint = fg,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                        Text(
+                            text = label,
+                            color = fg,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 紧凑凹陷式文本输入框（适合横屏控制台，不浪费垂直高度）。
+ */
+@Composable
+fun BeichenTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    placeholder: String = "",
+    suffix: String? = null,
+    monospace: Boolean = false,
+    enabled: Boolean = true,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+) {
+    val c = Beichen.colors
+    Column(modifier = modifier) {
+        if (!label.isNullOrEmpty()) {
+            Text(
+                text = label,
+                color = c.textSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
+        }
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp),
+            shape = RoundedCornerShape(10.dp),
+            color = c.surfaceInput,
+            border = BorderStroke(1.dp, c.border),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty() && placeholder.isNotEmpty()) {
+                        Text(
+                            text = placeholder,
+                            color = c.textMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    BasicTextField(
+                        value = value,
+                        onValueChange = onValueChange,
+                        enabled = enabled,
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            color = c.textPrimary,
+                            fontSize = 12.sp,
+                            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        cursorBrush = SolidColor(c.accent),
+                        keyboardOptions = keyboardOptions,
+                        keyboardActions = keyboardActions,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (!suffix.isNullOrEmpty()) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = suffix,
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 遥测指标卡片小格（等宽数值 + 标签）。
+ */
+@Composable
+fun MetricTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    valueColor: Color? = null,
+) {
+    val c = Beichen.colors
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = c.surfaceElevated,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = label,
+                color = c.textMuted,
+                fontSize = 9.sp,
+                maxLines = 1,
+            )
+            Text(
+                text = value,
+                color = valueColor ?: c.textPrimary,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * 紧凑开关行（类似 Flutter SwitchListTile）。
+ */
+@Composable
+fun BeichenSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+) {
+    val c = Beichen.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = c.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            if (!subtitle.isNullOrEmpty()) {
+                Text(
+                    text = subtitle,
+                    color = c.textMuted,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = c.onAccent,
+                checkedTrackColor = c.accent,
+                uncheckedThumbColor = c.textSecondary,
+                uncheckedTrackColor = c.surfaceElevated,
+                uncheckedBorderColor = c.border,
+            ),
+        )
+    }
+}
+
+/**
+ * 横屏专用右侧滑出抽屉面板（替代拥挤的 AlertDialog，支持平滑动画和点击遮罩关闭）。
+ */
+@Composable
+fun BeichenSideSheet(
+    visible: Boolean,
+    title: String,
+    onDismiss: () -> Unit,
+    width: Dp = 360.dp,
+    headerActions: @Composable RowScope.() -> Unit = {},
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val c = Beichen.colors
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(150)),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.52f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            AnimatedVisibility(
+                visible = visible,
+                enter = slideInHorizontally(tween(220)) { it / 2 } + fadeIn(tween(180)),
+                exit = slideOutHorizontally(tween(180)) { it / 2 } + fadeOut(tween(150)),
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .widthIn(min = 300.dp, max = width)
+                        .fillMaxWidth(0.55f)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        ),
+                    shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
+                    color = c.surface,
+                    border = BorderStroke(1.dp, c.border),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = title,
+                                color = c.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            headerActions()
+                            Spacer(Modifier.width(6.dp))
+                            IconChipButton(
+                                icon = Icons.Rounded.Close,
+                                contentDescription = "关闭",
+                                onClick = onDismiss,
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(c.borderSubtle)
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        content()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 现代深空确认弹窗（替代系统原始 AlertDialog）。
+ */
+@Composable
+fun BeichenConfirmDialog(
+    title: String,
+    message: String,
+    confirmText: String = "确认执行",
+    cancelText: String = "取消",
+    danger: Boolean = false,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = Beichen.colors
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.widthIn(min = 280.dp, max = 420.dp),
+            shape = RoundedCornerShape(18.dp),
+            color = c.surface,
+            border = BorderStroke(1.dp, c.border),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = c.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = message,
+                    color = c.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                ) {
+                    BeichenButton(
+                        text = cancelText,
+                        variant = BeichenButtonVariant.Tonal,
+                        onClick = onDismiss,
+                    )
+                    BeichenButton(
+                        text = confirmText,
+                        variant = if (danger) BeichenButtonVariant.Danger else BeichenButtonVariant.Primary,
+                        onClick = {
+                            onDismiss()
+                            onConfirm()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 横屏专用内置数字键盘弹窗（避免系统软键盘占满横屏，并方便输入负号/小数点/冒号/斜杠）。
+ */
+@Composable
+fun BeichenKeypadDialog(
+    title: String,
+    initialValue: String,
+    allowSign: Boolean = true,
+    allowDecimal: Boolean = true,
+    extraSymbol: String? = null,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = Beichen.colors
+    var buf by remember(initialValue) { mutableStateOf(initialValue) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .widthIn(min = 280.dp, max = 340.dp)
+                .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = c.surface,
+            border = BorderStroke(1.dp, c.border),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = c.textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = c.surfaceInput,
+                    border = BorderStroke(1.dp, c.borderAccent),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        Text(
+                            text = buf.ifEmpty { "0" },
+                            color = c.textPrimary,
+                            fontSize = 20.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                fun append(ch: String) {
+                    if (buf.length < 16) buf += ch
+                }
+
+                @Composable
+                fun KeyRow(vararg items: Pair<String, () -> Unit>) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items.forEach { (label, act) ->
+                            val isConfirm = label == "确定"
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(onClick = act),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isConfirm) c.accent else c.surfaceElevated,
+                                border = BorderStroke(1.dp, if (isConfirm) c.accent else c.borderSubtle),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = label,
+                                        color = if (isConfirm) c.onAccent else c.textPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                KeyRow(
+                    "7" to { append("7") },
+                    "8" to { append("8") },
+                    "9" to { append("9") },
+                    "⌫" to { if (buf.isNotEmpty()) buf = buf.dropLast(1) },
+                )
+                KeyRow(
+                    "4" to { append("4") },
+                    "5" to { append("5") },
+                    "6" to { append("6") },
+                    "清空" to { buf = "" },
+                )
+                KeyRow(
+                    "1" to { append("1") },
+                    "2" to { append("2") },
+                    "3" to { append("3") },
+                    (extraSymbol ?: if (allowSign) "±" else "+") to {
+                        when {
+                            extraSymbol != null -> append(extraSymbol)
+                            allowSign -> buf = if (buf.startsWith("-")) buf.drop(1) else "-$buf"
+                            else -> Unit
+                        }
+                    },
+                )
+                KeyRow(
+                    "0" to { append("0") },
+                    (if (allowDecimal) "." else "00") to {
+                        if (allowDecimal) {
+                            if (!buf.contains(".")) append(".")
+                        } else {
+                            append("00")
+                        }
+                    },
+                    "取消" to onDismiss,
+                    "确定" to {
+                        val out = if (buf == "-" || buf.isEmpty()) "0" else buf
+                        onConfirm(out)
+                        onDismiss()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 点击弹出内置数字键盘的数值显示框（横屏表单不弹系统输入法）。
+ */
+@Composable
+fun KeypadValueField(
+    label: String,
+    value: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    unit: String? = null,
+) {
+    val c = Beichen.colors
+    Column(modifier = modifier) {
+        Text(
+            text = label,
+            color = c.textSecondary,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(bottom = 4.dp),
+        )
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onClick),
+            shape = RoundedCornerShape(10.dp),
+            color = c.surfaceInput,
+            border = BorderStroke(1.dp, c.border),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = value.ifEmpty { "—" },
+                    color = c.textPrimary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!unit.isNullOrEmpty()) {
+                    Text(
+                        text = unit,
+                        color = c.textMuted,
+                        fontSize = 10.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+

@@ -1,0 +1,134 @@
+package com.beichen.guider.guide
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.util.AttributeSet
+import android.view.View
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * 散点图：PHD2「显示散点图」那个面板。
+ * 每个采样点画在 (赤经误差, 赤纬误差) 平面上，带 0.5 / 1 / 1.5 / 2 像素参考圈，
+ * 点越往里聚说明越稳；偏心/拖尾说明有系统漂移。
+ */
+class ScatterView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyle: Int = 0,
+) : View(context, attrs, defStyle) {
+
+    private val maxPoints = 400
+    private val pts = ArrayDeque<Pair<Float, Float>>()
+
+    private val axisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FF2A3644")
+        strokeWidth = 1f
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#FF243244")
+        strokeWidth = 1f
+    }
+    private val ringTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FF6B7C8F")
+        textSize = 18f
+    }
+    private val raPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FF4FD1C5")
+        strokeWidth = 1.6f
+    }
+    private val decPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FFF6AD55")
+        strokeWidth = 1.6f
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FF8FA1B3")
+        textSize = 18f
+    }
+
+    fun addPoint(errX: Double, errY: Double) {
+        if (pts.size >= maxPoints) pts.removeFirst()
+        pts.addLast(errX.toFloat() to errY.toFloat())
+        postInvalidateOnAnimation()
+    }
+
+    fun clear() {
+        pts.clear()
+        postInvalidateOnAnimation()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val cx = w / 2f
+        val cy = h / 2f
+        val radius = min(w, h) / 2f - 12f
+
+        canvas.drawLine(0f, cy, w, cy, axisPaint)
+        canvas.drawLine(cx, 0f, cx, h, axisPaint)
+
+        // 自适应量程：至少 2 像素，最大点撑到 1.1 倍
+        var peak = 2f
+        for (p in pts) peak = max(peak, max(abs(p.first), abs(p.second)))
+        val range = peak * 1.1f
+        val pxPerUnit = radius / range
+
+        val d = resources.displayMetrics.density
+        textPaint.textSize = 8.5f * d
+        ringTextPaint.textSize = 7.5f * d
+
+        val rings = floatArrayOf(0.5f, 1f, 1.5f, 2f)
+        val compact = radius < 44f * d
+        for (r in rings) {
+            if (r > range) break
+            canvas.drawCircle(cx, cy, r * pxPerUnit, ringPaint)
+            if (!compact || r == 1f || r == 2f) {
+                canvas.drawText("%.1f".format(r), cx + r * pxPerUnit + 2f * d, cy - 2f * d, ringTextPaint)
+            }
+        }
+
+        var first = true
+        var sx = 0.0f
+        var sy = 0.0f
+        var sxx = 0.0f
+        var syy = 0.0f
+        var n = 0
+        for (p in pts) {
+            val x = cx + p.first * pxPerUnit
+            val y = cy + p.second * pxPerUnit
+            canvas.drawCircle(x, y, 2.2f, raPaint)
+            if (first) {
+                canvas.drawLine(cx, cy, x, y, decPaint)
+                first = false
+            }
+            sx += p.first
+            sy += p.second
+            sxx += p.first * p.first
+            syy += p.second * p.second
+            n++
+        }
+
+        val rmsRa = if (n > 0) sqrt(sxx / n) else 0f
+        val rmsDec = if (n > 0) sqrt(syy / n) else 0f
+        val rmsTot = if (n > 0) sqrt((sxx + syy) / n) else 0f
+        val pad = 4f * d
+        val topY = 10f * d
+        val botY = h - 4f * d
+        if (w < 130f * d) {
+            canvas.drawText("R %.2f D %.2f".format(rmsRa, rmsDec), pad, topY, textPaint)
+            canvas.drawText("总 %.2f".format(rmsTot), pad, botY, textPaint)
+            val rng = "±%.1fpx".format(range)
+            canvas.drawText(rng, w - pad - textPaint.measureText(rng), botY, textPaint)
+        } else {
+            canvas.drawText("RA %.2f  DEC %.2f  总 %.2f px".format(rmsRa, rmsDec, rmsTot), pad, topY, textPaint)
+            val rng = "±%.1f px".format(range)
+            canvas.drawText(rng, w - pad - textPaint.measureText(rng), topY, textPaint)
+        }
+    }
+}

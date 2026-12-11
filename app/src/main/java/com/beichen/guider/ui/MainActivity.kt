@@ -1,0 +1,3184 @@
+package com.beichen.guider.ui
+
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.os.Bundle
+import android.text.InputType
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.camera.Camera2Preview
+import com.beichen.guider.camera.CameraModes
+import com.beichen.guider.camera.ExtCam
+import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.camera.UsbScan
+import com.beichen.guider.camera.UvcFragment
+import com.beichen.guider.R
+import com.beichen.guider.databinding.ActivityMainBinding
+import com.beichen.guider.demo.DemoHarness
+import com.beichen.guider.guide.AlgoParam
+import com.beichen.guider.guide.AlgoSpecs
+import com.beichen.guider.guide.AssistantReport
+import com.beichen.guider.guide.GuideEngine
+import com.beichen.guider.guide.GuideSample
+import com.beichen.guider.guide.GuideServer
+import com.beichen.guider.guide.GuideState
+import com.beichen.guider.guide.Star
+import com.beichen.guider.onstep.OnStepCmd
+import com.beichen.guider.util.DeviceProfile
+import com.beichen.guider.util.DeviceStore
+import com.beichen.guider.util.Prefs
+import com.beichen.guider.util.ScreenInfo
+import com.beichen.guider.util.moveGearLabel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.max
+
+/**
+ * v2.1 主界面：照着 PHD2 的排布来。
+ *
+ *   ┌ 标题 / 链路 / 参数 ┐
+ *   ├ 工具栏（可隐藏）  ┤  连接 · 校准 · 导星 · 停止
+ *   ├ 相机画面（最大）  ┤  带靶心线、星点圈、锁定圈
+ *   ├ 星点图 + 散点图    ┤  100×100 放大窗 / 误差散点
+ *   └ 图形（误差曲线）  ┘  RMS / RA / DEC
+ *
+ * 显示项对应 PHD2 菜单勾选：显示工具栏 / 显示图形 / 显示散点图 / 显示星点图 / 靶心线 / 启用服务器模式。
+ */
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var b: ActivityMainBinding
+    private lateinit var prefs: Prefs
+    private lateinit var engine: GuideEngine
+    private lateinit var server: GuideServer
+
+    private var lastStatus: OnStepCmd.Status? = null
+    private var lastErr: DoubleArray? = null
+    private val logLines = ArrayDeque<String>()
+
+    /** 「工具 → 指令监视」的原始收发记录，只留最近 300 行 */
+    private val ioLines = ArrayDeque<String>()
+    private var cmdDialog: AlertDialog? = null
+    private var cmdIoText: TextView? = null
+    private var cmdStatText: TextView? = null
+
+    /** 参数页「导星速率」那一行的重绘回调（读回新值后立刻刷新徽标） */
+    private var onRateUpdated: (() -> Unit)? = null
+
+    /** 主控台 Compose 侧滑抽屉/弹窗状态 */
+    private val overlayState = MainOverlayState()
+
+    /** 画面来源：系统相机通道（外部相机 / 手机相机） */
+    private var cam: Camera2Preview? = null
+
+    /** true = 用 UVC（AUSBC）那一路出画面，false = 用系统相机通道 */
+    private var useUvc = false
+
+    /** 「USB 上有视频类设备但没出画面」的自动切换只做一次，避免来回重开 */
+    private var uvcAutoTried = false
+
+    /** 丢星提示音（PHD2 的 Beep for lost star） */
+    private var tone: android.media.ToneGenerator? = null
+    private var lastLostFlag = false
+
+    private companion object {
+        const val REQ_CAMERA = 71
+    }
+
+    /**
+     * 横屏全屏：横过来时顶上那条状态栏白占一整块高度（看着就是「上边空了一块」）。
+     * 横屏直接沉浸式，状态栏和导航栏都收起来、从屏幕边缘开始画；竖屏不动（时间电量还得看得见）。
+     * 屏幕切角/刘海的位置用 displayCutout 的 insets 当 padding 让开，别让内容钻到切角下面。
+     */
+    private fun applyLandscapeFullscreen() {
+        if (resources.configuration.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE) return
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
+        val ctl = androidx.core.view.WindowInsetsControllerCompat(window, window.decorView)
+        ctl.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        ctl.systemBarsBehavior =
+            androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode =
+                android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+        }
+        val base = (8 * resources.displayMetrics.density).toInt()
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(b.root) { v, insets ->
+            val cut = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(base + cut.left, base + cut.top, base + cut.right, base + cut.bottom)
+            insets
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        com.beichen.guider.ui.theme.BeichenThemeState.init(this)
+        b = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(b.root)
+        installComposeConsoleOverlays()
+        // 导星时人根本不在手机边，屏幕自动熄了就等于断线看不到状态：直接钉住常亮
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        applyLandscapeFullscreen()
+        prefs = Prefs(this)
+        // 出帧限频按上次设的「间隔」来：0.1–0.2s 时允许 5–10fps，别被固定 4fps 卡住
+        FrameHub.configureGap(prefs.exposureMs)
+        FrameHub.expectedFrameGapMs = prefs.exposureMs
+        applyPressHighlight()
+        setupAlgoStrip()
+
+        engine = GuideEngine(
+            client = Core.client,
+            scope = lifecycleScope,
+            prefs = prefs,
+            onSample = { s -> runOnUiThread { showSample(s) } },
+            onStars = { stars, target -> runOnUiThread { updateStars(stars, target) } },
+            onMessage = { msg ->
+                runOnUiThread {
+                    appendLog(msg)
+                    // 点星/自动选星这类「一次性操作」的结果也弹个 toast，免得被日志刷过去看不见
+                    if (msg.startsWith("已选中星点") || msg.startsWith("没点中星点") ||
+                        msg.startsWith("还没检出星点") || msg.startsWith("自动选星")
+                    ) {
+                        toast(msg.substringBefore("（"))
+                    }
+                    // 校准中把 PHD2 那行状态直接顶到误差栏上（「西校准 第 6 步 · 15.1/25px」）
+                    if (engine.state == GuideState.CALIBRATING) {
+                        b.tvRms.text = engine.calibStatus.ifEmpty { msg }
+                    }
+                }
+            },
+            onState = { st -> runOnUiThread { updateGuideState(st) } },
+            // 校准存盘后回写「当前设备」：设备表里那一份才不会跟运行状态脱节
+            onCalibrationSaved = { DeviceStore.syncCurrent(this, prefs) },
+        )
+        Core.engine = engine
+
+        // 首启向导：还没存过设备，就先带用户把焦距/像元存一套（工具→设备配置也能随时补）
+        maybeShowDeviceWizard()
+
+        // 开机把上次存盘的校准读回来（PHD2 的「自动使用上一次校准数据」）；设备变过就自动作废
+        if (engine.restoreCalibration()) {
+            lifecycleScope.launch { appendLog("已载入上次的校准数据，设备/速率没变可直接导星") }
+            refreshPadUi()
+        }
+
+        server = GuideServer(lifecycleScope, object : GuideServer.Hooks {
+            override fun appState(): String = serverRunState()
+            override fun isConnected(): Boolean = Core.client.isReady()
+            override fun isCalibrated(): Boolean = engine.calibrated
+            override fun pixelScale(): Double = prefs.pixelScale
+            override fun lockPosition(): DoubleArray? = engine.lockPosition()
+            override fun setLockPosition(x: Double, y: Double): Boolean = engine.setLockPosition(x, y)
+            override fun lastErrors(): DoubleArray? = lastErr
+            override fun startLoop(): Boolean = true
+            override fun stopCapture(): Boolean {
+                engine.stop()
+                lifecycleScope.launch { Core.client.fire(OnStepCmd.STOP_ALL) }
+                return true
+            }
+
+            override fun startGuide(): Boolean {
+                if (!Core.client.isReady()) return false
+                engine.startGuiding()
+                return true
+            }
+
+            override fun exposureMs(): Int = prefs.exposureMs
+            override fun setExposureMs(ms: Int) {
+                prefs.exposureMs = ms
+                runOnUiThread { refreshExpoChip() }
+            }
+
+            override val versionName: String
+                get() = "北辰导星 " + (packageManager.getPackageInfo(packageName, 0).versionName ?: "")
+        })
+
+        Core.client.onLog = { msg -> runOnUiThread { appendLog(msg) } }
+        // 原始收发通道：每条命令的「发出去的原文 / 收到的回包 / 往返毫秒」都记下来，
+        // 供「工具 → 指令监视」逐条核对（这是判断指令是否真被赤道仪接到的凭据）。
+        Core.client.onIo = { line -> runOnUiThread { appendIo(line) } }
+        Core.client.onConnectionChanged = { ok, msg ->
+            runOnUiThread {
+                if (ok) {
+                    b.tvLinkStatus.text = Core.activeLinkName.ifEmpty { "已连接" }
+                    b.tvLinkStatus.setTextColor(getColor(com.beichen.guider.R.color.accent))
+                    appendLog("链路就绪：${Core.activeLinkName}")
+                    lifecycleScope.launch {
+                        readGuideRate()
+                        // 只读状态、不做任何动作：连上之后赤道仪该不该转，由用户按「追踪」键决定
+                        reportTracking()
+                    }
+                } else {
+                    b.tvLinkStatus.text = "未连接"
+                    b.tvLinkStatus.setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                    if (msg != null) appendLog("断开：$msg")
+                }
+                updateButtons()
+            }
+        }
+
+        UvcFragment.onCameraStateChanged = { opened, msg ->
+            runOnUiThread {
+                if (!opened) {
+                    b.tvCameraHint.visibility = View.VISIBLE
+                    // 相机没了：清掉过期的星点图/锁定点，靶心回画面中心
+                    runCatching { engine.clearStars() }
+                    b.overlay.clearLock()
+                    b.starImage.update(null, null)
+                    b.starImage.updateInfo("", false)
+                }
+                if (msg != null) appendLog("相机：$msg")
+                updateButtons()
+            }
+        }
+
+        UvcFragment.onFrameSizeChanged = { w, h ->
+            runOnUiThread { onActualFrameSize(w, h) }
+        }
+
+        bindButtons()
+        applyDisplayPrefs()
+        startStatusPoll()
+        fitLayout()
+        updateButtons()
+        updateGuideInfo()
+
+        // OTG 授权结果
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                usbPermReceiver,
+                android.content.IntentFilter(UsbScan.ACTION_USB_PERMISSION),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+        b.tvCameraHint.setOnClickListener { showUsbScan() }
+        b.overlay.onStarTap = { x, y -> engine.selectStarAt(x, y) }
+        b.overlay.onTransformChanged = { applyViewTransform() }
+        b.tvStarLine.setOnClickListener { showStarMonitor() }
+        setupCamera()
+        appendLog("等待连接赤道仪")
+
+        // 插上尼康等 PTP 单反时，系统选择「北辰导星」后直接进单反控制页
+        handlePtpAttached(intent)
+
+        // 插拔相机：UVC 走的是「USB 设备」，不是「系统外部相机」，
+        // 系统不会主动把它交给 AUSBC 的 USBMonitor（那个只在初始化时枚举一次 deviceList），
+        // 所以开机后插相机必须自己听着 ATTACHED 再重建一次 UVC Fragment。
+        runCatching {
+            val filter = android.content.IntentFilter().apply {
+                addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                usbPlugReceiver,
+                filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+
+        lifecycleScope.launch {
+            var tick = 0
+            while (isActive) {
+                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                    if (!prefs.demoMode && Core.client.isReady()) refreshStatus()
+                    updateCameraHint()
+                    // 丢星提示音（只在「刚丢」那一下响一次，不刷屏）
+                    if (engine.starLost != lastLostFlag) {
+                        lastLostFlag = engine.starLost
+                        if (engine.starLost && prefs.beepLostStar) beepLost()
+                    }
+                    // 没在导星时也照 PHD2 的习惯一直检星：星点表、HFD 曲线随时可看
+                    if ((engine.state == GuideState.IDLE || engine.state == GuideState.ERROR) &&
+                        FrameHub.isCameraFresh()
+                    ) {
+                        engine.detectOnce()
+                    }
+                    // UVC 那一路自己不会重试：没帧就每 10 秒悄悄重开一次
+                    tick++
+                    if (!prefs.demoMode && useUvc && !FrameHub.isCameraFresh() && tick % 5 == 0) {
+                        val f = uvcFragment()
+                        if (f != null && !f.opened()) f.retryPreview()
+                    }
+                    // 兜底：有些 ROM 根本不广播 USB_DEVICE_ATTACHED（或者被弹窗抢走），
+                    // 那就定期看一眼 USB 里有没有视频类设备 —— 有、但画面没起来，就自动切 UVC
+                    if (FrameHub.isCameraFresh()) {
+                        uvcAutoTried = false
+                    } else if (!prefs.demoMode && !useUvc && !uvcAutoTried && tick % 5 == 0 &&
+                        cam?.isRunning != true && UsbScan.scan(this@MainActivity).any { it.uvcLike }
+                    ) {
+                        uvcAutoTried = true
+                        appendLog("USB 上发现视频类相机但画面还没起来，自动切到 UVC")
+                        onCameraPluggedIn()
+                    }
+                }
+                delay(2000)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestUsbPermission(dev: android.hardware.usb.UsbDevice) {
+        if (UsbScan.hasPermission(this, dev)) {
+            afterUsbGranted()
+            return
+        }
+        val sent = UsbScan.requestPermission(this, dev)
+        appendLog(if (sent) "已发出 USB 授权请求，等系统弹窗" else "授权请求发不出去（设备可能已拔出）")
+        if (!sent) {
+            showUsbPermissionHint()
+            return
+        }
+        lifecycleScope.launch {
+            if (waitGranted(dev, 16)) return@launch
+            // 第二招：Activity 式 PendingIntent，少数 ROM 只认这一种
+            val sent2 = UsbScan.requestPermissionViaActivity(this@MainActivity, dev, MainActivity::class.java)
+            appendLog(if (sent2) "换一种方式再请求一次授权" else "备用授权方式也发不出去")
+            if (sent2 && waitGranted(dev, 20)) return@launch
+            appendLog("两种方式都拿不到授权：系统把 USB 授权框拦掉了")
+            showUsbPermissionHint()
+        }
+    }
+
+    /** 等系统授权，最长 [tries] × 500ms；拿到就重开界面 */
+    private suspend fun waitGranted(dev: android.hardware.usb.UsbDevice, tries: Int): Boolean {
+        var waited = 0
+        while (waited < tries) {
+            if (UsbScan.hasPermission(this, dev)) {
+                afterUsbGranted()
+                return true
+            }
+            delay(500)
+            waited++
+        }
+        return false
+    }
+
+    private fun afterUsbGranted() {
+        appendLog("OTG 相机已授权，重开预览")
+        toast("已授权，重开预览")
+        recreate()
+    }
+
+    /**
+     * PTP 单反和 UVC 摄像头共用同一个 USB_DEVICE_ATTACHED 过滤器。
+     * 这里先识别「静态图像/PTP」类设备，识别到就转给单反控制页。
+     */
+    @Suppress("DEPRECATION")
+    private fun handlePtpAttached(incoming: Intent): Boolean {
+        if (incoming.action != android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED) return false
+        val dev = incoming.getParcelableExtra<android.hardware.usb.UsbDevice>(
+            android.hardware.usb.UsbManager.EXTRA_DEVICE
+        ) ?: return false
+        val ptpDevice = dev.deviceClass == 6 && dev.deviceSubclass == 1 ||
+            (0 until dev.interfaceCount).any { i ->
+                runCatching {
+                    val intf = dev.getInterface(i)
+                    intf.interfaceClass == 6 && (0 until intf.endpointCount).any { j ->
+                        val ep = intf.getEndpoint(j)
+                        ep.type == android.hardware.usb.UsbConstants.USB_ENDPOINT_XFER_BULK
+                    }
+                }.getOrDefault(false)
+            }
+        if (!ptpDevice) return false
+        appendLog("检测到 PTP 单反（VID 0x%04X / PID 0x%04X），打开单反控制".format(dev.vendorId, dev.productId))
+        startActivity(Intent(this, DslrControlActivity::class.java).apply {
+            putExtra(DslrControlActivity.EXTRA_USB_DEVICE, dev)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        })
+        return true
+    }
+
+    /** 系统把 USB 设备交给本应用（插上相机后在「用哪个应用打开」里选了本应用） */
+    @Suppress("DEPRECATION")
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (handlePtpAttached(intent)) return
+        when (intent.action) {
+            android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                setIntent(intent)
+                val dev = intent.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE)
+                    as? android.hardware.usb.UsbDevice
+                val name = dev?.let {
+                    "${it.productName ?: "USB 设备"}（VID 0x%04X / PID 0x%04X）".format(it.vendorId, it.productId)
+                } ?: "USB 设备"
+                appendLog("系统把 $name 交给本机")
+                scanRebuild?.invoke()
+                // 系统把 UVC 相机注册成「外部相机」要一两秒，等一下就自动开
+                b.cameraHost.postDelayed({ if (hasCameraPermission()) autoOpenCamera() }, 2000)
+            }
+            UsbScan.ACTION_USB_PERMISSION -> {
+                val granted = intent.getBooleanExtra(
+                    android.hardware.usb.UsbManager.EXTRA_PERMISSION_GRANTED, false
+                )
+                appendLog(if (granted) "USB 授权已允许" else "USB 授权被拒绝")
+                if (granted) afterUsbGranted() else showUsbPermissionHint()
+            }
+        }
+    }
+
+    /** USB 插拔监听：插上相机就重建 UVC 并出画面，拔掉就清干净 */
+    private val usbPlugReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(ctx: android.content.Context?, intent: android.content.Intent?) {
+            val action = intent?.action ?: return
+            @Suppress("DEPRECATION")
+            val dev = intent.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE)
+                as? android.hardware.usb.UsbDevice
+            val name = dev?.let { d ->
+                "%s（VID 0x%04X / PID 0x%04X）".format(
+                    d.productName ?: "USB 设备", d.vendorId, d.productId
+                )
+            } ?: "USB 设备"
+            when (action) {
+                android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    appendLog("插入了 $name，准备重开相机")
+                    onCameraPluggedIn()
+                }
+                android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    appendLog("$name 已拔出")
+                    uvcAutoTried = false
+                    runCatching { FrameHub.reset() }
+                    runCatching { engine.clearStars() }
+                    runCatching { b.overlay.clearLock() }
+                    runCatching { b.starImage.update(null, null) }
+                    updateCameraHint()
+                }
+            }
+        }
+    }
+
+    /**
+     * 插上相机后把画面拉起来。
+     *
+     * AUSBC 的 USBMonitor 只在初始化时枚举一次 `UsbManager.deviceList`，运行中被插入的设备它看不见，
+     * 所以这里不指望它自己发现 —— 直接把 UVC Fragment 重建一遍（退订旧广播、重新注册、重新枚举），
+     * 然后走 [useUvcPreview] 那条路重开预览。
+     */
+    private fun onCameraPluggedIn() {
+        if (prefs.demoMode) {
+            appendLog("现在是演示模式，先关掉演示模式再用真相机")
+            return
+        }
+        // 系统把设备注册进 UsbManager、建好 /dev/bus/usb 节点要一两秒，等稳了再动
+        b.cameraHost.postDelayed({
+            if (FrameHub.isCameraFresh()) {
+                appendLog("画面已经在跑，不用重开")
+                return@postDelayed
+            }
+            // useUvcPreview 里会先判断「旧 Fragment 没开成」就重建一次（重新枚举 USB 设备）
+            useUvcPreview()
+        }, 1200)
+    }
+
+    /** 重建 UVC Fragment：让 AUSBC 重新注册 USB 广播并重新扫设备表 */
+    private fun rebuildUvcFragment() {
+        runCatching {
+            val old = uvcFragment() ?: return@runCatching
+            supportFragmentManager.beginTransaction()
+                .remove(old)
+                .commitNowAllowingStateLoss()
+        }
+        runCatching {
+            supportFragmentManager.beginTransaction()
+                .replace(com.beichen.guider.R.id.uvcHost, UvcFragment())
+                .commitNowAllowingStateLoss()
+            appendLog("UVC 已重建，重新扫描 USB 设备")
+        }.onFailure { appendLog("UVC 重建失败：${it.message}") }
+    }
+
+    private fun updateCameraHint() {
+        val fresh = FrameHub.isCameraFresh() || cam?.isRunning == true
+        b.tvCameraHint.visibility = if (fresh) View.GONE else View.VISIBLE
+    }
+
+    // ------------------------------------------------------------------ 画面来源（系统相机通道）
+
+    private fun hasCameraPermission(): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(
+            this, android.Manifest.permission.CAMERA
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun requestCameraPermission() {
+        androidx.core.app.ActivityCompat.requestPermissions(
+            this, arrayOf(android.Manifest.permission.CAMERA), REQ_CAMERA
+        )
+    }
+
+    private fun setupCamera() {
+        setupCameraChips()
+        cam?.release()
+        val c = Camera2Preview(this, b.cameraHost)
+        cam = c
+        c.onState = { ok, msg ->
+            runOnUiThread {
+                if (msg != null) appendLog("相机：$msg")
+                if (ok) {
+                    // 系统相机通道出图了，把 UVC 那层挪开
+                    useUvc = false
+                    b.uvcHost.visibility = View.GONE
+                    b.cameraHost.visibility = View.VISIBLE
+                }
+                updateCameraHint()
+                updateButtons()
+            }
+        }
+        b.cameraHost.post {
+            if (prefs.demoMode) {
+                applyDemoMode()
+            } else if (!hasCameraPermission()) {
+                appendLog("要读 OTG 相机画面，请允许相机权限")
+                requestCameraPermission()
+            } else {
+                autoOpenCamera()
+            }
+            installLivePreview()
+        }
+    }
+
+    // ------------------------------------------------------------------ 画面上的两个按钮（自动选星 / 曝光）
+
+    private var chipAutoStar: TextView? = null
+    private var chipExpo: TextView? = null
+    private var chipBar: LinearLayout? = null
+
+    /** 「⤢ 原始画面」按钮：只在画面被缩放/拖动过之后出现 */
+    private var chipResetView: TextView? = null
+
+    /** 在相机画面左下角放一排小按钮（不吃布局高度，竖屏横屏都不挤） */
+    private fun setupCameraChips() {
+        if (chipBar != null) return
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(4), 0, dp(4), dp(2))
+        }
+        val auto = chip("自动选星") { engine.autoSelectStar() }
+        val expo = chip(formatExpo()) { showExposureDialog() }
+        bar.addView(auto)
+        bar.addView(expo)
+        val lp = android.widget.FrameLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.BOTTOM or android.view.Gravity.START
+        )
+        b.previewBox.addView(bar, lp)
+        chipBar = bar
+        chipAutoStar = auto
+        chipExpo = expo
+
+        // 「原始画面」按钮：只在用户缩放/拖动过画面之后才出现（恢复时自己再藏起来）
+        val reset = chip("⤢ 原始画面") { resetViewTransform() }.apply {
+            visibility = View.GONE
+            alpha = 0.95f
+        }
+        val lpReset = android.widget.FrameLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.TOP or android.view.Gravity.END
+        )
+        lpReset.topMargin = dp(8)
+        lpReset.rightMargin = dp(8)
+        b.previewBox.addView(reset, lpReset)
+        chipResetView = reset
+    }
+
+    private fun chip(text: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 12f
+        setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+        setPadding(dp(9), dp(5), dp(9), dp(5))
+        background = getDrawable(com.beichen.guider.R.drawable.bg_chip)
+        alpha = 0.92f
+        setOnClickListener { onClick() }
+        val lp = LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        lp.rightMargin = dp(6)
+        layoutParams = lp
+    }
+
+    /**
+     * UVC 相机（AUSBC 3.2.3）没有曝光接口，真实积分时间由相机自己的自动曝光决定，
+     * 这个值只控制「多久取一帧」，所以界面上叫「间隔」，别让人以为是快门时间。
+     */
+    private fun formatExpo(): String {
+        val s = prefs.exposureMs / 1000.0
+        val txt = if (s >= 10 || abs(s - s.toInt()) < 0.05) "%.0fs".format(s) else "%.1fs".format(s)
+        return "间隔 $txt"
+    }
+
+    private fun refreshExpoChip() {
+        chipExpo?.text = formatExpo()
+    }
+
+    // ------------------------------------------------------------------ 画面缩放/拖动
+
+    /**
+     * 把叠加层的缩放/平移同步到画面视图上。
+     *
+     * pivot 固定为 (0,0)、先缩放再平移，跟 [com.beichen.guider.guide.ViewTransform] 的公式
+     * 「(fit.left + fx*sx) * scale + tx」完全一致 —— 所以星点圈和画面永远对得上。
+     */
+    private fun applyViewTransform() {
+        val t = b.overlay.transform
+        val views = listOfNotNull<View>(b.liveFrame, demoImage, b.uvcHost)
+        for (v in views) {
+            v.pivotX = 0f
+            v.pivotY = 0f
+            v.scaleX = t.scale
+            v.scaleY = t.scale
+            v.translationX = t.tx
+            v.translationY = t.ty
+        }
+        chipResetView?.visibility = if (t.isIdentity) View.GONE else View.VISIBLE
+    }
+
+    private fun resetViewTransform() {
+        b.overlay.resetView()
+        applyViewTransform()
+        appendLog("画面已恢复原始比例（1:1 居中）")
+    }
+
+    private fun showExposureDialog() {
+        val curSec = prefs.exposureMs / 1000.0
+        val input = EditText(this).apply {
+            setText(if (abs(curSec - curSec.toInt()) < 0.05) "%.0f".format(curSec) else "%.1f".format(curSec))
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+        }
+        val st = FrameHub.stats()
+        val fps = if (st.fps > 0.1) st.fps else 30.0
+        val body = buildString {
+            append("你的相机是 USB 免驱 UVC（走 AUSBC / libuvc），这套驱动没有曝光接口 —— ")
+            append("只有 brightness/gain/gamma/contrast 那几个，传感器曝光由相机自己的 AE 决定。\n\n")
+            append("这里的「曝光」是取帧节奏：画面和导星帧都按这个间隔换一张，")
+            append("相机实际是什么就是什么，不做任何跨帧累积（旧版的「叠加」已经整个删掉——")
+            append("星点在窗口里一动，叠加就会把星点叠成拖影/鬼影，这是它鸡肋的根源）。\n\n")
+            append("当前设置：%.1f 秒（%.0f 毫秒）".format(curSec, curSec * 1000))
+            if (st.fps > 0.1) append("；相机实测 %.1f fps".format(fps))
+            append("\n\n要画面更亮的星：调相机的 gain（工具→相机来源里那个增益），或者把曝光间隔加长，")
+            append("让每帧有更长时间攒光——但不能靠叠加，叠加必然会出鬼影。")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("相机取帧间隔")
+            .setView(android.widget.LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), 0)
+                addView(TextView(this@MainActivity).apply {
+                    text = "间隔（秒），0.1–30"
+                    textSize = 12f
+                    setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                })
+                addView(input)
+                addView(TextView(this@MainActivity).apply {
+                    text = body
+                    textSize = 10.5f
+                    setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                    setPadding(0, dp(6), 0, 0)
+                })
+            })
+            .setPositiveButton("保存") { _, _ ->
+                val sec = (input.text.toString().toDoubleOrNull() ?: curSec).coerceIn(0.1, 30.0)
+                val ms = (sec * 1000).toInt()
+                prefs.exposureMs = ms
+                FrameHub.configureGap(ms)
+                refreshExpoChip()
+                updateGuideInfo()
+                appendLog("取帧间隔改为 %.1f 秒（单帧直出，不叠加）".format(sec))
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------ 演示模式
+    /** 演示用的预览图（合成星场），叠在 previewBox 最下层，靶心/星点仍由 OverlayView 画 */
+    private var demoImage: android.widget.ImageView? = null
+
+    // ------------------------------------------------------------------ 我们的相机画面（跟着曝光换图）
+
+    /** 画帧的线程：1920×1080 一帧转灰度要几十毫秒，不能塞在相机回调线程里 */
+    private val frameRenderExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var liveBmp: android.graphics.Bitmap? = null
+    private var liveLastMs = 0L
+
+    /**
+     * 把 AUSBC 的实时预览盖掉，改画 FrameHub 真正交出去的那一帧。
+     *
+     * 之前的问题：UVC 预览是相机直出流，30fps 一直滚，曝光设 5 秒它照样滚 ——
+     * 用户看到的是「设置没生效」。现在画面跟导星用的帧同一个节奏：
+     * FrameHub 每 250ms 出一帧（单帧直出），显示层再按 exposureMs 节流一次。
+     */
+    private fun installLivePreview() {
+        if (prefs.demoMode) {
+            FrameHub.onNewFrame = null
+            b.liveFrame.visibility = View.GONE
+            return
+        }
+        FrameHub.onNewFrame = { f -> renderLiveFrame(f) }
+    }
+
+    private fun renderLiveFrame(f: FrameHub.Frame) {
+        // 帧本身是单帧直出；UVC 走 4fps 流，要按 exposureMs 节流，免得画面 4fps 地滚；
+        val gap = prefs.exposureMs.toLong()
+        val now = System.currentTimeMillis()
+        if (now - liveLastMs < gap) return
+        liveLastMs = now
+        frameRenderExec.execute {
+            val bmp = try {
+                com.beichen.guider.camera.FrameRender.toBitmap(f)
+            } catch (_: Throwable) {
+                return@execute
+            }
+            runOnUiThread {
+                b.liveFrame.setImageBitmap(bmp)
+                if (b.liveFrame.visibility != View.VISIBLE) {
+                    b.liveFrame.visibility = View.VISIBLE
+                    b.tvCameraHint.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    /**
+     * 演示模式：不接相机、不接赤道仪，用合成的星场 + 模拟赤道仪把整套流程跑起来。
+     * 画面走的是和 UVC 完全相同的入口（FrameHub），所以检星、星点图、散点图、曲线都是真代码在算。
+     */
+    private fun applyDemoMode(autoOpen: Boolean = true) {
+        val on = prefs.demoMode
+        Core.client.demoMode = on
+        if (on) {
+            cam?.closeSession()
+            b.cameraHost.visibility = View.GONE
+            b.uvcHost.visibility = View.GONE
+            b.tvCameraHint.visibility = View.GONE
+            // 演示模式用 DemoHarness 自己画的位图，不接管 FrameHub 的帧回调
+            FrameHub.onNewFrame = null
+            b.liveFrame.visibility = View.GONE
+
+            val iv = demoImage ?: android.widget.ImageView(this).apply {
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                setBackgroundColor(android.graphics.Color.BLACK)
+            }.also {
+                b.previewBox.addView(it, 0, android.view.ViewGroup.LayoutParams(-1, -1))
+                demoImage = it
+            }
+            iv.visibility = View.VISIBLE
+
+            // 速率换算成「1ms 脉冲走多少像素」，模拟赤道仪按这个挪星点
+            val pxPerMs = prefs.guideArcsecPerMs / max(0.1, prefs.pixelScale)
+            DemoHarness.setMotion(pxPerMs, prefs.pulseRateX)
+            DemoHarness.reset()
+            DemoHarness.start(lifecycleScope) { bmp ->
+                demoImage?.setImageBitmap(bmp)
+                b.tvCameraHint.visibility = View.GONE
+            }
+
+            b.tvLinkStatus.text = "演示模式"
+            b.tvLinkStatus.setTextColor(getColor(com.beichen.guider.R.color.accent))
+            appendLog("演示模式：合成星场（640×480）+ 模拟赤道仪，校准和导星都能直接点")
+            appendLog("这是假星星、假赤道仪：用来熟悉流程和看曲线，别拿它当精度依据")
+        } else {
+            DemoHarness.stop()
+            DemoHarness.reset()
+            demoImage?.visibility = View.GONE
+            b.tvLinkStatus.text = if (Core.client.connected) Core.activeLinkName else "未连接"
+            b.tvLinkStatus.setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+            appendLog("演示模式已关")
+            b.cameraHost.post { if (!hasCameraPermission()) requestCameraPermission() else if (autoOpen) autoOpenCamera() }
+            installLivePreview()
+        }
+        updateCameraHint()
+        updateButtons()
+    }
+
+    /** 扫到外部相机就直接开，不弹任何授权框（这也是别的 OTG 相机 App 的做法） */
+    private fun autoOpenCamera() {
+        if (useUvc) return
+        val cams = ExtCam.list(this)
+        val ext = cams.filter { it.external }
+        if (ext.isNotEmpty()) {
+            appendLog("发现外部相机 ${ext.size} 台，自动打开 ${ext.first().id}")
+            cam?.open(ext.first().id)
+        } else {
+            appendLog("系统没把 OTG 相机注册成外部相机（现有 ${cams.size} 台内置）；走 UVC 那条路")
+        }
+    }
+
+    private fun openCam(id: String) {
+        // 演示模式会往 FrameHub 塞合成帧：真相机一开，画面上是真星场，SNR/星点却还是假数据。
+        // 所以开真相机必须先把演示模式关掉（不然用户会以为"真机也能测出 12 颗星"）。
+        if (prefs.demoMode) {
+            prefs.demoMode = false
+            applyDemoMode(autoOpen = false)
+            appendLog("打开真相机，演示模式已自动关闭")
+        }
+        // 换相机源时旧星点/SNR 是上一路画面的，不清掉会显示「星点 9/9、检出 0 颗」这种自相矛盾的状态
+        runCatching { engine.clearStars() }
+        appendLog("打开相机 $id")
+        useUvc = false
+        b.uvcHost.visibility = View.GONE
+        b.cameraHost.visibility = View.VISIBLE
+        cam?.open(id)
+        installLivePreview()
+    }
+
+    /** 切到 UVC（AUSBC）出画面：这条路用的是 USB 设备权限，不是相机权限 */
+    private fun useUvcPreview() {
+        if (prefs.demoMode) {
+            prefs.demoMode = false
+            applyDemoMode(autoOpen = false)
+            appendLog("切换到 UVC 相机，演示模式已自动关闭")
+        }
+        runCatching { engine.clearStars() }
+        useUvc = true
+        cam?.closeSession()
+        b.cameraHost.visibility = View.GONE
+        b.uvcHost.visibility = View.VISIBLE
+        installLivePreview()
+        appendLog("改用 USB 相机（UVC）出画面，等一两秒")
+        toast("等一两秒，UVC 画面就出来")
+        // AUSBC 的 USBMonitor 只在初始化时枚举一次设备表：相机是 App 起来之后才插上的话，
+        // 旧 Fragment 根本不认识这个设备。先重建一次（重订广播、重扫 deviceList），再开预览。
+        if (uvcFragment()?.opened() != true) rebuildUvcFragment()
+        if (uvcFragment() == null) {
+            // 重建把页面弄丢了（极少数 ROM 上 replace 容器会失败）→ 退回系统相机通道，别把画面彻底搞没
+            appendLog("UVC 页面没挂上，先退回系统相机通道")
+            useUvc = false
+            b.uvcHost.visibility = View.GONE
+            b.cameraHost.visibility = View.VISIBLE
+            autoOpenCamera()
+            updateCameraHint()
+            return
+        }
+        b.uvcHost.postDelayed({ uvcFragment()?.let { f ->
+            val ok = f.retryPreview()
+            appendLog(if (ok) "UVC 重开一次（AUSBC）" else "UVC 重开失败")
+            // 画面起来后把设置里的分辨率真正下发一次（自动模式按支持列表挑）
+            if (ok) b.uvcHost.postDelayed({ applyCamSize() }, 1500)
+        } }, 1200)
+        updateCameraHint()
+    }
+
+    /** 相机真实出帧尺寸变了（相机可能自己降档，也可能按我们的设置切了） */
+    private fun onActualFrameSize(w: Int, h: Int) {
+        val want = prefs.camWidth to prefs.camHeight
+        appendLog("实际出帧 ${w}×${h}（设置 ${prefs.camModeText()}）")
+        lastActualW = w
+        lastActualH = h
+        overlayState.camActualSize = w to h
+        camResBtn?.text = camResBtnText()
+        // 设置和实际不一致：相机没按我们的要求开（常见于 App 先启动、相机后插/后授权）。
+        // 隔一会儿重下发一次，最多试 3 次，避免跟相机的 AE 换档来回拉锯。
+        if (want.first > 0 && want.second > 0 && want != (w to h) && sizeSyncTries < 3) {
+            sizeSyncTries++
+            b.uvcHost.postDelayed({
+                appendLog("实际 ${w}×${h} ≠ 设置 ${want.first}×${want.second}，重新下发一次（第 ${sizeSyncTries} 次）")
+                applyCamSize()
+            }, 800)
+        }
+    }
+
+    /** 参数页「相机分辨率」按钮上那行字：设置值 + 实际出帧值 */
+    private fun camResBtnText(): String {
+        val actual = lastActualW to lastActualH
+        val actualTag = if (actual.first > 0 && actual != (prefs.camWidth to prefs.camHeight))
+            "　实际 ${actual.first}×${actual.second}" else ""
+        return if (prefs.camWidth <= 0 || prefs.camHeight <= 0)
+            "自动（≤640×480）$actualTag" else "${prefs.camWidth}×${prefs.camHeight}$actualTag"
+    }
+
+    /** 把设置里的相机分辨率下发到 UVC 预览；自动模式按相机报告的尺寸挑 640×480 以内最合适的一档 */
+    /** 实际出帧尺寸（由 UvcFragment 的帧尺寸回调刷新） */
+    private var lastActualW = 0
+    private var lastActualH = 0
+
+    /**
+     * 界面自适应缩放：1.0 是设计尺寸。屏幕可用 dp 比设计小时整体缩一点
+     * （字号、格高、曲线高一起缩），保证右栏最下面那行不会被顶出屏幕。
+     */
+    private var uiScale = 1.0f
+    private var traceBaseH = 0
+
+    /** 「实际 ≠ 设置」时重下发分辨率的次数上限，防止和相机 AE 换档拉锯 */
+    private var sizeSyncTries = 0
+
+    /** 参数页里那个「相机分辨率」按钮，实际尺寸变了要就地刷新它的字 */
+    private var camResBtn: android.widget.TextView? = null
+
+    private fun applyCamSize() {
+        val f = uvcFragment()
+        if (f == null) {
+            appendLog("相机还没挂上，分辨率 ${prefs.camModeText()} 先存着，UVC 出画面后自动生效")
+            return
+        }
+        val want = prefs.camWidth to prefs.camHeight
+        val sizes = f.supportedSizes()
+        val target = if (want.first > 0 && want.second > 0) want else CameraModes.pickAuto(sizes)
+        if (target == null) {
+            appendLog("相机没报可用尺寸，先按当前模式跑")
+            return
+        }
+        if (sizes.isNotEmpty() && !sizes.contains(target)) {
+            appendLog(
+                "相机不支持 ${target.first}×${target.second}，可用：" +
+                    sizes.joinToString("、") { "${it.first}×${it.second}" }
+            )
+            return
+        }
+        val cur = f.currentSize()
+        if (cur == target) {
+            appendLog("相机分辨率已是 ${target.first}×${target.second}")
+            return
+        }
+        if (!f.applySize(target.first, target.second)) {
+            appendLog("切分辨率失败（AUSBC updateResolution 抛异常），保持原样")
+            return
+        }
+        FrameHub.resetStats()
+        val autoTag = if (want.first <= 0) "（自动）" else ""
+        appendLog("相机分辨率 → ${target.first}×${target.second}${autoTag}，预览正在重开")
+    }
+
+    /** 相机诊断：实测到帧率 / 间隔 / 尺寸 + 判定 + 一键改回自动分辨率 */
+    private fun showCameraDiag() {
+        val s = FrameHub.stats()
+        val f = uvcFragment()
+        val cur = runCatching { f?.currentSize() }.getOrNull()
+        val sizes = runCatching { f?.supportedSizes() ?: emptyList() }.getOrDefault(emptyList())
+        // 需要多少到帧率 = 1000/间隔；下限 0.5fps，别把 2s 间隔算成「要求 2fps」
+        val needFps = (1000.0 / prefs.exposureMs.coerceAtLeast(100)).coerceAtLeast(0.5)
+        val msg = buildString {
+            append("当前模式：")
+            append(cur?.let { "${it.first}×${it.second}" } ?: "还没开成")
+            append("　　设置：${prefs.camModeText()}\n")
+            if (sizes.isNotEmpty()) {
+                append("相机支持：")
+                append(sizes.joinToString("、") { "${it.first}×${it.second}" })
+                append("\n")
+            }
+            append("\n—— 实测 ——\n")
+            if (s.frames <= 0) {
+                append("还没收到任何帧\n")
+            } else {
+                append("收到 %d 帧：平均 %.1f fps，间隔 %.0f ms，最长 %d ms\n"
+                    .format(s.frames, s.fps, s.avgMs, s.maxMs))
+                append("帧尺寸 %d×%d，一帧 %.2f MB%s\n"
+                    .format(
+                        s.width, s.height, s.width * s.height * 1.5 / 1048576.0,
+                        if (s.width * s.height > CameraModes.MAX_PIXELS) "（偏大）" else ""
+                    ))
+            }
+            append("\n—— 判定 ——\n")
+            append("导星节奏 %d ms 一帧，到帧率 ≥ %.1f fps 就够用\n".format(prefs.exposureMs, needFps))
+            val stallMs = max(800, prefs.exposureMs + 600)
+            append(when {
+                s.frames <= 0 -> "没有帧：拔插一次相机，或在主界面点「用这个出画面」"
+                s.fps < needFps -> "到帧率低于 %.1f fps：优先降分辨率".format(needFps)
+                s.maxMs > stallMs -> "最长间隔 %d ms，有明显卡顿：多半是带宽/解码跟不上".format(s.maxMs)
+                else -> "到帧正常"
+            })
+            if (cur != null && CameraModes.isOversize(cur)) {
+                append("\n分辨率偏大：建议「改成自动」，让它在 640×480 以内挑")
+            }
+            append("\n\n曝光/增益：这套 libuvc 只开放 gain、gamma、亮度、白平衡，没有曝光接口；")
+            append("曝光由相机 AE 自己决定，手机端改不了 —— 想要更长曝光只能降分辨率、降低帧率让相机自己延长。")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("相机诊断")
+            .setMessage(msg)
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("改成自动分辨率") { _, _ ->
+                prefs.camWidth = 0
+                prefs.camHeight = 0
+                applyCamSize()
+            }
+            .show()
+    }
+
+    private fun uvcFragment(): UvcFragment? =
+        runCatching {
+            supportFragmentManager.findFragmentById(com.beichen.guider.R.id.uvcHost) as? UvcFragment
+        }.getOrNull()
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_CAMERA) return
+        if (grantResults.isNotEmpty() &&
+            grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            appendLog("相机权限已允许")
+            setupCamera()
+        } else {
+            appendLog("相机权限被拒绝，读不了画面")
+            toast("没有相机权限就读不到画面")
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        Core.client.onLog = { msg -> runOnUiThread { appendLog(msg) } }
+        Core.client.onIo = { line -> runOnUiThread { appendIo(line) } }
+        applyDisplayPrefs()
+        syncServer()
+        updateButtons()
+        // 从连接页/参数页回来，相机可能被系统回收了，重开一次
+        if (hasCameraPermission() && cam?.isRunning != true) autoOpenCamera()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        runCatching { unregisterReceiver(usbPermReceiver) }
+        runCatching { unregisterReceiver(usbPlugReceiver) }
+        cam?.release()
+        cam = null
+        engine.stop()
+        server.stop()
+        Core.client.onLog = null
+        Core.client.onIo = null
+        Core.client.onConnectionChanged = null
+        UvcFragment.onCameraStateChanged = null
+        UvcFragment.onFrameSizeChanged = null
+        FrameHub.consumerActive = false
+        FrameHub.onNewFrame = null
+        runCatching { frameRenderExec.shutdownNow() }
+        runCatching { tone?.release() }
+        tone = null
+    }
+
+    // ------------------------------------------------------------------ 显示开关
+
+    // ------------------------------------------------------------------ 布局自适应
+    //
+    // 问题现场（真机横屏截图）：右侧竖栏固定 400dp 宽 + 一堆固定高度行，在屏幕高度的 dp 值偏小的手机上
+    // 固定行加起来已经超过竖栏高度，`panelsRow`（星点图/散点图，layout_weight=1）就被算成 0 高，整行消失，
+    // 同时最下面的日志行被挤出屏幕。这里在布局完成后实测一次，按需把右栏收窄、把可压缩的行压紧，
+    // 直到星点图那一行至少拿到 56dp。
+
+    private fun fitLayout() {
+        val dm = resources.displayMetrics
+        // ① 横屏右栏宽度：最多占屏宽 46%（小屏手机上 400dp 会把预览区挤得很窄）
+        val col = b.panelsRow.parent as? android.view.ViewGroup
+        if (col != null && col !== b.root && col.layoutParams.width > 0) {
+            val cap = (dm.widthPixels * 0.46f).toInt()
+            if (col.layoutParams.width > cap) {
+                col.layoutParams.width = cap
+                col.requestLayout()
+            }
+        }
+        // ② 星点图/散点图保底高度
+        b.root.post { ensurePanelsRoom(0) }
+        // ③ 屏幕实际尺寸读出来，右栏塞不下就整体缩字号/格高
+        b.root.postDelayed({ autoFitUi() }, 500L)
+    }
+
+    /**
+     * @param level 0=原样测量；1..3=逐级压缩（误差曲线 → 日志 → 再压曲线）
+     */
+    private fun ensurePanelsRoom(level: Int) {
+        val row = b.panelsRow
+        if (row.visibility != View.VISIBLE) return
+        val need = dp(56)
+        if (row.height >= need) return
+        if (level >= 4) return // 已经压到底了，不再折腾
+
+        when (level) {
+            0 -> {
+                // 先压最不重要的：误差曲线 56→40dp、日志压成 1 行
+                (b.traceView.layoutParams as? ViewGroup.LayoutParams)?.let {
+                    it.height = dp(40)
+                    b.traceView.layoutParams = it
+                }
+                b.tvLog.minHeight = dp(20)
+                b.graphPanel.setPadding(dp(8), dp(3), dp(8), dp(3))
+            }
+            1 -> {
+                // 再压工具栏和方向键
+                (b.toolbarRow.layoutParams as? ViewGroup.LayoutParams)?.let {
+                    it.height = dp(32)
+                    b.toolbarRow.layoutParams = it
+                }
+                (b.padBox.layoutParams as? ViewGroup.LayoutParams)?.let {
+                    it.height = dp(24)
+                    b.padBox.layoutParams = it
+                }
+                b.tvStarLine.setPadding(dp(8), dp(2), dp(8), dp(2))
+            }
+            2 -> {
+                // 误差曲线再矮一档，日志留着（日志能看出连没连上、相机走的哪条路）
+                (b.traceView.layoutParams as? ViewGroup.LayoutParams)?.let {
+                    it.height = dp(28)
+                    b.traceView.layoutParams = it
+                }
+                b.graphPanel.setPadding(dp(6), dp(2), dp(6), dp(2))
+            }
+            3 -> {
+                // 实在没地方了，才把日志整行让出来
+                b.tvLog.visibility = View.GONE
+            }
+        }
+        b.root.post { ensurePanelsRoom(level + 1) }
+    }
+
+    /** 把整套主界面按 k 缩放：格高、字号、工具栏/方向键高度、误差曲线高度一起缩 */
+    private fun applyUiScale(k: Float) {
+        uiScale = k
+        rebuildAlgoStrip()
+        val d = resources.displayMetrics.density
+        (b.toolbarRow.layoutParams as? ViewGroup.LayoutParams)?.let {
+            it.height = (38 * d * k).toInt()
+            b.toolbarRow.layoutParams = it
+        }
+        (b.padBox.layoutParams as? ViewGroup.LayoutParams)?.let {
+            it.height = (26 * d * k).toInt()
+            b.padBox.layoutParams = it
+        }
+        // 曲线画布仅在使用固定高度时才按比例缩放；若布局已用 weight=1 填满父容器则保持自动撑满
+        if (traceBaseH == 0 && b.traceView.layoutParams.height > 0) {
+            traceBaseH = b.traceView.layoutParams.height
+        }
+        if (traceBaseH > 0) {
+            (b.traceView.layoutParams as? ViewGroup.LayoutParams)?.let {
+                it.height = (traceBaseH * k).toInt()
+                b.traceView.layoutParams = it
+            }
+        }
+        b.tvLog.minHeight = (24 * d * k).toInt()
+    }
+
+    /**
+     * 读真实屏幕尺寸 + 自动适配。
+     * 日志框在横屏右栏是 layout_weight=1，剩余空间全给它；
+     * 它被压到 34dp 以下就说明上面的固定行已经把竖栏吃满了（表现就是最后一行被顶出屏幕），
+     * 这时把整体缩放降一档再测，直到塞得下为止。
+     */
+    /**
+     * 读真实屏幕尺寸 + 自动适配。
+     * 做法：把右栏里除日志以外的固定行高度加起来（日志是 weight=1，剩余空间都给它），
+     * 再留一行日志的余量；塞不下就整体缩放降一档重测，实在太小就先把误差曲线收起来，
+     * 保证参数格和日志永远都在屏幕内。
+     */
+    private fun autoFitUi() {
+        val info = ScreenInfo.read(this)
+        appendLog("屏幕 ${info.text()}")
+        // 竖屏用不着：高度足够，只有横屏右栏会被挤
+        if (!info.landscape) return
+        // 右栏的锚点用 padBox（它一直在右栏里；toolbarRow 现在并到标题行了）
+        val col = b.algoStrip.parent as? ViewGroup ?: return
+        val d = resources.displayMetrics.density
+        // 系统导航条/挖孔会盖在窗口最底下，内容贴到底边就会被切掉一截
+        val padB = info.navBarPx + (4 * d).toInt()
+        if (info.navBarPx > 0 || info.cutoutPx > 0) {
+            b.root.setPadding(b.root.paddingLeft, b.root.paddingTop, b.root.paddingRight,
+                maxOf(b.root.paddingBottom, padB))
+        }
+
+        fun fixedSum(v: ViewGroup): Int {
+            var sum = 0
+            for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i)
+                if (c.visibility == View.GONE) continue
+                if (c === b.tvLog) continue
+                val lp = c.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
+                sum += c.height + lp.topMargin + lp.bottomMargin
+            }
+            return sum
+        }
+
+        fun check(k: Float) {
+            val cur = b.algoStrip.parent as? ViewGroup ?: return
+            if (cur !== col) return
+            // 给底部日志留 24dp（足够显示 1-2 行状态），不再误隐藏误差曲线
+            val need = fixedSum(cur) + (24 * d * k).toInt()
+            android.util.Log.i("北辰布局", "fit k=$k fixed=${fixedSum(cur)} colH=${cur.height} logH=${b.tvLog.height} need=$need logTop=${b.tvLog.top}")
+            if (need <= cur.height) {
+                if (k < 0.999f) {
+                    appendLog("界面自适应：缩放 ${(k * 100).toInt()}%（屏幕 ${info.dpW}×${info.dpH}dp）")
+                }
+                return
+            }
+            if (k <= 0.72f) return
+            val next = k - 0.04f
+            applyUiScale(next)
+            b.root.postDelayed({ check(next) }, 160L)
+        }
+
+        applyUiScale(1.0f)
+        // 等这一帧量完再看高度：applyUiScale 刚改了 layoutParams，
+        // 立刻读 child.height 拿到的还是上一档的旧值，判断会错（真机上就是这么漏的）
+        b.root.postDelayed({ check(1.0f) }, 180L)
+    }
+
+    private fun applyDisplayPrefs() {
+        b.toolbarRow.visibility = if (prefs.showToolbar) View.VISIBLE else View.GONE
+        b.starPanel.visibility = if (prefs.showStarImage) View.VISIBLE else View.GONE
+        b.scatterPanel.visibility = if (prefs.showScatter) View.VISIBLE else View.GONE
+        b.panelsRow.visibility =
+            if (prefs.showStarImage || prefs.showScatter) View.VISIBLE else View.GONE
+        b.graphPanel.visibility = if (prefs.showGraph) View.VISIBLE else View.GONE
+        b.overlay.showBullseye = prefs.showBullseye
+    }
+
+    private fun syncServer() {
+        if (prefs.serverMode) {
+            if (!server.running) {
+                server.start()
+                appendLog("服务器模式：0.0.0.0:${GuideServer.PORT}（PHD2 兼容 JSON-RPC）")
+            }
+        } else if (server.running) {
+            server.stop()
+            appendLog("服务器模式已关闭")
+        }
+    }
+
+    // ------------------------------------------------------------------ 按钮
+
+    private fun bindButtons() {
+        b.btnConnect.setOnClickListener {
+            if (prefs.demoMode) {
+                overlayState.demoInfoDialog = true
+                return@setOnClickListener
+            }
+            if (Core.client.isReady()) {
+                overlayState.disconnectDialog = true
+            } else {
+                startActivity(Intent(this, ConnectActivity::class.java))
+            }
+        }
+
+        b.btnGuide.setOnClickListener {
+            when (engine.state) {
+                GuideState.GUIDING, GuideState.ACQUIRING, GuideState.CALIBRATING,
+                GuideState.STAR_LOST, GuideState.ASSISTANT -> {
+                    engine.stop()
+                    lifecycleScope.launch { Core.client.fire(OnStepCmd.STOP_ALL) }
+                    // OnStep 的 :Q# 只是「停 GOTO / 停导星脉冲」（Guide.command.cpp:87-93 调 stop()），
+                    // 恒星时跟踪是另外一回事，不会跟着停。想真停转得发 :Td#
+                    appendLog("已停止导星：赤道仪仍在恒星时跟踪（正常；要停转用 工具→停止跟踪）")
+                }
+                else -> {
+                    if (!Core.client.isReady()) {
+                        toast("先连接赤道仪"); return@setOnClickListener
+                    }
+                    if (!FrameHub.isCameraFresh()) {
+                        toast("没有相机画面，先接入 UVC 摄像头"); return@setOnClickListener
+                    }
+                    b.traceView.clear()
+                    b.scatterView.clear()
+                    // 只有真要开始导星时，才在背后确认跟踪是开的（连上后不动赤道仪）
+                    lifecycleScope.launch { ensureTrackingForGuide() }
+                    // 同一个按钮兼「开始/停止」，和 PHD2 一样：没校准就先自动校准再导星
+                    confirmRateThen("导星") { engine.startGuiding() }
+                }
+            }
+        }
+
+        b.btnSettings.setOnClickListener { showSettings() }
+        b.btnTools.setOnClickListener { showTools() }
+        // 标题行中间的「赤道仪控制」入口（v5.6.4）
+        b.btnMountControl.setOnClickListener {
+            startActivity(android.content.Intent(this, MountControlActivity::class.java))
+        }
+        // 星图入口（v5.7.0）
+        b.btnSkyChart.setOnClickListener {
+            startActivity(android.content.Intent(this, SkyChartActivity::class.java))
+        }
+        // 单反相机控制入口（USB OTG + PTP）
+        b.btnDslr.setOnClickListener {
+            startActivity(android.content.Intent(this, DslrControlActivity::class.java))
+        }
+        bindMovePad()
+
+        b.tvLinkStatus.setOnClickListener {
+            overlayState.linkInfoText =
+                "${if (Core.client.isReady()) b.tvLinkStatus.text else "未连接"}\n\n" +
+                    "比例：%.2f″/px（%.0fmm / %.2fµm / bin%d）\n".format(
+                        prefs.pixelScale, prefs.focalMm, prefs.pixelUm, prefs.binning
+                    ) +
+                    "导星速率：${prefs.pulseRateText()}  ${prefs.pulseRateVerdict()}（读自赤道仪）\n" +
+                    "算法：${engine.algorithmText()}\n" +
+                    "校准：${engine.calibrationText}\n" +
+                    "服务器：${if (server.running) "已开启（端口 ${GuideServer.PORT}）" else "未开启"}"
+        }
+    }
+
+    // ------------------------------------------------------------------ 算法条（主界面直接改算法/参数）
+
+    // 和 PHD2 的算法列表一一对应（src/mount.cpp:163-204），两轴同一套
+    private val algoNames = arrayOf("不修正", "滞后", "低通", "低通2", "抵抗切换", "预测PEC", "ZFilter")
+
+    private val algoStripRevision = androidx.compose.runtime.mutableIntStateOf(0)
+
+    /**
+     * 主界面右侧规范化双轴算法控台（Jetpack Compose 2 列严格对齐卡片）。
+     */
+    private fun setupAlgoStrip() {
+        val box = b.algoStrip
+        box.removeAllViews()
+        val cb = AlgoStripCallbacks(
+            onChooseAlgo = { forRa -> chooseAlgo(forRa) },
+            onBumpParam = { axis, algo, idx, spec, dir ->
+                val cur = AlgoSpecs.read(prefs, axis, algo, idx)
+                val nv = (cur + dir * spec.step).coerceIn(spec.min, spec.max)
+                AlgoSpecs.write(prefs, axis, algo, idx, nv)
+                algoStripRevision.intValue++
+                appendLog("$axis ${algoNames[algo]} ${spec.label} = ${spec.format(nv)}")
+            },
+            onParamHelp = { axis, algo, idx, spec -> showParamHelp(axis, algo, idx, spec) },
+            onBumpLimit = { axis, dir ->
+                val cur = if (axis == "RA") prefs.maxRaPulseMs else prefs.maxDecPulseMs
+                val nv = (cur + dir * 100).coerceIn(50, 8000)
+                if (axis == "RA") prefs.maxRaPulseMs = nv else prefs.maxDecPulseMs = nv
+                algoStripRevision.intValue++
+                appendLog("$axis 限长 = ${nv}ms")
+            },
+            onLimitHelp = { axis -> showLimitHelp(axis) },
+            onChooseDecMode = {
+                val labels = arrayOf("自动（双向都可修正）", "仅北", "仅南", "关闭")
+                AlertDialog.Builder(this)
+                    .setTitle("DEC 导星方向")
+                    .setSingleChoiceItems(labels, prefs.decGuideMode.coerceIn(0, 3)) { d, which ->
+                        prefs.decGuideMode = which
+                        d.dismiss()
+                        refreshAlgoStrip()
+                        appendLog("DEC 导星方向 = ${labels[which]}")
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            },
+        )
+        val cv = androidx.compose.ui.platform.ComposeView(this).apply {
+            setContent {
+                MainAlgoControlCard(
+                    prefs = prefs,
+                    revision = algoStripRevision.intValue,
+                    cb = cb,
+                )
+            }
+        }
+        box.addView(
+            cv,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+    }
+
+    private fun rebuildAlgoStrip() {
+        algoStripRevision.intValue++
+    }
+
+    /** 限长说明 + 恢复默认（PHD2 的 Max RA / Max Dec duration） */
+    private fun showLimitHelp(axis: String) {
+        val cur = if (axis == "RA") prefs.maxRaPulseMs else prefs.maxDecPulseMs
+        AlertDialog.Builder(this)
+            .setTitle("$axis 限长（单次脉冲上限）")
+            .setMessage(
+                "PHD2 底部条上的「${if (axis == "RA") "赤经" else "赤纬"}限长」：算法算出来的这一次修正，最多只走这么多毫秒，" +
+                    "防止一个异常大脉冲把星点甩出画面（源码 scope.cpp:748-796，只在算法输出的导星脉冲上生效）。\n\n" +
+                    "当前 $cur ms，范围 50–8000，每次 ±100ms。PHD2 默认 2500。"
+            )
+            .setPositiveButton("好", null)
+            .setNeutralButton("恢复默认 2500") { _, _ ->
+                if (axis == "RA") prefs.maxRaPulseMs = 2500 else prefs.maxDecPulseMs = 2500
+                rebuildAlgoStrip()
+                appendLog("$axis 限长恢复默认 2500ms")
+            }
+            .show()
+    }
+
+    private fun showParamHelp(axis: String, algo: Int, idx: Int, spec: AlgoParam) {
+        val cur = AlgoSpecs.read(prefs, axis, algo, idx)
+        AlertDialog.Builder(this)
+            .setTitle("$axis ${algoNames[algo]} · ${spec.label}")
+            .setMessage(
+                spec.help + "\n\n当前 %.${maxOf(spec.decimals, 0)}f".format(cur) +
+                    "\n范围 ${spec.format(spec.min)}–${spec.format(spec.max)}，每次 ${spec.format(spec.step)}\n\n" +
+                    "这个算法 PHD2 的默认：${spec.format(spec.default)}"
+            )
+            .setPositiveButton("好", null)
+            .setNeutralButton("恢复默认") { _, _ ->
+                AlgoSpecs.write(prefs, axis, algo, idx, spec.default)
+                rebuildAlgoStrip()
+                appendLog("$axis ${algoNames[algo]} ${spec.label} 恢复默认 ${spec.format(spec.default)}")
+            }
+            .show()
+    }
+
+    private fun renderAggr(v: TextView, get: () -> Double) {
+        v.text = "%d%%".format(Math.round(get() * 100.0))
+    }
+
+    private fun refreshAlgoStrip() {
+        rebuildAlgoStrip()
+    }
+
+    /** 算法选择：一排紧凑方块；横屏用两列，7 个算法一屏放完，不用滚 */
+    private fun chooseAlgo(forRa: Boolean) {
+        val names = algoNames
+        val current = if (forRa) prefs.raAlgo else prefs.decAlgo
+        val m = resources.displayMetrics.density
+        val twoCols = resources.configuration.screenWidthDp >= 480
+
+        val content = LinearLayout(this).apply {
+            orientation = if (twoCols) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            setPadding((m * 10).toInt(), (m * 4).toInt(), (m * 10).toInt(), (m * 4).toInt())
+            // 放进 ScrollView 必须显式给 MATCH_PARENT 宽：否则 ScrollView 用 UNSPECIFIED 量高度时，
+            // 子项 width=0dp + weight=1 平分到 0 宽，整张列表的文字全部被压成 0 宽看不见
+            //（真机竖屏「RA 算法」弹窗一片灰、一个字都没有，就是这个）
+            layoutParams = android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val cols = Array(if (twoCols) 2 else 1) {
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                ).also { lp -> if (twoCols && it != 0) lp.marginStart = (m * 8).toInt() }
+            }
+        }
+        lateinit var dialog: AlertDialog
+        names.forEachIndexed { i, name ->
+            val tv = TextView(this).apply {
+                text = if (i == current) "✓　$name" else "　　　$name"
+                textSize = 12f
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding((m * 10).toInt(), 0, 0, 0)
+                setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+                background = getDrawable(com.beichen.guider.R.drawable.bg_chip_press)
+                isClickable = true
+                setOnClickListener {
+                    if (forRa) prefs.raAlgo = i else prefs.decAlgo = i
+                    refreshAlgoStrip()
+                    appendLog("${if (forRa) "RA" else "DEC"} 算法改为 $name")
+                    dialog.dismiss()
+                }
+            }
+            cols[i % cols.size].addView(
+                tv,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (m * 32).toInt())
+                    .also { it.topMargin = (m * 4).toInt() }
+            )
+        }
+        cols.forEach { content.addView(it) }
+        val scroll = ScrollView(this).apply { addView(content) }
+        dialog = AlertDialog.Builder(this)
+            .setTitle(if (forRa) "RA 算法" else "DEC 算法")
+            .setView(scroll)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.show()
+        val metrics = resources.displayMetrics
+        val width = (m * if (twoCols) 420 else 280).toInt()
+        dialog.window?.setLayout(width, (metrics.heightPixels * 0.78).toInt())
+    }
+
+    private fun showAggrHelp(axis: String) {
+        val txt = if (axis == "RA")
+            "RA 修正强度就是 PHD2 的 Aggressiveness：每帧误差里有多大比例被执行成脉冲。1.0 = 全修正，0.7 = 只修正 70%（滞后 默认 0.7）。"
+        else
+            "DEC 修正强度同样对应 PHD2 的 Aggressiveness，抵抗切换 默认 1.0。DEC 有回差，强度过低会一直单侧漂，过高容易被回差带出震荡。"
+        AlertDialog.Builder(this)
+            .setTitle("$axis 修正强度")
+            .setMessage(txt + "\n\n每次点 − / + 改变 5%。")
+            .setPositiveButton("好", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------ 方向键 / 移动档位
+
+    /**
+     * 按下高亮：MaterialButton 的底色和文字都走「按下 / 松开」两张状态表，
+     * 按下时整块跳到主题青色、文字转深色，松手立刻还原。
+     */
+    private fun applyPressHighlight() {
+        val states = arrayOf(
+            intArrayOf(android.R.attr.state_pressed),
+            intArrayOf(-android.R.attr.state_enabled),
+            intArrayOf(),
+        )
+        fun dim(c: Int) = (c and 0x00FFFFFF) or 0x59000000
+        fun tint(
+            v: com.google.android.material.button.MaterialButton,
+            normalBg: Int,
+            pressedBg: Int,
+            normalText: Int,
+            pressedText: Int,
+        ) {
+            v.backgroundTintList = ColorStateList(
+                states, intArrayOf(pressedBg, dim(normalBg), normalBg)
+            )
+            v.setTextColor(
+                ColorStateList(states, intArrayOf(pressedText, dim(normalText), normalText))
+            )
+        }
+        val panel2 = getColor(com.beichen.guider.R.color.bg_panel_2)
+        val accent = getColor(com.beichen.guider.R.color.accent)
+        val accentLight = getColor(com.beichen.guider.R.color.accent_pressed)
+        val danger = getColor(com.beichen.guider.R.color.danger)
+        val clear = 0x00000000
+        val darkText = 0xFF042823.toInt()
+
+        val circleBg = 0xFF1B2635.toInt()
+        tint(b.btnConnect, circleBg, accent, getColor(com.beichen.guider.R.color.text_primary), darkText)
+        tint(b.btnGuide, accent, accentLight, darkText, darkText)
+        tint(b.btnTools, circleBg, accent, getColor(com.beichen.guider.R.color.text_primary), darkText)
+        tint(b.btnSettings, circleBg, accent, getColor(com.beichen.guider.R.color.text_primary), darkText)
+
+        // 方向键那排是 TextView + 纯色方块，文字也要在按下时转深色才看得清
+        val padStates = arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf())
+        fun padText(v: TextView, normal: Int) {
+            v.setTextColor(ColorStateList(padStates, intArrayOf(darkText, normal)))
+        }
+        padText(b.btnPadN, getColor(com.beichen.guider.R.color.text_primary))
+        padText(b.btnPadS, getColor(com.beichen.guider.R.color.text_primary))
+        padText(b.btnPadE, getColor(com.beichen.guider.R.color.text_primary))
+        padText(b.btnPadW, getColor(com.beichen.guider.R.color.text_primary))
+        padText(b.btnPadStop, danger)
+        padText(b.btnPadGear, accent)
+    }
+
+    /**
+     * 每 1.5s 问一次 :GU#，把「在不在 GOTO / 在不在跟踪」读回来。
+     * OnStepX 的返回串（Status.command.cpp 的 :GU#）：
+     *   没有 'N'  = goTo.state != GS_NONE，正在 GOTO
+     *   没有 'n'  = mount.isTracking()，跟踪是开的
+     */
+    private var mountTracking = true
+    private var mountGoto = false
+    private var gotoBlink: android.animation.ValueAnimator? = null
+
+    private var statusPollJob: kotlinx.coroutines.Job? = null
+
+    private fun startStatusPoll() {
+        if (statusPollJob?.isActive == true) return
+        statusPollJob = lifecycleScope.launch {
+            while (true) {
+                if (Core.client.isReady()) {
+                    val r = runCatching { Core.client.quietCmd(OnStepCmd.STATUS) }.getOrNull()
+                    if (!r.isNullOrBlank()) applyMountStatus(r)
+                }
+                kotlinx.coroutines.delay(1500)
+            }
+        }
+    }
+
+    /**
+     * 状态轮询只在主界面可见时跑。
+     * 之前它一直挂在 lifecycleScope 里，进「赤道仪控制」页之后还在后台每 1.5 秒抢同一条指令互斥锁，
+     * 真机蓝牙一条往返几百毫秒，轮询把锁占住，用户按控制页的按钮就得排队 —— 表现为「点了半天没反应」。
+     */
+    override fun onStart() {
+        super.onStart()
+        startStatusPoll()
+    }
+
+    override fun onStop() {
+        statusPollJob?.cancel()
+        statusPollJob = null
+        super.onStop()
+    }
+
+    private fun applyMountStatus(s: String) {
+        val st = OnStepCmd.parseStatus(s)
+        val tracking = st.tracking
+        val goto = st.slewing
+        val changed = tracking != mountTracking || goto != mountGoto
+        mountTracking = tracking
+        mountGoto = goto
+        if (changed || b.btnPadStop.alpha < 1f) {
+            refreshPadUi()
+            refreshTrackHoldUi()
+            if (changed) appendLog("赤道仪状态：${if (tracking) "跟踪中" else "跟踪已停"}　${if (goto) "GOTO 中" else "GOTO 空闲"}")
+        }
+    }
+
+    /** GOTO 进行中让「停GOTO」闪起来：不闪的话真机上根本注意不到还能停 */
+    private fun setGotoBlink(on: Boolean) {
+        if (on) {
+            if (gotoBlink?.isRunning == true) return
+            gotoBlink = android.animation.ValueAnimator.ofFloat(1f, 0.25f).apply {
+                duration = 620
+                repeatCount = android.animation.ValueAnimator.INFINITE
+                repeatMode = android.animation.ValueAnimator.REVERSE
+                addUpdateListener { b.btnPadStop.alpha = it.animatedValue as Float }
+                start()
+            }
+        } else {
+            gotoBlink?.cancel()
+            gotoBlink = null
+            b.btnPadStop.alpha = 1f
+        }
+    }
+
+    /**
+     * 追踪状态灯 + 开关按钮合一：文字直接写「追踪：开 / 追踪：关」，颜色跟着走。
+     * 状态以赤道仪回报的 :GU# 为准（缺 'n' = 在跟踪），不是本地猜的。
+     */
+    private fun refreshTrackHoldUi() {
+        val on = mountTracking
+        b.btnTrackHold.text = if (on) "● 追踪" else "○ 追踪"
+        val bg = if (on) 0xFF163A3B.toInt() else 0xFF1B2635.toInt()
+        b.btnTrackHold.backgroundTintList =
+            android.content.res.ColorStateList(arrayOf(intArrayOf()), intArrayOf(bg))
+        b.btnTrackHold.setTextColor(if (on) getColor(com.beichen.guider.R.color.accent) else getColor(com.beichen.guider.R.color.text_muted))
+    }
+
+    /** 按住走、松手停：Down 发 :M<dir>#，Up/Cancel 发 :Q<dir>#（Guide.command.cpp:52-106） */
+    private fun bindMovePad() {
+        bindPadButton(b.btnPadN, 'n')
+        bindPadButton(b.btnPadS, 's')
+        bindPadButton(b.btnPadW, 'w')
+        bindPadButton(b.btnPadE, 'e')
+        b.btnPadStop.setOnClickListener {
+            lifecycleScope.launch {
+                Core.client.fire(OnStepCmd.STOP_ALL)
+                appendLog("停 GOTO（:Q#：停 GOTO/导星脉冲；跟踪继续，要停转按「停止追踪」）")
+                // 别等轮询，先按本地判断把闪烁收掉
+                mountGoto = false
+                setGotoBlink(false)
+            }
+        }
+        b.btnTrackHold.setOnClickListener {
+            if (!Core.client.isReady()) { toast("先连接赤道仪"); return@setOnClickListener }
+            val turningOff = mountTracking
+            lifecycleScope.launch {
+                // 整段兜底：无论链路超时、断链、固件回 0，都不允许异常越出协程把 App 炸掉
+                try {
+                if (turningOff) {
+                    // :Td# 固件不回应答，用 fire（内部吞异常，绝不抛到协程外）
+                    Core.client.fire(OnStepCmd.TRACK_OFF)
+                    mountTracking = false
+                    refreshTrackHoldUi()
+                    appendLog("追踪：已发 :Td#，关闭跟踪")
+                } else {
+                    // 关键：OnStepX 的 :TQ# 只是把 trackingRate 改成恒星时（Mount.command.cpp case 'Q'
+                    // 只动 trackingRate），它不会把跟踪重新打开；要真恢复必须发 :Te#（case 'e' 调 tracking(true)）
+                    // 这里一律用 safeCmd：cmd 在超时/断链时会抛 IOException，之前没兜住就是那次闪退的原因
+                    Core.client.fire(OnStepCmd.TRACK_SIDEREAL)
+                    val r = Core.client.safeCmd(OnStepCmd.TRACK_ON, 4000)?.trim()
+                    // 应答只当参考，最终以固件回报的 :GU# 为准（缺 'n' = 在跟踪）
+                    delay(500)
+                    val st = Core.client.safeCmd(OnStepCmd.STATUS)?.let { OnStepCmd.parseStatus(it) }
+                    mountTracking = st?.tracking ?: (r != "0")
+                    refreshTrackHoldUi()
+                    refreshPadUi()
+                    appendLog(
+                        when {
+                            r == null -> "追踪：:Te# 没有回包（链路可能断了），按钮状态按 :GU# 回报显示"
+                            r == "0" -> "追踪：赤道仪拒绝打开跟踪（:Te# 应答 0，检查限位/是否已停放）"
+                            else -> "追踪：已发 :TQ#（恒星时速率）+ :Te#（开跟踪），应答 $r"
+                        }
+                    )
+                }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    appendLog("追踪切换出错（已拦下，不会闪退）：${e.message}")
+                    toast("追踪指令出错：${e.message}")
+                }
+            }
+        }
+        b.btnPadGear.setOnClickListener { showGearChooser() }
+        // 方向键锁：摸黑时防止手指蹭到方向键把赤道仪带跑（锁了只留「停」）
+        b.btnPadLock.setOnClickListener {
+            prefs.padLocked = !prefs.padLocked
+            appendLog(if (prefs.padLocked) "方向键已锁定：北/南/东/西不再发脉冲" else "方向键已解锁")
+            refreshPadUi()
+        }
+        refreshPadUi()
+    }
+
+    private fun bindPadButton(v: TextView, dir: Char) {
+        v.setOnTouchListener { view, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    if (prefs.padLocked) {
+                        // 锁住时按下就吃掉，绝不下发 :M<dir>#
+                        toast("方向键已锁定，点「未锁」解开")
+                        return@setOnTouchListener true
+                    }
+                    view.isPressed = true
+                    startMove(dir)
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    view.isPressed = false
+                    stopMove(dir)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun startMove(dir: Char) {
+        if (!Core.client.isReady()) {
+            toast("先连接赤道仪")
+            return
+        }
+        val name = when (dir) {
+            'n' -> "北"; 's' -> "南"; 'w' -> "西"; else -> "东"
+        }
+        appendLog("按住 $name ${prefs.moveGearText()}")
+        lifecycleScope.launch { Core.client.fire(OnStepCmd.moveGuide(dir)) }
+    }
+
+    private fun stopMove(dir: Char) {
+        if (!Core.client.isReady()) return
+        lifecycleScope.launch { Core.client.fire(OnStepCmd.stopAxis(dir)) }
+    }
+
+    private fun showGearChooser() {
+        val items = (0..7).map { idx ->
+            val base = moveGearLabel(idx)
+            if (idx <= 2) "$base（同时改脉冲导星速率）" else base
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("移动档位（按倍数选）")
+            .setSingleChoiceItems(items, prefs.moveGearSelect) { d, which ->
+                d.dismiss()
+                prefs.moveGearSelect = which
+                refreshPadUi()
+                sendGear(which)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun sendGear(select: Int) {
+        if (!Core.client.isReady()) {
+            appendLog("档位 ${moveGearLabel(select)} 已记住，连上赤道仪后按下方向键即生效")
+            return
+        }
+        lifecycleScope.launch {
+            Core.client.fire(OnStepCmd.rateSelect(select))
+            appendLog("移动档位 ${moveGearLabel(select)}")
+            if (select <= 2) {
+                // :R 在 1× 及以下会顺带改写 pulseRateSelect（Guide.command.cpp:183-186），读回来更正显示
+                readGuideRate()
+            }
+        }
+    }
+
+    private fun refreshPadUi() {
+        b.btnPadGear.text = prefs.moveGearText()
+        b.padBox.alpha = if (Core.client.isReady()) 1.0f else 0.55f
+
+        val locked = prefs.padLocked
+        b.btnPadLock.text = if (locked) "已锁" else "锁"
+        b.btnPadLock.setTextColor(if (locked) getColor(com.beichen.guider.R.color.warn) else getColor(com.beichen.guider.R.color.text_secondary))
+        val dimAlpha = if (locked) 0.35f else 1.0f
+        b.btnPadN.alpha = dimAlpha
+        b.btnPadS.alpha = dimAlpha
+        b.btnPadE.alpha = dimAlpha
+        b.btnPadW.alpha = dimAlpha
+
+        setGotoBlink(Core.client.isReady() && mountGoto)
+        refreshTrackHoldUi()
+    }
+
+    // ------------------------------------------------------------------ 状态
+
+    private fun showSample(s: GuideSample) {
+        b.traceView.addSample(s.errX, s.errY)
+        b.scatterView.addPoint(s.errX, s.errY)
+        lastErr = doubleArrayOf(s.raCorrPx, s.decCorrPx)
+
+        val raArc = -s.raCorrPx * prefs.pixelScale
+        val decArc = -s.decCorrPx * prefs.pixelScale
+        b.tvErr.text = "RA %+.2f″  DEC %+.2f″".format(raArc, decArc)
+        b.tvRms.text =
+            "RMS %.2f″ / 赤经%.2f″ 赤纬%.2f″   脉冲 W %dms N %dms".format(
+                s.rmsArcsec, abs(raArc), abs(decArc), s.pulseRaMs, s.pulseDecMs
+            )
+        server.notifyGuideStep(s)
+    }
+
+    private suspend fun refreshStatus() {
+        val raw = Core.client.safeCmd(OnStepCmd.STATUS) ?: return
+        lastStatus = OnStepCmd.parseStatus(raw)
+    }
+
+    /** 读赤道仪的脉冲导星速率（:GX90#），只读，不下发 */
+    private suspend fun readGuideRate() {
+        val x = Core.client.queryPulseRateX()
+        if (x == null) {
+            appendLog("导星速率未读到，沿用上次 %.2f×".format(prefs.pulseRateX))
+            return
+        }
+        prefs.pulseRateX = x
+        appendLog(
+            "导星速率（读自赤道仪）：${prefs.pulseRateText()}" +
+                if (prefs.pulseRateInRange) "" else "，${prefs.pulseRateVerdict()}（脉冲导星常规 0.25×–1.00×）"
+        )
+        updateGuideInfo()
+        onRateUpdated?.invoke()
+    }
+
+    /** 速率判定色：正常绿、偏慢黄、超范围红 */
+    private fun rateColorRes(): Int = when {
+        prefs.pulseRateX > 1.001 || prefs.pulseRateX < 0.249 -> com.beichen.guider.R.color.danger
+        prefs.pulseRateX < 0.499 -> com.beichen.guider.R.color.warn
+        else -> com.beichen.guider.R.color.ok
+    }
+
+    /** 点判定词弹出的说明：讲清 1X 为什么是上限、PHD2 的合法区间 */
+    private fun showRateHelp() {
+        AlertDialog.Builder(this)
+            .setTitle("导星速率 ${prefs.pulseRateText()}　${prefs.pulseRateVerdict()}")
+            .setMessage(
+                "1.00× 是脉冲导星的上限。赤道仪固件只在这一档及以下（0.25× / 0.50× / 1.00×）才会把该速率用于毫秒脉冲；" +
+                    "更快的档位是给持续移动（找星、对焦、居中）用的，不是导星脉冲。\n\n" +
+                    "PHD2 认的合法区间是 0.10×–1.20×，超出会被判为无效速率，并提示重新校准。\n\n" +
+                    "常用值是 0.50×：校准步长适中、脉冲长度合适。0.25× 偏慢，低于 0.50× 时 PHD2 也会给出提醒。\n\n" +
+                    "这个读数只读不写，来自赤道仪自身的脉冲导星设置。若显示超出 1.00×，说明赤道仪端该项不是标准脉冲速率；" +
+                    "本机会照读数换算脉冲毫秒，同样的星点偏差只需要 1.00× 时 %.0f%% 的脉冲时长，走过的位移却是它的 %.0f%%。" +
+                    "建议在赤道仪端恢复为 0.50× 或 1.00×。"
+                    .format(
+                        100.0 / prefs.pulseRateX.coerceAtLeast(0.001),
+                        prefs.pulseRateX.coerceAtLeast(0.001) * 100.0
+                    )
+            )
+            .setPositiveButton("好", null)
+            .show()
+    }
+
+    /**
+     * 校准 / 导星前的速率前置检查：超出 0.25×–1.00× 就弹一次确认，
+     * 说明换算会差多少倍，用户点「继续」才执行。
+     */
+    private fun confirmRateThen(what: String, action: () -> Unit) {
+        if (prefs.pulseRateInRange) {
+            action()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("导星速率超出范围")
+            .setMessage(
+                "当前读到的导星速率是 ${prefs.pulseRateText()}，不在脉冲导星常规范围 0.25×–1.00×。\n\n" +
+                    "本次${what}会按这个读数换算脉冲毫秒：同样的星点偏差只需要 1.00× 时 %.0f%% 的脉冲时长，" +
+                    "但每一毫秒走过的位移是 1.00× 的 %.0f%%。\n\n" +
+                    "建议先在赤道仪端把脉冲导星速率恢复为 0.50× 或 1.00×，再重新校准。仍要继续吗？"
+                    .format(
+                        100.0 / prefs.pulseRateX.coerceAtLeast(0.001),
+                        prefs.pulseRateX.coerceAtLeast(0.001) * 100.0
+                    )
+            )
+            .setPositiveButton("继续") { _, _ -> action() }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /**
+     * 只「读」不「写」：连上赤道仪之后绝不能自己开跟踪。
+     * 之前的 ensureTracking() 会在连上时发现没在跟踪就补发 :TQ# + :Te#，
+     * 结果用户什么都没按，赤道仪就自己转起来了——这版改成纯读状态并记日志。
+     */
+    private suspend fun reportTracking() {
+        val raw = Core.client.safeCmd(OnStepCmd.STATUS)
+        val st = raw?.let { OnStepCmd.parseStatus(it) }
+        lastStatus = st
+        if (st != null) {
+            mountTracking = st.tracking
+            refreshTrackHoldUi()
+            refreshPadUi()
+            appendLog("赤道仪当前跟踪状态：${if (st.tracking) "开（固件自己开着的，不按按钮不会改）" else "关"}　GOTO：${if (st.slewing) "是" else "否"}")
+        } else {
+            appendLog("赤道仪状态未读到（:GU# 没有回包），追踪按钮先按上次读到的值显示")
+        }
+        delay(200)
+        refreshStatus()
+    }
+
+    /**
+     * 导星的先决条件：真的没在跟踪才补开（只在用户按「开始导星」时调用）。
+     * 全部走 safeCmd / fire，任何异常都不往外抛。
+     */
+    private suspend fun ensureTrackingForGuide() {
+        val raw = Core.client.safeCmd(OnStepCmd.STATUS)
+        val st = raw?.let { OnStepCmd.parseStatus(it) }
+        lastStatus = st
+        if (st != null && !st.tracking) {
+            Core.client.fire(OnStepCmd.TRACK_SIDEREAL)
+            Core.client.safeCmd(OnStepCmd.TRACK_ON, 4000)
+            delay(400)
+            val again = Core.client.safeCmd(OnStepCmd.STATUS)?.let { OnStepCmd.parseStatus(it) }
+            mountTracking = again?.tracking ?: true
+            refreshTrackHoldUi()
+            refreshPadUi()
+            appendLog("开始导星前：赤道仪原先没在跟踪，已补发 :TQ# + :Te#")
+        }
+    }
+
+    private fun updateStars(stars: List<Star>, target: Star?) {
+        // 相机没在出帧（拔掉 / 卡死 / 刚启动）时，上一轮的星点和锁定点全是过期数据，
+        // 留着会把靶心画到画面外 —— 直接清空，靶心回画面正中（PHD2 没锁定时也是画在中心）
+        if (!FrameHub.isCameraFresh()) {
+            b.overlay.clearLock()
+            b.starImage.update(null, null)
+            b.starImage.updateInfo("", false)
+            b.tvStarLine.text = "没有相机画面"
+            b.tvStarLine.setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+            return
+        }
+        val f = FrameHub.latest
+        b.overlay.updateStars(stars, target, f?.width ?: 0, f?.height ?: 0, engine.lockIsManual)
+        b.overlay.lost = engine.starLost
+        val lock = target ?: engine.lockPosition()?.let { Star(it[0], it[1], 0.0, 0) }
+        b.starImage.update(lock, f)
+
+        // 星点侦测读数：主星 SNR / HFD / 质量 + 用星数（PHD2 状态栏那几项）
+        val m = engine.monitor
+        b.starImage.updateInfo(m?.brief() ?: "", engine.starLost)
+        val line = SpannableStringBuilder()
+        when {
+            engine.starLost -> line.append("被导星丢失　本帧检出 ${m?.detected ?: 0} 颗，正在等它回来")
+            m == null -> line.append("星点 —")
+            else -> {
+                // PHD2：饱和时在 SNR 左边用红字标出来（手册 p6）
+                if (m.primarySaturated) {
+                    line.append("饱和")
+                    line.setSpan(
+                        ForegroundColorSpan(getColor(com.beichen.guider.R.color.danger)),
+                        0, 2, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    line.append("　")
+                }
+                line.append("星点 ${m.countText}　主星 SNR ")
+                val s0 = line.length
+                line.append("%.1f".format(m.primarySnr))
+                // PHD2：SNR 低于 10 变黄预警（手册 p6）；低于 AutoFind 门槛 6 直接红
+                val snrColor = when {
+                    m.primarySnr < 6.0 -> getColor(com.beichen.guider.R.color.danger)
+                    m.primarySnr < 10.0 -> getColor(com.beichen.guider.R.color.warn)
+                    else -> null
+                }
+                if (snrColor != null) {
+                    line.setSpan(ForegroundColorSpan(snrColor), s0, line.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                line.append(
+                    "  HFD %.1f  Mass %.0f　检出 %d 颗".format(m.primaryHfd, m.primaryMass, m.detected)
+                )
+            }
+        }
+        b.tvStarLine.text = line
+        b.tvStarLine.setTextColor(getColor(
+            if (engine.starLost) com.beichen.guider.R.color.danger else com.beichen.guider.R.color.text_secondary
+        ))
+    }
+
+    private fun updateGuideState(st: GuideState) {
+        when (st) {
+            GuideState.IDLE -> {
+                b.btnGuide.text = "开始导星"
+                b.tvState.text = "待机"
+                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+            }
+            GuideState.ACQUIRING -> {
+                b.btnGuide.text = "停止（锁定中）"
+                b.tvState.text = "锁定星点…"
+                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.accent))
+            }
+            GuideState.CALIBRATING -> {
+                b.btnGuide.text = "停止（自动校准中）"
+                b.tvState.text = "校准中"
+                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.accent))
+                b.tvRms.text = engine.calibStatus.ifEmpty { "校准：准备…" }
+            }
+            GuideState.GUIDING -> {
+                b.btnGuide.text = "停止导星"
+                b.tvState.text = "导星中"
+                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.accent))
+            }
+            GuideState.ASSISTANT -> {
+                b.btnGuide.text = "停止（助手测量）"
+                b.tvState.text = "助手测量中…"
+                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.accent))
+            }
+            GuideState.STAR_LOST -> {
+                b.btnGuide.text = "开始导星"
+                b.tvState.text = "被导星丢失"
+                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.danger))
+            }
+            GuideState.ERROR -> {
+                b.btnGuide.text = "开始导星"
+                b.tvState.text = "出错"
+                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.danger))
+            }
+        }
+        server.notifyAppState(serverRunState())
+        updateButtons()
+        // 一进校准就把曲线/散点清空：校准期间不发导星样本，留着上一轮的图会一直停在
+        // 「RA 4.5 DEC 4.0 总 6.1px」这种旧点上，看着像星点真跑了那么远
+        if (st == GuideState.CALIBRATING && lastGuideState != GuideState.CALIBRATING) {
+            b.traceView.clear()
+            b.scatterView.clear()
+        }
+        lastGuideState = st
+        // 校准结束/中断后把「校准进度」那行还原成常规的 RMS/比例行
+        if (st != GuideState.CALIBRATING) updateGuideInfo()
+    }
+
+    private var lastGuideState: GuideState = GuideState.IDLE
+
+    private fun serverRunState(): String = when (engine.state) {
+        GuideState.IDLE -> "Stopped"
+        GuideState.ACQUIRING -> "Looping"
+        GuideState.CALIBRATING -> "Calibrating"
+        GuideState.GUIDING -> "Guiding"
+        GuideState.STAR_LOST -> "LostLock"
+        GuideState.ASSISTANT -> "Calibrating"
+        GuideState.ERROR -> "LostLock"
+    }
+
+    private fun updateButtons() {
+        b.btnGuide.isEnabled = true
+        // 连上之后「连接」按钮整块变绿，不用再眯着眼去看右上角那个小标签
+        val ready = Core.client.isReady()
+        val okBg = getColor(com.beichen.guider.R.color.ok)
+        val panel2 = getColor(com.beichen.guider.R.color.bg_panel_2)
+        val states = arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf())
+        if (ready) {
+            b.btnConnect.text = "已连接"
+            b.btnConnect.backgroundTintList =
+                android.content.res.ColorStateList(states, intArrayOf(dimColor(okBg), okBg))
+            b.btnConnect.setTextColor(
+                android.content.res.ColorStateList(states, intArrayOf(0xFF06281A.toInt(), 0xFF06281A.toInt()))
+            )
+        } else {
+            b.btnConnect.text = "连接"
+            b.btnConnect.backgroundTintList =
+                android.content.res.ColorStateList(states, intArrayOf(dimColor(panel2), panel2))
+            b.btnConnect.setTextColor(
+                android.content.res.ColorStateList(
+                    states,
+                    intArrayOf(
+                        0xFF04231F.toInt(),
+                        getColor(com.beichen.guider.R.color.text_primary)
+                    )
+                )
+            )
+        }
+        refreshPadUi()
+    }
+
+    private fun updateGuideInfo() {
+        b.tvRms.text = "RMS —   比例 %.2f″/px  导星速率 %s%s".format(
+            prefs.pixelScale,
+            prefs.pulseRateText(),
+            if (prefs.pulseRateInRange) "" else "（${prefs.pulseRateVerdict()}）"
+        )
+        b.tvErr.text = "RA —  DEC —"
+    }
+
+    private fun appendLog(line: String) {
+        if (line.isEmpty()) return
+        if (logLines.size >= 4) logLines.removeFirst()
+        logLines.addLast(line)
+        b.tvLog.text = logLines.joinToString("\n")
+    }
+
+    private fun dimColor(c: Int) = (c and 0x00FFFFFF) or 0x59000000
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    // ────────── 指令监视（原始收发通道） ──────────
+
+    /** 收一条原始通道记录：冒头写到「指令监视」那个窗口里，同时刷新统计行 */
+    private fun appendIo(line: String) {
+        if (line.isEmpty()) return
+        if (ioLines.size >= 300) ioLines.removeFirst()
+        ioLines.addLast(line)
+        cmdIoText?.let { t ->
+            t.text = ioLines.joinToString("\n")
+            (t.parent as? ScrollView)?.post { (t.parent as? ScrollView)?.fullScroll(View.FOCUS_DOWN) }
+        }
+        cmdStatText?.text = ioStatText()
+    }
+
+    private fun ioStatText(): String {
+        val c = Core.client
+        val rtt = if (c.lastRttMs < 0) "—" else "${c.lastRttMs}ms"
+        val mode = if (c.demoMode) "演示模式（模拟赤道仪，不接真机）" else c.linkName
+        return "链路：$mode\n已发 ${c.txCount} 条 · 收到应答 ${c.rxCount} 条 · 超时 ${c.timeoutCount} 条 · 最近往返 $rtt"
+    }
+
+    /**
+     * 指令监视：把每条命令的原文、回包、往返耗时逐条列出来。
+     * 真机上「有没有送到赤道仪」就看这一屏：
+     *  - 有 → 行 + 紧跟 ← 行（带往返毫秒）= 发出去了，赤道仪也答了；
+     *  - 只有 → 行、没有 ← 行、还带 ✖ = 写出去了但对端没应答（线/波特率/端口/固件问题）。
+     */
+    private fun showCmdMonitor() {
+        cmdDialog?.dismiss()
+        val dp = resources.displayMetrics.density
+        val pad = (16 * dp).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, (12 * dp).toInt(), pad, (4 * dp).toInt())
+        }
+        val stat = TextView(this).apply {
+            textSize = 13f
+            setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+            text = ioStatText()
+        }
+        val io = TextView(this).apply {
+            textSize = 11f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+            text = if (ioLines.isEmpty()) "还没有收发记录。点「链路自检」发几条查询试试。" else ioLines.joinToString("\n")
+        }
+        val sv = ScrollView(this).apply {
+            addView(io)
+            isFillViewport = true
+        }
+        root.addView(stat, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // 自检/清空做成窗口里的小按钮（放在上面，避免被列表挤到屏幕外）：点完窗口不关，结果就在下面这块里看
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnCheck = android.widget.Button(this).apply {
+            text = "链路自检"
+            textSize = 13f
+            setOnClickListener { runLinkSelfCheck() }
+        }
+        val btnClear = android.widget.Button(this).apply {
+            text = "清空"
+            textSize = 13f
+            setOnClickListener {
+                ioLines.clear()
+                cmdIoText?.text = "已清空"
+                cmdStatText?.text = ioStatText()
+            }
+        }
+        btnRow.addView(btnCheck, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        btnRow.addView(btnClear, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = (4 * dp).toInt() })
+
+        root.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (dp * 240).toInt()).apply { topMargin = (6 * dp).toInt() })
+
+        cmdStatText = stat
+        cmdIoText = io
+        cmdDialog = AlertDialog.Builder(this)
+            .setTitle("指令监视（原始收发）")
+            .setView(root)
+            .setNegativeButton("关闭", null)
+            .create()
+        cmdDialog?.show()
+    }
+
+    /**
+     * 链路自检：连着发 5 条「一定要有回包」的查询。
+     *  - :GVN# 固件版本 —— 对端答得上来，才说明这条线上挂的确实是 OnStep 固件；
+     *  - :GU#  状态字 —— 回包里能读到跟踪/转动/停靠，是「赤道仪真的在执行」的直接证据；
+     *  - :GX90# 脉冲导星速率、:GR#/:GD# 赤经赤纬 —— 数据合理说明固件在正常跑。
+     */
+    private fun runLinkSelfCheck() {
+        if (!Core.client.isReady()) { toast("先连接赤道仪"); return }
+        lifecycleScope.launch {
+            appendIo("── 链路自检开始 ──")
+            val v = Core.client.safeCmd(OnStepCmd.VERSION, 3000)
+            appendIo(if (v.isNullOrBlank()) "  ✖ 固件版本无应答：这条线可能没接到 OnStep（查波特率/端口/线序）"
+            else "  ✔ 固件版本 $v —— 对端确认是 OnStep 固件")
+            val st = Core.client.safeCmd(OnStepCmd.STATUS, 3000)
+            if (st.isNullOrBlank()) {
+                appendIo("  ✖ :GU 状态无应答")
+            } else {
+                val s = OnStepCmd.parseStatus(st)
+                appendIo("  ✔ 状态 ${s.describe().replace("\n", " / ")}")
+            }
+            val rate = Core.client.safeCmd(OnStepCmd.PULSE_RATE, 3000)
+            appendIo(if (rate.isNullOrBlank()) "  ✖ 脉冲速率无应答" else "  ✔ 脉冲导星速率 ${rate.trim()}×（恒星级）")
+            val ra = Core.client.safeCmd(OnStepCmd.RA, 3000)
+            val dec = Core.client.safeCmd(OnStepCmd.DEC, 3000)
+            appendIo(if (ra.isNullOrBlank() && dec.isNullOrBlank()) "  ✖ 赤经赤纬无应答" else "  ✔ 赤经 ${ra ?: "—"}  赤纬 ${dec ?: "—"}")
+            appendIo("── 自检结束：上面每条 ✔ 都代表一次完整往返（发出 + 赤道仪应答）──")
+        }
+    }
+
+    /** 丢星提示音：PHD2 在导星中丢星会响一声（guider.cpp:1354-1355 wxBell） */
+    private fun beepLost() {
+        runCatching {
+            val t = tone ?: android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 80).also { tone = it }
+            t.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 400)
+        }
+    }
+
+    // ------------------------------------------------------------------ 工具：校准数据 / 导星助手 / OTG 扫描
+
+    private fun installComposeConsoleOverlays() {
+        b.btnNightCompose.setContent { MainNightModeChip() }
+
+        val callbacks = MainOverlayCallbacks(
+            onCameraSource = { showUsbScan() },
+            onStarMonitor = { showStarMonitor() },
+            onCalibData = { showCalibrationData() },
+            onAssistant = { showAssistantChoice() },
+            onDeviceProfiles = { showDeviceProfiles() },
+            onRecalibrate = {
+                if (!Core.client.isReady()) {
+                    toast("先连接赤道仪")
+                } else if (!FrameHub.isCameraFresh()) {
+                    toast("没有相机画面")
+                } else {
+                    confirmRateThen("校准") { engine.startCalibration() }
+                }
+            },
+            onClearCalibration = {
+                engine.clearCalibration()
+                appendLog("校准数据已清除，下次开始导星会自动重新校准")
+            },
+            onClearStars = {
+                engine.clearStars()
+                appendLog("星点记录已清除，下次导星重新选星")
+            },
+            onCmdMonitor = { showCmdMonitor() },
+            onCameraDiag = { showCameraDiag() },
+            onStopTrackingConfirmed = {
+                if (!Core.client.isReady()) {
+                    toast("先连接赤道仪")
+                } else {
+                    lifecycleScope.launch {
+                        Core.client.fire(OnStepCmd.TRACK_OFF)
+                        appendLog("已发 :Td#：恒星时跟踪已关（要恢复用 工具→恢复恒星时跟踪）")
+                    }
+                }
+            },
+            onResumeSidereal = {
+                if (!Core.client.isReady()) {
+                    toast("先连接赤道仪")
+                } else {
+                    lifecycleScope.launch {
+                        Core.client.fire(OnStepCmd.TRACK_SIDEREAL)
+                        appendLog("已发 :TQ#：恢复恒星时跟踪")
+                    }
+                }
+            },
+            onSwitchConnect = { startActivity(Intent(this, ConnectActivity::class.java)) },
+            onDisconnectMount = {
+                Core.disconnect()
+                appendLog("已断开")
+                updateButtons()
+            },
+            onRefreshGuideRate = {
+                if (!Core.client.isReady()) {
+                    toast("先连接赤道仪")
+                } else {
+                    lifecycleScope.launch {
+                        readGuideRate()
+                        syncOverlayRate()
+                    }
+                }
+            },
+            onShowRateHelp = { showRateHelp() },
+            onSaveSettings = { s -> saveSettingsFromOverlay(s) },
+            onToggleDemoQuick = { enabled ->
+                if (prefs.demoMode != enabled) {
+                    prefs.demoMode = enabled
+                    overlayState.demoMode = enabled
+                    applyDemoMode()
+                }
+            },
+        )
+
+        onRateUpdated = { syncOverlayRate() }
+
+        val overlayView = androidx.compose.ui.platform.ComposeView(this).apply {
+            setContent { MainConsoleOverlayHost(overlayState, callbacks) }
+        }
+        addContentView(
+            overlayView,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+    }
+
+    private fun syncOverlayRate() {
+        overlayState.rateText = prefs.pulseRateText()
+        overlayState.rateVerdict = prefs.pulseRateVerdict()
+        overlayState.rateInRange = prefs.pulseRateInRange
+    }
+
+    private fun showTools() {
+        overlayState.demoMode = prefs.demoMode
+        overlayState.settingsOpen = false
+        overlayState.toolsOpen = true
+    }
+
+    // ------------------------------------------------------------------ 设备配置
+
+    /**
+     * 首启向导：一台设备都没存过，就先带用户把「焦距 + 像元」存成一套。
+     * 之后换镜子/换相机只要切设备，不用再手抄参数、也不用去猜上次校准时用的是什么光学。
+     */
+    private fun maybeShowDeviceWizard() {
+        if (DeviceStore.wizardDone(this)) return
+        if (DeviceStore.all(this).isNotEmpty()) return
+        b.root.post { showDeviceWizard(null) }
+    }
+
+    /** 当前相机分辨率：优先问 UVC 实时值，问不到就退回参数里存的 */
+    private fun camSizeNow(): Pair<Int, Int> {
+        val sz = runCatching { uvcFragment()?.currentSize() }.getOrNull()
+        if (sz != null && sz.first > 0) return sz
+        return prefs.camWidth to prefs.camHeight
+    }
+
+    /** 设备参数写回 Prefs 之后，界面该跟着变的都在这儿刷一遍 */
+    private fun afterDeviceApplied() {
+        applyCamSize()
+        refreshExpoChip()
+        refreshAlgoStrip()
+        updateGuideInfo()
+    }
+
+    /** 新建 / 编辑设备：名字 + 焦距 + 像元 + binning，像元比例实时算给用户看 */
+    private fun showDeviceWizard(prefill: DeviceProfile?) {
+        val cam = camSizeNow()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(2), dp(18), dp(8))
+        }
+
+        fun label(t: String) {
+            root.addView(TextView(this).apply {
+                text = t
+                textSize = 11f
+                setTextColor(getColor(R.color.text_secondary))
+                setPadding(0, dp(7), 0, dp(1))
+            })
+        }
+
+        label("设备名字（换设备时靠它认）")
+        val etName = EditText(this).apply {
+            setText(prefill?.name ?: "我的导星设备")
+            textSize = 14f
+            setTextColor(getColor(R.color.text_primary))
+        }
+        root.addView(etName)
+
+        label("导星镜焦距（mm）")
+        val etFocal = EditText(this).apply {
+            setText("%.1f".format(prefill?.focalMm ?: prefs.focalMm))
+            textSize = 14f
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setTextColor(getColor(R.color.text_primary))
+        }
+        root.addView(etFocal)
+
+        label("相机像元尺寸（µm，单像元，不是 binning 后的等效值）")
+        val etPixel = EditText(this).apply {
+            setText("%.2f".format(prefill?.pixelUm ?: prefs.pixelUm))
+            textSize = 14f
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setTextColor(getColor(R.color.text_primary))
+        }
+        root.addView(etPixel)
+
+        label("Binning（1 = 不合并；2 = 2×2 合并，等效像元翻倍）")
+        val etBin = EditText(this).apply {
+            setText("%d".format(prefill?.binning ?: prefs.binning))
+            textSize = 14f
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setTextColor(getColor(R.color.text_primary))
+        }
+        root.addView(etBin)
+
+        val tvScale = TextView(this).apply {
+            textSize = 12f
+            setTextColor(getColor(R.color.accent))
+            setPadding(0, dp(10), 0, 0)
+        }
+        root.addView(tvScale)
+
+        fun refreshScale() {
+            val f = etFocal.text.toString().toDoubleOrNull()
+            val px = etPixel.text.toString().toDoubleOrNull()
+            val bn = etBin.text.toString().toIntOrNull()?.coerceIn(1, 4) ?: 1
+            tvScale.text = if (f != null && f > 1.0 && px != null && px > 0.0)
+                "像元比例 %.2f″/px　（206.265 × %.2f µm × %d ÷ %.0f mm）"
+                    .format(206.2648 * px * bn / f, px, bn, f)
+            else "焦距要大于 1 mm、像元要大于 0，才能算像元比例"
+        }
+
+        val watcher = object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = refreshScale()
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        }
+        etFocal.addTextChangedListener(watcher)
+        etPixel.addTextChangedListener(watcher)
+        etBin.addTextChangedListener(watcher)
+        refreshScale()
+
+        root.addView(TextView(this).apply {
+            text = "相机：%d×%d（按当前 UVC 实测值记，换分辨率后指纹会变，旧校准自然作废）"
+                .format(cam.first, cam.second)
+            textSize = 10.5f
+            setTextColor(getColor(R.color.text_secondary))
+            setPadding(0, dp(10), 0, dp(2))
+        })
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (prefill == null) "新建设备" else "编辑设备「${prefill.name}」")
+            .setView(ScrollView(this).apply { addView(root) })
+            .setPositiveButton("保存", null)
+            .setNegativeButton(if (prefill == null) "稍后" else "取消", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val focal = etFocal.text.toString().toDoubleOrNull()
+                val pixel = etPixel.text.toString().toDoubleOrNull()
+                val bin = (etBin.text.toString().toIntOrNull() ?: 1).coerceIn(1, 4)
+                if (focal == null || focal <= 1.0) {
+                    toast("焦距要大于 1 mm"); return@setOnClickListener
+                }
+                if (pixel == null || pixel <= 0.0) {
+                    toast("像元尺寸要大于 0 µm"); return@setOnClickListener
+                }
+                var name = etName.text.toString().trim()
+                if (name.isEmpty()) name = "%.0fmm-%.2fµm".format(focal, pixel)
+                if (prefill == null) {
+                    // 重名不悄悄覆盖：自动加序号
+                    var n = 2
+                    val base = name
+                    while (DeviceStore.find(this, name) != null) {
+                        name = "$base ($n)"
+                        n++
+                    }
+                }
+                // 只有「焦距/像元/binning/导星速率/分辨率」全对得上时，当前这份校准才算这台的
+                val fp = "%.1f|%.2f|%d|%.3f|%d|%d".format(focal, pixel, bin, prefs.pulseRateX, cam.first, cam.second)
+                val keepCalib = prefs.calibrationRecord.isNotEmpty() &&
+                    prefs.calibrationRecord.substringBefore(',') == fp
+                val prof = DeviceProfile(
+                    name = name,
+                    focalMm = focal,
+                    pixelUm = pixel,
+                    binning = bin,
+                    camWidth = cam.first,
+                    camHeight = cam.second,
+                    calibRecord = if (keepCalib) prefs.calibrationRecord else "",
+                    updatedAt = System.currentTimeMillis(),
+                )
+                DeviceStore.upsert(this, prof)
+                DeviceStore.setCurrent(this, name)
+                DeviceStore.setWizardDone(this, true)
+                DeviceStore.applyToPrefs(prof, prefs)
+                afterDeviceApplied()
+                if (keepCalib) {
+                    engine.restoreCalibration()
+                    appendLog("已保存设备「$name」：${prof.opticsText()}，校准数据一并保存")
+                } else {
+                    engine.clearCalibration()
+                    appendLog("已保存设备「$name」：${prof.opticsText()}，这台还没可用校准，下次导星会重新校准")
+                }
+                dlg.dismiss()
+            }
+            dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                DeviceStore.setWizardDone(this, true)
+                appendLog("先不建设备：之后可以在「工具 → 设备配置」里补上")
+                dlg.dismiss()
+            }
+        }
+        dlg.show()
+    }
+
+    /** 切到另一套设备：光学参数 + 该设备的校准一起换过来 */
+    private fun switchToDevice(p: DeviceProfile) {
+        if (engine.state != GuideState.IDLE) {
+            toast("先停止导星/校准，再换设备")
+            return
+        }
+        DeviceStore.applyToPrefs(p, prefs)
+        DeviceStore.setCurrent(this, p.name)
+        afterDeviceApplied()
+        if (p.hasCalib && engine.restoreCalibration()) {
+            appendLog("已切到设备「${p.name}」：${p.opticsText()}，并载入它自己的校准数据")
+        } else {
+            engine.clearCalibration()
+            appendLog(
+                "已切到设备「${p.name}」：${p.opticsText()}，" +
+                    "这台还没有可用校准（或「自动加载校准」被关掉了），下次导星会重新校准"
+            )
+        }
+        toast("已切到「${p.name}」")
+    }
+
+    /** 设备清单：切换 / 改参数 / 删除 */
+    private fun showDeviceProfiles() {
+        val list = DeviceStore.all(this)
+        val cur = DeviceStore.currentName(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(4), dp(16), dp(2))
+        }
+
+        fun reload(d: AlertDialog) {
+            d.dismiss()
+            showDeviceProfiles()
+        }
+
+        if (list.isEmpty()) {
+            root.addView(TextView(this).apply {
+                text = "还没有设备配置。点「新建设备」把导星镜焦距和相机像元存一套，换设备时一键切回来。"
+                textSize = 12f
+                setTextColor(getColor(R.color.text_secondary))
+                setPadding(0, dp(10), 0, dp(10))
+            })
+        }
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("设备配置")
+            .setView(ScrollView(this).apply { addView(root) })
+            .setPositiveButton("新建设备") { _, _ -> showDeviceWizard(null) }
+            .setNegativeButton("关闭", null)
+            .create()
+
+        for (p in list) {
+            val isCur = p.name == cur
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(8), dp(12), dp(6))
+                setBackgroundColor(getColor(if (isCur) R.color.bg_panel_2 else R.color.bg_panel))
+            }
+            box.addView(TextView(this).apply {
+                text = (if (isCur) "● " else "○ ") + p.name
+                textSize = 15f
+                setTextColor(getColor(if (isCur) R.color.accent else R.color.text_primary))
+            })
+            box.addView(TextView(this).apply {
+                text = "${p.opticsText()}\n${p.camText()}　${p.calibText()}"
+                textSize = 10.5f
+                setTextColor(getColor(R.color.text_secondary))
+                setPadding(0, dp(2), 0, dp(4))
+            })
+            val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            if (isCur) {
+                bar.addView(TextView(this).apply {
+                    text = "当前使用中"
+                    textSize = 12f
+                    setTextColor(getColor(R.color.ok))
+                    setPadding(0, dp(4), dp(22), dp(4))
+                })
+            } else {
+                bar.addView(TextView(this).apply {
+                    text = "切换到此设备"
+                    textSize = 12f
+                    setTextColor(getColor(R.color.accent))
+                    setPadding(0, dp(4), dp(22), dp(4))
+                    setOnClickListener {
+                        if (engine.state != GuideState.IDLE) {
+                            toast("先停止导星/校准，再换设备")
+                        } else {
+                            switchToDevice(p)
+                            reload(dlg)
+                        }
+                    }
+                })
+            }
+            bar.addView(TextView(this).apply {
+                text = "改参数"
+                textSize = 12f
+                setTextColor(getColor(R.color.text_primary))
+                setPadding(0, dp(4), dp(22), dp(4))
+                setOnClickListener {
+                    dlg.dismiss()
+                    showDeviceWizard(p)
+                }
+            })
+            bar.addView(TextView(this).apply {
+                text = "删除"
+                textSize = 12f
+                setTextColor(getColor(R.color.danger))
+                setPadding(0, dp(4), 0, dp(4))
+                setOnClickListener {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("删除设备「${p.name}」？")
+                        .setMessage("只删这条设备配置，不会动当前正在用的参数。")
+                        .setPositiveButton("删除") { _, _ ->
+                            DeviceStore.remove(this@MainActivity, p.name)
+                            if (p.name == cur) appendLog("当前设备配置已删除，光学参数仍按现在的值继续用")
+                            reload(dlg)
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+            })
+            box.addView(bar)
+            root.addView(
+                box,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) }
+            )
+        }
+        dlg.show()
+    }
+
+    /** 星点侦测面板：主星读数 + SNR/HFD 曲线 + 星点表 + 检测参数 */
+    private fun showStarMonitor() {
+        StarMonitorPanel(
+            this, prefs, engine,
+            onParamsChanged = { appendLog("星点侦测参数已更新，下次导星生效") },
+            onClearStars = {
+                engine.clearStars()
+                appendLog("星点记录已清除，重新检星")
+            },
+        ).show()
+    }
+
+    // ------------------------------------------------------------------ OTG 相机扫描
+
+    /** USB 授权结果广播：授权后重扫一遍，并把结果写进日志 */
+    private val usbPermReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+            if (intent.action != UsbScan.ACTION_USB_PERMISSION) return
+            val granted = intent.getBooleanExtra(
+                android.hardware.usb.UsbManager.EXTRA_PERMISSION_GRANTED, false
+            )
+            appendLog(if (granted) "OTG 相机已授权" else "OTG 相机授权被拒绝")
+            scanRebuild?.invoke()
+            if (granted) afterUsbGranted() else showUsbPermissionHint()
+        }
+    }
+
+    private var scanRebuild: (() -> Unit)? = null
+
+    private fun showUsbScan() {
+        val scroll = ScrollView(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+        }
+        scroll.addView(container)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("相机来源")
+            .setView(scroll)
+            .setPositiveButton("重新扫描", null)
+            .setNeutralButton("复制诊断", null)
+            .setNegativeButton("关闭", null)
+            .create()
+
+        fun chip(text: String, onClick: () -> Unit): TextView = TextView(this).apply {
+            this.text = text
+            textSize = 12f
+            setTextColor(getColor(com.beichen.guider.R.color.accent))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = getDrawable(com.beichen.guider.R.drawable.bg_chip)
+            setOnClickListener { onClick() }
+        }
+
+        fun rebuild() {
+            container.removeAllViews()
+
+            // 一、系统相机通道：外部相机点一下就出画面，全程不需要 USB 授权
+            container.addView(TextView(this).apply {
+                text = "系统相机通道（不用 USB 授权，点一下就出画面）"
+                setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+                textSize = 13f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(0, 0, 0, dp(6))
+            })
+            if (!hasCameraPermission()) {
+                container.addView(TextView(this).apply {
+                    text = "还没给相机权限"
+                    setTextColor(getColor(com.beichen.guider.R.color.warn))
+                    textSize = 12f
+                })
+                container.addView(chip("允许相机权限") { requestCameraPermission() })
+            } else {
+                val cams = ExtCam.list(this)
+                if (cams.isEmpty()) {
+                    container.addView(TextView(this).apply {
+                        text = "系统没有报告任何相机（含外部相机）。"
+                        setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                        textSize = 12f
+                    })
+                }
+                cams.forEach { info ->
+                    container.addView(LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = getDrawable(com.beichen.guider.R.drawable.bg_chip)
+                        addView(TextView(this@MainActivity).apply {
+                            text = "相机 ${info.id} · ${info.facingText} · 最大 ${info.maxText}"
+                            setTextColor(
+                                getColor(
+                                    if (info.external) com.beichen.guider.R.color.accent
+                                    else com.beichen.guider.R.color.text_primary
+                                )
+                            )
+                            textSize = 12f
+                        })
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            setPadding(0, dp(8), 0, 0)
+                            addView(chip(if (info.external) "打开（外部相机）" else "打开") {
+                                openCam(info.id)
+                                dialog.dismiss()
+                            })
+                        })
+                    })
+                    container.addView(TextView(this).apply { setPadding(0, 0, 0, dp(6)) })
+                }
+            }
+
+            container.addView(TextView(this).apply {
+                text = "USB（UVC）设备：出画面走 UVC 通道（要 USB 授权，已授权的直接点「用这个出画面」）"
+                setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+                textSize = 13f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(0, dp(6), 0, dp(6))
+            })
+
+            val list = UsbScan.scan(this)
+            val visible = list.count { UsbScan.ausbcVisible(this, it) }
+
+            container.addView(TextView(this).apply {
+                text = if (list.isEmpty()) {
+                    "没有扫描到 USB 设备。\n插好相机后点「重新扫描」；识别到就会列在下面。\n" +
+                        "一直没有的话：换一根能传数据的 OTG 线、改成带供电的 HUB、确认手机开了 OTG。"
+                } else {
+                    "共 ${list.size} 个设备，UVC 相机 ${list.count { it.uvcLike }} 个，本机预览可见 $visible 个。"
+                }
+                setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                textSize = 12f
+                setPadding(0, 0, 0, dp(8))
+            })
+
+            list.forEach { info ->
+                container.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = getDrawable(com.beichen.guider.R.drawable.bg_chip)
+                    addView(TextView(this@MainActivity).apply {
+                        text = UsbScan.describe(this@MainActivity, info)
+                        setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+                        textSize = 11f
+                        typeface = android.graphics.Typeface.MONOSPACE
+                    })
+                    addView(LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(8), 0, 0)
+                        addView(chip("授权") {
+                            // 先关掉自己这个弹窗：系统授权界面是另一个窗口，压在上面容易让人以为没弹
+                            dialog.dismiss()
+                            requestUsbPermission(info.device)
+                        })
+                        addView(chip("用这个出画面") {
+                            dialog.dismiss()
+                            useUvcPreview()
+                        })
+                        addView(chip("试打开") {
+                            toast(UsbScan.probeOpen(this@MainActivity, info.device))
+                        })
+                        addView(chip("复制这一条") {
+                            copyToClipboard(UsbScan.describe(this@MainActivity, info))
+                            toast("已复制")
+                        })
+                    })
+                })
+                container.addView(TextView(this).apply {
+                    text = ""
+                    setPadding(0, 0, 0, dp(8))
+                })
+            }
+        }
+
+        scanRebuild = { rebuild() }
+        rebuild()
+
+        dialog.setOnDismissListener { scanRebuild = null }
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { rebuild() }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                copyToClipboard(UsbScan.diagnosticText(this))
+                toast("诊断信息已复制到剪贴板")
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showUsbPermissionHint() {
+        AlertDialog.Builder(this)
+            .setTitle("系统没有弹出授权框")
+            .setMessage(
+                "Android 的规矩是：任何 App 想读 USB 相机，都必须过 system_server 的设备授权，这一步没法绕过（普通 App 拿不到跳过它的权限）。\n\n" +
+                    "但这台机器的系统把授权框拦掉了，代码里发出去的请求是被 ROM 吞了。可以这样做：\n\n" +
+                    "① 拔下相机再插上。系统会问「用哪个应用打开此 USB 设备？」，选「北辰导星」并允许——" +
+                    "这次授权由系统记住，之后插上就自动出画面。\n\n" +
+                    "② 如果插上后直接跳去别的相机 App、根本不问你，说明它被设成了默认：" +
+                    "去 设置 → 应用 → 找到那个相机 App → 「默认打开 / 打开支持的链接」→ 清除默认值，再插上就会让你选。\n\n" +
+                    "③ 少数系统（MIUI / HyperOS）在「设置 → 应用 → 特殊权限 → 后台弹出界面（显示弹出式窗口）」里把本应用关掉了，" +
+                    "也会连累这类弹窗，请给北辰导星打开这个开关。"
+            )
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
+    private fun copyToClipboard(text: String) {
+        val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("北辰导星 USB 诊断", text))
+    }
+
+    private fun showCalibrationData() {
+        val info = engine.calibInfo
+        if (info == null) {
+            AlertDialog.Builder(this)
+                .setTitle("校准数据")
+                .setMessage(
+                    "还没有校准数据。\n\n" +
+                        "点工具栏的「校准」，程序会往西、往北各打一次脉冲，" +
+                        "量出星点实际移动的像素向量，然后存到这里。\n\n" +
+                        "现在的换算方式：" + engine.msPerPxText()
+                )
+                .setPositiveButton("知道了", null)
+                .show()
+            return
+        }
+
+        val time = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault())
+            .format(java.util.Date(info.atMs))
+        val rateW = info.lenWpx / max(1, info.wTotalMs)
+        val rateN = info.lenNpx / max(1, info.nTotalMs)
+        val theoreticalRate = info.theoryPx / max(1, (info.wTotalMs + info.nTotalMs) / 2)
+        val msg = buildString {
+            append("校准时间：$time\n\n")
+            append("脉冲：单步 ${info.pulseMs} ms，西向 ${info.wSteps} 步（共 ${info.wTotalMs} ms）、北向 ${info.nSteps} 步（共 ${info.nTotalMs} ms）\n")
+            append("（PHD2 的校准是反复打同一步长直到累计走够 25px：scope.cpp:1272-1291、calstep_dialog.h:76-77）\n\n")
+            append("—— 实测向量 ——\n")
+            append("· 西向   dx %+.3f  dy %+.3f  px/ms\n".format(info.wDx, info.wDy))
+            append("         合计 %.3f px/ms（%.3f″/ms）\n".format(rateW, rateW * prefs.pixelScale))
+            append("· 北向   dx %+.3f  dy %+.3f  px/ms\n".format(info.nDx, info.nDy))
+            append("         合计 %.3f px/ms（%.3f″/ms）\n\n".format(rateN, rateN * prefs.pixelScale))
+            append("—— 角度 ——\n")
+            append("· RA 轴相对相机 X 轴 %+.1f°\n".format(info.raAngleDeg))
+            append("· DEC 轴相对相机 X 轴 %+.1f°\n".format(info.decAngleDeg))
+            append("· 两轴夹角 %.1f°（越接近 90° 越正常）\n\n".format(info.axisAngleDeg))
+            append("—— 与理论对比 ——\n")
+            append("· 校准时赤纬 %.1f°%s\n".format(
+                info.calDecDeg, if (info.calDecKnown) "" else "（读不到，按 0° 近似）"
+            ))
+            append("· 实测位移 西 %.2f px / 北 %.2f px\n".format(info.lenWpx, info.lenNpx))
+            append("· 理论位移 %.2f px（导星速率 %s，%.2f″/px）\n"
+                .format(info.theoryPx, prefs.pulseRateText(), prefs.pixelScale))
+            append("· 实测/理论 西 %.2f / 北 %.2f\n".format(
+                info.lenWpx / info.theoryPx.coerceAtLeast(0.01),
+                info.lenNpx / info.theoryPx.coerceAtLeast(0.01)
+            ))
+            append("· 理论速度 %.3f px/ms\n\n".format(theoreticalRate))
+            append("—— 当前换算 ——\n")
+            append(engine.msPerPxText())
+        }
+
+        val graphView = android.view.LayoutInflater.from(this)
+            .inflate(com.beichen.guider.R.layout.dialog_calib, null)
+        graphView.findViewById<com.beichen.guider.guide.CalibGraphView>(
+            com.beichen.guider.R.id.calibGraph
+        ).setData(info)
+        graphView.findViewById<TextView>(com.beichen.guider.R.id.tvCalibText).text = msg
+
+        AlertDialog.Builder(this)
+            .setTitle("校准数据")
+            .setView(graphView)
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("清除校准") { _, _ ->
+                engine.clearCalibration()
+                appendLog("校准数据已清除")
+            }
+            .show()
+    }
+
+    private fun showAssistantChoice() {
+        if (!Core.client.isReady()) {
+            toast("先连接赤道仪，助手要打脉冲测空程")
+            return
+        }
+        if (!FrameHub.isCameraFresh()) {
+            toast("没有相机画面，助手测不了星点")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("导星助手")
+            .setMessage(
+                "会做三件事：\n" +
+                    "1) 不导星，盯着同一颗星记录漂移（RA/DEC 每分钟漂移量）\n" +
+                    "2) 去掉漂移后的残差 = 抖动 RMS，作为 minMove 依据\n" +
+                    "3) 往北打一次、往南打两次，量 Dec 空程\n" +
+                    "最后给一套建议参数，可以一键写进设置。\n\n" +
+                    "测量期间不要碰赤道仪，视野里最好只有这一颗目标星。"
+            )
+            .setPositiveButton("60 秒（推荐）") { _, _ -> runAssistant(60) }
+            .setNeutralButton("30 秒（快测）") { _, _ -> runAssistant(30) }
+            .setNegativeButton("120 秒（更准）") { _, _ -> runAssistant(120) }
+            .show()
+    }
+
+    private fun runAssistant(seconds: Int) {
+        appendLog("导星助手开始，${seconds}s")
+        engine.startAssistant(seconds) { report ->
+            runOnUiThread {
+                if (report == null) toast("助手没有测到有效数据，看日志") else showAssistantReport(report)
+            }
+        }
+    }
+
+    private fun showAssistantReport(r: AssistantReport) {
+        val msg = buildString {
+            append("采样 ${r.samples} 帧 / ${r.durationSec}s，平均 SNR %.1f\n\n".format(r.meanSnr))
+            append("—— 漂移 ——\n")
+            append("· RA  %+.2f″/min（%.2f px/min）\n".format(r.raDriftArcMin, r.raDriftPxPerMin))
+            append("· DEC %+.2f″/min（%.2f px/min）\n".format(r.decDriftArcMin, r.decDriftPxPerMin))
+            append("  DEC 单向漂移大 = 极轴没对准；RA 漂移大 = 转速/周期误差\n\n")
+            append("—— 抖动 ——\n")
+            append("· RA RMS  %.3f px\n".format(r.raRmsPx))
+            append("· DEC RMS %.3f px\n".format(r.decRmsPx))
+            append("· 合计    %.3f px（%.2f″）\n\n".format(r.totalRmsPx, r.totalRmsPx * r.pixelScale))
+            append("—— Dec 空程 ——\n")
+            append("· %.2f px ≈ %d ms\n\n".format(r.backlashPx, r.backlashMs))
+            append("—— 建议参数 ——\n")
+            append("· RA 最小移动  %.2f px\n".format(r.raMinMove))
+            append("· DEC 最小移动 %.2f px\n".format(r.decMinMove))
+            append("· RA 修正强度    %.2f\n".format(r.raAggr))
+            append("· DEC 修正强度   %.2f\n".format(r.decAggr))
+            append("· Dec 空程补偿 %d ms".format(r.backlashMs))
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("导星助手报告")
+            .setMessage(msg)
+            .setPositiveButton("应用建议") { _, _ ->
+                prefs.raMinMove = r.raMinMove
+                prefs.decMinMove = r.decMinMove
+                prefs.raAggression = r.raAggr
+                prefs.decAggression = r.decAggr
+                prefs.decBacklashMs = r.backlashMs
+                updateGuideInfo()
+                appendLog("已应用助手建议：MM %.2f/%.2f，攻 %.2f/%.2f，空程 %dms"
+                    .format(r.raMinMove, r.decMinMove, r.raAggr, r.decAggr, r.backlashMs))
+            }
+            .setNegativeButton("只看看", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------ 参数
+
+    private class IntChoice(var value: Int)
+    private class BoolChoice(var value: Boolean)
+
+    private fun showSettings() {
+        val s = overlayState
+        s.demoMode = prefs.demoMode
+        s.showToolbar = prefs.showToolbar
+        s.showGraph = prefs.showGraph
+        s.showScatter = prefs.showScatter
+        s.showStarImage = prefs.showStarImage
+        s.showBullseye = prefs.showBullseye
+        s.serverMode = prefs.serverMode
+
+        s.focalMm = fmtValue(prefs.focalMm)
+        s.pixelUm = fmtValue(prefs.pixelUm)
+        s.binning = prefs.binning
+        s.exposureSec = fmtValue(prefs.exposureMs / 1000.0)
+        s.settleMs = prefs.settleMs.toString()
+
+        s.lostWaitForever = prefs.lostStopFrames == 0
+        s.lostStopFrames = prefs.lostStopFrames.coerceIn(3, 60).toString()
+        s.autoLoadCalib = prefs.autoLoadCalibration
+        s.calDurationMs = prefs.calDurationMs.toString()
+        s.decComp = prefs.decCompensation
+        s.massDetect = prefs.massChangeDetect
+        s.massPct = fmtValue(prefs.massChangePct)
+        s.guideOutput = prefs.guideOutput
+        s.stopOnGoto = prefs.stopOnGoto
+        s.reverseDecAfterFlip = prefs.reverseDecAfterFlip
+        s.decBacklashMs = prefs.decBacklashMs.toString()
+
+        s.raAlgo = prefs.raAlgo
+        s.decAlgo = prefs.decAlgo
+        s.decGuideMode = prefs.decGuideMode
+        s.decFastSwitch = prefs.decFastSwitch
+        s.pecPeriodSec = fmtValue(prefs.pecPeriodSec)
+
+        s.camSelW = prefs.camWidth
+        s.camSelH = prefs.camHeight
+        s.camSupportedSizes = runCatching { uvcFragment()?.supportedSizes() ?: emptyList() }.getOrDefault(emptyList())
+        s.camActualSize = lastActualW to lastActualH
+        syncOverlayRate()
+
+        s.settingsRevision++
+        s.toolsOpen = false
+        s.settingsOpen = true
+    }
+
+    private fun saveSettingsFromOverlay(s: MainOverlayState) {
+        val demoWas = prefs.demoMode
+        prefs.demoMode = s.demoMode
+        prefs.showToolbar = s.showToolbar
+        prefs.showGraph = s.showGraph
+        prefs.showScatter = s.showScatter
+        prefs.showStarImage = s.showStarImage
+        prefs.showBullseye = s.showBullseye
+        prefs.serverMode = s.serverMode
+
+        prefs.focalMm = (s.focalMm.toDoubleOrNull() ?: prefs.focalMm).coerceIn(20.0, 5000.0)
+        prefs.pixelUm = (s.pixelUm.toDoubleOrNull() ?: prefs.pixelUm).coerceIn(0.5, 30.0)
+        prefs.binning = s.binning.coerceIn(1, 4)
+        val expoMs = ((s.exposureSec.toDoubleOrNull() ?: (prefs.exposureMs / 1000.0))
+            .coerceIn(0.1, 30.0) * 1000).toInt()
+        prefs.exposureMs = expoMs.coerceIn(100, 30000)
+        FrameHub.configureGap(prefs.exposureMs)
+        FrameHub.expectedFrameGapMs = prefs.exposureMs
+        prefs.settleMs = (s.settleMs.toIntOrNull() ?: prefs.settleMs).coerceIn(100, 5000)
+        prefs.lostStopFrames = if (s.lostWaitForever) 0 else (s.lostStopFrames.toIntOrNull() ?: 12).coerceIn(3, 60)
+        prefs.decBacklashMs = (s.decBacklashMs.toIntOrNull() ?: prefs.decBacklashMs).coerceIn(0, 2000)
+
+        prefs.autoLoadCalibration = s.autoLoadCalib
+        prefs.calDurationMs = (s.calDurationMs.toIntOrNull() ?: prefs.calDurationMs)
+            .let { if (it == 0) 0 else it.coerceIn(100, 4000) }
+        prefs.decCompensation = s.decComp
+        prefs.massChangeDetect = s.massDetect
+        prefs.massChangePct = (s.massPct.toDoubleOrNull() ?: prefs.massChangePct).coerceIn(5.0, 200.0)
+        prefs.guideOutput = s.guideOutput
+        prefs.stopOnGoto = s.stopOnGoto
+        prefs.reverseDecAfterFlip = s.reverseDecAfterFlip
+
+        if (prefs.calibrationRecord.isNotEmpty() &&
+            prefs.calibrationRecord.substringBefore(',') != prefs.calibrationFingerprint()
+        ) {
+            prefs.calibrationRecord = ""
+            engine.clearCalibration()
+            appendLog("光学/相机参数改过，上次的校准已作废，下次导星会重新校准")
+        }
+
+        sizeSyncTries = 0
+        val oldCam = prefs.camWidth to prefs.camHeight
+        val newCam = s.camSelW to s.camSelH
+        prefs.camWidth = newCam.first
+        prefs.camHeight = newCam.second
+        if (oldCam != newCam) applyCamSize()
+
+        prefs.raAlgo = s.raAlgo
+        prefs.decAlgo = s.decAlgo
+        prefs.decGuideMode = s.decGuideMode
+        prefs.decFastSwitch = s.decFastSwitch
+        prefs.pecPeriodSec = (s.pecPeriodSec.toDoubleOrNull() ?: prefs.pecPeriodSec).coerceIn(10.0, 2000.0)
+
+        applyDisplayPrefs()
+        syncServer()
+        updateGuideInfo()
+        refreshAlgoStrip()
+        refreshExpoChip()
+        DeviceStore.syncCurrent(this, prefs)
+        if (demoWas != prefs.demoMode) applyDemoMode()
+        if (Core.client.isReady()) lifecycleScope.launch { readGuideRate() }
+        appendLog(
+            "参数已保存：%.2f″/px，导星速率 %s，%s".format(
+                prefs.pixelScale, prefs.pulseRateText(), engine.algorithmText()
+            )
+        )
+    }
+
+    private fun section(title: String): TextView = TextView(this).apply {
+        text = title
+        setTextColor(getColor(com.beichen.guider.R.color.accent))
+        textSize = 13f
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setPadding(0, dp(10), 0, dp(2))
+    }
+
+    private fun addNumber(parent: LinearLayout, label: String, value: Any): EditText {
+        parent.addView(TextView(this).apply {
+            text = label
+            setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+            textSize = 11f
+            setPadding(0, dp(6), 0, dp(1))
+        })
+        val et = EditText(this).apply {
+            setText(fmtValue(value))
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                InputType.TYPE_NUMBER_FLAG_SIGNED
+            setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+            textSize = 13f
+        }
+        parent.addView(et)
+        return et
+    }
+
+    private fun addChoice(parent: LinearLayout, label: String, options: Array<String>, holder: IntChoice) {
+        parent.addView(TextView(this).apply {
+            text = label
+            setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+            textSize = 11f
+            setPadding(0, dp(6), 0, dp(1))
+        })
+        val btn = TextView(this).apply {
+            text = options.getOrElse(holder.value) { options[0] }
+            setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+            textSize = 13f
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = getDrawable(com.beichen.guider.R.drawable.bg_chip)
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setItems(options) { _, which ->
+                        holder.value = which
+                        text = options[which]
+                    }
+                    .show()
+            }
+        }
+        parent.addView(btn)
+    }
+
+    private fun addToggle(parent: LinearLayout, label: String, holder: BoolChoice) {
+        val tv = TextView(this).apply {
+            text = "$label：${if (holder.value) "开" else "关"}"
+            setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+            textSize = 13f
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = getDrawable(com.beichen.guider.R.drawable.bg_chip)
+            setOnClickListener {
+                holder.value = !holder.value
+                text = "$label：${if (holder.value) "开" else "关"}"
+            }
+        }
+        parent.addView(tv)
+    }
+
+    private fun fmtValue(v: Any): String = when (v) {
+        is Double -> trimNum(v)
+        is Float -> trimNum(v.toDouble())
+        is Int -> v.toString()
+        else -> v.toString()
+    }
+
+    private fun trimNum(d: Double): String {
+        val s = "%.4f".format(d)
+        return s.trimEnd('0').trimEnd('.')
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+}

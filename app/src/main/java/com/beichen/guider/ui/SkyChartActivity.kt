@@ -1,0 +1,935 @@
+package com.beichen.guider.ui
+
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Navigation
+import androidx.compose.material.icons.rounded.NightlightRound
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material.icons.rounded.WbTwilight
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.sky.SkyCatalog
+import com.beichen.guider.sky.SkyConstellation
+import com.beichen.guider.sky.SkyDsoImages
+import com.beichen.guider.sky.SkyEngineView
+import com.beichen.guider.sky.SkyMath
+import com.beichen.guider.sky.SkyObj
+import com.beichen.guider.sky.SkyOrientation
+import com.beichen.guider.sky.SkySearch
+import com.beichen.guider.ui.components.BeichenButton
+import com.beichen.guider.ui.components.BeichenButtonVariant
+import com.beichen.guider.ui.components.BeichenConfirmDialog
+import com.beichen.guider.ui.components.BeichenSideSheet
+import com.beichen.guider.ui.components.BeichenSwitchRow
+import com.beichen.guider.ui.components.BeichenTextField
+import com.beichen.guider.ui.components.IconChipButton
+import com.beichen.guider.ui.components.SectionHeader
+import com.beichen.guider.ui.components.StatusPill
+import com.beichen.guider.ui.theme.Beichen
+import com.beichen.guider.ui.theme.BeichenTheme
+import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.ui.theme.configureAstroWindow
+import com.beichen.guider.util.Prefs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.abs
+
+/**
+ * 沉浸式全屏 OpenGL 星图（Compose HUD 现代化版）。
+ *
+ * 底层直接挂载统一的 OpenGL ES 2.0 引擎 [SkyEngineView]（零渲染开销、零帧复制），
+ * 上层叠加半透明悬浮星图 HUD、搜索侧栏、图层控制面板与目标 GOTO 卡片，
+ * 并清理了已废弃的旧 Canvas SkyView 历史残留。
+ */
+class SkyChartActivity : AppCompatActivity() {
+
+    private var skyView: SkyEngineView? = null
+    private lateinit var orient: SkyOrientation
+
+    // ---- 天文状态 ----
+    private var lstHours by mutableDoubleStateOf(0.0)
+    private var latDeg = 33.65
+    private var eastLonDeg = 118.30
+    private var mountRa = Double.NaN
+    private var mountDec = Double.NaN
+    private var fovW = 1.4
+    private var fovH = 0.8
+    private var lastReadable = 0L
+
+    @Volatile
+    private var gotoBusy = false
+    private var lastCmdError = ""
+
+    // ---- Compose 可观察 HUD 状态 ----
+    private var connected by mutableStateOf(false)
+    private var follow by mutableStateOf(false)
+    private var phoneDirText by mutableStateOf("")
+    private var selectedObj by mutableStateOf<SkyObj?>(null)
+    private var lastMsg by mutableStateOf("")
+
+    // 图层开关状态
+    private var layerDss by mutableStateOf(true)
+    private var layerMilkyWay by mutableStateOf(true)
+    private var layerConstEdges by mutableStateOf(false)
+    private var layerGrid by mutableStateOf(false)
+
+    // 浮层开关
+    private var searchOpen by mutableStateOf(false)
+    private var searchQuery by mutableStateOf("")
+    private var layersOpen by mutableStateOf(false)
+    private var gotoConfirmObj by mutableStateOf<SkyObj?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        configureAstroWindow(keepScreenOn = true)
+        BeichenThemeState.init(this)
+
+        SkyCatalog.load(this)
+        SkyDsoImages.load(this)
+        SkyConstellation.load(this)
+
+        val p = Prefs(this)
+        val sp = getSharedPreferences("guider_prefs", MODE_PRIVATE)
+        latDeg = sp.getString("site_lat", "33.65")?.toDoubleOrNull() ?: 33.65
+        eastLonDeg = (sp.getString("site_lon", "-118.30")?.toDoubleOrNull() ?: -118.30).let { -it }
+
+        val wPx = if (p.camWidth > 0) p.camWidth else 640
+        val hPx = if (p.camHeight > 0) p.camHeight else 480
+        val f = SkyMath.fovFromScale(p.pixelScale, wPx, hPx)
+        fovW = f.first
+        fovH = f.second
+
+        orient = SkyOrientation(this) { alt, az -> onPhoneDir(alt, az) }
+        orient.setSite(latDeg, eastLonDeg)
+
+        intent.getStringExtra("search_query")?.takeIf { it.isNotEmpty() }?.let {
+            searchQuery = it
+            searchOpen = true
+        }
+
+        setContent {
+            BeichenTheme {
+                SkyChartScreen()
+            }
+        }
+
+        lifecycleScope.launch {
+            refreshAll(true)
+            pollLoop()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::orient.isInitialized && orient.available) {
+            orient.setSite(latDeg, eastLonDeg)
+            orient.start()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (::orient.isInitialized) orient.stop()
+    }
+
+    // ------------------------------------------------------------------ Compose 全屏星图 + 悬浮 HUD
+
+    @Composable
+    private fun SkyChartScreen() {
+        val c = Beichen.colors
+        val ctx = LocalContext.current
+
+        BackHandler(enabled = searchOpen || layersOpen) {
+            searchOpen = false
+            layersOpen = false
+        }
+
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            // 1. 底层全屏 OpenGL ES 2.0 统一渲染引擎
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { context ->
+                    SkyEngineView(context).apply {
+                        isFollowMode = { follow }
+                        onSelect = { obj -> runOnUiThread { select(obj) } }
+                        onDoubleTap = { runOnUiThread { recenter() } }
+                        useDss = layerDss
+                        showMilkyWay = layerMilkyWay
+                        showConstEdges = layerConstEdges
+                        showGrid = layerGrid
+                        this.lstHours = this@SkyChartActivity.lstHours
+                        this.latDeg = this@SkyChartActivity.latDeg
+                        skyView = this
+                    }
+                },
+            )
+
+            // 2. 上层半透明悬浮 HUD（适配刘海安全区）
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.displayCutout)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                // 顶部悬浮胶囊栏
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = c.surfaceGlass,
+                        border = BorderStroke(1.dp, c.border),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            IconChipButton(
+                                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "返回",
+                                onClick = { finish() },
+                            )
+                            Text(
+                                text = "星图",
+                                color = c.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            StatusPill(
+                                text = if (connected) "赤道仪已连" else "离线预览",
+                                dotColor = if (connected) c.ok else c.warn,
+                                pulsing = connected,
+                            )
+                            if (phoneDirText.isNotEmpty()) {
+                                Text(
+                                    text = phoneDirText,
+                                    color = c.accent,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.weight(1f))
+
+                    // 右上快捷工具胶囊
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = c.surfaceGlass,
+                        border = BorderStroke(1.dp, c.border),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconChipButton(
+                                icon = Icons.Rounded.Refresh,
+                                contentDescription = "刷新指向",
+                                onClick = { lifecycleScope.launch { refreshAll(true) } },
+                            )
+                            IconChipButton(
+                                icon = if (BeichenThemeState.nightRed) Icons.Rounded.WbTwilight else Icons.Rounded.NightlightRound,
+                                contentDescription = "夜间红光",
+                                active = BeichenThemeState.nightRed,
+                                onClick = { BeichenThemeState.toggle(ctx) },
+                            )
+                        }
+                    }
+                }
+
+                // 右侧悬浮圆形功能按钮栏（Stellarium / ASIAIR 风格）
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.End,
+                ) {
+                    FloatingSkyToolButton(
+                        icon = Icons.Rounded.Search,
+                        label = "搜索",
+                        active = searchOpen,
+                        onClick = { layersOpen = false; searchOpen = !searchOpen },
+                    )
+                    FloatingSkyToolButton(
+                        icon = Icons.Rounded.Explore,
+                        label = "跟随",
+                        active = follow,
+                        onClick = { toggleFollow() },
+                    )
+                    FloatingSkyToolButton(
+                        icon = Icons.Rounded.MyLocation,
+                        label = "居中",
+                        active = false,
+                        onClick = { recenter() },
+                    )
+                    FloatingSkyToolButton(
+                        icon = Icons.Rounded.Layers,
+                        label = "图层",
+                        active = layersOpen,
+                        onClick = { searchOpen = false; layersOpen = !layersOpen },
+                    )
+                }
+
+                // 左下角视场与署名胶囊（无目标选中时）
+                AnimatedVisibility(
+                    visible = selectedObj == null,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.BottomStart),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = c.surfaceGlass,
+                        border = BorderStroke(1.dp, c.borderSubtle),
+                    ) {
+                        Text(
+                            text = "视场 ${"%.2f".format(fovW)}°×${"%.2f".format(fovH)}° · 拖动平移 / 双指缩放 / 点击目标选定",
+                            color = c.textSecondary,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+
+                // 底部悬浮目标详情与 GOTO 卡片（选中目标时丝滑弹出）
+                AnimatedVisibility(
+                    visible = selectedObj != null,
+                    enter = slideInVertically { it / 2 } + fadeIn(),
+                    exit = slideOutVertically { it / 2 } + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth(0.86f),
+                ) {
+                    selectedObj?.let { o -> TargetHudCard(o) }
+                }
+            }
+
+            // 3. 搜索侧滑面板
+            BeichenSideSheet(
+                visible = searchOpen,
+                title = "搜索天体",
+                width = 390.dp,
+                onDismiss = { searchOpen = false },
+            ) {
+                SearchSheetContent()
+            }
+
+            // 4. 图层控制侧滑面板
+            BeichenSideSheet(
+                visible = layersOpen,
+                title = "星图图层显示",
+                width = 330.dp,
+                onDismiss = { layersOpen = false },
+            ) {
+                LayerSheetContent()
+            }
+        }
+
+        // GOTO 确认弹窗（太阳使用危险强确认）
+        gotoConfirmObj?.let { o ->
+            val (alt, az) = SkyMath.altAz(o.ra, o.dec, lstHours, latDeg)
+            if (o.dangerous) {
+                BeichenConfirmDialog(
+                    title = "⚠ 危险：GOTO 指向太阳",
+                    message = "直接观测太阳会瞬间烧毁相机传感器并灼伤眼睛！\n除非已安装专业巴德膜/减光滤镜，否则切勿指向太阳。\n\n当前高度 ${"%.0f".format(alt)}°，方位 ${"%.0f".format(az)}°。",
+                    confirmText = "已装滤光镜，继续",
+                    danger = true,
+                    onConfirm = { sendGoto(o) },
+                    onDismiss = { gotoConfirmObj = null },
+                )
+            } else {
+                BeichenConfirmDialog(
+                    title = "GOTO ${o.name}",
+                    message = "${o.sub}  ${SkyMath.raToHms(o.ra)} / ${SkyMath.decPretty(o.dec)}\n当前高度 ${"%.0f".format(alt)}°，方位 ${"%.0f".format(az)}°\n\n镜筒将转到该目标，请注意线缆与配重安全。",
+                    confirmText = "执行 GOTO",
+                    onConfirm = { sendGoto(o) },
+                    onDismiss = { gotoConfirmObj = null },
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun FloatingSkyToolButton(
+        icon: ImageVector,
+        label: String,
+        active: Boolean,
+        onClick: () -> Unit,
+    ) {
+        val c = Beichen.colors
+        val bg by animateColorAsState(if (active) c.accent else c.surfaceGlass, label = "fabBg")
+        val fg by animateColorAsState(if (active) c.onAccent else c.textPrimary, label = "fabFg")
+        val bd by animateColorAsState(if (active) c.accent else c.border, label = "fabBd")
+
+        Surface(
+            modifier = Modifier
+                .size(width = 52.dp, height = 50.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .clickable(onClick = onClick),
+            shape = RoundedCornerShape(16.dp),
+            color = bg,
+            border = BorderStroke(1.dp, bd),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Icon(icon, contentDescription = label, tint = fg, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.height(2.dp))
+                Text(label, color = fg, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+
+    @Composable
+    private fun TargetHudCard(o: SkyObj) {
+        val c = Beichen.colors
+        val (alt, az) = SkyMath.altAz(o.ra, o.dec, lstHours, latDeg)
+        val below = alt < 0.5
+        val magTxt = if (o.mag in -30.0..30.0) String.format(Locale.US, "%.1f 等", o.mag) else "—"
+
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = c.surfaceGlass,
+            border = BorderStroke(1.dp, if (o.dangerous) c.danger else c.borderAccent),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (o.dangerous) {
+                            Icon(Icons.Rounded.Warning, null, tint = c.danger, modifier = Modifier.size(16.dp))
+                        }
+                        Text(
+                            text = o.name,
+                            color = c.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (o.sub.isNotEmpty()) {
+                            Text(
+                                text = o.sub,
+                                color = c.accent,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = c.surfaceElevated,
+                        ) {
+                            Text(
+                                text = magTxt,
+                                color = c.textSecondary,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "RA %s  DEC %s  ·  高 %.0f°  方 %.0f°%s%s",
+                            SkyMath.raToHms(o.ra),
+                            SkyMath.decPretty(o.dec),
+                            alt,
+                            az,
+                            if (below) "（地平以下）" else "",
+                            if (lastMsg.isNotEmpty()) "  ·  $lastMsg" else "",
+                        ),
+                        color = if (below || o.dangerous) c.danger else c.textSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                IconChipButton(
+                    icon = Icons.Rounded.Close,
+                    contentDescription = "取消选择",
+                    onClick = { select(null) },
+                )
+
+                BeichenButton(
+                    text = if (below) "地平以下" else "GOTO 去这里",
+                    icon = Icons.Rounded.Navigation,
+                    variant = if (o.dangerous) BeichenButtonVariant.Danger else BeichenButtonVariant.Primary,
+                    enabled = !below,
+                    height = 38.dp,
+                    onClick = { requestGoto(o) },
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun SearchSheetContent() {
+        val c = Beichen.colors
+        val hotTargets = listOf("木星", "土星", "月亮", "M31", "M42", "M45", "M13", "织女一")
+
+        BeichenTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = "输入中文星名 / M31 / NGC224 / Vega…",
+        )
+        Spacer(Modifier.height(8.dp))
+
+        // 快捷热门目标标签
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            hotTargets.forEach { tag ->
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { searchQuery = tag },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (searchQuery == tag) c.accentSoft else c.surfaceElevated,
+                    border = BorderStroke(1.dp, if (searchQuery == tag) c.borderAccent else c.borderSubtle),
+                ) {
+                    Text(
+                        text = tag,
+                        color = if (searchQuery == tag) c.accent else c.textSecondary,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        val results = remember(searchQuery, lstHours) {
+            if (searchQuery.isBlank()) emptyList()
+            else SkySearch.search(searchQuery, 18, System.currentTimeMillis())
+        }
+
+        if (searchQuery.isBlank()) {
+            Text(
+                text = "支持搜索：太阳系行星、227 颗亮星、110 个梅西耶天体、2921 个 NGC/IC 深空天体（中英文均可）。",
+                color = c.textMuted,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
+        } else if (results.isEmpty()) {
+            Text("未找到「$searchQuery」", color = c.textMuted, fontSize = 12.sp)
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 8.dp),
+            ) {
+                items(results) { o ->
+                    val (alt, _) = SkyMath.altAz(o.ra, o.dec, lstHours, latDeg)
+                    val below = alt < 0.0
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                select(o)
+                                focusDeepSky(o)
+                                searchOpen = false
+                                toast("已转到 ${o.name}")
+                            },
+                        shape = RoundedCornerShape(12.dp),
+                        color = c.surfaceInput,
+                        border = BorderStroke(1.dp, c.borderSubtle),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = if (o.sub.isEmpty()) o.name else "${o.name}  ${o.sub}",
+                                    color = c.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = if (o.mag in -30.0..30.0) String.format(Locale.US, "%.1f等", o.mag) else "—",
+                                    color = c.accent,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                            Text(
+                                text = "${SkyMath.raToHms(o.ra)} / ${SkyMath.decPretty(o.dec)}  ·  高度 ${"%.0f".format(alt)}°${if (below) "（地平以下）" else ""}",
+                                color = if (below) c.textMuted else c.textSecondary,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun LayerSheetContent() {
+        val c = Beichen.colors
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SectionHeader(title = "底图与参考线", subtitle = "可自由组合叠加")
+            BeichenSwitchRow(
+                title = "真实深空底图（DSS 细节层）",
+                subtitle = "叠加梅西耶局部影像与巡天细节",
+                checked = layerDss,
+                onCheckedChange = {
+                    layerDss = it
+                    skyView?.useDss = it
+                    skyView?.requestRender()
+                },
+            )
+            BeichenSwitchRow(
+                title = "银河与星云底图",
+                subtitle = "Solar System Scope 全天银河投影",
+                checked = layerMilkyWay,
+                onCheckedChange = {
+                    layerMilkyWay = it
+                    skyView?.showMilkyWay = it
+                    skyView?.requestRender()
+                },
+            )
+            BeichenSwitchRow(
+                title = "IAU 星座边界线",
+                subtitle = "绘制 88 星座官方赤道分界线",
+                checked = layerConstEdges,
+                onCheckedChange = {
+                    layerConstEdges = it
+                    skyView?.showConstEdges = it
+                    skyView?.requestRender()
+                },
+            )
+            BeichenSwitchRow(
+                title = "赤道坐标网格",
+                subtitle = "显示赤经 / 赤纬球面参考线",
+                checked = layerGrid,
+                onCheckedChange = {
+                    layerGrid = it
+                    skyView?.showGrid = it
+                    skyView?.requestRender()
+                },
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "银河底图 © Solar System Scope (CC BY 4.0) · 相机取景视场 ${"%.2f".format(fovW)}°×${"%.2f".format(fovH)}°",
+                color = c.textMuted,
+                fontSize = 10.sp,
+                lineHeight = 15.sp,
+            )
+        }
+    }
+
+    // ------------------------------------------------------------------ 协议与视角逻辑（100% 保留）
+
+    private suspend fun pollLoop() {
+        while (currentCoroutineContext().isActive) {
+            if (!gotoBusy) refreshAll(false)
+            delay(1300)
+        }
+    }
+
+    private suspend fun refreshAll(full: Boolean) {
+        if (gotoBusy) return
+        connected = Core.client.isReady()
+
+        if (!connected) {
+            lstHours = SkyMath.localSiderealHours(System.currentTimeMillis(), eastLonDeg)
+            mountRa = Double.NaN
+            mountDec = Double.NaN
+            syncEngineCamera()
+            skyView?.requestRender()
+            return
+        }
+
+        cmdOrNull(":GR", 900)?.let { SkyMath.parseHms(it)?.let { h -> mountRa = h * 15.0 } }
+        cmdOrNull(":GD", 900)?.let { SkyMath.parseDms(it)?.let { d -> mountDec = d } }
+        if (full || lstHours <= 0.0) {
+            val gs = cmdOrNull(":GS", 900)
+            lstHours = SkyMath.parseHms(gs ?: "") ?: SkyMath.localSiderealHours(System.currentTimeMillis(), eastLonDeg)
+            cmdOrNull(":Gt", 900)?.let { SkyMath.parseDms(it)?.let { d -> latDeg = d } }
+            if (follow) orient.setSite(latDeg, eastLonDeg)
+            lastReadable = System.currentTimeMillis()
+        } else {
+            val dt = (System.currentTimeMillis() - lastReadable) / 1000.0 / 3600.0
+            if (dt > 0) lstHours = SkyMath.norm360(lstHours * 15.0 + dt * 360.98564736629) / 15.0
+            lastReadable = System.currentTimeMillis()
+        }
+        syncEngineCamera()
+        skyView?.requestRender()
+    }
+
+    private fun syncEngineCamera() {
+        skyView?.lstHours = lstHours
+        skyView?.latDeg = latDeg
+    }
+
+    private suspend fun cmdOrNull(cmd: String, timeoutMs: Long): String? = try {
+        lastCmdError = ""
+        Core.client.cmd(cmd, timeoutMs).trim().ifEmpty { null }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        lastCmdError = e.message ?: e.javaClass.simpleName
+        null
+    }
+
+    private fun select(o: SkyObj?) {
+        selectedObj = o
+        if (o == null) lastMsg = ""
+        skyView?.setSelection(o)
+        skyView?.requestRender()
+    }
+
+    private fun requestGoto(o: SkyObj) {
+        val (alt, _) = SkyMath.altAz(o.ra, o.dec, lstHours, latDeg)
+        if (alt < 0.5) {
+            toast("目标在地平以下，固件将拒绝 GOTO")
+            return
+        }
+        if (!Core.client.isReady()) {
+            toast("请先连接赤道仪")
+            return
+        }
+        gotoConfirmObj = o
+    }
+
+    private fun sendGoto(o: SkyObj) {
+        if (gotoBusy) {
+            toast("上一条 GOTO 仍在下发")
+            return
+        }
+        lastMsg = "正在下发 ${o.name}…"
+        lifecycleScope.launch {
+            gotoBusy = true
+            try {
+                val raCmd = ":Sr" + SkyMath.raToHms(o.ra)
+                val decCmd = ":Sd" + SkyMath.decToDms(o.dec)
+                var r1 = cmdOrNull(raCmd, 1500)
+                var r2 = cmdOrNull(decCmd, 1500)
+                if (r1 == null) r1 = cmdOrNull(raCmd, 1800)
+                if (r2 == null) r2 = cmdOrNull(decCmd, 1800)
+
+                if (r1 == "0" || r2 == "0") {
+                    lastMsg = "固件拒绝坐标（:Sr→${r1 ?: "无"} :Sd→${r2 ?: "无"}）"
+                    toast(lastMsg)
+                    return@launch
+                }
+                if (r1 != "1" || r2 != "1") {
+                    if (!verifyTarget(o)) {
+                        val why = lastCmdError.ifEmpty { "回读目标坐标不一致" }
+                        lastMsg = "目标未写入（:Sr→${r1 ?: "无"} :Sd→${r2 ?: "无"}；$why）"
+                        toast(lastMsg)
+                        return@launch
+                    }
+                    toast("固件未回执，但目标坐标回读一致，继续 GOTO")
+                }
+
+                val r3 = cmdOrNull(":MS", 2000)
+                val code = r3?.trim()?.takeIf { it.isNotEmpty() }?.first()?.digitToIntOrNull()
+                val msg = MS_RESULT[code]
+                    ?: if (r3 == null) "指令已下发，固件未回应答" else "未知应答 $r3"
+                lastMsg = "GOTO ${o.name}：$msg"
+                toast(lastMsg)
+            } finally {
+                gotoBusy = false
+            }
+        }
+    }
+
+    private suspend fun verifyTarget(o: SkyObj): Boolean {
+        val raHours = cmdOrNull(":Gr", 1200)?.let { SkyMath.parseHms(it) } ?: return false
+        val decDeg = cmdOrNull(":Gd", 1200)?.let { SkyMath.parseDms(it) } ?: return false
+        var dRa = abs(raHours * 15.0 - o.ra)
+        if (dRa > 180.0) dRa = 360.0 - dRa
+        return dRa < 0.05 && abs(decDeg - o.dec) < 0.05
+    }
+
+    private fun onPhoneDir(alt: Double, az: Double) {
+        val sv = skyView ?: return
+        sv.post {
+            sv.phoneAlt = alt
+            sv.phoneAz = az
+            val dirName = when {
+                az < 22.5 || az >= 337.5 -> "北"
+                az < 67.5 -> "东北"
+                az < 112.5 -> "东"
+                az < 157.5 -> "东南"
+                az < 202.5 -> "南"
+                az < 247.5 -> "西南"
+                az < 292.5 -> "西"
+                else -> "西北"
+            }
+            phoneDirText = "高 ${"%.0f".format(alt)}° 方 ${"%.0f".format(az)}° $dirName"
+            if (follow) {
+                sv.centerAlt = alt.coerceIn(-20.0, 89.5)
+                sv.centerAz = az
+            }
+            sv.requestRender()
+        }
+    }
+
+    private fun toggleFollow() {
+        if (!orient.available) {
+            toast("此设备缺少方向传感器，无法跟随")
+            return
+        }
+        if (follow) {
+            follow = false
+        } else {
+            follow = true
+            orient.setSite(latDeg, eastLonDeg)
+            toast(
+                if (orient.fallback) "无陀螺仪，已退化为加速度+磁力计模式"
+                else "举起手机对准夜空，星图将实时跟随指向"
+            )
+        }
+    }
+
+    private fun centerOn(o: SkyObj) {
+        follow = false
+        val (alt, az) = SkyMath.altAz(o.ra, o.dec, lstHours, latDeg)
+        skyView?.centerAlt = alt.coerceIn(-88.0, 89.5)
+        skyView?.centerAz = az
+        skyView?.requestRender()
+    }
+
+    private fun focusDeepSky(o: SkyObj) {
+        centerOn(o)
+        if (!o.isStar && !o.sub.contains("太阳系")) {
+            val targetFov = when {
+                o.name == "M31" || o.name == "NGC224" -> 8.0
+                o.name == "M42" || o.name == "NGC1976" -> 6.0
+                o.name == "M45" -> 10.0
+                else -> 12.0
+            }
+            skyView?.setFov(targetFov)
+        }
+    }
+
+    private fun recenter() {
+        follow = false
+        if (mountRa.isFinite()) {
+            val (alt, az) = SkyMath.altAz(mountRa, mountDec, lstHours, latDeg)
+            skyView?.centerAlt = alt.coerceIn(-10.0, 89.0)
+            skyView?.centerAz = az
+        } else {
+            skyView?.centerAlt = 40.0
+            skyView?.centerAz = 180.0
+        }
+        skyView?.requestRender()
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    companion object {
+        private val MS_RESULT = mapOf(
+            0 to "开始转动",
+            1 to "低于地平限位",
+            2 to "超过天顶限位",
+            3 to "控制器待机",
+            4 to "已停放",
+            5 to "正在 GOTO",
+            6 to "超出限位",
+            7 to "硬件故障",
+            8 to "已在运动",
+            9 to "未知错误",
+        )
+    }
+}

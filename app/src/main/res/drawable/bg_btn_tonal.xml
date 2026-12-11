@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 次级按钮：描边玻璃感 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/surface_2" />
+            <stroke android:width="1dp" android:color="@color/accent_dim" />
+            <corners android:radius="11dp" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:endColor="#FF14212E"
+                android:startColor="#FF1B2B3C"
+                android:type="linear" />
+            <stroke android:width="1dp" android:color="@color/stroke" />
+            <corners android:radius="11dp" />
+        </shape>
+    </item>
+</selector>

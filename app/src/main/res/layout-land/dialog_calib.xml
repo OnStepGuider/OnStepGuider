@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 横屏：图在左、数据在右，免得整块高度把按钮顶出屏幕 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_panel"
+    android:orientation="horizontal"
+    android:paddingStart="14dp"
+    android:paddingTop="12dp"
+    android:paddingEnd="14dp"
+    android:paddingBottom="10dp">
+
+    <com.beichen.guider.guide.CalibGraphView
+        android:id="@+id/calibGraph"
+        android:layout_width="0dp"
+        android:layout_height="230dp"
+        android:layout_weight="1"
+        android:background="@drawable/bg_chip" />
+
+    <ScrollView
+        android:layout_width="0dp"
+        android:layout_height="230dp"
+        android:layout_marginStart="12dp"
+        android:layout_weight="1"
+        android:background="@drawable/bg_chip"
+        android:padding="10dp">
+
+        <TextView
+            android:id="@+id/tvCalibText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:lineSpacingExtra="3dp"
+            android:text=""
+            android:textColor="@color/text_secondary"
+            android:textSize="11sp" />
+    </ScrollView>
+</LinearLayout>

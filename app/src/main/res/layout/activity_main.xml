@@ -1,0 +1,495 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  横屏主控台（v5.9.15 视觉重构）
+  左：相机画面 + 星点/散点；右：算法 + 误差曲线 + 日志
+  注意：所有 ID 与控件类型必须和 layout/activity_main.xml 完全一致，viewBinding 共用一套。
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/bg_app"
+    android:orientation="vertical"
+    android:paddingStart="12dp"
+    android:paddingTop="10dp"
+    android:paddingEnd="12dp"
+    android:paddingBottom="10dp">
+
+    <!-- ================= 极简无框顶栏（小图标 + 亮灭状态 + 充足留白） ================= -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="38dp"
+        android:background="@drawable/bg_topbar"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="4dp"
+        android:paddingEnd="2dp">
+
+        <ImageView
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:contentDescription="北辰导星"
+            android:src="@drawable/ic_brand" />
+
+        <TextView
+            style="@style/Text_Brand"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="7dp"
+            android:text="@string/app_name"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/tvLinkStatus"
+            style="@style/Pill_Status"
+            android:layout_width="wrap_content"
+            android:layout_height="24dp"
+            android:layout_marginStart="12dp"
+            android:drawableStart="@drawable/ic_status_dot"
+            android:ellipsize="end"
+            android:maxWidth="112dp"
+            android:text="@string/conn_none" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <!-- 功能入口（无边框哑光胶囊） -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnMountControl"
+            style="@style/Btn_Nav"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:text="赤道仪"
+            app:icon="@drawable/ic_nav_mount" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnSkyChart"
+            style="@style/Btn_Nav"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginStart="7dp"
+            android:text="@string/sky_chart"
+            app:icon="@drawable/ic_nav_sky" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnDslr"
+            style="@style/Btn_Nav"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginStart="7dp"
+            android:text="@string/dslr_control"
+            app:icon="@drawable/ic_nav_camera" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <!-- 主操作 -->
+        <LinearLayout
+            android:id="@+id/toolbarRow"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnConnect"
+                style="@style/Btn_Tonal"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:paddingStart="11dp"
+                android:paddingEnd="11dp"
+                android:text="@string/connect"
+                android:textSize="11sp"
+                app:cornerRadius="999dp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnGuide"
+                style="@style/Btn_Primary"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginStart="7dp"
+                android:minWidth="86dp"
+                android:paddingStart="13dp"
+                android:paddingEnd="13dp"
+                android:text="@string/guide_start"
+                android:textSize="11sp"
+                app:cornerRadius="999dp" />
+        </LinearLayout>
+
+        <!-- 圆形纯图标辅助键（工具 / 参数 / 夜间红光） -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnTools"
+            style="@style/Btn_IconCircle"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:contentDescription="@string/tools"
+            app:icon="@drawable/ic_tools" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnSettings"
+            style="@style/Btn_IconCircle"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="6dp"
+            android:contentDescription="@string/settings"
+            app:icon="@drawable/ic_settings" />
+
+        <androidx.compose.ui.platform.ComposeView
+            android:id="@+id/btnNightCompose"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="6dp" />
+    </LinearLayout>
+
+    <!-- ================= 快捷操作条（分组留白 + 简洁符号） ================= -->
+    <LinearLayout
+        android:id="@+id/padBox"
+        android:layout_width="match_parent"
+        android:layout_height="28dp"
+        android:layout_marginTop="8dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/btnPadN"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="0.9"
+            android:background="@drawable/bg_chip_press"
+            android:gravity="center"
+            android:text="N"
+            android:textColor="@color/text_primary"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnPadS"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="5dp"
+            android:layout_weight="0.9"
+            android:background="@drawable/bg_chip_press"
+            android:gravity="center"
+            android:text="S"
+            android:textColor="@color/text_primary"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnPadE"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="5dp"
+            android:layout_weight="0.9"
+            android:background="@drawable/bg_chip_press"
+            android:gravity="center"
+            android:text="E"
+            android:textColor="@color/text_primary"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnPadW"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="5dp"
+            android:layout_weight="0.9"
+            android:background="@drawable/bg_chip_press"
+            android:gravity="center"
+            android:text="W"
+            android:textColor="@color/text_primary"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <View
+            android:layout_width="14dp"
+            android:layout_height="1dp" />
+
+        <TextView
+            android:id="@+id/btnPadStop"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1.2"
+            android:background="@drawable/bg_chip_press"
+            android:gravity="center"
+            android:text="■ 急停"
+            android:textColor="@color/danger"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnPadGear"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="7dp"
+            android:layout_weight="1.1"
+            android:background="@drawable/bg_chip_press"
+            android:gravity="center"
+            android:text="4×"
+            android:textColor="@color/accent"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <View
+            android:layout_width="14dp"
+            android:layout_height="1dp" />
+
+        <TextView
+            android:id="@+id/btnTrackHold"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1.4"
+            android:background="@drawable/bg_chip_press"
+            android:gravity="center"
+            android:text="● 追踪"
+            android:textColor="@color/ok"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnPadLock"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="7dp"
+            android:layout_weight="0.9"
+            android:background="@drawable/bg_chip_press"
+            android:gravity="center"
+            android:text="解锁"
+            android:textColor="@color/text_secondary"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- ================= 主体：左大视口相机 / 右规范控台与遥测（拉开留白） ================= -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="10dp"
+        android:layout_weight="1"
+        android:orientation="horizontal">
+
+        <!-- 左列：原生比例相机取景器（~4:3 / 16:9 友好） + 底部星点状态条 -->
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="0.96"
+            android:orientation="vertical">
+
+            <FrameLayout
+                android:id="@+id/previewBox"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:background="#FF000000"
+                android:foreground="@drawable/bg_preview_frame">
+
+                <FrameLayout
+                    android:id="@+id/cameraHost"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <androidx.fragment.app.FragmentContainerView
+                    android:id="@+id/uvcHost"
+                    android:name="com.beichen.guider.camera.UvcFragment"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <ImageView
+                    android:id="@+id/liveFrame"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="#FF000000"
+                    android:scaleType="fitCenter"
+                    android:visibility="gone" />
+
+                <com.beichen.guider.guide.OverlayView
+                    android:id="@+id/overlay"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <TextView
+                    android:id="@+id/tvCameraHint"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:background="@drawable/bg_pill"
+                    android:gravity="center"
+                    android:lineSpacingExtra="4dp"
+                    android:paddingStart="18dp"
+                    android:paddingTop="10dp"
+                    android:paddingEnd="18dp"
+                    android:paddingBottom="10dp"
+                    android:text="没有相机画面\n点这里选择相机来源"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+            </FrameLayout>
+
+            <TextView
+                android:id="@+id/tvStarLine"
+                android:layout_width="match_parent"
+                android:layout_height="24dp"
+                android:layout_marginTop="5dp"
+                android:background="@drawable/bg_chip"
+                android:ellipsize="end"
+                android:fontFamily="monospace"
+                android:gravity="center_vertical"
+                android:maxLines="1"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="星点 —"
+                android:textColor="@color/text_secondary"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <!-- 右列：结构化双轴算法控台 + 误差曲线/星点/散点并排 + 日志 -->
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="12dp"
+            android:layout_weight="1.12"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:id="@+id/algoStrip"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+            <!-- 遥测仪表排：左误差曲线，右 1:1 方形星点图与散点靶心 -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="92dp"
+                android:layout_marginTop="9dp"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:id="@+id/graphPanel"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1.18"
+                    android:background="@drawable/bg_panel"
+                    android:orientation="vertical"
+                    android:paddingStart="9dp"
+                    android:paddingTop="6dp"
+                    android:paddingEnd="9dp"
+                    android:paddingBottom="6dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/tvState"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="待机"
+                            android:textColor="@color/accent"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvErr"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:ellipsize="end"
+                            android:fontFamily="monospace"
+                            android:gravity="end"
+                            android:maxLines="1"
+                            android:text="RA —  DEC —"
+                            android:textColor="@color/text_primary"
+                            android:textSize="9.5sp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/tvRms"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="1dp"
+                        android:ellipsize="end"
+                        android:fontFamily="monospace"
+                        android:maxLines="1"
+                        android:text="RMS —  比例 —"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="9sp" />
+
+                    <com.beichen.guider.guide.GuideTraceView
+                        android:id="@+id/traceView"
+                        android:layout_width="match_parent"
+                        android:layout_height="0dp"
+                        android:layout_marginTop="3dp"
+                        android:layout_weight="1" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/panelsRow"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="0.96"
+                    android:orientation="horizontal">
+
+                    <LinearLayout
+                        android:id="@+id/starPanel"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_panel"
+                        android:orientation="vertical"
+                        android:padding="3dp">
+
+                        <com.beichen.guider.guide.StarImageView
+                            android:id="@+id/starImage"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/scatterPanel"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_marginStart="5dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_panel"
+                        android:orientation="vertical"
+                        android:padding="3dp">
+
+                        <com.beichen.guider.guide.ScatterView
+                            android:id="@+id/scatterView"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent" />
+                    </LinearLayout>
+                </LinearLayout>
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvLog"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_marginTop="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_panel"
+                android:fontFamily="monospace"
+                android:gravity="top"
+                android:lineSpacingExtra="2dp"
+                android:maxLines="8"
+                android:paddingStart="10dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="6dp"
+                android:text=""
+                android:textColor="@color/text_secondary"
+                android:textSize="9.5sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+</LinearLayout>

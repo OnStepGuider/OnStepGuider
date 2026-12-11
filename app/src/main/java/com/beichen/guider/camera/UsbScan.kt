@@ -1,0 +1,237 @@
+package com.beichen.guider.camera
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
+
+/**
+ * OTG 相机扫描与自检。
+ *
+ * 本机预览走 AUSBC（libausbc 3.2.3），它只看「设备类 == 14」或
+ * 「设备类 == 239 且任一接口类为 14」，再叠加一张 VID/PID 白名单
+ * （CameraUvcStrategy 里的 CameraUtils.isUsbCamera / isFilterDevice）。
+ * 很多 UVC 相机在描述符里把设备类写成 0（类信息只放在接口上），
+ * 于是被它直接跳过 —— 这就是「别的 OTG 相机 App 有画面、本机没有」的典型原因。
+ *
+ * 这里把真实设备和「本机预览是否可见」一并列出来，便于定位：
+ *   1. 设备根本没枚举到  → OTG/线/供电问题
+ *   2. 枚举到但不满足上面两条 → 本机预览跳过的原因，可据此加白名单/改判定
+ *   3. 满足条件但没画面 → 授权、被占用、分辨率/格式不支持
+ */
+object UsbScan {
+
+    const val ACTION_USB_PERMISSION = "com.beichen.guider.USB_PERMISSION"
+
+    private const val CLASS_VIDEO = UsbConstants.USB_CLASS_VIDEO          // 14
+    private const val CLASS_MISC = UsbConstants.USB_CLASS_MISC            // 239
+
+    data class IfaceInfo(
+        val index: Int,
+        val cls: Int,
+        val sub: Int,
+        val proto: Int,
+        val endpoints: Int,
+    )
+
+    data class DevInfo(
+        val device: UsbDevice,
+        val vid: Int,
+        val pid: Int,
+        val devClass: Int,
+        val devSub: Int,
+        val devProto: Int,
+        val product: String?,
+        val manufacturer: String?,
+        val serial: String?,
+        val ifaces: List<IfaceInfo>,
+    ) {
+        /** 接口里有视频类接口 → 大概率是 UVC 相机 */
+        val uvcLike: Boolean get() = ifaces.any { it.cls == CLASS_VIDEO }
+
+        /** 设备类 14 或 239，理论上是相机/复合设备 */
+        val videoClassDevice: Boolean get() = devClass == CLASS_VIDEO || devClass == CLASS_MISC
+    }
+
+    /** 当前 USB 上看得见的所有设备 */
+    fun scan(ctx: Context): List<DevInfo> {
+        val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return emptyList()
+        return manager.deviceList.values.map { dev ->
+            DevInfo(
+                device = dev,
+                vid = dev.vendorId,
+                pid = dev.productId,
+                devClass = dev.deviceClass,
+                devSub = dev.deviceSubclass,
+                devProto = dev.deviceProtocol,
+                product = runCatching { dev.productName }.getOrNull(),
+                manufacturer = runCatching { dev.manufacturerName }.getOrNull(),
+                serial = runCatching { dev.serialNumber }.getOrNull(),
+                ifaces = (0 until dev.interfaceCount).map { i ->
+                    val intf = dev.getInterface(i)
+                    IfaceInfo(i, intf.interfaceClass, intf.interfaceSubclass, intf.interfaceProtocol, intf.endpointCount)
+                },
+            )
+        }.sortedByDescending { it.uvcLike }
+    }
+
+    /** 系统是否已对该设备授权 */
+    fun hasPermission(ctx: Context, dev: UsbDevice): Boolean {
+        val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
+        return manager.hasPermission(dev)
+    }
+
+    /** 主动申请 USB 授权（系统弹窗）。授权结果通过 ACTION_USB_PERMISSION 广播回来 */
+    fun requestPermission(ctx: Context, dev: UsbDevice): Boolean {
+        val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
+        val intent = Intent(ACTION_USB_PERMISSION).setPackage(ctx.packageName)
+        val flags = if (Build.VERSION.SDK_INT >= 31) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pi = PendingIntent.getBroadcast(ctx, dev.deviceId, intent, flags)
+        return runCatching {
+            manager.requestPermission(dev, pi)
+            true
+        }.getOrElse { false }
+    }
+
+    /**
+     * 备用授权方式：把结果交给一个 Activity（系统会自己拉起授权界面，结果回到 onNewIntent）。
+     * 少数 ROM 上广播式请求被吞掉、这一种能把界面带出来，所以两种都试。
+     */
+    fun requestPermissionViaActivity(
+        activity: android.app.Activity,
+        dev: UsbDevice,
+        target: Class<*>,
+    ): Boolean {
+        val manager = activity.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
+        val intent = Intent(activity, target).setAction(ACTION_USB_PERMISSION)
+        val flags = if (Build.VERSION.SDK_INT >= 31) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return runCatching {
+            val pi = PendingIntent.getActivity(activity, dev.deviceId + 9000, intent, flags)
+            manager.requestPermission(dev, pi)
+            true
+        }.getOrElse { false }
+    }
+
+    /**
+     * 复刻 AUSBC 的可见性判定（CameraUtils.isUsbCamera + isFilterDevice），
+     * 用它回答「为什么本机预览不打开这台相机」。
+     */
+    fun ausbcVisible(ctx: Context, info: DevInfo): Boolean {
+        if (info.devClass == CLASS_VIDEO) return true
+        if (info.devClass == CLASS_MISC && info.ifaces.any { it.cls == CLASS_VIDEO }) return true
+        return filterHit(ctx, info)
+    }
+
+    /** AUSBC 白名单（res/xml/default_device_filter.xml）里的 VID/PID 对，自己解析，不依赖它的内部类 */
+    private var cachedFilterPairs: List<Pair<Int, Int>>? = null
+
+    private fun filterPairs(ctx: Context): List<Pair<Int, Int>> {
+        cachedFilterPairs?.let { return it }
+        val pairs = ArrayList<Pair<Int, Int>>()
+        runCatching {
+            val id = ctx.resources.getIdentifier("default_device_filter", "xml", ctx.packageName)
+            if (id == 0) return@runCatching
+            val parser = ctx.resources.getXml(id)
+            var event = parser.eventType
+            while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (event == org.xmlpull.v1.XmlPullParser.START_TAG && parser.name == "usb-device") {
+                    val ns = "http://schemas.android.com/apk/res/android"
+                    val vid = parser.getAttributeValue(ns, "vendor-id")?.toIntOrNull() ?: -1
+                    val pid = parser.getAttributeValue(ns, "product-id")?.toIntOrNull() ?: -1
+                    if (vid >= 0 && pid >= 0) pairs.add(vid to pid)
+                }
+                event = parser.next()
+            }
+        }
+        cachedFilterPairs = pairs
+        return pairs
+    }
+
+    /** 这组 VID/PID 是否在 AUSBC 白名单里 */
+    private fun filterHit(ctx: Context, info: DevInfo): Boolean =
+        filterPairs(ctx).any { (vid, pid) -> vid == info.vid && pid == info.pid }
+
+    /**
+     * 试打开：能不能拿到 USB 连接、能不能声明第一个接口。
+     * 只做探测，用完立刻释放，不占用相机。
+     */
+    fun probeOpen(ctx: Context, dev: UsbDevice): String {
+        val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager
+            ?: return "取不到 USB 服务"
+        if (!manager.hasPermission(dev)) return "还没有授权：先点「授权」再试"
+        val conn = manager.openDevice(dev) ?: return "系统拒绝打开（授权未生效，或被别的 App 独占）"
+        return try {
+            if (dev.interfaceCount == 0) return "设备没有接口，不是标准相机"
+            val intf = dev.getInterface(0)
+            val claimed = conn.claimInterface(intf, true)
+            if (claimed) conn.releaseInterface(intf)
+            if (claimed) "USB 通道正常：已能声明接口（类 ${intf.interfaceClass}），说明没画面不是权限/占用问题"
+            else "USB 能打开，但接口 ${intf.interfaceClass} 声明失败（可能被另一个相机 App 占用）"
+        } catch (t: Throwable) {
+            "打开时出错：" + (t.message ?: t.javaClass.simpleName)
+        } finally {
+            runCatching { conn.close() }
+        }
+    }
+
+    /** 单个设备的可读描述（弹窗里一行一条） */
+    fun describe(ctx: Context, info: DevInfo): String {
+        val sb = StringBuilder()
+        val name = listOfNotNull(info.manufacturer, info.product).joinToString(" ").ifBlank { "USB 设备" }
+        sb.appendLine(name)
+        sb.appendLine("VID 0x%04X · PID 0x%04X".format(info.vid, info.pid))
+        sb.appendLine("设备类 %d / 子类 %d / 协议 %d".format(info.devClass, info.devSub, info.devProto))
+        info.ifaces.forEach { f ->
+            sb.appendLine("  接口%d：类 %d 子类 %d 协议 %d，端点 %d".format(f.index, f.cls, f.sub, f.proto, f.endpoints))
+        }
+        sb.appendLine("USB 授权：" + if (hasPermission(ctx, info.device)) "已授权" else "未授权")
+        sb.appendLine(
+            "UVC 相机：" + when {
+                info.uvcLike -> "是（接口里有视频类）"
+                info.devClass == CLASS_VIDEO -> "是（设备类 14）"
+                else -> "描述符里没看到视频类接口"
+            }
+        )
+        if (ausbcVisible(ctx, info)) {
+            val why = when {
+                info.devClass == CLASS_VIDEO -> "设备类 14"
+                info.devClass == CLASS_MISC -> "设备类 239 + 视频接口"
+                else -> "白名单命中"
+            }
+            sb.append("本机预览：" + if (info.uvcLike) "应当能自动打开（$why）" else "按白名单/设备类放行（$why）")
+        } else {
+            sb.append("本机预览：会被跳过（设备类 ${info.devClass} 且不在白名单）")
+        }
+        return sb.toString().trimEnd()
+    }
+
+    /** 整份诊断文本，方便一键复制发给别人看 */
+    fun diagnosticText(ctx: Context): String {
+        val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager
+        val list = scan(ctx)
+        if (list.isEmpty()) {
+            return "USB 上没有枚举到任何设备。\n" +
+                "可能原因：OTG 线是充电线 / 需要 OTG 转接头 / 相机供电不足（试试带供电的 HUB）/ 手机未开启 OTG。\n" +
+                "USB 服务：" + (manager != null) + "，主机模式：" +
+                (ctx.packageManager.hasSystemFeature("android.hardware.usb.host"))
+        }
+        return buildString {
+            appendLine("共 ${list.size} 个 USB 设备，其中 UVC 相机 ${list.count { it.uvcLike }} 个，本机可见 ${list.count { ausbcVisible(ctx, it) }} 个")
+            list.forEachIndexed { i, d ->
+                appendLine()
+                appendLine("【${i + 1}】" + describe(ctx, d))
+            }
+        }.trimEnd()
+    }
+}

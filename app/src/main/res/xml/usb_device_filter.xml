@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  插上 USB 设备时，系统按这里的描述符决定由哪个应用处理，并在允许后
+  直接给该应用授权（不需要再弹 UsbManager.requestPermission 那个框）。
+
+  覆盖常见 UVC 相机，以及尼康 D610 等 PTP 单反：
+    class 14            → 设备本身就是视频类（UVC 1.0 常见）
+    class 239 / 2 / 1   → 复合设备，接口关联描述符把视频接口归到同一功能（UVC 1.1/1.5 常见）
+    class 6 / subclass 1 → Still Image Capture（PTP），D610 就走这里
+    vendor-id 1200       → 尼康 VID 0x04B0，兜底某些机型把 class 放在接口上
+-->
+<resources>
+    <usb-device class="14" />
+    <usb-device class="239" subclass="2" protocol="1" />
+    <usb-device class="239" subclass="2" protocol="0" />
+    <usb-device class="6" subclass="1" />
+    <usb-device vendor-id="1200" />
+</resources>

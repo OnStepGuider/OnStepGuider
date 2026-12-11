@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -22,6 +23,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,7 +33,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -51,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,9 +63,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -229,14 +239,61 @@ class SkyChartActivity : AppCompatActivity() {
                 },
             )
 
-            // 2. 上层半透明悬浮 HUD（适配刘海安全区）
+            // 1.5 屏幕中央轻量化望远镜视场准星（纯视觉锚点，不拦截触摸）
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val reticleColor = c.accent.copy(alpha = 0.35f)
+                val sw = 1.dp.toPx()
+                val boxW = 54.dp.toPx()
+                val boxH = 38.dp.toPx()
+                drawRect(
+                    color = reticleColor,
+                    topLeft = Offset(cx - boxW / 2f, cy - boxH / 2f),
+                    size = Size(boxW, boxH),
+                    style = Stroke(width = sw),
+                )
+                val gap = 6.dp.toPx()
+                val tick = 10.dp.toPx()
+                drawLine(reticleColor, Offset(cx - gap - tick, cy), Offset(cx - gap, cy), sw)
+                drawLine(reticleColor, Offset(cx + gap, cy), Offset(cx + gap + tick, cy), sw)
+                drawLine(reticleColor, Offset(cx, cy - gap - tick), Offset(cx, cy - gap), sw)
+                drawLine(reticleColor, Offset(cx, cy + gap), Offset(cx, cy + gap + tick), sw)
+            }
+
+            // 顶部 64dp 渐隐遮罩，确保顶栏读数清晰不与星图文字打架
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(64.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(c.bgCanvas.copy(alpha = 0.78f), Color.Transparent)
+                        )
+                    )
+            )
+
+            // 2. 上层半透明悬浮 HUD（左右对称安全区）
+            val ld = LocalLayoutDirection.current
+            val cutout = WindowInsets.displayCutout.asPaddingValues()
+            val symH = maxOf(
+                cutout.calculateStartPadding(ld),
+                cutout.calculateEndPadding(ld),
+            ).coerceAtLeast(16.dp)
+
+            var showGestureHint by remember { mutableStateOf(true) }
+            LaunchedEffect(Unit) {
+                delay(3500)
+                showGestureHint = false
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.displayCutout)
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .padding(horizontal = symH, vertical = 10.dp)
             ) {
-                // 顶部悬浮胶囊栏
+                // 顶部悬浮无框胶囊栏
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -245,39 +302,41 @@ class SkyChartActivity : AppCompatActivity() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(999.dp),
                         color = c.surfaceGlass,
-                        border = BorderStroke(1.dp, c.border),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(start = 5.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             IconChipButton(
                                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
                                 contentDescription = "返回",
+                                size = 32.dp,
                                 onClick = { finish() },
                             )
                             Text(
                                 text = "星图",
                                 color = c.textPrimary,
                                 fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.SemiBold,
                             )
                             StatusPill(
                                 text = if (connected) "赤道仪已连" else "离线预览",
-                                dotColor = if (connected) c.ok else c.warn,
+                                dotColor = if (connected) c.ok else c.textMuted,
                                 pulsing = connected,
                             )
                             if (phoneDirText.isNotEmpty()) {
                                 Text(
                                     text = phoneDirText,
-                                    color = c.accent,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                    color = c.textSecondary,
+                                    style = TextStyle(
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    modifier = Modifier.padding(start = 2.dp),
                                 )
                             }
                         }
@@ -285,67 +344,61 @@ class SkyChartActivity : AppCompatActivity() {
 
                     Spacer(Modifier.weight(1f))
 
-                    // 右上快捷工具胶囊
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = c.surfaceGlass,
-                        border = BorderStroke(1.dp, c.border),
+                    // 右上仅留夜间模式切钮，其余工具收归右侧单一浮动图标列
+                    IconChipButton(
+                        icon = if (BeichenThemeState.nightRed) Icons.Rounded.WbTwilight else Icons.Rounded.NightlightRound,
+                        contentDescription = "夜间红光",
+                        active = BeichenThemeState.nightRed,
+                        size = 38.dp,
+                        onClick = { BeichenThemeState.toggle(ctx) },
+                    )
+                }
+
+                // 右侧单一垂直浮动圆形纯图标栏（搜索 / 跟随 / 居中 / 图层 / 刷新）
+                Surface(
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    shape = RoundedCornerShape(999.dp),
+                    color = c.surfaceGlass,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(vertical = 6.dp, horizontal = 5.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            IconChipButton(
-                                icon = Icons.Rounded.Refresh,
-                                contentDescription = "刷新指向",
-                                onClick = { lifecycleScope.launch { refreshAll(true) } },
-                            )
-                            IconChipButton(
-                                icon = if (BeichenThemeState.nightRed) Icons.Rounded.WbTwilight else Icons.Rounded.NightlightRound,
-                                contentDescription = "夜间红光",
-                                active = BeichenThemeState.nightRed,
-                                onClick = { BeichenThemeState.toggle(ctx) },
-                            )
-                        }
+                        FloatingSkyToolButton(
+                            icon = Icons.Rounded.Search,
+                            label = "搜索",
+                            active = searchOpen,
+                            onClick = { layersOpen = false; searchOpen = !searchOpen },
+                        )
+                        FloatingSkyToolButton(
+                            icon = Icons.Rounded.Explore,
+                            label = "跟随",
+                            active = follow,
+                            onClick = { toggleFollow() },
+                        )
+                        FloatingSkyToolButton(
+                            icon = Icons.Rounded.MyLocation,
+                            label = "居中",
+                            active = false,
+                            onClick = { recenter() },
+                        )
+                        FloatingSkyToolButton(
+                            icon = Icons.Rounded.Layers,
+                            label = "图层",
+                            active = layersOpen,
+                            onClick = { searchOpen = false; layersOpen = !layersOpen },
+                        )
+                        FloatingSkyToolButton(
+                            icon = Icons.Rounded.Refresh,
+                            label = "刷新指向",
+                            active = false,
+                            onClick = { lifecycleScope.launch { refreshAll(true) } },
+                        )
                     }
                 }
 
-                // 右侧悬浮圆形功能按钮栏（Stellarium / ASIAIR 风格）
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 2.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    horizontalAlignment = Alignment.End,
-                ) {
-                    FloatingSkyToolButton(
-                        icon = Icons.Rounded.Search,
-                        label = "搜索",
-                        active = searchOpen,
-                        onClick = { layersOpen = false; searchOpen = !searchOpen },
-                    )
-                    FloatingSkyToolButton(
-                        icon = Icons.Rounded.Explore,
-                        label = "跟随",
-                        active = follow,
-                        onClick = { toggleFollow() },
-                    )
-                    FloatingSkyToolButton(
-                        icon = Icons.Rounded.MyLocation,
-                        label = "居中",
-                        active = false,
-                        onClick = { recenter() },
-                    )
-                    FloatingSkyToolButton(
-                        icon = Icons.Rounded.Layers,
-                        label = "图层",
-                        active = layersOpen,
-                        onClick = { searchOpen = false; layersOpen = !layersOpen },
-                    )
-                }
-
-                // 左下角视场与署名胶囊（无目标选中时）
+                // 左下角视场读数胶囊（手势提示 3.5 秒自动淡出）
                 AnimatedVisibility(
                     visible = selectedObj == null,
                     enter = fadeIn(),
@@ -355,13 +408,16 @@ class SkyChartActivity : AppCompatActivity() {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = c.surfaceGlass,
-                        border = BorderStroke(1.dp, c.borderSubtle),
                     ) {
                         Text(
-                            text = "视场 ${"%.2f".format(fovW)}°×${"%.2f".format(fovH)}° · 拖动平移 / 双指缩放 / 点击目标选定",
+                            text = if (showGestureHint) {
+                                "FOV ${"%.2f".format(fovW)}°×${"%.2f".format(fovH)}°  ·  拖动平移 · 双指缩放 · 点选目标"
+                            } else {
+                                "FOV ${"%.2f".format(fovW)}° × ${"%.2f".format(fovH)}°"
+                            },
                             color = c.textSecondary,
-                            fontSize = 10.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                         )
                     }
                 }
@@ -432,28 +488,18 @@ class SkyChartActivity : AppCompatActivity() {
         onClick: () -> Unit,
     ) {
         val c = Beichen.colors
-        val bg by animateColorAsState(if (active) c.accent else c.surfaceGlass, label = "fabBg")
-        val fg by animateColorAsState(if (active) c.onAccent else c.textPrimary, label = "fabFg")
-        val bd by animateColorAsState(if (active) c.accent else c.border, label = "fabBd")
+        val bg by animateColorAsState(if (active) c.surfaceHighest else Color.Transparent, label = "fabBg")
+        val fg by animateColorAsState(if (active) c.accent else c.textSecondary, label = "fabFg")
 
-        Surface(
+        Box(
             modifier = Modifier
-                .size(width = 52.dp, height = 50.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(bg)
                 .clickable(onClick = onClick),
-            shape = RoundedCornerShape(16.dp),
-            color = bg,
-            border = BorderStroke(1.dp, bd),
+            contentAlignment = Alignment.Center,
         ) {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Icon(icon, contentDescription = label, tint = fg, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.height(2.dp))
-                Text(label, color = fg, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
-            }
+            Icon(icon, contentDescription = label, tint = fg, modifier = Modifier.size(19.dp))
         }
     }
 
@@ -465,9 +511,9 @@ class SkyChartActivity : AppCompatActivity() {
         val magTxt = if (o.mag in -30.0..30.0) String.format(Locale.US, "%.1f 等", o.mag) else "—"
 
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(20.dp),
             color = c.surfaceGlass,
-            border = BorderStroke(1.dp, if (o.dangerous) c.danger else c.borderAccent),
+            border = if (o.dangerous) BorderStroke(1.dp, c.danger) else null,
         ) {
             Row(
                 modifier = Modifier
@@ -847,16 +893,16 @@ class SkyChartActivity : AppCompatActivity() {
             sv.phoneAlt = alt
             sv.phoneAz = az
             val dirName = when {
-                az < 22.5 || az >= 337.5 -> "北"
-                az < 67.5 -> "东北"
-                az < 112.5 -> "东"
-                az < 157.5 -> "东南"
-                az < 202.5 -> "南"
-                az < 247.5 -> "西南"
-                az < 292.5 -> "西"
-                else -> "西北"
+                az < 22.5 || az >= 337.5 -> "N"
+                az < 67.5 -> "NE"
+                az < 112.5 -> "E"
+                az < 157.5 -> "SE"
+                az < 202.5 -> "S"
+                az < 247.5 -> "SW"
+                az < 292.5 -> "W"
+                else -> "NW"
             }
-            phoneDirText = "高 ${"%.0f".format(alt)}° 方 ${"%.0f".format(az)}° $dirName"
+            phoneDirText = "Alt ${"%.0f".format(alt)}°  Az ${"%.0f".format(az)}° $dirName"
             if (follow) {
                 sv.centerAlt = alt.coerceIn(-20.0, 89.5)
                 sv.centerAz = az

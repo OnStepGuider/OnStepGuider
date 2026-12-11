@@ -377,34 +377,37 @@ class SkyEngineView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTexture
         c.drawColor(Color.TRANSPARENT)
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 14f * density
+            textSize = 13.5f * density
             typeface = Typeface.DEFAULT
         }
-        val lineH = (p.fontSpacing + 6).toInt().coerceAtLeast(20)
-        var x = 6
-        var y = lineH
+        val padY = (4f * density).toInt().coerceAtLeast(6)
+        val lineH = (p.fontSpacing + padY * 2).toInt().coerceAtLeast(28)
+        val rowStride = lineH + padY
+        var x = 8
+        var y = lineH + padY
         for (t in texts) {
             if (t.isBlank()) continue
-            val w = (p.measureText(t) + 14).toInt()
+            val w = (p.measureText(t) + 16).toInt()
             if (x + w > atlasSize - 8) {
-                x = 6
-                y += lineH
+                x = 8
+                y += rowStride
             }
-            if (y + 4 > atlasSize) break
-            val baseline = (y - 5).toFloat()
+            if (y + padY > atlasSize) break
+            val baseline = (y - padY - p.descent()).toFloat()
             p.style = Paint.Style.STROKE
-            p.strokeWidth = 2.5f * density
-            p.color = 0xC0000000.toInt()
-            c.drawText(t, (x + 4).toFloat(), baseline, p)
+            p.strokeWidth = 2.2f * density
+            p.strokeJoin = Paint.Join.ROUND
+            p.color = 0xCC000000.toInt()
+            c.drawText(t, (x + 6).toFloat(), baseline, p)
             p.style = Paint.Style.FILL
             p.color = Color.WHITE
-            c.drawText(t, (x + 4).toFloat(), baseline, p)
+            c.drawText(t, (x + 6).toFloat(), baseline, p)
             labelRects[t] = floatArrayOf(
-                x.toFloat() / atlasSize, (y - lineH).toFloat() / atlasSize,
-                (x + w).toFloat() / atlasSize, y.toFloat() / atlasSize,
+                (x + 0.5f) / atlasSize, (y - lineH + 0.5f) / atlasSize,
+                (x + w - 0.5f) / atlasSize, (y - 0.5f) / atlasSize,
                 w.toFloat(), lineH.toFloat()
             )
-            x += w + 6
+            x += w + 10
         }
         labelBitmap = bmp
     }
@@ -997,57 +1000,73 @@ class SkyEngineView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTexture
     private fun drawLabels() {
         if (labelRects.isEmpty()) return
         val placed = ArrayList<FloatArray>(160)
-        placed.add(floatArrayOf(0f, 0f, vw.toFloat(), dp(26).toFloat()))
-        placed.add(floatArrayOf(0f, (vh - dp(34)).toFloat(), vw.toFloat(), vh.toFloat()))
-        placed.add(floatArrayOf((vw - dp(76)).toFloat(), 0f, vw.toFloat(), (dp(240)).toFloat()))
+        placed.add(floatArrayOf(0f, 0f, vw.toFloat(), dp(56).toFloat()))
+        placed.add(floatArrayOf(0f, (vh - dp(40)).toFloat(), vw.toFloat(), vh.toFloat()))
+        placed.add(floatArrayOf((vw - dp(72)).toFloat(), 0f, vw.toFloat(), vh.toFloat()))
         // 方位字（北/东/南/西）是固定标注，避免恒星/星座名字压在上面
         for (c in compassSlots()) {
             placed.add(floatArrayOf(c.x - dp(4), c.y - dp(4), c.x + c.w + dp(4), c.y + c.h + dp(4)))
         }
 
-        fun tryLabel(text: String, x: Float, y: Float, color: Int = 0xFFDCE7F2.toInt()) {
+        fun tryLabel(
+            text: String,
+            x: Float,
+            y: Float,
+            color: Int = 0xFFE6EDF7.toInt(),
+            alpha: Float = 0.92f,
+            scale: Float = 1f,
+        ) {
             val r = labelRects[text] ?: return
-            val w = r[4]
-            val h = r[5]
+            val w = r[4] * scale
+            val h = r[5] * scale
             val offs = arrayOf(
-                floatArrayOf(5f, -4f), floatArrayOf(5f, h - 2f),
-                floatArrayOf(-w - 5f, -4f), floatArrayOf(-w - 5f, h - 2f)
+                floatArrayOf(6f, -4f), floatArrayOf(6f, h - 2f),
+                floatArrayOf(-w - 6f, -4f), floatArrayOf(-w - 6f, h - 2f)
             )
             for (o in offs) {
                 val lx = x + o[0]
                 val ly = y + o[1]
-                if (lx < dp(2) || lx + w > vw - dp(2) || ly < dp(28) || ly + h > vh - dp(36)) continue
-                val rect = floatArrayOf(lx, ly, lx + w, ly + h)
+                if (lx < dp(6) || lx + w > vw - dp(6) || ly < dp(56) || ly + h > vh - dp(40)) continue
+                val rect = floatArrayOf(lx - dp(3), ly - dp(2), lx + w + dp(3), ly + h + dp(2))
                 if (placed.any { rect[0] < it[2] && rect[2] > it[0] && rect[1] < it[3] && rect[3] > it[1] }) continue
                 placed.add(rect)
                 addQuad(lx, ly, w, h, r)
-                flushQuads(texLabel, 0.92f)
+                flushQuads(texLabel, alpha, color)
                 return
             }
         }
 
+        // 三级标签层次：一等亮星 > 深空梅西耶 > 暗星（放大才显）> 星座名（半透明淡蓝灰）
         val lblLimit = when {
-            fovDeg > 100 -> 2.0
-            fovDeg > 60 -> 2.8
-            fovDeg > 35 -> 4.2
-            else -> 6.0
+            fovDeg > 95 -> 1.5
+            fovDeg > 55 -> 2.3
+            fovDeg > 32 -> 3.6
+            else -> 5.2
         }
         for (s in SkyCatalog.stars) {
             if (s.mag > lblLimit) continue
             val p = screen(s.ra, s.dec) ?: continue
-            tryLabel(s.name, p.first, p.second)
+            val isBright = s.mag <= 1.6
+            tryLabel(
+                text = s.name,
+                x = p.first,
+                y = p.second,
+                color = if (isBright) 0xFFE6EDF7.toInt() else 0xFF9AABC2.toInt(),
+                alpha = if (isBright) 0.95f else 0.78f,
+                scale = if (isBright) 1.0f else 0.88f,
+            )
         }
-        if (fovDeg < 60) {
+        if (fovDeg < 55) {
             for (o in SkyCatalog.messier) {
                 val p = screen(o.ra, o.dec) ?: continue
-                tryLabel(o.name, p.first, p.second, 0xFF8FE0D6.toInt())
+                tryLabel(o.name, p.first, p.second, 0xFF7AD6C8.toInt(), alpha = 0.86f, scale = 0.92f)
             }
         }
         // 太阳系天体由 drawSolar() 用黄色文字常显，这里不再重复添加
-        if (fovDeg > 20) {
+        if (fovDeg > 22) {
             for (c in SkyConstellation.centers) {
                 val p = screen(c.ra, c.dec) ?: continue
-                tryLabel(c.zh, p.first, p.second, 0x99AFC4D6.toInt())
+                tryLabel(c.zh, p.first, p.second, 0xFF7F93AD.toInt(), alpha = 0.52f, scale = 0.86f)
             }
         }
     }

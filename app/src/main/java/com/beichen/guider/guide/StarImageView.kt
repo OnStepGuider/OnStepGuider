@@ -88,9 +88,14 @@ class StarImageView @JvmOverloads constructor(
         val f = frame
         val s = star
         if (f == null || s == null) {
-            canvas.drawText("星点图（等待锁定）", left + 10f, top + side / 2f, textPaint)
+            val d = resources.displayMetrics.density
+            textPaint.textSize = 9.5f * d
+            textPaint.color = Color.parseColor("#FF6F82A0")
+            val lbl = "等待锁星"
+            val tw = textPaint.measureText(lbl)
+            canvas.drawText(lbl, left + (side - tw) / 2f, top + side / 2f + 3f * d, textPaint)
             if (info.isNotEmpty()) {
-                canvas.drawText(info, left + 6f, top + side - 8f, lostPaint.takeIf { lost } ?: textPaint)
+                canvas.drawText(info, left + 4f * d, top + side - 6f * d, lostPaint.takeIf { lost } ?: textPaint)
             }
             if (lost) canvas.drawRect(rect, lostFramePaint)
             return

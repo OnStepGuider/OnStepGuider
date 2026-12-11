@@ -41,11 +41,13 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LocalParking
 import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.RotateLeft
 import androidx.compose.material.icons.rounded.RotateRight
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SyncAlt
@@ -64,7 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,8 +81,10 @@ import com.beichen.guider.ui.components.BeichenConfirmDialog
 import com.beichen.guider.ui.components.BeichenKeypadDialog
 import com.beichen.guider.ui.components.BeichenScreenCanvas
 import com.beichen.guider.ui.components.BeichenSegmentedControl
+import com.beichen.guider.ui.components.BeichenSideSheet
 import com.beichen.guider.ui.components.BeichenTopBar
 import com.beichen.guider.ui.components.HoldActionButton
+import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.KeypadValueField
 import com.beichen.guider.ui.components.MetricTile
 import com.beichen.guider.ui.components.SectionHeader
@@ -122,11 +126,11 @@ class MountControlActivity : AppCompatActivity() {
         val onConfirm: () -> Unit,
     )
 
-    private enum class NavTab(val label: String, val sub: String, val icon: ImageVector) {
-        SITE_STATUS("状态与站点", "位置 / 时间 / 速度", Icons.Rounded.MyLocation),
-        MERIDIAN_LIMITS("中天与限位", "翻转 / 角度保护", Icons.Rounded.SyncAlt),
-        HOME_PARK("零位与停放", "Home / Park", Icons.Rounded.Home),
-        FOCUSER_ROTATOR("调焦与旋转", "电调焦 / 电旋转", Icons.Rounded.CenterFocusStrong),
+    private enum class NavTab(val label: String, val icon: ImageVector) {
+        SITE_STATUS("站点", Icons.Rounded.MyLocation),
+        MERIDIAN_LIMITS("限位", Icons.Rounded.SyncAlt),
+        HOME_PARK("停放", Icons.Rounded.Home),
+        FOCUSER_ROTATOR("配件", Icons.Rounded.CenterFocusStrong),
     }
 
     // ---- Compose 可观察状态 ----
@@ -142,18 +146,20 @@ class MountControlActivity : AppCompatActivity() {
     private var altText by mutableStateOf("—")
     private var azText by mutableStateOf("—")
 
-    // 站点与时间
+    // 站点与时间（人类直觉：无符号数值 + N/S、E/W 分段，下发时自动换算 OnStep 协议符号）
     private var latInput by mutableStateOf("33.65")
-    private var lonInput by mutableStateOf("-118.30")
+    private var latNorth by mutableStateOf(true)
+    private var lonInput by mutableStateOf("118.30")
+    private var lonEast by mutableStateOf(true)
     private var utcInput by mutableStateOf("-08")
     private var dateInput by mutableStateOf("")
     private var timeInput by mutableStateOf("")
-    private var mountSiteSummary by mutableStateOf("赤道仪回读：尚未读取")
+    private var mountSiteSummary by mutableStateOf("")
     private var locating by mutableStateOf(false)
 
     // GOTO 速度
     private var speedPreset by mutableIntStateOf(-1)
-    private var speedNote by mutableStateOf("读取中…")
+    private var speedNote by mutableStateOf("待读取")
 
     // 中天与限位
     private var autoFlip by mutableStateOf(false)
@@ -168,8 +174,9 @@ class MountControlActivity : AppCompatActivity() {
     private var focusPos by mutableStateOf("—")
     private var rotAngle by mutableStateOf("—")
 
-    // 日志与弹窗
-    private val logs = mutableStateListOf("操作日志：这里显示每条指令的下发与回包")
+    // 日志抽屉与弹窗
+    private val logs = mutableStateListOf<String>()
+    private var logSheetOpen by mutableStateOf(false)
     private var keypadReq by mutableStateOf<KeypadRequest?>(null)
     private var confirmReq by mutableStateOf<ConfirmRequest?>(null)
 
@@ -209,21 +216,29 @@ class MountControlActivity : AppCompatActivity() {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 BeichenTopBar(
-                    title = "赤道仪控制中心",
-                    subtitle = "ONSTEPX MOUNT CONTROL",
+                    title = "赤道仪控制",
                     onBack = { finish() },
-                    statusText = if (connected) "已连接 · v$gvn" else "未连接",
-                    statusColor = if (connected) c.ok else c.danger,
+                    statusText = if (connected) "v$gvn · ${if (tracking) "跟踪中" else "待命"}" else "未连接",
+                    statusColor = when {
+                        errCode != 0 -> c.danger
+                        connected -> c.ok
+                        else -> c.textMuted
+                    },
                     statusPulsing = connected && slewing,
                     actions = {
-                        BeichenButton(
-                            text = "刷新全部",
+                        IconChipButton(
+                            icon = Icons.Rounded.ReceiptLong,
+                            contentDescription = "指令日志",
+                            active = logSheetOpen,
+                            onClick = { logSheetOpen = true },
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        IconChipButton(
                             icon = Icons.Rounded.Refresh,
-                            variant = BeichenButtonVariant.Tonal,
-                            height = 32.dp,
+                            contentDescription = "刷新全部",
                             onClick = {
                                 deadCmds.clear()
-                                log("手动刷新：清空跳过列表，重试全部读回")
+                                log("手动刷新全部状态")
                                 lifecycleScope.launch { refreshStatus(true) }
                             },
                         )
@@ -234,113 +249,79 @@ class MountControlActivity : AppCompatActivity() {
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    // 左侧导航栏（紧凑高度 + 支持滚动，确保 360dp 横屏下 4 项与底部状态全部完整可见）
+                    // 左侧极简图标导航轨（68dp 宽，无副标题，选中用 surface-3 + accent + 左侧 3dp 指示条）
                     BeichenCard(
                         modifier = Modifier
-                            .width(156.dp)
+                            .width(70.dp)
                             .fillMaxHeight(),
-                        padding = PaddingValues(6.dp),
+                        padding = PaddingValues(vertical = 8.dp, horizontal = 5.dp),
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             NavTab.entries.forEach { tab ->
                                 val selected = tab == currentTab
                                 val bg by animateColorAsState(
-                                    if (selected) c.accentSoft else Color.Transparent,
+                                    if (selected) c.surfaceHighest else Color.Transparent,
                                     tween(160),
                                     label = "navBg",
                                 )
-                                val bd by animateColorAsState(
-                                    if (selected) c.borderAccent else Color.Transparent,
-                                    tween(160),
-                                    label = "navBd",
-                                )
                                 val fg by animateColorAsState(
-                                    if (selected) c.accent else c.textSecondary,
+                                    if (selected) c.accent else c.textMuted,
                                     tween(160),
                                     label = "navFg",
                                 )
-                                Surface(
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .height(54.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(bg)
                                         .clickable { currentTab = tab },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = bg,
-                                    border = BorderStroke(1.dp, bd),
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    if (selected) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.CenterStart)
+                                                .padding(start = 2.dp)
+                                                .width(3.dp)
+                                                .height(22.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(c.accent)
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally,
                                     ) {
                                         Icon(
                                             imageVector = tab.icon,
-                                            contentDescription = null,
+                                            contentDescription = tab.label,
                                             tint = fg,
-                                            modifier = Modifier.size(16.dp),
+                                            modifier = Modifier.size(20.dp),
                                         )
-                                        Column {
-                                            Text(
-                                                text = tab.label,
-                                                color = if (selected) c.textPrimary else c.textSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                maxLines = 1,
-                                            )
-                                            Text(
-                                                text = tab.sub,
-                                                color = c.textMuted,
-                                                fontSize = 9.sp,
-                                                maxLines = 1,
-                                            )
-                                        }
+                                        Spacer(Modifier.height(3.dp))
+                                        Text(
+                                            text = tab.label,
+                                            color = if (selected) c.textPrimary else c.textMuted,
+                                            fontSize = 10.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
                                     }
-                                }
-                            }
-
-                            Spacer(Modifier.height(2.dp))
-
-                            // 左下角实时简要状态块
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
-                                color = c.surfaceInput,
-                                border = BorderStroke(1.dp, c.borderSubtle),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    Text(
-                                        text = if (tracking) "● 恒星跟踪中" else "○ 未跟踪",
-                                        color = if (tracking) c.ok else c.textMuted,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = when {
-                                            slewing -> "GOTO 转动中…"
-                                            parked -> "已停放（Parked）"
-                                            errCode != 0 -> "错误码 $errCode"
-                                            else -> "赤道仪待命"
-                                        },
-                                        color = if (errCode != 0) c.danger else c.textSecondary,
-                                        fontSize = 9.sp,
-                                        maxLines = 1,
-                                    )
                                 }
                             }
                         }
                     }
 
-                    // 右侧主工作区
+                    // 右侧主工作区（去掉常驻底部日志栏，腾出完整 360dp 垂直空间不裁切）
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -360,28 +341,40 @@ class MountControlActivity : AppCompatActivity() {
                         }
                     }
                 }
+            }
 
-                // 底部紧凑实时日志栏（2 行，等宽字体）
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = c.surface,
-                    border = BorderStroke(1.dp, c.borderSubtle),
-                ) {
+            // 指令日志滑出抽屉（按需查看，不长期占屏幕底部）
+            BeichenSideSheet(
+                visible = logSheetOpen,
+                title = "指令日志",
+                width = 380.dp,
+                onDismiss = { logSheetOpen = false },
+            ) {
+                if (logs.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("暂无指令记录", color = c.textMuted, fontSize = 12.sp)
+                    }
+                } else {
                     Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        val tail = logs.takeLast(2)
-                        tail.forEachIndexed { i, line ->
-                            Text(
-                                text = line,
-                                color = if (i == tail.lastIndex) c.textPrimary else c.textMuted,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        logs.asReversed().forEachIndexed { idx, line ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                color = c.surfaceInput,
+                            ) {
+                                Text(
+                                    text = line,
+                                    color = if (idx == 0) c.textPrimary else c.textSecondary,
+                                    style = TextStyle(fontSize = 11.sp, lineHeight = 16.sp, fontFeatureSettings = "tnum"),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -420,158 +413,216 @@ class MountControlActivity : AppCompatActivity() {
         val c = Beichen.colors
         Row(
             modifier = Modifier.fillMaxSize(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 左卡片：时间与位置（支持一键 GPS 校订）
+            // 左卡片：观测站点与时间（人类直觉 N/S、E/W + 手机时间同步）
             BeichenCard(
                 modifier = Modifier
-                    .weight(1.1f)
+                    .weight(1.08f)
                     .fillMaxHeight(),
+                padding = PaddingValues(12.dp),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    SectionHeader(
-                        title = "观测站点与时间",
-                        subtitle = "经度按 OnStep 惯例：西经为正、东经为负",
-                    )
+                    SectionHeader(title = "站点与时间")
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // 纬度 + N/S 切换
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
                         KeypadValueField(
-                            label = "纬度 (°)",
+                            label = "纬度",
                             value = latInput,
+                            unit = "°",
                             modifier = Modifier.weight(1f),
-                            onClick = { openKeypad("纬度（度）", latInput) { latInput = it } },
+                            onClick = { openKeypad("纬度（度）", latInput, allowSign = false) { latInput = it } },
+                        )
+                        BeichenSegmentedControl(
+                            items = listOf("N", "S"),
+                            selectedIndex = if (latNorth) 0 else 1,
+                            onSelect = { latNorth = it == 0 },
+                            modifier = Modifier.width(74.dp),
+                            height = 38.dp,
                         )
                         KeypadValueField(
-                            label = "经度 (° 西正东负)",
-                            value = lonInput,
-                            modifier = Modifier.weight(1f),
-                            onClick = { openKeypad("经度（西正东负）", lonInput) { lonInput = it } },
-                        )
-                        KeypadValueField(
-                            label = "UT1 偏移",
+                            label = "时区偏移",
                             value = utcInput,
-                            modifier = Modifier.weight(0.75f),
-                            onClick = { openKeypad("UT1 偏移（如 -08）", utcInput, allowDecimal = false) { utcInput = it } },
+                            modifier = Modifier.width(78.dp),
+                            onClick = { openKeypad("UT1 偏移", utcInput, allowDecimal = false) { utcInput = it } },
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // 经度 + E/W 切换（彻底消除西正东负歧义）
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
                         KeypadValueField(
-                            label = "日期 (MM/DD/YY)",
-                            value = dateInput,
+                            label = "经度",
+                            value = lonInput,
+                            unit = "°",
                             modifier = Modifier.weight(1f),
-                            onClick = {
-                                openKeypad("日期 (MM/DD/YY)", dateInput, allowSign = false, allowDecimal = false, extraSymbol = "/") {
-                                    dateInput = it
-                                }
-                            },
+                            onClick = { openKeypad("经度（度）", lonInput, allowSign = false) { lonInput = it } },
                         )
-                        KeypadValueField(
-                            label = "本地时间 (HH:MM:SS)",
-                            value = timeInput,
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                openKeypad("本地时间 (HH:MM:SS)", timeInput, allowSign = false, allowDecimal = false, extraSymbol = ":") {
-                                    timeInput = it
-                                }
-                            },
+                        BeichenSegmentedControl(
+                            items = listOf("E", "W"),
+                            selectedIndex = if (lonEast) 0 else 1,
+                            onSelect = { lonEast = it == 0 },
+                            modifier = Modifier.width(74.dp),
+                            height = 38.dp,
                         )
+                        Spacer(Modifier.width(78.dp))
+                    }
+
+                    // 日期与本地时间读数条 + 刷新手机时间按钮
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = c.surfaceInput,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(Icons.Rounded.Schedule, null, tint = c.textMuted, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = "$dateInput   $timeInput",
+                                color = c.textPrimary,
+                                style = TextStyle(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        openKeypad("本地时间", timeInput, allowSign = false, allowDecimal = false, extraSymbol = ":") {
+                                            timeInput = it
+                                        }
+                                    },
+                            )
+                            IconChipButton(
+                                icon = Icons.Rounded.Refresh,
+                                contentDescription = "同步手机时间",
+                                size = 28.dp,
+                                onClick = {
+                                    dateInput = dateText()
+                                    timeInput = timeText()
+                                },
+                            )
+                        }
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         BeichenButton(
-                            text = if (locating) "正在 GPS 定位…" else "一键定位校订",
+                            text = if (locating) "定位中…" else "一键定位同步",
                             icon = Icons.Rounded.MyLocation,
                             variant = BeichenButtonVariant.Primary,
                             loading = locating,
-                            modifier = Modifier.weight(1f),
+                            height = 36.dp,
+                            modifier = Modifier.weight(1.15f),
                             onClick = { oneKeyCalibrate() },
                         )
                         BeichenButton(
-                            text = "上传到赤道仪",
+                            text = "手动写入",
                             icon = Icons.Rounded.CloudUpload,
                             variant = BeichenButtonVariant.Tonal,
-                            modifier = Modifier.weight(1f),
+                            height = 36.dp,
+                            modifier = Modifier.weight(0.85f),
                             onClick = { uploadSite() },
                         )
                     }
 
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = c.surfaceInput,
-                        border = BorderStroke(1.dp, c.borderSubtle),
-                    ) {
-                        Text(
-                            text = mountSiteSummary,
-                            color = c.textSecondary,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 15.sp,
-                            modifier = Modifier.padding(9.dp),
-                        )
+                    if (mountSiteSummary.isNotEmpty()) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = c.surfaceInput,
+                        ) {
+                            Text(
+                                text = mountSiteSummary,
+                                color = c.textSecondary,
+                                style = TextStyle(fontSize = 10.sp, lineHeight = 15.sp, fontFeatureSettings = "tnum"),
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
                     }
                 }
             }
 
-            // 右卡片：实时遥测 + GOTO 速度档（可滚动且紧凑排布，360dp 屏高两块同时可见）
+            // 右卡片：实时遥测四宫格（英雄数字）+ GOTO 速度
             Column(
                 modifier = Modifier
-                    .weight(0.98f)
+                    .weight(0.95f)
                     .fillMaxHeight()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 BeichenCard(
                     modifier = Modifier.fillMaxWidth(),
-                    padding = PaddingValues(10.dp),
+                    padding = PaddingValues(12.dp),
                 ) {
-                    SectionHeader(title = "赤道仪实时遥测", subtitle = "固件 v$gvn · ${if (tracking) "跟踪中" else "未跟踪"} · ${if (errCode == 0) "无错误" else "错误 #$errCode"}")
-                    Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        MetricTile("赤经 RA", raText, modifier = Modifier.weight(1f))
-                        MetricTile("赤纬 DEC", decText, modifier = Modifier.weight(1f))
+                    SectionHeader(title = "实时指向")
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MetricTile(
+                            label = "RA",
+                            value = if (raText == "—") "--h --m" else raText,
+                            hero = true,
+                            placeholder = raText == "—",
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricTile(
+                            label = "DEC",
+                            value = if (decText == "—") "+--° --′" else decText,
+                            hero = true,
+                            placeholder = decText == "—",
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                    Spacer(Modifier.height(5.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        MetricTile("高度 ALT", altText, modifier = Modifier.weight(1f))
-                        MetricTile("方位 AZ", azText, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MetricTile(
+                            label = "ALT",
+                            value = if (altText == "—") "--° --′" else altText,
+                            hero = true,
+                            placeholder = altText == "—",
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricTile(
+                            label = "AZ",
+                            value = if (azText == "—") "---° --′" else azText,
+                            hero = true,
+                            placeholder = azText == "—",
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
 
                 BeichenCard(
                     modifier = Modifier.fillMaxWidth(),
-                    padding = PaddingValues(10.dp),
+                    padding = PaddingValues(12.dp),
                 ) {
                     SectionHeader(
-                        title = "GOTO 转动速度",
-                        subtitle = speedNote,
+                        title = "GOTO 速度",
                         trailing = {
-                            Icon(
-                                imageVector = Icons.Rounded.Speed,
-                                contentDescription = null,
-                                tint = c.accent,
-                                modifier = Modifier.size(15.dp),
+                            Text(
+                                text = speedNote,
+                                color = c.textMuted,
+                                style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
                             )
                         },
                     )
-                    Spacer(Modifier.height(7.dp))
+                    Spacer(Modifier.height(8.dp))
                     BeichenSegmentedControl(
                         items = listOf("最快", "较快", "默认", "较慢", "最慢"),
                         selectedIndex = (speedPreset - 1).coerceIn(-1, 4),
                         onSelect = { idx -> setSpeed((idx + 1).toString()) },
-                        height = 34.dp,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "倍率 200% / 150% / 100% / 75% / 50%（:SX93,n#）",
-                        color = c.textMuted,
-                        fontSize = 9.sp,
+                        height = 36.dp,
                     )
                 }
             }
@@ -1039,11 +1090,13 @@ class MountControlActivity : AppCompatActivity() {
 
     private fun applyLocation(loc: Location) {
         val lat = loc.latitude
-        val lonEast = loc.longitude
-        val lonForMount = -lonEast
+        val lonEastDeg = loc.longitude
+        val lonForMount = -lonEastDeg
 
-        latInput = String.format(Locale.US, "%.5f", lat)
-        lonInput = String.format(Locale.US, "%.5f", lonForMount)
+        latNorth = lat >= 0.0
+        latInput = String.format(Locale.US, "%.4f", abs(lat))
+        lonEast = lonEastDeg >= 0.0
+        lonInput = String.format(Locale.US, "%.4f", abs(lonEastDeg))
         dateInput = dateText()
         timeInput = timeText()
         val offH = -java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 3_600_000.0
@@ -1053,14 +1106,20 @@ class MountControlActivity : AppCompatActivity() {
         log(
             String.format(
                 Locale.US,
-                "定位：%.5f° / %.5f°（赤道仪口径 %.5f°），精度 %.0f m",
-                lat, lonEast, lonForMount, loc.accuracy,
+                "定位：%.4f°%s / %.4f°%s（精度 %.0f m）",
+                abs(lat), if (latNorth) "N" else "S",
+                abs(lonEastDeg), if (lonEast) "E" else "W",
+                loc.accuracy,
             )
         )
 
         if (!guard()) return
-        log("一键校订：正在下发 5 条指令（纬度/经度/UT1/日期/时间）…")
-        saveSiteToPrefs(latInput, lonInput, utcInput)
+        log("一键校订：下发 5 条站点与时间指令…")
+        saveSiteToPrefs(
+            String.format(Locale.US, "%.5f", lat),
+            String.format(Locale.US, "%.5f", lonForMount),
+            utcInput,
+        )
         lifecycleScope.launch {
             val latCmd = formatDms(lat, 2)
             val lonCmd = formatDms(lonForMount, 3)
@@ -1076,7 +1135,7 @@ class MountControlActivity : AppCompatActivity() {
             val gUtc = cmdOrNull(":GG")
             val gDate = cmdOrNull(":GC")
             val gTime = cmdOrNull(":GL")
-            mountSiteSummary = "赤道仪回读：纬度 ${gLat ?: "—"}  经度 ${gLon ?: "—"}\nUT1 ${gUtc ?: "—"}  时间 ${gTime ?: "—"}  日期 ${gDate ?: "—"}"
+            mountSiteSummary = "回读：${gLat ?: "—"} / ${gLon ?: "—"}  UT1 ${gUtc ?: "—"}  ${gTime ?: "—"}"
             log("赤道仪读回：纬度 ${gLat ?: "无"} / 经度 ${gLon ?: "无"} / UT1 ${gUtc ?: "无"} / 日期 ${gDate ?: "无"} / 时间 ${gTime ?: "无"}")
             refreshStatus(false)
         }
@@ -1107,32 +1166,40 @@ class MountControlActivity : AppCompatActivity() {
     }
 
     private fun uploadSite() {
-        val lat = latInput.trim()
-        val lon = lonInput.trim()
+        val latMag = latInput.trim().toDoubleOrNull()
+        val lonMag = lonInput.trim().toDoubleOrNull()
         val utc = utcInput.trim()
         val date = dateInput.trim()
         val time = timeInput.trim()
-        if (lat.isEmpty() || lon.isEmpty() || utc.isEmpty()) {
-            toast("纬度 / 经度 / UT1 偏移不能为空")
+        if (latMag == null || lonMag == null || utc.isEmpty()) {
+            toast("请填写有效的经纬度与时区偏移")
             return
         }
+        val latSigned = if (latNorth) abs(latMag) else -abs(latMag)
+        // OnStep 协议惯例：西经为正，东经为负（内部自动换算）
+        val lonForMount = if (lonEast) -abs(lonMag) else abs(lonMag)
         if (!guard()) return
-        log("上传站点：正在下发 5 条指令…")
-        saveSiteToPrefs(lat, lon, utc)
+        log("上传站点：${String.format(Locale.US, "%.4f°%s", abs(latMag), if (latNorth) "N" else "S")} / ${String.format(Locale.US, "%.4f°%s", abs(lonMag), if (lonEast) "E" else "W")}")
+        saveSiteToPrefs(
+            String.format(Locale.US, "%.5f", latSigned),
+            String.format(Locale.US, "%.5f", lonForMount),
+            utc,
+        )
         lifecycleScope.launch {
-            val list = listOf(":St$lat", ":Sg$lon", ":SG$utc", ":SC$date", ":SL$time")
+            val latCmd = formatDms(latSigned, 2)
+            val lonCmd = formatDms(lonForMount, 3)
+            val list = listOf(":St$latCmd", ":Sg$lonCmd", ":SG$utc", ":SC$date", ":SL$time")
             for ((i, c) in list.withIndex()) {
                 runCatching { Core.client.fire(c) }
                 if (i < list.size - 1) delay(60)
             }
-            log("上传站点：5 条已写出，正在回读校验…")
             delay(400)
             val gLat = cmdOrNull(":Gt")
             val gLon = cmdOrNull(":Gg")
             val gUtc = cmdOrNull(":GG")
             val gDate = cmdOrNull(":GC")
             val gTime = cmdOrNull(":GL")
-            mountSiteSummary = "赤道仪回读：纬度 ${gLat ?: "—"}  经度 ${gLon ?: "—"}\nUT1 ${gUtc ?: "—"}  时间 ${gTime ?: "—"}  日期 ${gDate ?: "—"}"
+            mountSiteSummary = "回读：${gLat ?: "—"} / ${gLon ?: "—"}  UT1 ${gUtc ?: "—"}  ${gTime ?: "—"}"
             log("读回：纬度 ${gLat ?: "无"} / 经度 ${gLon ?: "无"} / UT1 ${gUtc ?: "无"} / 日期 ${gDate ?: "无"} / 时间 ${gTime ?: "无"}")
             refreshStatus(false)
         }
@@ -1338,8 +1405,25 @@ class MountControlActivity : AppCompatActivity() {
 
     private fun loadSiteFromPrefs() {
         val p = prefs()
-        latInput = p.getString("site_lat", "33.65") ?: "33.65"
-        lonInput = p.getString("site_lon", "-118.30") ?: "-118.30"
+        val rawLat = p.getString("site_lat", "33.65") ?: "33.65"
+        val rawLon = p.getString("site_lon", "-118.30") ?: "-118.30"
+        val latVal = rawLat.toDoubleOrNull()
+        if (latVal != null) {
+            latNorth = latVal >= 0.0
+            latInput = String.format(Locale.US, "%.2f", abs(latVal))
+        } else {
+            latNorth = !rawLat.startsWith("-")
+            latInput = rawLat.removePrefix("-").removePrefix("+")
+        }
+        // OnStep 存储口径：负数为东经 E，正数为西经 W
+        val lonVal = rawLon.toDoubleOrNull()
+        if (lonVal != null) {
+            lonEast = lonVal <= 0.0
+            lonInput = String.format(Locale.US, "%.2f", abs(lonVal))
+        } else {
+            lonEast = rawLon.startsWith("-")
+            lonInput = rawLon.removePrefix("-").removePrefix("+")
+        }
         utcInput = p.getString("site_utc", "-08") ?: "-08"
         flipPause = when (p.getInt("mflip_pause", -1)) {
             1 -> true

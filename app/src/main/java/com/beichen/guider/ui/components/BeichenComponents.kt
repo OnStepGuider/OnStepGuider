@@ -29,6 +29,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,7 +41,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -69,6 +71,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -83,21 +86,30 @@ import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenThemeState
 
 /**
- * 深空控制台通用根容器：纯平哑光深蓝底色（无渐变）+ 刘海安全边距。
+ * 深空控制台通用根容器：纯平哑光深蓝底色 + 左右对称刘海安全边距（视觉居中不偏移）。
  */
 @Composable
 fun BeichenScreenCanvas(
     modifier: Modifier = Modifier,
-    padding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+    padding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
     content: @Composable BoxScope.() -> Unit,
 ) {
     val c = Beichen.colors
+    val ld = LocalLayoutDirection.current
+    val cutout = WindowInsets.displayCutout.asPaddingValues()
+    val symH = maxOf(
+        cutout.calculateStartPadding(ld),
+        cutout.calculateEndPadding(ld),
+    )
+    val startPad = maxOf(symH, padding.calculateStartPadding(ld))
+    val endPad = maxOf(symH, padding.calculateEndPadding(ld))
+    val topPad = maxOf(cutout.calculateTopPadding(), padding.calculateTopPadding())
+    val bottomPad = maxOf(cutout.calculateBottomPadding(), padding.calculateBottomPadding())
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(c.bgCanvas)
-            .windowInsetsPadding(WindowInsets.displayCutout)
-            .padding(padding),
+            .padding(start = startPad, end = endPad, top = topPad, bottom = bottomPad),
         content = content,
     )
 }
@@ -234,20 +246,20 @@ fun StatusPill(
 }
 
 /**
- * 现代纯平哑光深蓝卡片容器（无多余描边，靠纯净明度拉开层级）。
+ * 现代纯平哑光深蓝卡片容器（无描边，靠清晰明度台阶拉开层级）。
  */
 @Composable
 fun BeichenCard(
     modifier: Modifier = Modifier,
     elevated: Boolean = false,
     accentBorder: Boolean = false,
-    padding: PaddingValues = PaddingValues(13.dp),
+    padding: PaddingValues = PaddingValues(14.dp),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = Beichen.colors
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(20.dp),
         color = if (elevated) c.surfaceElevated else c.surface,
         border = if (accentBorder) BorderStroke(1.dp, c.borderAccent) else null,
     ) {
@@ -259,7 +271,7 @@ fun BeichenCard(
 }
 
 /**
- * 分区标题行（左侧主题色短竖条 + 标题 + 右侧可选内容）。
+ * 分区标题行（去装饰竖条，纯靠字重与留白建立清爽层级）。
  */
 @Composable
 fun SectionHeader(
@@ -273,19 +285,11 @@ fun SectionHeader(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .height(14.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(c.accent)
-        )
-        Spacer(Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
                 color = c.textPrimary,
-                fontSize = 13.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -307,10 +311,10 @@ fun SectionHeader(
 /**
  * 按钮样式枚举。
  */
-enum class BeichenButtonVariant { Primary, Tonal, Outlined, Danger, Ghost }
+enum class BeichenButtonVariant { Primary, Tonal, Outlined, Danger, DangerGhost, Ghost }
 
 /**
- * 统一按钮（高质感圆角、可选图标与加载态）。
+ * 统一按钮（克制强调色、12dp 统一圆角、支持图标与加载态）。
  */
 @Composable
 fun BeichenButton(
@@ -321,27 +325,29 @@ fun BeichenButton(
     icon: ImageVector? = null,
     enabled: Boolean = true,
     loading: Boolean = false,
-    height: Dp = 36.dp,
+    height: Dp = 38.dp,
     fontSize: TextUnit = 12.sp,
-    horizontalPadding: Dp = 11.dp,
+    horizontalPadding: Dp = 12.dp,
 ) {
     val c = Beichen.colors
     val bgColor = when (variant) {
-        BeichenButtonVariant.Primary -> c.accent
+        BeichenButtonVariant.Primary -> c.accentFill
         BeichenButtonVariant.Tonal -> c.surfaceElevated
         BeichenButtonVariant.Outlined -> Color.Transparent
         BeichenButtonVariant.Danger -> c.danger
+        BeichenButtonVariant.DangerGhost -> Color.Transparent
         BeichenButtonVariant.Ghost -> Color.Transparent
     }
     val fgColor = when (variant) {
         BeichenButtonVariant.Primary -> c.onAccent
         BeichenButtonVariant.Tonal -> c.textPrimary
-        BeichenButtonVariant.Outlined -> c.accent
-        BeichenButtonVariant.Danger -> Color(0xFF28090C)
+        BeichenButtonVariant.Outlined -> c.textPrimary
+        BeichenButtonVariant.Danger -> Color(0xFFFFFFFF)
+        BeichenButtonVariant.DangerGhost -> c.danger
         BeichenButtonVariant.Ghost -> c.textSecondary
     }
     val border = when (variant) {
-        BeichenButtonVariant.Outlined -> BorderStroke(1.dp, c.borderAccent)
+        BeichenButtonVariant.Outlined -> BorderStroke(1.dp, c.border)
         else -> null
     }
     val alpha = if (enabled && !loading) 1f else 0.45f
@@ -349,9 +355,9 @@ fun BeichenButton(
     Surface(
         modifier = modifier
             .height(height)
-            .clip(RoundedCornerShape(11.dp))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(enabled = enabled && !loading, onClick = onClick),
-        shape = RoundedCornerShape(11.dp),
+        shape = RoundedCornerShape(12.dp),
         color = bgColor.copy(alpha = bgColor.alpha * alpha),
         border = border,
     ) {
@@ -389,7 +395,7 @@ fun BeichenButton(
 }
 
 /**
- * 圆形亮灭图标按钮（参考 TRITON GOTO：熄灭时哑光深蓝底 + 柔灰图标，点亮时主体亮色）。
+ * 圆形亮灭图标按钮（熄灭时 surface-2 + 次要灰图标，点亮时 surface-3 + accent 亮态，不滥用实心大块）。
  */
 @Composable
 fun IconChipButton(
@@ -398,11 +404,26 @@ fun IconChipButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     active: Boolean = false,
-    size: Dp = 34.dp,
+    danger: Boolean = false,
+    size: Dp = 36.dp,
 ) {
     val c = Beichen.colors
-    val bg by animateColorAsState(if (active) c.accent else c.surfaceElevated, label = "chipBg")
-    val tint by animateColorAsState(if (active) c.onAccent else c.textPrimary, label = "chipTint")
+    val bg by animateColorAsState(
+        when {
+            danger -> c.danger
+            active -> c.surfaceHighest
+            else -> c.surfaceElevated
+        },
+        label = "chipBg",
+    )
+    val tint by animateColorAsState(
+        when {
+            danger -> Color.White
+            active -> c.accent
+            else -> c.textSecondary
+        },
+        label = "chipTint",
+    )
 
     Surface(
         modifier = modifier
@@ -417,14 +438,14 @@ fun IconChipButton(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = tint,
-                modifier = Modifier.size(17.dp),
+                modifier = Modifier.size(18.dp),
             )
         }
     }
 }
 
 /**
- * 按住触发、松手/取消必停的安全点动按钮（赤道仪手动微调 / 电调焦伸出缩回专用）。
+ * 按住触发、松手/取消必停的安全点动按钮（无描边，按下时亮态 surface-3 + accent）。
  */
 @Composable
 fun HoldActionButton(
@@ -438,13 +459,13 @@ fun HoldActionButton(
 ) {
     val c = Beichen.colors
     var pressed by remember { mutableStateOf(false) }
-    val bg by animateColorAsState(if (pressed) c.accent else c.surfaceElevated, label = "holdBg")
-    val fg by animateColorAsState(if (pressed) c.onAccent else c.textPrimary, label = "holdFg")
+    val bg by animateColorAsState(if (pressed) c.surfaceHighest else c.surfaceElevated, label = "holdBg")
+    val fg by animateColorAsState(if (pressed) c.accent else c.textPrimary, label = "holdFg")
 
     Surface(
         modifier = modifier
             .height(height)
-            .clip(RoundedCornerShape(11.dp))
+            .clip(RoundedCornerShape(12.dp))
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 awaitEachGesture {
@@ -459,9 +480,8 @@ fun HoldActionButton(
                     }
                 }
             },
-        shape = RoundedCornerShape(11.dp),
+        shape = RoundedCornerShape(12.dp),
         color = bg.copy(alpha = if (enabled) 1f else 0.4f),
-        border = BorderStroke(1.dp, if (pressed) c.accent else c.border),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp),
@@ -515,12 +535,12 @@ fun BeichenSegmentedControl(
             items.forEachIndexed { idx, label ->
                 val selected = idx == selectedIndex
                 val bg by animateColorAsState(
-                    if (selected) c.accent else Color.Transparent,
+                    if (selected) c.surfaceHighest else Color.Transparent,
                     tween(160),
                     label = "segBg",
                 )
                 val fg by animateColorAsState(
-                    if (selected) c.onAccent else c.textSecondary,
+                    if (selected) c.accent else c.textSecondary,
                     tween(160),
                     label = "segFg",
                 )
@@ -592,7 +612,7 @@ fun BeichenTextField(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(38.dp),
-            shape = RoundedCornerShape(10.dp),
+            shape = RoundedCornerShape(12.dp),
             color = c.surfaceInput,
             border = BorderStroke(1.dp, c.border),
         ) {
@@ -606,7 +626,7 @@ fun BeichenTextField(
                     if (value.isEmpty() && placeholder.isNotEmpty()) {
                         Text(
                             text = placeholder,
-                            color = c.textMuted,
+                            color = c.textDisabled,
                             fontSize = 12.sp,
                             maxLines = 1,
                         )
@@ -619,7 +639,7 @@ fun BeichenTextField(
                         textStyle = TextStyle(
                             color = c.textPrimary,
                             fontSize = 12.sp,
-                            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                            fontFeatureSettings = if (monospace) "tnum" else null,
                             fontWeight = FontWeight.Medium,
                         ),
                         cursorBrush = SolidColor(c.accent),
@@ -642,7 +662,7 @@ fun BeichenTextField(
 }
 
 /**
- * 遥测指标卡片小格（等宽数值 + 标签）。
+ * 遥测指标卡片小格（tnum 等宽数字；hero 模式将大号读数置顶、标签在下）。
  */
 @Composable
 fun MetricTile(
@@ -650,6 +670,8 @@ fun MetricTile(
     value: String,
     modifier: Modifier = Modifier,
     valueColor: Color? = null,
+    hero: Boolean = false,
+    placeholder: Boolean = false,
 ) {
     val c = Beichen.colors
     Surface(
@@ -658,24 +680,58 @@ fun MetricTile(
         color = c.surfaceElevated,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-            verticalArrangement = Arrangement.spacedBy(1.dp),
+            modifier = Modifier.padding(
+                horizontal = if (hero) 12.dp else 10.dp,
+                vertical = if (hero) 8.dp else 6.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(
-                text = label,
-                color = c.textMuted,
-                fontSize = 9.sp,
-                maxLines = 1,
-            )
-            Text(
-                text = value,
-                color = valueColor ?: c.textPrimary,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (hero) {
+                Text(
+                    text = value,
+                    color = when {
+                        placeholder -> c.textDisabled
+                        valueColor != null -> valueColor
+                        else -> c.textPrimary
+                    },
+                    style = TextStyle(
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = label,
+                    color = c.textMuted,
+                    fontSize = 10.sp,
+                    letterSpacing = 0.6.sp,
+                    maxLines = 1,
+                )
+            } else {
+                Text(
+                    text = label,
+                    color = c.textMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                )
+                Text(
+                    text = value,
+                    color = when {
+                        placeholder -> c.textDisabled
+                        valueColor != null -> valueColor
+                        else -> c.textPrimary
+                    },
+                    style = TextStyle(
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -722,10 +778,10 @@ fun BeichenSwitchRow(
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = c.onAccent,
-                checkedTrackColor = c.accent,
+                checkedTrackColor = c.accentFill,
                 uncheckedThumbColor = c.textSecondary,
                 uncheckedTrackColor = c.surfaceElevated,
-                uncheckedBorderColor = c.border,
+                uncheckedBorderColor = Color.Transparent,
             ),
         )
     }
@@ -777,7 +833,6 @@ fun BeichenSideSheet(
                         ),
                     shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
                     color = c.surface,
-                    border = BorderStroke(1.dp, c.border),
                 ) {
                     Column(
                         modifier = Modifier
@@ -836,9 +891,8 @@ fun BeichenConfirmDialog(
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             modifier = Modifier.widthIn(min = 280.dp, max = 420.dp),
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(20.dp),
             color = c.surface,
-            border = BorderStroke(1.dp, c.border),
         ) {
             Column(
                 modifier = Modifier.padding(18.dp),
@@ -905,7 +959,6 @@ fun BeichenKeypadDialog(
                 .padding(horizontal = 16.dp),
             shape = RoundedCornerShape(20.dp),
             color = c.surface,
-            border = BorderStroke(1.dp, c.border),
         ) {
             Column(
                 modifier = Modifier.padding(14.dp),
@@ -934,9 +987,11 @@ fun BeichenKeypadDialog(
                         Text(
                             text = buf.ifEmpty { "0" },
                             color = c.textPrimary,
-                            fontSize = 20.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
+                            style = TextStyle(
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum",
+                            ),
                             maxLines = 1,
                         )
                     }
@@ -960,11 +1015,10 @@ fun BeichenKeypadDialog(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight()
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(12.dp))
                                     .clickable(onClick = act),
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (isConfirm) c.accent else c.surfaceElevated,
-                                border = BorderStroke(1.dp, if (isConfirm) c.accent else c.borderSubtle),
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isConfirm) c.accentFill else c.surfaceElevated,
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(
@@ -1039,18 +1093,18 @@ fun KeypadValueField(
     Column(modifier = modifier) {
         Text(
             text = label,
-            color = c.textSecondary,
-            fontSize = 10.sp,
+            color = c.textMuted,
+            fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             modifier = Modifier.padding(bottom = 4.dp),
         )
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .height(38.dp)
+                .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onClick),
-            shape = RoundedCornerShape(10.dp),
+            shape = RoundedCornerShape(12.dp),
             color = c.surfaceInput,
             border = BorderStroke(1.dp, c.border),
         ) {
@@ -1062,10 +1116,12 @@ fun KeypadValueField(
             ) {
                 Text(
                     text = value.ifEmpty { "—" },
-                    color = c.textPrimary,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
+                    color = if (value.isEmpty()) c.textDisabled else c.textPrimary,
+                    style = TextStyle(
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -1074,7 +1130,7 @@ fun KeypadValueField(
                     Text(
                         text = unit,
                         color = c.textMuted,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                     )
                 }
             }

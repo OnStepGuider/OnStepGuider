@@ -27,19 +27,30 @@ class GuideTraceView @JvmOverloads constructor(
     private var range = 3f
 
     private val raPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF4FD1C5")
-        strokeWidth = 2f
+        color = Color.parseColor("#FF5EB8FF")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
     private val decPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFF6AD55")
-        strokeWidth = 2f
+        color = Color.parseColor("#FFF2A555")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
     private val axisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF2A3644")
+        color = Color.parseColor("#FF1F2D44")
+        strokeWidth = 1.2f
+    }
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#14FFFFFF")
         strokeWidth = 1f
+        pathEffect = android.graphics.DashPathEffect(floatArrayOf(6f, 6f), 0f)
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF8FA1B3")
+        color = Color.parseColor("#FF6F82A0")
         textSize = 20f
     }
 
@@ -65,14 +76,21 @@ class GuideTraceView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        val d = resources.displayMetrics.density
+        textPaint.textSize = 10f * d
         val w = width.toFloat()
         val h = height.toFloat()
         val mid = h / 2f
 
+        // 网格参考线（±50% 刻度）+ 零误差中轴
+        canvas.drawLine(0f, h * 0.25f, w, h * 0.25f, gridPaint)
+        canvas.drawLine(0f, h * 0.75f, w, h * 0.75f, gridPaint)
         canvas.drawLine(0f, mid, w, mid, axisPaint)
 
         if (xErr.size < 2) {
-            canvas.drawText("导星误差曲线（等待采样）", 8f, mid - 8f, textPaint)
+            val hint = "等待导星采样"
+            val tw = textPaint.measureText(hint)
+            canvas.drawText(hint, (w - tw) / 2f, mid - 6f * d, textPaint)
             return
         }
 
@@ -84,7 +102,7 @@ class GuideTraceView @JvmOverloads constructor(
         val lastY = yErr.lastOrNull() ?: 0f
         canvas.drawText(
             "RA %+.2f px   DEC %+.2f px   ±%.1f".format(lastX, lastY, range),
-            8f, 18f, textPaint
+            4f * d, 13f * d, textPaint
         )
     }
 

@@ -26,28 +26,28 @@ class ScatterView @JvmOverloads constructor(
     private val pts = ArrayDeque<Pair<Float, Float>>()
 
     private val axisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF2A3644")
+        color = Color.parseColor("#FF1F2D44")
         strokeWidth = 1f
     }
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = Color.parseColor("#FF243244")
+        color = Color.parseColor("#FF1D2B40")
         strokeWidth = 1f
     }
     private val ringTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF6B7C8F")
+        color = Color.parseColor("#FF6F82A0")
         textSize = 18f
     }
     private val raPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF4FD1C5")
+        color = Color.parseColor("#FF5EB8FF")
         strokeWidth = 1.6f
     }
     private val decPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFF6AD55")
+        color = Color.parseColor("#FFF2A555")
         strokeWidth = 1.6f
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF8FA1B3")
+        color = Color.parseColor("#FF9AABC2")
         textSize = 18f
     }
 
@@ -88,8 +88,12 @@ class ScatterView @JvmOverloads constructor(
         for (r in rings) {
             if (r > range) break
             canvas.drawCircle(cx, cy, r * pxPerUnit, ringPaint)
-            if (!compact || r == 1f || r == 2f) {
-                canvas.drawText("%.1f".format(r), cx + r * pxPerUnit + 2f * d, cy - 2f * d, ringTextPaint)
+            if (!compact || r == 1f) {
+                val lbl = "%.0f".format(r)
+                val tx = cx + r * pxPerUnit + 2f * d
+                if (tx + ringTextPaint.measureText(lbl) < w - 3f * d) {
+                    canvas.drawText(lbl, tx, cy - 2f * d, ringTextPaint)
+                }
             }
         }
 

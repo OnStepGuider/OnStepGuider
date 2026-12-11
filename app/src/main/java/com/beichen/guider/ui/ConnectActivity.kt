@@ -56,8 +56,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
@@ -75,12 +77,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.beichen.guider.link.BleUartLink
@@ -96,6 +99,7 @@ import com.beichen.guider.ui.components.BeichenScreenCanvas
 import com.beichen.guider.ui.components.BeichenSegmentedControl
 import com.beichen.guider.ui.components.BeichenTextField
 import com.beichen.guider.ui.components.BeichenTopBar
+import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.SectionHeader
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
@@ -145,6 +149,7 @@ class ConnectActivity : AppCompatActivity() {
     private var scanning by mutableStateOf(false)
     private var connecting by mutableStateOf(false)
     private var connectedLabel by mutableStateOf("")
+    private var helpDialogOpen by mutableStateOf(false)
 
     private val devs = mutableStateListOf<DevItem>()
     private val usbDevices = ArrayList<UsbDevice>()
@@ -225,25 +230,36 @@ class ConnectActivity : AppCompatActivity() {
             ) {
                 BeichenTopBar(
                     title = "连接赤道仪",
-                    subtitle = "ONSTEP MOUNT LINK",
                     onBack = { finish() },
-                    statusText = if (connectedLabel.isNotEmpty()) "已连 · $connectedLabel" else "未连接",
-                    statusColor = if (connectedLabel.isNotEmpty()) c.ok else c.textMuted,
-                    statusPulsing = connectedLabel.isNotEmpty(),
+                    statusText = when {
+                        connecting -> "连接中"
+                        connectedLabel.isNotEmpty() -> connectedLabel
+                        else -> "未连接"
+                    },
+                    statusColor = when {
+                        connecting -> c.warn
+                        connectedLabel.isNotEmpty() -> c.ok
+                        else -> c.textMuted
+                    },
+                    statusPulsing = connecting || connectedLabel.isNotEmpty(),
                     actions = {
                         if (connectedLabel.isNotEmpty()) {
-                            BeichenButton(
-                                text = "断开当前连接",
+                            IconChipButton(
                                 icon = Icons.Rounded.LinkOff,
-                                variant = BeichenButtonVariant.Outlined,
-                                height = 32.dp,
+                                contentDescription = "断开连接",
                                 onClick = {
                                     Core.disconnect()
                                     connectedLabel = ""
-                                    tip("已断开当前赤道仪链路")
+                                    tip("已断开连接")
                                 },
                             )
+                            Spacer(Modifier.width(8.dp))
                         }
+                        IconChipButton(
+                            icon = Icons.Rounded.HelpOutline,
+                            contentDescription = "连接帮助",
+                            onClick = { helpDialogOpen = true },
+                        )
                     },
                 )
 
@@ -253,16 +269,14 @@ class ConnectActivity : AppCompatActivity() {
                         .weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    // 左侧：传输方式 + 参数 + 连接按钮 + 状态提示
+                    // 左侧：传输方式 + 参数 + 连接按钮
                     BeichenCard(
                         modifier = Modifier
-                            .weight(0.48f)
+                            .weight(0.50f)
                             .fillMaxHeight(),
+                        padding = PaddingValues(16.dp),
                     ) {
-                        SectionHeader(
-                            title = "通信方式",
-                            subtitle = "支持 WiFi / OTG 串口 / 经典蓝牙 / BLE",
-                        )
+                        SectionHeader(title = "通信方式")
                         Spacer(Modifier.height(10.dp))
 
                         BeichenSegmentedControl(
@@ -308,10 +322,6 @@ class ConnectActivity : AppCompatActivity() {
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(12.dp),
                                     color = if (tipIsError) c.dangerSoft else c.surfaceInput,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (tipIsError) c.danger.copy(alpha = 0.5f) else c.borderSubtle,
-                                    ),
                                 ) {
                                     Text(
                                         text = tipText,
@@ -327,23 +337,28 @@ class ConnectActivity : AppCompatActivity() {
                         Spacer(Modifier.height(10.dp))
 
                         BeichenButton(
-                            text = if (connecting) "正在握手并探测状态…" else "连接赤道仪",
+                            text = when {
+                                connecting -> "正在握手…"
+                                connectedLabel.isNotEmpty() -> "重新连接"
+                                else -> "连接赤道仪"
+                            },
                             icon = Icons.Rounded.Link,
                             variant = BeichenButtonVariant.Primary,
                             loading = connecting,
                             enabled = !connecting,
-                            height = 42.dp,
+                            height = 46.dp,
                             fontSize = 13.sp,
                             modifier = Modifier.fillMaxWidth(),
                             onClick = { doConnect() },
                         )
                     }
 
-                    // 右侧：WiFi 诊断面板 或 扫描到的设备列表
+                    // 右侧：WiFi 链路状态 或 扫描到的设备列表
                     BeichenCard(
                         modifier = Modifier
-                            .weight(0.52f)
+                            .weight(0.50f)
                             .fillMaxHeight(),
+                        padding = PaddingValues(16.dp),
                     ) {
                         if (transportIdx == 0) {
                             WifiHelperPanel()
@@ -353,18 +368,21 @@ class ConnectActivity : AppCompatActivity() {
                     }
                 }
             }
+
+            if (helpDialogOpen) {
+                ConnectHelpDialog(onDismiss = { helpDialogOpen = false })
+            }
         }
     }
 
     @Composable
     private fun WifiForm() {
-        val c = Beichen.colors
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 BeichenTextField(
                     value = hostInput,
                     onValueChange = { hostInput = it },
-                    label = "赤道仪 IP 地址",
+                    label = "赤道仪 IP",
                     placeholder = "192.168.0.1",
                     monospace = true,
                     modifier = Modifier.weight(0.68f),
@@ -372,7 +390,7 @@ class ConnectActivity : AppCompatActivity() {
                 BeichenTextField(
                     value = portInput,
                     onValueChange = { portInput = it.filter(Char::isDigit) },
-                    label = "命令端口",
+                    label = "端口",
                     placeholder = "9999",
                     monospace = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -385,31 +403,24 @@ class ConnectActivity : AppCompatActivity() {
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 BeichenButton(
-                    text = "填入当前 WiFi 网关",
+                    text = "自动网关",
                     icon = Icons.Rounded.Router,
                     variant = BeichenButtonVariant.Tonal,
-                    height = 34.dp,
+                    height = 36.dp,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         val gw = wifiGateway(applicationContext)
                         if (gw == null) {
-                            tip("未读到网关：请先将手机连接到赤道仪的 WiFi 热点", error = true)
+                            tip("未读到 IPv4 网关：请先连接赤道仪 WiFi 热点", error = true)
                         } else {
                             hostInput = gw
-                            tip("已填入网关 $gw（OnStep AP 常见端口 9999）")
+                            tip("已填入网关 $gw")
                         }
                     },
                 )
                 QuickIpChip("192.168.0.1") { hostInput = "192.168.0.1"; portInput = "9999" }
                 QuickIpChip("192.168.4.1") { hostInput = "192.168.4.1"; portInput = "9999" }
             }
-
-            Text(
-                text = "本应用会自动将 TCP 套接字绑定至当前 WiFi 链路，避免「无互联网」热点被系统切回移动数据。",
-                color = c.textMuted,
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
-            )
         }
     }
 
@@ -419,23 +430,24 @@ class ConnectActivity : AppCompatActivity() {
         val active = hostInput.trim() == ip
         Surface(
             modifier = Modifier
-                .height(34.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .height(36.dp)
+                .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onClick),
-            shape = RoundedCornerShape(10.dp),
-            color = if (active) c.accentSoft else c.surfaceInput,
-            border = BorderStroke(1.dp, if (active) c.borderAccent else c.borderSubtle),
+            shape = RoundedCornerShape(12.dp),
+            color = if (active) c.surfaceHighest else c.surfaceElevated,
         ) {
             Box(
-                modifier = Modifier.padding(horizontal = 9.dp),
+                modifier = Modifier.padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = ip,
                     color = if (active) c.accent else c.textSecondary,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
+                    style = TextStyle(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
                 )
             }
         }
@@ -446,8 +458,8 @@ class ConnectActivity : AppCompatActivity() {
         val c = Beichen.colors
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                text = "串口波特率（OnStep 固件默认 9600）",
-                color = c.textSecondary,
+                text = "波特率",
+                color = c.textMuted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
             )
@@ -455,98 +467,208 @@ class ConnectActivity : AppCompatActivity() {
                 items = bauds.map { it.toString() },
                 selectedIndex = selectedBaudIdx,
                 onSelect = { selectedBaudIdx = it },
-                height = 34.dp,
+                height = 36.dp,
             )
             BeichenButton(
-                text = "扫描 USB OTG 串口设备",
+                text = "扫描 USB 设备",
                 icon = Icons.Rounded.Search,
-                variant = BeichenButtonVariant.Outlined,
-                height = 36.dp,
+                variant = BeichenButtonVariant.Tonal,
+                height = 38.dp,
                 modifier = Modifier.fillMaxWidth(),
                 onClick = { scanUsb() },
-            )
-            Text(
-                text = "支持 CH340 / CP210x / FTDI / CDC-ACM（ESP32 原生 USB）。若同时接 UVC 导星相机，请使用带独立供电的 OTG 分线器。",
-                color = c.textMuted,
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
             )
         }
     }
 
     @Composable
     private fun BtForm(isBle: Boolean) {
-        val c = Beichen.colors
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             BeichenButton(
                 text = if (isBle) {
-                    if (scanning) "正在扫描 BLE 设备…" else "扫描附近 BLE 设备"
+                    if (scanning) "正在扫描 BLE…" else "扫描 BLE 设备"
                 } else {
-                    if (scanning) "正在搜索蓝牙设备…" else "搜索已配对 / 附近经典蓝牙"
+                    if (scanning) "正在搜索蓝牙…" else "搜索已配对 / 附近蓝牙"
                 },
                 icon = if (isBle) Icons.Rounded.BluetoothSearching else Icons.Rounded.Search,
-                variant = BeichenButtonVariant.Outlined,
+                variant = BeichenButtonVariant.Tonal,
                 loading = scanning,
-                height = 36.dp,
+                height = 38.dp,
                 modifier = Modifier.fillMaxWidth(),
                 onClick = { requestBtAndScan(ble = isBle) },
-            )
-            Text(
-                text = if (isBle) {
-                    "自动匹配 Nordic UART 或首个可写特征，适配 HM-10 / nRF / ESP32 BLE 串口透传模块。"
-                } else {
-                    "HC-05 / HC-06 等经典蓝牙串口模块需先在手机系统蓝牙设置中完成配对，然后从右侧列表点选连接。"
-                },
-                color = c.textMuted,
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
             )
         }
     }
 
     @Composable
-    private fun WifiHelperPanel() {
+    private fun ColumnScope.WifiHelperPanel() {
         val c = Beichen.colors
-        val diag = TcpLink.wifiDiag(applicationContext)
-        SectionHeader(
-            title = "WiFi 连接向导与网络状态",
-            subtitle = "OnStep / SmartWebServer TCP 通道",
-        )
-        Spacer(Modifier.height(10.dp))
-
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = c.surfaceInput,
-            border = BorderStroke(1.dp, c.borderSubtle),
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = "当前无线链路诊断",
-                    color = c.accent,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = diag,
-                    color = c.textSecondary,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = 16.sp,
-                )
+        val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val wifiNet = cm?.let { TcpLink.wifiNetwork(it) }
+        val gw = wifiGateway(applicationContext)
+        val localIp = cm?.let {
+            wifiNet?.let { n ->
+                it.getLinkProperties(n)?.linkAddresses
+                    ?.firstOrNull { a -> a.address is java.net.Inet4Address }
+                    ?.address?.hostAddress
             }
         }
+        val mountConnected = connectedLabel.isNotEmpty()
 
+        SectionHeader(title = "链路状态")
         Spacer(Modifier.height(12.dp))
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            GuideStepRow("1", "打开手机 WiFi，连接赤道仪热点（如 ONSTEP / MAXESP）")
-            GuideStepRow("2", "AP 模式下 IP 通常为 192.168.0.1，点左侧「填入网关」可自动识别")
-            GuideStepRow("3", "OnStep 命令通道默认端口 9999（持久连接通道 9998 同样可用）")
-            GuideStepRow("4", "点击「连接赤道仪」，握手后会发送 :GU# 确认固件在线应答")
+            LinkLampRow(
+                label = "手机 WiFi",
+                value = if (wifiNet != null) (localIp ?: "已连接") else "未开启",
+                dotColor = if (wifiNet != null) c.ok else c.textMuted,
+            )
+            LinkLampRow(
+                label = "网关地址",
+                value = gw ?: "—",
+                dotColor = if (gw != null) c.ok else c.textMuted,
+            )
+            LinkLampRow(
+                label = "赤道仪通道",
+                value = when {
+                    connecting -> "握手中…"
+                    mountConnected -> connectedLabel
+                    else -> "等待连接"
+                },
+                dotColor = when {
+                    connecting -> c.warn
+                    mountConnected -> c.ok
+                    else -> c.textMuted
+                },
+            )
+        }
+
+        Spacer(Modifier.weight(1f))
+
+        // TRITON 风格主状态圆钮（点击直接触发连接/断开）
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .clickable(enabled = !connecting) {
+                    if (mountConnected) {
+                        Core.disconnect()
+                        connectedLabel = ""
+                        tip("已断开连接")
+                    } else {
+                        doConnect()
+                    }
+                },
+            shape = RoundedCornerShape(16.dp),
+            color = c.surfaceElevated,
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(if (mountConnected) c.okSoft else c.surfaceHighest),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PowerSettingsNew,
+                        contentDescription = null,
+                        tint = if (mountConnected) c.ok else c.textPrimary,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when {
+                            connecting -> "正在连接赤道仪…"
+                            mountConnected -> "赤道仪已连接"
+                            else -> "设备未连接"
+                        },
+                        color = c.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = when {
+                            connecting -> "$hostInput:$portInput"
+                            mountConnected -> "点击断开 · $connectedLabel"
+                            else -> "点击立即连接 $hostInput:$portInput"
+                        },
+                        color = c.textMuted,
+                        style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun LinkLampRow(label: String, value: String, dotColor: androidx.compose.ui.graphics.Color) {
+        val c = Beichen.colors
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(c.surfaceInput)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = label,
+                color = c.textMuted,
+                fontSize = 11.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = value,
+                color = if (value == "—") c.textDisabled else c.textPrimary,
+                style = TextStyle(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+
+    @Composable
+    private fun ConnectHelpDialog(onDismiss: () -> Unit) {
+        val c = Beichen.colors
+        Dialog(onDismissRequest = onDismiss) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = c.surface,
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("连接指引", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    GuideStepRow("1", "WiFi：先连赤道仪热点（如 ONSTEP），AP 默认 192.168.0.1:9999，应用自动绑定 WiFi 防止切到流量。")
+                    GuideStepRow("2", "USB OTG：支持 CH340 / CP210x / FTDI / ESP32 CDC，默认波特率 9600。")
+                    GuideStepRow("3", "蓝牙：经典 SPP 需先在系统蓝牙配对；BLE 自动匹配 Nordic UART。")
+                    GuideStepRow("4", "握手时会发送 :GU# 探测固件在线应答。")
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        BeichenButton("知道了", variant = BeichenButtonVariant.Primary, onClick = onDismiss)
+                    }
+                }
+            }
         }
     }
 
@@ -635,12 +757,8 @@ class ConnectActivity : AppCompatActivity() {
                 itemsIndexed(devs) { index, item ->
                     val selected = index == selectedDevIdx
                     val bg by animateColorAsState(
-                        if (selected) c.accentSoft else c.surfaceInput,
+                        if (selected) c.surfaceHighest else c.surfaceElevated,
                         label = "devBg",
-                    )
-                    val bd by animateColorAsState(
-                        if (selected) c.borderAccent else c.borderSubtle,
-                        label = "devBd",
                     )
                     Surface(
                         modifier = Modifier
@@ -649,7 +767,6 @@ class ConnectActivity : AppCompatActivity() {
                             .clickable { onDeviceClicked(index) },
                         shape = RoundedCornerShape(12.dp),
                         color = bg,
-                        border = BorderStroke(1.dp, bd),
                     ) {
                         Row(
                             modifier = Modifier
@@ -659,12 +776,12 @@ class ConnectActivity : AppCompatActivity() {
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Surface(
-                                shape = RoundedCornerShape(7.dp),
-                                color = if (selected) c.accent else c.surfaceElevated,
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (selected) c.accentSoft else c.surfaceInput,
                             ) {
                                 Text(
                                     text = item.badge,
-                                    color = if (selected) c.onAccent else c.accent,
+                                    color = if (selected) c.accent else c.textSecondary,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
@@ -682,8 +799,7 @@ class ConnectActivity : AppCompatActivity() {
                                 Text(
                                     text = item.sub,
                                     color = c.textMuted,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
+                                    style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1000,7 +1116,10 @@ class ConnectActivity : AppCompatActivity() {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return null
         val net = TcpLink.wifiNetwork(cm) ?: return null
-        return cm.getLinkProperties(net)?.routes?.firstOrNull { it.isDefaultRoute }?.gateway?.hostAddress
+        val routes = cm.getLinkProperties(net)?.routes ?: return null
+        val v4 = routes.firstOrNull { it.isDefaultRoute && it.gateway is java.net.Inet4Address }
+            ?: routes.firstOrNull { it.gateway is java.net.Inet4Address }
+        return v4?.gateway?.hostAddress
     }
 
     private fun tip(s: String, error: Boolean = false) {

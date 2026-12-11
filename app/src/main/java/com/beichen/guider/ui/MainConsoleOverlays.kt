@@ -57,10 +57,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,9 +93,12 @@ import com.beichen.guider.ui.theme.BeichenThemeState
 class MainOverlayState {
     var toolsOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
+    var initialSettingsTab by mutableIntStateOf(0)
     var settingsRevision by mutableIntStateOf(0)
+    var algoRevision by mutableIntStateOf(0)
     var linkInfoText by mutableStateOf<String?>(null)
     var stopTrackConfirm by mutableStateOf(false)
+    var clearCalibConfirm by mutableStateOf(false)
     var disconnectDialog by mutableStateOf(false)
     var demoInfoDialog by mutableStateOf(false)
 
@@ -211,6 +215,110 @@ private sealed class AxisGridCell {
     ) : AxisGridCell()
 }
 
+/**
+ * 主控台右侧精简双轴算法摘要条（把 7 组高频不常用的步进器收进算法抽屉，把首屏让给误差曲线与 RMS 主数字）。
+ */
+@Composable
+fun MainAlgoSummaryChip(
+    prefs: Prefs,
+    revision: Int,
+    onOpenAlgo: () -> Unit,
+) {
+    @Suppress("UNUSED_VARIABLE")
+    val rev = revision
+    val algoNames = remember { listOf("无", "滞后", "低通", "低通2", "抵抗", "PEC", "ZF") }
+
+    fun axisSummary(axis: String): String {
+        val algo = if (axis == "RA") prefs.raAlgo else prefs.decAlgo
+        val name = algoNames[algo.coerceIn(0, 6)]
+        val specs = AlgoSpecs.of(algo)
+        if (specs.isEmpty()) return name
+        val p0 = specs[0].format(AlgoSpecs.read(prefs, axis, algo, 0))
+        val p1 = if (specs.size > 1) "·${specs[1].format(AlgoSpecs.read(prefs, axis, algo, 1))}" else ""
+        return "$name $p0$p1"
+    }
+
+    BeichenTheme {
+        val c = Beichen.colors
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(32.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onOpenAlgo),
+            shape = RoundedCornerShape(12.dp),
+            color = c.surface,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(androidx.compose.foundation.shape.CircleShape)
+                            .background(c.raColor)
+                    )
+                    Text(
+                        text = "RA ${axisSummary("RA")}",
+                        color = c.textSecondary,
+                        style = TextStyle(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(12.dp)
+                        .background(c.border)
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(androidx.compose.foundation.shape.CircleShape)
+                            .background(c.decColor)
+                    )
+                    Text(
+                        text = "DEC ${axisSummary("DEC")}",
+                        color = c.textSecondary,
+                        style = TextStyle(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = "调参 ›",
+                    color = c.accent,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun MainAlgoControlCard(
     prefs: Prefs,
@@ -276,8 +384,8 @@ fun MainAlgoControlCard(
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = c.surface,
+            shape = RoundedCornerShape(14.dp),
+            color = c.surfaceInput,
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -319,67 +427,55 @@ private fun AxisControlRow(
     val c = Beichen.colors
     val rows = cells.chunked(2)
 
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // 左侧固定宽度轴与算法选择块（无边框哑光 + 彩色圆点亮灭指示）
-        Surface(
+        // 轴标题行置顶，让下方的 2 列步进器享有整行宽度，数值完整不截断
+        Row(
             modifier = Modifier
-                .width(82.dp)
-                .height((rows.size * 24 + (rows.size - 1).coerceAtLeast(0) * 5).coerceAtLeast(38).dp)
-                .clip(RoundedCornerShape(10.dp))
-                .clickable(onClick = onPickAlgo),
-            shape = RoundedCornerShape(10.dp),
-            color = c.surfaceElevated,
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onPickAlgo)
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 8.dp),
-                verticalArrangement = Arrangement.Center,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(androidx.compose.foundation.shape.CircleShape)
-                            .background(accentColor)
-                    )
-                    Text(
-                        text = axisLabel,
-                        color = c.textSecondary,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp,
-                    )
-                }
-                Spacer(Modifier.height(2.dp))
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(androidx.compose.foundation.shape.CircleShape)
+                        .background(accentColor)
+                )
                 Text(
-                    text = "$algoName ▾",
+                    text = axisLabel,
                     color = c.textPrimary,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.5.sp,
                 )
             }
+            Text(
+                text = "$algoName ▾",
+                color = c.accent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
 
-        // 右侧严格对齐的 2 列无边框步进器网格
         Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             rows.forEach { pair ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(24.dp),
+                        .height(30.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     pair.forEach { cell ->
@@ -402,7 +498,7 @@ private fun UnifiedStepperPill(cell: AxisGridCell.Stepper, modifier: Modifier = 
     val c = Beichen.colors
     Surface(
         modifier = modifier.fillMaxHeight(),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(12.dp),
         color = c.surfaceElevated,
     ) {
         Row(
@@ -433,15 +529,17 @@ private fun UnifiedStepperPill(cell: AxisGridCell.Stepper, modifier: Modifier = 
                     Text(
                         text = cell.label,
                         color = c.textMuted,
-                        fontSize = 9.sp,
+                        fontSize = 10.sp,
                         maxLines = 1,
                     )
                     Text(
                         text = cell.value,
                         color = c.textPrimary,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
+                        style = TextStyle(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
                         maxLines = 1,
                     )
                 }
@@ -453,7 +551,7 @@ private fun UnifiedStepperPill(cell: AxisGridCell.Stepper, modifier: Modifier = 
                     .clickable(onClick = cell.onPlus),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("+", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("+", color = c.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -465,9 +563,9 @@ private fun UnifiedPickerPill(cell: AxisGridCell.Picker, modifier: Modifier = Mo
     Surface(
         modifier = modifier
             .fillMaxHeight()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = cell.onClick),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(12.dp),
         color = c.surfaceElevated,
     ) {
         Row(
@@ -477,11 +575,11 @@ private fun UnifiedPickerPill(cell: AxisGridCell.Picker, modifier: Modifier = Mo
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(cell.label, color = c.textMuted, fontSize = 9.sp)
+            Text(cell.label, color = c.textMuted, fontSize = 10.sp)
             Text(
                 text = "${cell.value} ▾",
-                color = c.accent,
-                fontSize = 10.sp,
+                color = c.textPrimary,
+                fontSize = 10.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
             )
@@ -500,6 +598,8 @@ private fun UnifiedPickerPill(cell: AxisGridCell.Picker, modifier: Modifier = Mo
 fun MainConsoleOverlayHost(
     state: MainOverlayState,
     cb: MainOverlayCallbacks,
+    prefs: Prefs? = null,
+    algoCb: AlgoStripCallbacks? = null,
 ) {
     BeichenTheme {
         BackHandler(enabled = state.toolsOpen || state.settingsOpen) {
@@ -530,10 +630,10 @@ fun MainConsoleOverlayHost(
             BeichenSideSheet(
                 visible = state.settingsOpen,
                 title = "导星与系统参数",
-                width = 450.dp,
+                width = 460.dp,
                 onDismiss = { state.settingsOpen = false },
             ) {
-                MainSettingsSheetBody(state, cb)
+                MainSettingsSheetBody(state, cb, prefs, algoCb)
             }
 
             // 链路与校准信息窗
@@ -542,9 +642,8 @@ fun MainConsoleOverlayHost(
                     val c = Beichen.colors
                     Surface(
                         modifier = Modifier.widthIn(min = 300.dp, max = 440.dp),
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(20.dp),
                         color = c.surface,
-                        border = BorderStroke(1.dp, c.border),
                     ) {
                         Column(
                             modifier = Modifier.padding(18.dp),
@@ -555,14 +654,15 @@ fun MainConsoleOverlayHost(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(12.dp),
                                 color = c.surfaceInput,
-                                border = BorderStroke(1.dp, c.borderSubtle),
                             ) {
                                 Text(
                                     text = info,
                                     color = c.textSecondary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    lineHeight = 17.sp,
+                                    style = TextStyle(
+                                        fontSize = 11.sp,
+                                        lineHeight = 17.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
                                     modifier = Modifier.padding(12.dp),
                                 )
                             }
@@ -578,11 +678,26 @@ fun MainConsoleOverlayHost(
             if (state.stopTrackConfirm) {
                 BeichenConfirmDialog(
                     title = "停止恒星时跟踪 (:Td#)",
-                    message = "这会关闭赤道仪电机跟踪，星点将开始漂移。\n如果只是想暂停导星修正，点主控台「停止导星」即可，不必关闭跟踪。",
+                    message = "关闭赤道仪电机跟踪后星点将开始漂移。\n如仅暂停导星修正，点击「停止导星」即可。",
                     confirmText = "确认停转",
                     danger = true,
                     onConfirm = cb.onStopTrackingConfirmed,
                     onDismiss = { state.stopTrackConfirm = false },
+                )
+            }
+
+            // 清除校准二次确认（防夜间误触）
+            if (state.clearCalibConfirm) {
+                BeichenConfirmDialog(
+                    title = "清除当前校准数据",
+                    message = "清除后下次导星需要重新执行赤经/赤纬校准步骤，确定要清除吗？",
+                    confirmText = "确认清除",
+                    danger = true,
+                    onConfirm = {
+                        cb.onClearCalibration()
+                        state.settingsOpen = false
+                    },
+                    onDismiss = { state.clearCalibConfirm = false },
                 )
             }
 
@@ -592,9 +707,8 @@ fun MainConsoleOverlayHost(
                     val c = Beichen.colors
                     Surface(
                         modifier = Modifier.widthIn(min = 280.dp, max = 360.dp),
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(20.dp),
                         color = c.surface,
-                        border = BorderStroke(1.dp, c.border),
                     ) {
                         Column(
                             modifier = Modifier.padding(18.dp),
@@ -649,63 +763,44 @@ private fun MainToolsSheetBody(
     state: MainOverlayState,
     cb: MainOverlayCallbacks,
 ) {
-    val ctx = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        SectionHeader(title = "设备与相机")
+        SectionHeader(title = "相机与诊断")
         ToolGridRow(
             ToolItem("相机来源", "USB / Camera2", Icons.Rounded.CameraAlt) { state.toolsOpen = false; cb.onCameraSource() },
-            ToolItem("设备配置", "光学档案切换", Icons.Rounded.Devices) { state.toolsOpen = false; cb.onDeviceProfiles() },
+            ToolItem("设备档案", "焦距与像元配置", Icons.Rounded.Devices) { state.toolsOpen = false; cb.onDeviceProfiles() },
         )
         ToolGridRow(
-            ToolItem("相机诊断", "实测帧率/尺寸", Icons.Rounded.BugReport) { state.toolsOpen = false; cb.onCameraDiag() },
-            ToolItem("指令监视", "原始收发/延迟", Icons.Rounded.Terminal) { state.toolsOpen = false; cb.onCmdMonitor() },
+            ToolItem("相机诊断", "帧率与尺寸", Icons.Rounded.BugReport) { state.toolsOpen = false; cb.onCameraDiag() },
+            ToolItem("指令监视", "收发与延迟", Icons.Rounded.Terminal) { state.toolsOpen = false; cb.onCmdMonitor() },
         )
 
         SectionHeader(title = "导星与校准")
         ToolGridRow(
             ToolItem("星点侦测", "多星质心监视", Icons.Rounded.StarOutline) { state.toolsOpen = false; cb.onStarMonitor() },
-            ToolItem("校准数据", "矢量/正交检查", Icons.Rounded.GpsFixed) { state.toolsOpen = false; cb.onCalibData() },
+            ToolItem("校准数据", "矢量与正交", Icons.Rounded.GpsFixed) { state.toolsOpen = false; cb.onCalibData() },
         )
         ToolGridRow(
-            ToolItem("导星助手", "漂移与空程测量", Icons.Rounded.AutoGraph) { state.toolsOpen = false; cb.onAssistant() },
+            ToolItem("导星助手", "漂移与空程", Icons.Rounded.AutoGraph) { state.toolsOpen = false; cb.onAssistant() },
             ToolItem("重新校准", "强制重跑校准", Icons.Rounded.Refresh) { state.toolsOpen = false; cb.onRecalibrate() },
         )
         ToolGridRow(
-            ToolItem("清除校准", "作废当前校准", Icons.Rounded.DeleteSweep) { state.toolsOpen = false; cb.onClearCalibration() },
             ToolItem("清除星点", "重新锁星", Icons.Rounded.DeleteSweep) { state.toolsOpen = false; cb.onClearStars() },
+            ToolItem("恢复恒星时", "发送 :TQ#", Icons.Rounded.PlayArrow) { state.toolsOpen = false; cb.onResumeSidereal() },
         )
 
-        SectionHeader(title = "赤道仪与快捷开关")
-        ToolGridRow(
-            ToolItem("停止跟踪", "发 :Td# 停转", Icons.Rounded.StopCircle, danger = true) {
+        SectionHeader(title = "赤道仪控制")
+        ToolTile(
+            ToolItem("停止恒星时跟踪", "关闭电机跟踪 (:Td#)", Icons.Rounded.StopCircle, danger = true) {
                 state.toolsOpen = false
                 state.stopTrackConfirm = true
             },
-            ToolItem("恢复恒星时", "发 :TQ# 跟踪", Icons.Rounded.PlayArrow) {
-                state.toolsOpen = false
-                cb.onResumeSidereal()
-            },
-        )
-
-        BeichenSwitchRow(
-            title = "夜间红光护眼模式",
-            subtitle = "全站切换暗红配色与红光滤镜，保护暗适应视力",
-            checked = BeichenThemeState.nightRed,
-            onCheckedChange = { BeichenThemeState.setNightRed(ctx, it) },
-        )
-        BeichenSwitchRow(
-            title = "离线演示模式",
-            subtitle = "合成星场 + 虚拟赤道仪，无需硬件演练全流程",
-            checked = state.demoMode,
-            onCheckedChange = {
-                state.demoMode = it
-                cb.onToggleDemoQuick(it)
-            },
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }
@@ -738,7 +833,6 @@ private fun ToolTile(item: ToolItem, modifier: Modifier = Modifier) {
             .clickable(onClick = item.onClick),
         shape = RoundedCornerShape(12.dp),
         color = if (item.danger) c.dangerSoft else c.surfaceElevated,
-        border = BorderStroke(1.dp, if (item.danger) c.danger.copy(alpha = 0.45f) else c.borderSubtle),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
@@ -775,10 +869,12 @@ private fun ToolTile(item: ToolItem, modifier: Modifier = Modifier) {
 private fun MainSettingsSheetBody(
     state: MainOverlayState,
     cb: MainOverlayCallbacks,
+    prefs: Prefs?,
+    algoCb: AlgoStripCallbacks?,
 ) {
     val c = Beichen.colors
     val ctx = LocalContext.current
-    var tabIdx by remember(state.settingsRevision) { mutableIntStateOf(0) }
+    var tabIdx by remember(state.settingsRevision) { mutableIntStateOf(state.initialSettingsTab) }
     var keypadTitle by remember { mutableStateOf<String?>(null) }
     var keypadInit by remember { mutableStateOf("") }
     var keypadAllowDec by remember { mutableStateOf(true) }
@@ -819,7 +915,8 @@ private fun MainSettingsSheetBody(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 26.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     when (tab) {
@@ -827,12 +924,32 @@ private fun MainSettingsSheetBody(
                             val f = state.focalMm.toDoubleOrNull() ?: 200.0
                             val p = state.pixelUm.toDoubleOrNull() ?: 3.75
                             val scale = if (f > 1.0 && p > 0.1) 206.2648 * p * state.binning / f else 2.0
-                            MetricTile(
-                                label = "实时等效像元比例",
-                                value = "%.2f ″/px  (%.0fmm · %.2fµm · B%d)".format(scale, f, p, state.binning),
-                                valueColor = c.accent,
+                            // 英雄数字读数卡（大号主数字 + 光学摘要，不用强调色）
+                            Surface(
                                 modifier = Modifier.fillMaxWidth(),
-                            )
+                                shape = RoundedCornerShape(14.dp),
+                                color = c.surfaceElevated,
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "%.2f ″/px".format(scale),
+                                        color = c.textPrimary,
+                                        style = TextStyle(
+                                            fontSize = 24.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                    )
+                                    Text(
+                                        text = "等效像元比例 · %.0fmm · %.2fµm · Bin%d".format(f, p, state.binning),
+                                        color = c.textSecondary,
+                                        style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                                    )
+                                }
+                            }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 KeypadValueField(
@@ -851,7 +968,7 @@ private fun MainSettingsSheetBody(
                                 )
                             }
 
-                            Text("相机 Binning", color = c.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            Text("相机 Binning", color = c.textMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                             BeichenSegmentedControl(
                                 items = listOf("Bin 1×1", "Bin 2×2", "Bin 4×4"),
                                 selectedIndex = when (state.binning) {
@@ -860,19 +977,19 @@ private fun MainSettingsSheetBody(
                                     else -> 0
                                 },
                                 onSelect = { state.binning = listOf(1, 2, 4)[it] },
-                                height = 32.dp,
+                                height = 34.dp,
                             )
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 KeypadValueField(
                                     label = "单帧间隔",
                                     value = state.exposureSec,
-                                    unit = "秒",
+                                    unit = "s",
                                     modifier = Modifier.weight(1f),
                                     onClick = { askNumber("单帧间隔（秒，0.1~30）", state.exposureSec) { state.exposureSec = it } },
                                 )
                                 KeypadValueField(
-                                    label = "脉冲后静置",
+                                    label = "脉冲静置",
                                     value = state.settleMs,
                                     unit = "ms",
                                     modifier = Modifier.weight(1f),
@@ -888,24 +1005,28 @@ private fun MainSettingsSheetBody(
                                     append("自动 → ${autoPick?.let { "${it.first}×${it.second}" } ?: "≤640×480"}")
                                 }
                                 if (state.camActualSize.first > 0) {
-                                    append("  (实测 ${state.camActualSize.first}×${state.camActualSize.second})")
+                                    append("  (${state.camActualSize.first}×${state.camActualSize.second})")
                                 }
                             }
                             SectionHeader(title = "UVC 相机分辨率与速率")
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(12.dp))
                                     .clickable { camPickerOpen = true },
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 color = c.surfaceInput,
-                                border = BorderStroke(1.dp, c.border),
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(camText, color = c.textPrimary, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                                    Text(
+                                        text = camText,
+                                        color = c.textPrimary,
+                                        style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
+                                        modifier = Modifier.weight(1f),
+                                    )
                                     Text("选择 ▾", color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
@@ -918,30 +1039,28 @@ private fun MainSettingsSheetBody(
                                 Surface(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(RoundedCornerShape(12.dp))
                                         .clickable { cb.onRefreshGuideRate() },
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = RoundedCornerShape(12.dp),
                                     color = c.surfaceInput,
-                                    border = BorderStroke(1.dp, c.borderSubtle),
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Icon(Icons.Rounded.Speed, null, tint = c.accent, modifier = Modifier.size(15.dp))
+                                        Icon(Icons.Rounded.Speed, null, tint = c.textSecondary, modifier = Modifier.size(15.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text(
                                             text = "${state.rateText} · ${state.rateVerdict}",
                                             color = if (state.rateInRange) c.textPrimary else c.warn,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace,
+                                            style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
                                             modifier = Modifier.weight(1f),
                                         )
                                         Text("重读", color = c.accent, fontSize = 10.sp)
                                     }
                                 }
                                 BeichenButton(
-                                    text = "速率说明",
+                                    text = "说明",
                                     variant = BeichenButtonVariant.Ghost,
                                     height = 34.dp,
                                     onClick = cb.onShowRateHelp,
@@ -950,28 +1069,36 @@ private fun MainSettingsSheetBody(
                         }
 
                         1 -> {
-                            SectionHeader(title = "PHD2 导星算法（双轴独立）")
+                            if (prefs != null && algoCb != null) {
+                                SectionHeader(title = "实时步进微调")
+                                MainAlgoControlCard(
+                                    prefs = prefs,
+                                    revision = state.algoRevision,
+                                    cb = algoCb,
+                                )
+                            }
+                            SectionHeader(title = "双轴导星算法")
                             ChoiceRow("RA 算法", algoNames, state.raAlgo) { state.raAlgo = it }
                             ChoiceRow("DEC 算法", algoNames, state.decAlgo) { state.decAlgo = it }
-                            ChoiceRow("DEC 导星方向", decModeNames, state.decGuideMode) { state.decGuideMode = it }
+                            ChoiceRow("DEC 方向", decModeNames, state.decGuideMode) { state.decGuideMode = it }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 KeypadValueField(
-                                    label = "Dec 空程补偿",
+                                    label = "Dec 空程",
                                     value = state.decBacklashMs,
                                     unit = "ms",
                                     modifier = Modifier.weight(1f),
                                     onClick = { askNumber("Dec 空程补偿（ms）", state.decBacklashMs, allowDec = false) { state.decBacklashMs = it } },
                                 )
                                 KeypadValueField(
-                                    label = "预测PEC 蜗轮周期",
+                                    label = "蜗轮周期",
                                     value = state.pecPeriodSec,
                                     unit = "s",
                                     modifier = Modifier.weight(1f),
                                     onClick = { askNumber("蜗轮周期（秒）", state.pecPeriodSec) { state.pecPeriodSec = it } },
                                 )
                                 KeypadValueField(
-                                    label = "校准步长 (0=自动)",
+                                    label = "校准步长",
                                     value = state.calDurationMs,
                                     unit = "ms",
                                     modifier = Modifier.weight(1f),
@@ -980,38 +1107,53 @@ private fun MainSettingsSheetBody(
                             }
 
                             BeichenSwitchRow("ResistSwitch 快速换向", state.decFastSwitch, { state.decFastSwitch = it })
-                            BeichenSwitchRow("自动复用上次校准数据", state.autoLoadCalib, { state.autoLoadCalib = it }, subtitle = "设备与导星速率不变时跳过重校")
-                            BeichenSwitchRow("启用赤纬补偿 (1/cos δ)", state.decComp, { state.decComp = it }, subtitle = "高赤纬自动拉长 RA 脉冲（超 60° 限幅）")
-                            BeichenSwitchRow("启用导星脉冲输出", state.guideOutput, { state.guideOutput = it }, subtitle = "关闭后仅计算误差、不发脉冲")
-                            BeichenSwitchRow("赤道仪 Goto 时自动停止导星", state.stopOnGoto, { state.stopOnGoto = it })
-                            BeichenSwitchRow("中天翻转后反向输出赤纬", state.reverseDecAfterFlip, { state.reverseDecAfterFlip = it })
+                            BeichenSwitchRow("自动复用上次校准", state.autoLoadCalib, { state.autoLoadCalib = it })
+                            BeichenSwitchRow("赤纬补偿 (1/cos δ)", state.decComp, { state.decComp = it })
+                            BeichenSwitchRow("启用脉冲输出", state.guideOutput, { state.guideOutput = it })
+                            BeichenSwitchRow("Goto 时自动停导星", state.stopOnGoto, { state.stopOnGoto = it })
+                            BeichenSwitchRow("中天翻转后反向赤纬", state.reverseDecAfterFlip, { state.reverseDecAfterFlip = it })
+
+                            // 破坏性操作收进算法页底部并带二次确认，避免与保存并排误触
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .background(c.borderSubtle)
+                            )
+                            BeichenButton(
+                                text = "清除当前校准数据",
+                                icon = Icons.Rounded.DeleteSweep,
+                                variant = BeichenButtonVariant.DangerGhost,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { state.clearCalibConfirm = true },
+                            )
                         }
 
                         2 -> {
-                            SectionHeader(title = "丢星保护与质量突变检测")
+                            SectionHeader(title = "丢星保护与质量突变")
                             BeichenSwitchRow(
-                                title = "丢星后一直等待（PHD2 默认策略）",
-                                subtitle = "只提示丢星但不主动中止导星循环",
+                                title = "丢星后持续等待",
+                                subtitle = "仅提示丢星，不主动中止导星循环",
                                 checked = state.lostWaitForever,
                                 onCheckedChange = { state.lostWaitForever = it },
                             )
                             if (!state.lostWaitForever) {
                                 KeypadValueField(
-                                    label = "连续丢星多少帧自动停止（3~60）",
+                                    label = "连续丢星停止阈值",
                                     value = state.lostStopFrames,
                                     unit = "帧",
-                                    onClick = { askNumber("连续丢星停止帧数", state.lostStopFrames, allowDec = false) { state.lostStopFrames = it } },
+                                    onClick = { askNumber("连续丢星停止帧数 (3~60)", state.lostStopFrames, allowDec = false) { state.lostStopFrames = it } },
                                 )
                             }
                             BeichenSwitchRow(
-                                title = "星点质心质量变化检测",
-                                subtitle = "过云/遮挡导致通量突变时暂停修正",
+                                title = "星点通量突变检测",
+                                subtitle = "过云或遮挡时暂停修正脉冲",
                                 checked = state.massDetect,
                                 onCheckedChange = { state.massDetect = it },
                             )
                             if (state.massDetect) {
                                 KeypadValueField(
-                                    label = "质量变化容差（PHD2 默认 50%）",
+                                    label = "通量变化容差",
                                     value = state.massPct,
                                     unit = "%",
                                     onClick = { askNumber("质量变化容差（%）", state.massPct) { state.massPct = it } },
@@ -1020,28 +1162,26 @@ private fun MainSettingsSheetBody(
                         }
 
                         else -> {
-                            SectionHeader(title = "主题与工作模式")
+                            SectionHeader(title = "显示与模式")
                             BeichenSwitchRow(
                                 title = "天文夜间红光模式",
-                                subtitle = "深红低刺激视觉主题，保护暗适应视力",
                                 checked = BeichenThemeState.nightRed,
                                 onCheckedChange = { BeichenThemeState.setNightRed(ctx, it) },
                             )
                             BeichenSwitchRow(
-                                title = "演示模式（合成星场 + 模拟赤道仪）",
-                                subtitle = "无需连接硬件即可体验完整校准与导星闭环",
+                                title = "离线演示模式",
+                                subtitle = "合成星场 + 虚拟赤道仪",
                                 checked = state.demoMode,
                                 onCheckedChange = { state.demoMode = it },
                             )
-                            SectionHeader(title = "主控台模块显示")
-                            BeichenSwitchRow("显示连接/导星工具栏", state.showToolbar, { state.showToolbar = it })
-                            BeichenSwitchRow("显示误差曲线图", state.showGraph, { state.showGraph = it })
-                            BeichenSwitchRow("显示误差散点图", state.showScatter, { state.showScatter = it })
-                            BeichenSwitchRow("显示 100×100 星点放大图", state.showStarImage, { state.showStarImage = it })
-                            BeichenSwitchRow("相机叠加靶心线", state.showBullseye, { state.showBullseye = it })
+                            SectionHeader(title = "主控台模块")
+                            BeichenSwitchRow("误差曲线图", state.showGraph, { state.showGraph = it })
+                            BeichenSwitchRow("误差散点图", state.showScatter, { state.showScatter = it })
+                            BeichenSwitchRow("星点放大图", state.showStarImage, { state.showStarImage = it })
+                            BeichenSwitchRow("相机靶心线", state.showBullseye, { state.showBullseye = it })
                             BeichenSwitchRow(
-                                title = "启用 PHD2 兼容服务器模式",
-                                subtitle = "监听 TCP 端口 ${GuideServer.PORT}，供外部拍摄软件联动",
+                                title = "PHD2 兼容服务器",
+                                subtitle = "TCP 端口 ${GuideServer.PORT}",
                                 checked = state.serverMode,
                                 onCheckedChange = { state.serverMode = it },
                             )
@@ -1049,24 +1189,28 @@ private fun MainSettingsSheetBody(
                     }
                 }
             }
+
+            // 滚动区底部 24dp 渐隐遮罩，消除截断感并提示可滚动
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(24.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, c.surface)
+                        )
+                    )
+            )
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
-        // 底部固定保存栏
+        // 底部固定保存栏（仅保留取消与保存，消除破坏性按钮误触）
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
         ) {
-            BeichenButton(
-                text = "清除校准",
-                variant = BeichenButtonVariant.Outlined,
-                onClick = {
-                    cb.onClearCalibration()
-                    state.settingsOpen = false
-                },
-            )
-            Spacer(Modifier.weight(1f))
             BeichenButton(
                 text = "取消",
                 variant = BeichenButtonVariant.Ghost,
@@ -1098,9 +1242,8 @@ private fun MainSettingsSheetBody(
         Dialog(onDismissRequest = { camPickerOpen = false }) {
             Surface(
                 modifier = Modifier.widthIn(min = 280.dp, max = 380.dp),
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(20.dp),
                 color = c.surface,
-                border = BorderStroke(1.dp, c.border),
             ) {
                 Column(
                     modifier = Modifier
@@ -1110,7 +1253,7 @@ private fun MainSettingsSheetBody(
                 ) {
                     Text("选择 UVC 相机分辨率", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     val options = buildList {
-                        add((0 to 0) to "自动（优先 ≤640×480 最稳档位）")
+                        add((0 to 0) to "自动（优先 ≤640×480）")
                         state.camSupportedSizes.forEach { add(it to CameraModes.label(it)) }
                     }
                     options.forEach { (sz, label) ->
@@ -1118,21 +1261,20 @@ private fun MainSettingsSheetBody(
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .clickable {
                                     state.camSelW = sz.first
                                     state.camSelH = sz.second
                                     camPickerOpen = false
                                 },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (active) c.accentSoft else c.surfaceInput,
-                            border = BorderStroke(1.dp, if (active) c.borderAccent else c.borderSubtle),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (active) c.surfaceHighest else c.surfaceElevated,
                         ) {
                             Text(
                                 text = label,
                                 color = if (active) c.accent else c.textPrimary,
                                 fontSize = 12.sp,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             )
                         }
                     }

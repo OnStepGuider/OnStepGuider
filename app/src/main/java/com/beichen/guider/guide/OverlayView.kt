@@ -39,8 +39,8 @@ class OverlayView @JvmOverloads constructor(
     var onTransformChanged: (() -> Unit)? = null
 
     private val crossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#804FD1C5")
-        strokeWidth = 2f
+        color = Color.parseColor("#6645D6C0")
+        strokeWidth = 1.6f
     }
     private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE

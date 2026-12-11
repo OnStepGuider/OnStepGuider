@@ -115,10 +115,13 @@ class MainActivity : AppCompatActivity() {
                 android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             window.attributes = attrs
         }
-        val base = (8 * resources.displayMetrics.density).toInt()
+        val minH = (16 * resources.displayMetrics.density).toInt()
+        val topBase = (8 * resources.displayMetrics.density).toInt()
+        val botBase = (10 * resources.displayMetrics.density).toInt()
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(b.root) { v, insets ->
             val cut = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.displayCutout())
-            v.setPadding(base + cut.left, base + cut.top, base + cut.right, base + cut.bottom)
+            val symH = maxOf(cut.left, cut.right, minH)
+            v.setPadding(symH, maxOf(topBase, cut.top), symH, maxOf(botBase, cut.bottom))
             insets
         }
     }
@@ -128,11 +131,12 @@ class MainActivity : AppCompatActivity() {
         com.beichen.guider.ui.theme.BeichenThemeState.init(this)
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
+        b.previewBox.clipToOutline = true
+        prefs = Prefs(this)
         installComposeConsoleOverlays()
         // 导星时人根本不在手机边，屏幕自动熄了就等于断线看不到状态：直接钉住常亮
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyLandscapeFullscreen()
-        prefs = Prefs(this)
         // 出帧限频按上次设的「间隔」来：0.1–0.2s 时允许 5–10fps，别被固定 4fps 卡住
         FrameHub.configureGap(prefs.exposureMs)
         FrameHub.expectedFrameGapMs = prefs.exposureMs
@@ -1073,161 +1077,15 @@ class MainActivity : AppCompatActivity() {
     // 直到星点图那一行至少拿到 56dp。
 
     private fun fitLayout() {
-        val dm = resources.displayMetrics
-        // ① 横屏右栏宽度：最多占屏宽 46%（小屏手机上 400dp 会把预览区挤得很窄）
-        val col = b.panelsRow.parent as? android.view.ViewGroup
-        if (col != null && col !== b.root && col.layoutParams.width > 0) {
-            val cap = (dm.widthPixels * 0.46f).toInt()
-            if (col.layoutParams.width > cap) {
-                col.layoutParams.width = cap
-                col.requestLayout()
-            }
-        }
-        // ② 星点图/散点图保底高度
-        b.root.post { ensurePanelsRoom(0) }
-        // ③ 屏幕实际尺寸读出来，右栏塞不下就整体缩字号/格高
-        b.root.postDelayed({ autoFitUi() }, 500L)
+        // 新版 Hero 双栏布局已针对 360dp 横屏原生留足呼吸空间，无需强制压缩组件高度
     }
 
-    /**
-     * @param level 0=原样测量；1..3=逐级压缩（误差曲线 → 日志 → 再压曲线）
-     */
-    private fun ensurePanelsRoom(level: Int) {
-        val row = b.panelsRow
-        if (row.visibility != View.VISIBLE) return
-        val need = dp(56)
-        if (row.height >= need) return
-        if (level >= 4) return // 已经压到底了，不再折腾
-
-        when (level) {
-            0 -> {
-                // 先压最不重要的：误差曲线 56→40dp、日志压成 1 行
-                (b.traceView.layoutParams as? ViewGroup.LayoutParams)?.let {
-                    it.height = dp(40)
-                    b.traceView.layoutParams = it
-                }
-                b.tvLog.minHeight = dp(20)
-                b.graphPanel.setPadding(dp(8), dp(3), dp(8), dp(3))
-            }
-            1 -> {
-                // 再压工具栏和方向键
-                (b.toolbarRow.layoutParams as? ViewGroup.LayoutParams)?.let {
-                    it.height = dp(32)
-                    b.toolbarRow.layoutParams = it
-                }
-                (b.padBox.layoutParams as? ViewGroup.LayoutParams)?.let {
-                    it.height = dp(24)
-                    b.padBox.layoutParams = it
-                }
-                b.tvStarLine.setPadding(dp(8), dp(2), dp(8), dp(2))
-            }
-            2 -> {
-                // 误差曲线再矮一档，日志留着（日志能看出连没连上、相机走的哪条路）
-                (b.traceView.layoutParams as? ViewGroup.LayoutParams)?.let {
-                    it.height = dp(28)
-                    b.traceView.layoutParams = it
-                }
-                b.graphPanel.setPadding(dp(6), dp(2), dp(6), dp(2))
-            }
-            3 -> {
-                // 实在没地方了，才把日志整行让出来
-                b.tvLog.visibility = View.GONE
-            }
-        }
-        b.root.post { ensurePanelsRoom(level + 1) }
-    }
-
-    /** 把整套主界面按 k 缩放：格高、字号、工具栏/方向键高度、误差曲线高度一起缩 */
     private fun applyUiScale(k: Float) {
         uiScale = k
         rebuildAlgoStrip()
-        val d = resources.displayMetrics.density
-        (b.toolbarRow.layoutParams as? ViewGroup.LayoutParams)?.let {
-            it.height = (38 * d * k).toInt()
-            b.toolbarRow.layoutParams = it
-        }
-        (b.padBox.layoutParams as? ViewGroup.LayoutParams)?.let {
-            it.height = (26 * d * k).toInt()
-            b.padBox.layoutParams = it
-        }
-        // 曲线画布仅在使用固定高度时才按比例缩放；若布局已用 weight=1 填满父容器则保持自动撑满
-        if (traceBaseH == 0 && b.traceView.layoutParams.height > 0) {
-            traceBaseH = b.traceView.layoutParams.height
-        }
-        if (traceBaseH > 0) {
-            (b.traceView.layoutParams as? ViewGroup.LayoutParams)?.let {
-                it.height = (traceBaseH * k).toInt()
-                b.traceView.layoutParams = it
-            }
-        }
-        b.tvLog.minHeight = (24 * d * k).toInt()
-    }
-
-    /**
-     * 读真实屏幕尺寸 + 自动适配。
-     * 日志框在横屏右栏是 layout_weight=1，剩余空间全给它；
-     * 它被压到 34dp 以下就说明上面的固定行已经把竖栏吃满了（表现就是最后一行被顶出屏幕），
-     * 这时把整体缩放降一档再测，直到塞得下为止。
-     */
-    /**
-     * 读真实屏幕尺寸 + 自动适配。
-     * 做法：把右栏里除日志以外的固定行高度加起来（日志是 weight=1，剩余空间都给它），
-     * 再留一行日志的余量；塞不下就整体缩放降一档重测，实在太小就先把误差曲线收起来，
-     * 保证参数格和日志永远都在屏幕内。
-     */
-    private fun autoFitUi() {
-        val info = ScreenInfo.read(this)
-        appendLog("屏幕 ${info.text()}")
-        // 竖屏用不着：高度足够，只有横屏右栏会被挤
-        if (!info.landscape) return
-        // 右栏的锚点用 padBox（它一直在右栏里；toolbarRow 现在并到标题行了）
-        val col = b.algoStrip.parent as? ViewGroup ?: return
-        val d = resources.displayMetrics.density
-        // 系统导航条/挖孔会盖在窗口最底下，内容贴到底边就会被切掉一截
-        val padB = info.navBarPx + (4 * d).toInt()
-        if (info.navBarPx > 0 || info.cutoutPx > 0) {
-            b.root.setPadding(b.root.paddingLeft, b.root.paddingTop, b.root.paddingRight,
-                maxOf(b.root.paddingBottom, padB))
-        }
-
-        fun fixedSum(v: ViewGroup): Int {
-            var sum = 0
-            for (i in 0 until v.childCount) {
-                val c = v.getChildAt(i)
-                if (c.visibility == View.GONE) continue
-                if (c === b.tvLog) continue
-                val lp = c.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
-                sum += c.height + lp.topMargin + lp.bottomMargin
-            }
-            return sum
-        }
-
-        fun check(k: Float) {
-            val cur = b.algoStrip.parent as? ViewGroup ?: return
-            if (cur !== col) return
-            // 给底部日志留 24dp（足够显示 1-2 行状态），不再误隐藏误差曲线
-            val need = fixedSum(cur) + (24 * d * k).toInt()
-            android.util.Log.i("北辰布局", "fit k=$k fixed=${fixedSum(cur)} colH=${cur.height} logH=${b.tvLog.height} need=$need logTop=${b.tvLog.top}")
-            if (need <= cur.height) {
-                if (k < 0.999f) {
-                    appendLog("界面自适应：缩放 ${(k * 100).toInt()}%（屏幕 ${info.dpW}×${info.dpH}dp）")
-                }
-                return
-            }
-            if (k <= 0.72f) return
-            val next = k - 0.04f
-            applyUiScale(next)
-            b.root.postDelayed({ check(next) }, 160L)
-        }
-
-        applyUiScale(1.0f)
-        // 等这一帧量完再看高度：applyUiScale 刚改了 layoutParams，
-        // 立刻读 child.height 拿到的还是上一档的旧值，判断会错（真机上就是这么漏的）
-        b.root.postDelayed({ check(1.0f) }, 180L)
     }
 
     private fun applyDisplayPrefs() {
-        b.toolbarRow.visibility = if (prefs.showToolbar) View.VISIBLE else View.GONE
         b.starPanel.visibility = if (prefs.showStarImage) View.VISIBLE else View.GONE
         b.scatterPanel.visibility = if (prefs.showScatter) View.VISIBLE else View.GONE
         b.panelsRow.visibility =
@@ -1307,6 +1165,18 @@ class MainActivity : AppCompatActivity() {
         bindMovePad()
 
         b.tvLinkStatus.setOnClickListener {
+            if (prefs.demoMode) {
+                overlayState.demoInfoDialog = true
+                return@setOnClickListener
+            }
+            if (Core.client.isReady()) {
+                overlayState.disconnectDialog = true
+            } else {
+                startActivity(Intent(this, ConnectActivity::class.java))
+            }
+        }
+
+        b.tvLog.setOnClickListener {
             overlayState.linkInfoText =
                 "${if (Core.client.isReady()) b.tvLinkStatus.text else "未连接"}\n\n" +
                     "比例：%.2f″/px（%.0fmm / %.2fµm / bin%d）\n".format(
@@ -1329,47 +1199,50 @@ class MainActivity : AppCompatActivity() {
     /**
      * 主界面右侧规范化双轴算法控台（Jetpack Compose 2 列严格对齐卡片）。
      */
+    private fun buildAlgoCallbacks(): AlgoStripCallbacks = AlgoStripCallbacks(
+        onChooseAlgo = { forRa -> chooseAlgo(forRa) },
+        onBumpParam = { axis, algo, idx, spec, dir ->
+            val cur = AlgoSpecs.read(prefs, axis, algo, idx)
+            val nv = (cur + dir * spec.step).coerceIn(spec.min, spec.max)
+            AlgoSpecs.write(prefs, axis, algo, idx, nv)
+            algoStripRevision.intValue++
+            overlayState.algoRevision++
+            appendLog("$axis ${algoNames[algo]} ${spec.label} = ${spec.format(nv)}")
+        },
+        onParamHelp = { axis, algo, idx, spec -> showParamHelp(axis, algo, idx, spec) },
+        onBumpLimit = { axis, dir ->
+            val cur = if (axis == "RA") prefs.maxRaPulseMs else prefs.maxDecPulseMs
+            val nv = (cur + dir * 100).coerceIn(50, 8000)
+            if (axis == "RA") prefs.maxRaPulseMs = nv else prefs.maxDecPulseMs = nv
+            algoStripRevision.intValue++
+            overlayState.algoRevision++
+            appendLog("$axis 限长 = ${nv}ms")
+        },
+        onLimitHelp = { axis -> showLimitHelp(axis) },
+        onChooseDecMode = {
+            val labels = arrayOf("自动（双向都可修正）", "仅北", "仅南", "关闭")
+            AlertDialog.Builder(this)
+                .setTitle("DEC 导星方向")
+                .setSingleChoiceItems(labels, prefs.decGuideMode.coerceIn(0, 3)) { d, which ->
+                    prefs.decGuideMode = which
+                    d.dismiss()
+                    refreshAlgoStrip()
+                    appendLog("DEC 导星方向 = ${labels[which]}")
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        },
+    )
+
     private fun setupAlgoStrip() {
         val box = b.algoStrip
         box.removeAllViews()
-        val cb = AlgoStripCallbacks(
-            onChooseAlgo = { forRa -> chooseAlgo(forRa) },
-            onBumpParam = { axis, algo, idx, spec, dir ->
-                val cur = AlgoSpecs.read(prefs, axis, algo, idx)
-                val nv = (cur + dir * spec.step).coerceIn(spec.min, spec.max)
-                AlgoSpecs.write(prefs, axis, algo, idx, nv)
-                algoStripRevision.intValue++
-                appendLog("$axis ${algoNames[algo]} ${spec.label} = ${spec.format(nv)}")
-            },
-            onParamHelp = { axis, algo, idx, spec -> showParamHelp(axis, algo, idx, spec) },
-            onBumpLimit = { axis, dir ->
-                val cur = if (axis == "RA") prefs.maxRaPulseMs else prefs.maxDecPulseMs
-                val nv = (cur + dir * 100).coerceIn(50, 8000)
-                if (axis == "RA") prefs.maxRaPulseMs = nv else prefs.maxDecPulseMs = nv
-                algoStripRevision.intValue++
-                appendLog("$axis 限长 = ${nv}ms")
-            },
-            onLimitHelp = { axis -> showLimitHelp(axis) },
-            onChooseDecMode = {
-                val labels = arrayOf("自动（双向都可修正）", "仅北", "仅南", "关闭")
-                AlertDialog.Builder(this)
-                    .setTitle("DEC 导星方向")
-                    .setSingleChoiceItems(labels, prefs.decGuideMode.coerceIn(0, 3)) { d, which ->
-                        prefs.decGuideMode = which
-                        d.dismiss()
-                        refreshAlgoStrip()
-                        appendLog("DEC 导星方向 = ${labels[which]}")
-                    }
-                    .setNegativeButton("取消", null)
-                    .show()
-            },
-        )
         val cv = androidx.compose.ui.platform.ComposeView(this).apply {
             setContent {
-                MainAlgoControlCard(
+                MainAlgoSummaryChip(
                     prefs = prefs,
                     revision = algoStripRevision.intValue,
-                    cb = cb,
+                    onOpenAlgo = { showSettings(initialTab = 1) },
                 )
             }
         }
@@ -1384,6 +1257,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun rebuildAlgoStrip() {
         algoStripRevision.intValue++
+        overlayState.algoRevision++
     }
 
     /** 限长说明 + 恢复默认（PHD2 的 Max RA / Max Dec duration） */
@@ -1532,30 +1406,31 @@ class MainActivity : AppCompatActivity() {
                 ColorStateList(states, intArrayOf(pressedText, dim(normalText), normalText))
             )
         }
-        val panel2 = getColor(com.beichen.guider.R.color.bg_panel_2)
+        val surface2 = getColor(com.beichen.guider.R.color.surface_1)
+        val surface3 = getColor(com.beichen.guider.R.color.surface_2)
         val accent = getColor(com.beichen.guider.R.color.accent)
-        val accentLight = getColor(com.beichen.guider.R.color.accent_pressed)
-        val danger = getColor(com.beichen.guider.R.color.danger)
-        val clear = 0x00000000
-        val darkText = 0xFF042823.toInt()
+        val accentFill = getColor(com.beichen.guider.R.color.accent_fill)
+        val accentPressed = getColor(com.beichen.guider.R.color.accent_pressed)
+        val onAccent = getColor(com.beichen.guider.R.color.on_accent)
+        val textPri = getColor(com.beichen.guider.R.color.text_primary)
+        val textSec = getColor(com.beichen.guider.R.color.text_secondary)
 
-        val circleBg = 0xFF1B2635.toInt()
-        tint(b.btnConnect, circleBg, accent, getColor(com.beichen.guider.R.color.text_primary), darkText)
-        tint(b.btnGuide, accent, accentLight, darkText, darkText)
-        tint(b.btnTools, circleBg, accent, getColor(com.beichen.guider.R.color.text_primary), darkText)
-        tint(b.btnSettings, circleBg, accent, getColor(com.beichen.guider.R.color.text_primary), darkText)
+        tint(b.btnConnect, surface2, surface3, textPri, accent)
+        tint(b.btnGuide, accentFill, accentPressed, onAccent, onAccent)
+        tint(b.btnTools, surface2, surface3, textSec, accent)
+        tint(b.btnSettings, surface2, surface3, textSec, accent)
 
-        // 方向键那排是 TextView + 纯色方块，文字也要在按下时转深色才看得清
+        // 悬浮十字方向键：按下时文字/符号点亮为 accent；右上 STOP 键保持纯白文字
         val padStates = arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf())
-        fun padText(v: TextView, normal: Int) {
-            v.setTextColor(ColorStateList(padStates, intArrayOf(darkText, normal)))
+        fun padText(v: TextView, normal: Int, pressed: Int = accent) {
+            v.setTextColor(ColorStateList(padStates, intArrayOf(pressed, normal)))
         }
-        padText(b.btnPadN, getColor(com.beichen.guider.R.color.text_primary))
-        padText(b.btnPadS, getColor(com.beichen.guider.R.color.text_primary))
-        padText(b.btnPadE, getColor(com.beichen.guider.R.color.text_primary))
-        padText(b.btnPadW, getColor(com.beichen.guider.R.color.text_primary))
-        padText(b.btnPadStop, danger)
-        padText(b.btnPadGear, accent)
+        padText(b.btnPadN, textPri)
+        padText(b.btnPadS, textPri)
+        padText(b.btnPadE, textPri)
+        padText(b.btnPadW, textPri)
+        padText(b.btnPadStop, 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt())
+        padText(b.btnPadGear, accent, textPri)
     }
 
     /**
@@ -1808,11 +1683,8 @@ class MainActivity : AppCompatActivity() {
 
         val raArc = -s.raCorrPx * prefs.pixelScale
         val decArc = -s.decCorrPx * prefs.pixelScale
+        b.tvRms.text = "RMS %.2f″".format(s.rmsArcsec)
         b.tvErr.text = "RA %+.2f″  DEC %+.2f″".format(raArc, decArc)
-        b.tvRms.text =
-            "RMS %.2f″ / 赤经%.2f″ 赤纬%.2f″   脉冲 W %dms N %dms".format(
-                s.rmsArcsec, abs(raArc), abs(decArc), s.pulseRaMs, s.pulseDecMs
-            )
         server.notifyGuideStep(s)
     }
 
@@ -2085,19 +1957,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateGuideInfo() {
-        b.tvRms.text = "RMS —   比例 %.2f″/px  导星速率 %s%s".format(
+        b.tvRms.text = "RMS —"
+        b.tvErr.text = "%.2f″/px · %s".format(
             prefs.pixelScale,
-            prefs.pulseRateText(),
-            if (prefs.pulseRateInRange) "" else "（${prefs.pulseRateVerdict()}）"
+            prefs.pulseRateText().substringBefore("（"),
         )
-        b.tvErr.text = "RA —  DEC —"
     }
 
     private fun appendLog(line: String) {
         if (line.isEmpty()) return
-        if (logLines.size >= 4) logLines.removeFirst()
+        if (logLines.size >= 8) logLines.removeFirst()
         logLines.addLast(line)
-        b.tvLog.text = logLines.joinToString("\n")
+        b.tvLog.text = line
     }
 
     private fun dimColor(c: Int) = (c and 0x00FFFFFF) or 0x59000000
@@ -2304,8 +2175,9 @@ class MainActivity : AppCompatActivity() {
 
         onRateUpdated = { syncOverlayRate() }
 
+        val algoCallbacks = buildAlgoCallbacks()
         val overlayView = androidx.compose.ui.platform.ComposeView(this).apply {
-            setContent { MainConsoleOverlayHost(overlayState, callbacks) }
+            setContent { MainConsoleOverlayHost(overlayState, callbacks, prefs = prefs, algoCb = algoCallbacks) }
         }
         addContentView(
             overlayView,
@@ -2989,8 +2861,9 @@ class MainActivity : AppCompatActivity() {
     private class IntChoice(var value: Int)
     private class BoolChoice(var value: Boolean)
 
-    private fun showSettings() {
+    private fun showSettings(initialTab: Int = 0) {
         val s = overlayState
+        s.initialSettingsTab = initialTab
         s.demoMode = prefs.demoMode
         s.showToolbar = prefs.showToolbar
         s.showGraph = prefs.showGraph

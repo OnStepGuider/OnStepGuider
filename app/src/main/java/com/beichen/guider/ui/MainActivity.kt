@@ -26,6 +26,13 @@ import com.beichen.guider.camera.UvcFragment
 import com.beichen.guider.R
 import com.beichen.guider.databinding.ActivityMainBinding
 import com.beichen.guider.demo.DemoHarness
+import com.beichen.guider.ui.components.BeichenLandscapeTabBar
+import com.beichen.guider.ui.components.BeichenPortraitDock
+import com.beichen.guider.ui.components.BeichenTab
+import com.beichen.guider.ui.components.EXTRA_OPEN_TOOLS
+import com.beichen.guider.ui.components.switchBeichenTab
+import com.beichen.guider.ui.theme.applyOrientationPreference
+import com.beichen.guider.ui.theme.configureAstroWindow
 import com.beichen.guider.guide.AlgoParam
 import com.beichen.guider.guide.AlgoSpecs
 import com.beichen.guider.guide.AssistantReport
@@ -97,33 +104,210 @@ class MainActivity : AppCompatActivity() {
         const val REQ_CAMERA = 71
     }
 
+    private var dpadPortraitOpen = false
+    private val dpadAutoHideRunnable = Runnable {
+        if (isPortraitMode()) {
+            dpadPortraitOpen = false
+            syncDpadVisibility()
+        }
+    }
+
+    private fun isPortraitMode(): Boolean {
+        val dm = resources.displayMetrics
+        return dm.heightPixels >= dm.widthPixels
+    }
+
+    private fun syncDpadVisibility() {
+        val portrait = isPortraitMode()
+        if (!portrait) {
+            b.padBox.visibility = View.VISIBLE
+            b.btnDpadToggle.visibility = View.GONE
+            b.padBox.removeCallbacks(dpadAutoHideRunnable)
+        } else {
+            b.padBox.visibility = if (dpadPortraitOpen) View.VISIBLE else View.GONE
+            b.btnDpadToggle.visibility = if (dpadPortraitOpen) View.GONE else View.VISIBLE
+            b.btnDpadToggle.text = "✥ ${prefs.moveGearText()}"
+            b.padBox.removeCallbacks(dpadAutoHideRunnable)
+            if (dpadPortraitOpen) {
+                b.padBox.postDelayed(dpadAutoHideRunnable, 6000L)
+            }
+        }
+    }
+
     /**
-     * 横屏全屏：横过来时顶上那条状态栏白占一整块高度（看着就是「上边空了一块」）。
-     * 横屏直接沉浸式，状态栏和导航栏都收起来、从屏幕边缘开始画；竖屏不动（时间电量还得看得见）。
-     * 屏幕切角/刘海的位置用 displayCutout 的 insets 当 padding 让开，别让内容钻到切角下面。
+     * 横竖屏自适应窗口与安全边距（兼容小屏 16:9、主流 20:9/21:9、三键导航栏、挖孔屏及平板）。
      */
     private fun applyLandscapeFullscreen() {
-        if (resources.configuration.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE) return
-        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
-        val ctl = androidx.core.view.WindowInsetsControllerCompat(window, window.decorView)
-        ctl.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-        ctl.systemBarsBehavior =
-            androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-            val attrs = window.attributes
-            attrs.layoutInDisplayCutoutMode =
-                android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            window.attributes = attrs
-        }
-        val minH = (16 * resources.displayMetrics.density).toInt()
-        val topBase = (8 * resources.displayMetrics.density).toInt()
-        val botBase = (10 * resources.displayMetrics.density).toInt()
+        configureAstroWindow(
+            keepScreenOn = true,
+            nightRed = com.beichen.guider.ui.theme.BeichenThemeState.nightRed,
+        )
+        applyOrientationPreference(prefs.orientationMode, forceLock = false)
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(b.root) { v, insets ->
             val cut = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.displayCutout())
-            val symH = maxOf(cut.left, cut.right, minH)
-            v.setPadding(symH, maxOf(topBase, cut.top), symH, maxOf(botBase, cut.bottom))
+            val sys = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            val dm = resources.displayMetrics
+            val dpW = dm.widthPixels / dm.density
+            val minH = if (dpW < 350f) dp(12) else dp(16)
+            if (isPortraitMode()) {
+                val topP = maxOf(sys.top, cut.top) + dp(6)
+                val botP = maxOf(sys.bottom, cut.bottom) + dp(10)
+                v.setPadding(minH, topP, minH, botP)
+            } else {
+                val symH = maxOf(cut.left, cut.right, minH)
+                v.setPadding(symH, maxOf(dp(8), cut.top), symH, maxOf(dp(10), cut.bottom))
+            }
+            // 安全区确定后再按真实可用高度微调各区块尺寸，防止小屏/三键导航挤压曲线
+            b.mainBody.post { applyOrientationLayout() }
             insets
         }
+    }
+
+    /**
+     * 原地横竖屏 + 多分辨率响应式重排（绝不移除或重挂 previewBox / UvcFragment，保证导星与相机零中断）。
+     */
+    private fun applyOrientationLayout() {
+        val dm = resources.displayMetrics
+        val portrait = isPortraitMode()
+        val dpW = dm.widthPixels / dm.density
+        val dpH = dm.heightPixels / dm.density
+
+        // 顶栏自适应：竖屏或窄横屏自动隐去品牌文字，避免挤爆顶栏（给四页横向切换条留足空间）
+        b.tvBrandName.visibility = if (portrait || dpW < 820f) View.GONE else View.VISIBLE
+        b.navGroupLand.visibility = if (portrait) View.GONE else View.VISIBLE
+        b.portraitDock.visibility = if (portrait) View.VISIBLE else View.GONE
+        b.tvLinkStatus.maxWidth = when {
+            portrait && dpW < 345f -> dp(82)
+            portrait -> dp(104)
+            dpW < 680f -> dp(96)
+            else -> dp(120)
+        }
+
+        b.mainBody.orientation = if (portrait) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+
+        // 估算/读取 mainBody 真实可用高度（已扣除状态栏、三键导航栏、顶栏与 Dock）
+        val bodyH = if (b.mainBody.height > dp(160)) {
+            b.mainBody.height
+        } else {
+            val estReserved = if (portrait) dp(168) else dp(64)
+            (dm.heightPixels - estReserved).coerceAtLeast(dp(220))
+        }
+        val bodyHDp = bodyH / dm.density
+
+        // 底部微遥测与主按钮高度按屏幕高度自适应（兼容 16:9 短屏 360×640dp 与高屏 412×915dp）
+        val isShortPortrait = portrait && bodyHDp < 520f
+        val isCompactLand = !portrait && (dpW < 680f || dpH < 340f)
+        val sq = when {
+            isShortPortrait -> dp(64)
+            portrait && bodyHDp >= 680f -> dp(90)
+            portrait -> dp(80)
+            isCompactLand -> dp(64)
+            !portrait && dpH >= 500f -> dp(88)
+            else -> dp(76)
+        }
+        val guideBtnH = if (isShortPortrait || isCompactLand) dp(44) else dp(52)
+
+        // 相机视窗：横屏左半宽撑满高；竖屏在 4:3 与 37% 可用高度之间取小值，保证短屏也给误差曲线留足 ≥100dp
+        val prevLp = b.previewBox.layoutParams as LinearLayout.LayoutParams
+        if (portrait) {
+            val contentW = (dm.widthPixels - b.root.paddingLeft - b.root.paddingRight).coerceAtLeast(dp(240))
+            val h43 = contentW * 3 / 4
+            val maxByBody = (bodyH * if (isShortPortrait) 0.34f else 0.38f).toInt()
+            prevLp.width = LinearLayout.LayoutParams.MATCH_PARENT
+            prevLp.height = minOf(h43, maxByBody).coerceIn(dp(136), dp(300))
+            prevLp.weight = 0f
+        } else {
+            prevLp.width = 0
+            prevLp.height = LinearLayout.LayoutParams.MATCH_PARENT
+            prevLp.weight = 1.06f
+        }
+        b.previewBox.layoutParams = prevLp
+
+        // 遥测与控制区
+        val rightLp = b.rightCol.layoutParams as LinearLayout.LayoutParams
+        if (portrait) {
+            rightLp.width = LinearLayout.LayoutParams.MATCH_PARENT
+            rightLp.height = 0
+            rightLp.weight = 1f
+            rightLp.marginStart = 0
+            rightLp.topMargin = if (isShortPortrait) dp(6) else dp(10)
+        } else {
+            rightLp.width = 0
+            rightLp.height = LinearLayout.LayoutParams.MATCH_PARENT
+            rightLp.weight = 0.98f
+            rightLp.marginStart = dp(12)
+            rightLp.topMargin = 0
+        }
+        b.rightCol.layoutParams = rightLp
+
+        b.tvRms.textSize = when {
+            isShortPortrait -> 18f
+            portrait -> 22f
+            isCompactLand -> 18f
+            else -> 20f
+        }
+
+        b.bottomSection.orientation = if (portrait) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        val botLp = b.bottomSection.layoutParams as LinearLayout.LayoutParams
+        botLp.height = if (portrait) LinearLayout.LayoutParams.WRAP_CONTENT else sq
+        botLp.topMargin = if (isShortPortrait) dp(6) else dp(8)
+        b.bottomSection.layoutParams = botLp
+
+        val miniLp = b.telemetryMiniRow.layoutParams as LinearLayout.LayoutParams
+        miniLp.width = if (portrait) LinearLayout.LayoutParams.MATCH_PARENT else LinearLayout.LayoutParams.WRAP_CONTENT
+        miniLp.height = if (portrait) sq else LinearLayout.LayoutParams.MATCH_PARENT
+        b.telemetryMiniRow.layoutParams = miniLp
+
+        (b.starPanel.layoutParams as LinearLayout.LayoutParams).apply {
+            width = sq; height = sq
+            b.starPanel.layoutParams = this
+        }
+        (b.scatterPanel.layoutParams as LinearLayout.LayoutParams).apply {
+            width = sq; height = sq
+            b.scatterPanel.layoutParams = this
+        }
+
+        b.tvLogPortrait.visibility = if (portrait) View.VISIBLE else View.GONE
+        b.tvLogPortrait.maxLines = if (isShortPortrait) 3 else 4
+        b.tvLog.visibility = if (portrait) View.GONE else View.VISIBLE
+
+        val thumbLp = b.thumbZone.layoutParams as LinearLayout.LayoutParams
+        if (portrait) {
+            thumbLp.width = LinearLayout.LayoutParams.MATCH_PARENT
+            thumbLp.height = LinearLayout.LayoutParams.WRAP_CONTENT
+            thumbLp.weight = 0f
+            thumbLp.marginStart = 0
+            thumbLp.topMargin = if (isShortPortrait) dp(6) else dp(8)
+        } else {
+            thumbLp.width = 0
+            thumbLp.height = LinearLayout.LayoutParams.MATCH_PARENT
+            thumbLp.weight = 1f
+            thumbLp.marginStart = dp(10)
+            thumbLp.topMargin = 0
+        }
+        b.thumbZone.layoutParams = thumbLp
+
+        val barLp = b.toolbarRow.layoutParams as LinearLayout.LayoutParams
+        barLp.height = if (portrait) guideBtnH else (sq - dp(20)).coerceAtLeast(dp(40))
+        barLp.topMargin = if (portrait) 0 else dp(4)
+        b.toolbarRow.layoutParams = barLp
+
+        val dockLp = b.portraitDock.layoutParams as LinearLayout.LayoutParams
+        dockLp.height = if (isShortPortrait) dp(52) else dp(58)
+        dockLp.topMargin = if (isShortPortrait) dp(6) else dp(8)
+        b.portraitDock.layoutParams = dockLp
+
+        syncDpadVisibility()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        configureAstroWindow(
+            keepScreenOn = true,
+            nightRed = com.beichen.guider.ui.theme.BeichenThemeState.nightRed,
+        )
+        applyOrientationLayout()
+        b.root.requestApplyInsets()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -137,6 +321,7 @@ class MainActivity : AppCompatActivity() {
         // 导星时人根本不在手机边，屏幕自动熄了就等于断线看不到状态：直接钉住常亮
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyLandscapeFullscreen()
+        applyOrientationLayout()
         // 出帧限频按上次设的「间隔」来：0.1–0.2s 时允许 5–10fps，别被固定 4fps 卡住
         FrameHub.configureGap(prefs.exposureMs)
         FrameHub.expectedFrameGapMs = prefs.exposureMs
@@ -411,6 +596,12 @@ class MainActivity : AppCompatActivity() {
     @Suppress("DEPRECATION")
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_TOOLS, false)) {
+            intent.removeExtra(EXTRA_OPEN_TOOLS)
+            showTools()
+            return
+        }
         if (handlePtpAttached(intent)) return
         when (intent.action) {
             android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
@@ -1150,18 +1341,7 @@ class MainActivity : AppCompatActivity() {
 
         b.btnSettings.setOnClickListener { showSettings() }
         b.btnTools.setOnClickListener { showTools() }
-        // 标题行中间的「赤道仪控制」入口（v5.6.4）
-        b.btnMountControl.setOnClickListener {
-            startActivity(android.content.Intent(this, MountControlActivity::class.java))
-        }
-        // 星图入口（v5.7.0）
-        b.btnSkyChart.setOnClickListener {
-            startActivity(android.content.Intent(this, SkyChartActivity::class.java))
-        }
-        // 单反相机控制入口（USB OTG + PTP）
-        b.btnDslr.setOnClickListener {
-            startActivity(android.content.Intent(this, DslrControlActivity::class.java))
-        }
+        // 四页横向切换条已在 setupModernOverlays 中统一绑定（横屏顶栏 + 竖屏底部常驻 Dock）
         bindMovePad()
 
         b.tvLinkStatus.setOnClickListener {
@@ -1176,7 +1356,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        b.tvLog.setOnClickListener {
+        val showLinkSummary = View.OnClickListener {
             overlayState.linkInfoText =
                 "${if (Core.client.isReady()) b.tvLinkStatus.text else "未连接"}\n\n" +
                     "比例：%.2f″/px（%.0fmm / %.2fµm / bin%d）\n".format(
@@ -1186,6 +1366,12 @@ class MainActivity : AppCompatActivity() {
                     "算法：${engine.algorithmText()}\n" +
                     "校准：${engine.calibrationText}\n" +
                     "服务器：${if (server.running) "已开启（端口 ${GuideServer.PORT}）" else "未开启"}"
+        }
+        b.tvLog.setOnClickListener(showLinkSummary)
+        b.tvLogPortrait.setOnClickListener(showLinkSummary)
+        b.btnDpadToggle.setOnClickListener {
+            dpadPortraitOpen = true
+            syncDpadVisibility()
         }
     }
 
@@ -1440,6 +1626,7 @@ class MainActivity : AppCompatActivity() {
      *   没有 'n'  = mount.isTracking()，跟踪是开的
      */
     private var mountTracking = true
+    private var mountTrackingRate: OnStepCmd.TrackingRate = OnStepCmd.TrackingRate.SIDEREAL
     private var mountGoto = false
     private var gotoBlink: android.animation.ValueAnimator? = null
 
@@ -1477,9 +1664,11 @@ class MainActivity : AppCompatActivity() {
     private fun applyMountStatus(s: String) {
         val st = OnStepCmd.parseStatus(s)
         val tracking = st.tracking
+        val rate = st.trackingRate
         val goto = st.slewing
-        val changed = tracking != mountTracking || goto != mountGoto
+        val changed = tracking != mountTracking || rate != mountTrackingRate || goto != mountGoto
         mountTracking = tracking
+        mountTrackingRate = rate
         mountGoto = goto
         if (changed || b.btnPadStop.alpha < 1f) {
             refreshPadUi()
@@ -1507,16 +1696,122 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 追踪状态灯 + 开关按钮合一：文字直接写「追踪：开 / 追踪：关」，颜色跟着走。
-     * 状态以赤道仪回报的 :GU# 为准（缺 'n' = 在跟踪），不是本地猜的。
+     * 一体式「追踪 + 防误触锁」胶囊：
+     * - 锁图标嵌在追踪胶囊内部右侧；
+     * - 锁定后整颗胶囊亮起琥珀色保护边框，收起下拉箭头，禁止打开追踪菜单并同步锁定方向键。
      */
     private fun refreshTrackHoldUi() {
         val on = mountTracking
-        b.btnTrackHold.text = if (on) "● 追踪" else "○ 追踪"
-        val bg = if (on) 0xFF163A3B.toInt() else 0xFF1B2635.toInt()
-        b.btnTrackHold.backgroundTintList =
-            android.content.res.ColorStateList(arrayOf(intArrayOf()), intArrayOf(bg))
-        b.btnTrackHold.setTextColor(if (on) getColor(com.beichen.guider.R.color.accent) else getColor(com.beichen.guider.R.color.text_muted))
+        val locked = prefs.padLocked
+        val rate = mountTrackingRate
+
+        overlayState.trackingOn = on
+        overlayState.trackingRate = rate
+        overlayState.mountConnected = Core.client.isReady()
+
+        b.trackPillGroup.setBackgroundResource(
+            when {
+                locked && on -> com.beichen.guider.R.drawable.bg_track_pill_locked_on
+                locked && !on -> com.beichen.guider.R.drawable.bg_track_pill_locked_off
+                on -> com.beichen.guider.R.drawable.bg_track_pill_on
+                else -> com.beichen.guider.R.drawable.bg_track_pill_off
+            }
+        )
+
+        val chevron = if (locked) "" else " ▾"
+        b.btnTrackHold.text = if (on) "● ${rate.shortLabel}$chevron" else "○ 追踪$chevron"
+        b.btnTrackHold.setTextColor(
+            when {
+                on -> getColor(com.beichen.guider.R.color.accent)
+                else -> getColor(com.beichen.guider.R.color.text_muted)
+            }
+        )
+        b.btnTrackHold.alpha = if (locked) 0.82f else 1.0f
+
+        b.trackPillDivider.setBackgroundColor(
+            if (locked) 0x66F2B45A else 0x38526B8A
+        )
+
+        b.btnPadLock.setImageResource(
+            if (locked) com.beichen.guider.R.drawable.ic_lock_closed
+            else com.beichen.guider.R.drawable.ic_lock_open
+        )
+        b.btnPadLock.imageTintList = android.content.res.ColorStateList.valueOf(
+            getColor(
+                if (locked) com.beichen.guider.R.color.warn
+                else com.beichen.guider.R.color.text_secondary
+            )
+        )
+        b.btnPadLock.contentDescription = if (locked) "已锁定追踪与方向键，点击解锁" else "锁定追踪与方向键"
+    }
+
+    /** 开启或关闭赤道仪跟踪（带完整断链/拒单兜底） */
+    private fun applyTrackingToggle(enable: Boolean) {
+        if (!Core.client.isReady()) {
+            toast("先连接赤道仪")
+            return
+        }
+        lifecycleScope.launch {
+            try {
+                if (!enable) {
+                    Core.client.fire(OnStepCmd.TRACK_OFF)
+                    mountTracking = false
+                    refreshTrackHoldUi()
+                    appendLog("追踪：已发 :Td#，关闭跟踪")
+                } else {
+                    val rate = mountTrackingRate
+                    Core.client.fire(rate.cmd)
+                    val r = Core.client.safeCmd(OnStepCmd.TRACK_ON, 4000)?.trim()
+                    delay(500)
+                    val st = Core.client.safeCmd(OnStepCmd.STATUS)?.let { OnStepCmd.parseStatus(it) }
+                    mountTracking = st?.tracking ?: (r != "0")
+                    if (st != null) mountTrackingRate = st.trackingRate
+                    refreshTrackHoldUi()
+                    refreshPadUi()
+                    appendLog(
+                        when {
+                            r == null -> "追踪：:Te# 没有回包（链路可能断了），按钮状态按 :GU# 回报显示"
+                            r == "0" -> "追踪：赤道仪拒绝打开跟踪（:Te# 应答 0，检查限位/是否已停放）"
+                            else -> "追踪：已发 ${rate.cmd}#（${rate.label}）+ :Te#（开跟踪），应答 $r"
+                        }
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                appendLog("追踪切换出错（已拦下，不会闪退）：${e.message}")
+                toast("追踪指令出错：${e.message}")
+            }
+        }
+    }
+
+    /** 切换 OnStep 跟踪速率（恒星/月球/太阳/King） */
+    private fun applyTrackingRate(rate: OnStepCmd.TrackingRate) {
+        if (!Core.client.isReady()) {
+            toast("先连接赤道仪")
+            return
+        }
+        lifecycleScope.launch {
+            try {
+                Core.client.fire(rate.cmd)
+                mountTrackingRate = rate
+                refreshTrackHoldUi()
+                delay(300)
+                val st = Core.client.safeCmd(OnStepCmd.STATUS)?.let { OnStepCmd.parseStatus(it) }
+                if (st != null) {
+                    mountTracking = st.tracking
+                    mountTrackingRate = st.trackingRate
+                    refreshTrackHoldUi()
+                }
+                appendLog("跟踪速率：已切换为 ${rate.label}（${rate.cmd}#）")
+                toast("已切换为${rate.label}")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                appendLog("速率切换出错：${e.message}")
+                toast("速率切换出错：${e.message}")
+            }
+        }
     }
 
     /** 按住走、松手停：Down 发 :M<dir>#，Up/Cancel 发 :Q<dir>#（Guide.command.cpp:52-106） */
@@ -1535,50 +1830,29 @@ class MainActivity : AppCompatActivity() {
             }
         }
         b.btnTrackHold.setOnClickListener {
-            if (!Core.client.isReady()) { toast("先连接赤道仪"); return@setOnClickListener }
-            val turningOff = mountTracking
-            lifecycleScope.launch {
-                // 整段兜底：无论链路超时、断链、固件回 0，都不允许异常越出协程把 App 炸掉
-                try {
-                if (turningOff) {
-                    // :Td# 固件不回应答，用 fire（内部吞异常，绝不抛到协程外）
-                    Core.client.fire(OnStepCmd.TRACK_OFF)
-                    mountTracking = false
-                    refreshTrackHoldUi()
-                    appendLog("追踪：已发 :Td#，关闭跟踪")
-                } else {
-                    // 关键：OnStepX 的 :TQ# 只是把 trackingRate 改成恒星时（Mount.command.cpp case 'Q'
-                    // 只动 trackingRate），它不会把跟踪重新打开；要真恢复必须发 :Te#（case 'e' 调 tracking(true)）
-                    // 这里一律用 safeCmd：cmd 在超时/断链时会抛 IOException，之前没兜住就是那次闪退的原因
-                    Core.client.fire(OnStepCmd.TRACK_SIDEREAL)
-                    val r = Core.client.safeCmd(OnStepCmd.TRACK_ON, 4000)?.trim()
-                    // 应答只当参考，最终以固件回报的 :GU# 为准（缺 'n' = 在跟踪）
-                    delay(500)
-                    val st = Core.client.safeCmd(OnStepCmd.STATUS)?.let { OnStepCmd.parseStatus(it) }
-                    mountTracking = st?.tracking ?: (r != "0")
-                    refreshTrackHoldUi()
-                    refreshPadUi()
-                    appendLog(
-                        when {
-                            r == null -> "追踪：:Te# 没有回包（链路可能断了），按钮状态按 :GU# 回报显示"
-                            r == "0" -> "追踪：赤道仪拒绝打开跟踪（:Te# 应答 0，检查限位/是否已停放）"
-                            else -> "追踪：已发 :TQ#（恒星时速率）+ :Te#（开跟踪），应答 $r"
-                        }
-                    )
-                }
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    appendLog("追踪切换出错（已拦下，不会闪退）：${e.message}")
-                    toast("追踪指令出错：${e.message}")
-                }
+            if (prefs.padLocked) {
+                // 锁定态严禁打开追踪菜单，防误触把追踪关掉或切错速率
+                toast("追踪与方向键已锁定，点右侧锁图标解锁")
+                return@setOnClickListener
             }
+            overlayState.trackingOn = mountTracking
+            overlayState.trackingRate = mountTrackingRate
+            overlayState.mountConnected = Core.client.isReady()
+            overlayState.toolsOpen = false
+            overlayState.settingsOpen = false
+            overlayState.trackMenuOpen = true
         }
         b.btnPadGear.setOnClickListener { showGearChooser() }
-        // 方向键锁：摸黑时防止手指蹭到方向键把赤道仪带跑（锁了只留「停」）
+        // 追踪 + 方向键一体防误触锁：锁住后禁止打开追踪菜单，同时禁用北/南/东/西方向键（只留 STOP 随时可用）
         b.btnPadLock.setOnClickListener {
             prefs.padLocked = !prefs.padLocked
-            appendLog(if (prefs.padLocked) "方向键已锁定：北/南/东/西不再发脉冲" else "方向键已解锁")
+            if (prefs.padLocked) {
+                overlayState.trackMenuOpen = false
+            }
+            appendLog(
+                if (prefs.padLocked) "已锁定追踪与方向键：禁止打开追踪菜单及方向键脉冲"
+                else "已解锁追踪与方向键"
+            )
             refreshPadUi()
         }
         refreshPadUi()
@@ -1590,7 +1864,7 @@ class MainActivity : AppCompatActivity() {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     if (prefs.padLocked) {
                         // 锁住时按下就吃掉，绝不下发 :M<dir>#
-                        toast("方向键已锁定，点「未锁」解开")
+                        toast("追踪与方向键已锁定，点顶栏锁图标解锁")
                         return@setOnTouchListener true
                     }
                     view.isPressed = true
@@ -1659,11 +1933,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshPadUi() {
         b.btnPadGear.text = prefs.moveGearText()
+        b.btnDpadToggle.text = "✥ ${prefs.moveGearText()}"
         b.padBox.alpha = if (Core.client.isReady()) 1.0f else 0.55f
 
         val locked = prefs.padLocked
-        b.btnPadLock.text = if (locked) "已锁" else "锁"
-        b.btnPadLock.setTextColor(if (locked) getColor(com.beichen.guider.R.color.warn) else getColor(com.beichen.guider.R.color.text_secondary))
         val dimAlpha = if (locked) 0.35f else 1.0f
         b.btnPadN.alpha = dimAlpha
         b.btnPadS.alpha = dimAlpha
@@ -1774,9 +2047,10 @@ class MainActivity : AppCompatActivity() {
         lastStatus = st
         if (st != null) {
             mountTracking = st.tracking
+            mountTrackingRate = st.trackingRate
             refreshTrackHoldUi()
             refreshPadUi()
-            appendLog("赤道仪当前跟踪状态：${if (st.tracking) "开（固件自己开着的，不按按钮不会改）" else "关"}　GOTO：${if (st.slewing) "是" else "否"}")
+            appendLog("赤道仪当前跟踪状态：${if (st.tracking) "开 · ${st.trackingRate.label}（固件自己开着的，不按按钮不会改）" else "关"}　GOTO：${if (st.slewing) "是" else "否"}")
         } else {
             appendLog("赤道仪状态未读到（:GU# 没有回包），追踪按钮先按上次读到的值显示")
         }
@@ -1900,6 +2174,13 @@ class MainActivity : AppCompatActivity() {
                 b.tvState.setTextColor(getColor(com.beichen.guider.R.color.danger))
             }
         }
+        // 导星/校准期间按偏好锁定方向，防止手机平放托盘时误翻转
+        val guidingActive = st == GuideState.GUIDING || st == GuideState.CALIBRATING ||
+            st == GuideState.ACQUIRING || st == GuideState.ASSISTANT
+        applyOrientationPreference(
+            mode = prefs.orientationMode,
+            forceLock = prefs.lockOrientationWhileGuiding && guidingActive,
+        )
         server.notifyAppState(serverRunState())
         updateButtons()
         // 一进校准就把曲线/散点清空：校准期间不发导星样本，留着上一轮的图会一直停在
@@ -1969,6 +2250,7 @@ class MainActivity : AppCompatActivity() {
         if (logLines.size >= 8) logLines.removeFirst()
         logLines.addLast(line)
         b.tvLog.text = line
+        b.tvLogPortrait.text = logLines.takeLast(3).reversed().joinToString("\n")
     }
 
     private fun dimColor(c: Int) = (c and 0x00FFFFFF) or 0x59000000
@@ -2100,6 +2382,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun installComposeConsoleOverlays() {
         b.btnNightCompose.setContent { MainNightModeChip() }
+        b.landTabBar.setContent {
+            val w = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+            BeichenLandscapeTabBar(
+                active = BeichenTab.GUIDER,
+                compact = w < 760,
+                onSelect = { tab -> switchBeichenTab(BeichenTab.GUIDER, tab) },
+            )
+        }
+        b.portraitDock.setContent {
+            BeichenPortraitDock(
+                active = BeichenTab.GUIDER,
+                onSelect = { tab -> switchBeichenTab(BeichenTab.GUIDER, tab) },
+                onMore = { showTools() },
+            )
+        }
 
         val callbacks = MainOverlayCallbacks(
             onCameraSource = { showUsbScan() },
@@ -2171,6 +2468,18 @@ class MainActivity : AppCompatActivity() {
                     applyDemoMode()
                 }
             },
+            onOpenSettingsFromTools = { showSettings(0) },
+            onChangeOrientationQuick = { mode ->
+                prefs.orientationMode = mode
+                applyOrientationPreference(mode, forceLock = false)
+            },
+            onToggleTrackingFromMenu = { enable -> applyTrackingToggle(enable) },
+            onSelectTrackingRate = { rate -> applyTrackingRate(rate) },
+            onLockFromTrackMenu = {
+                prefs.padLocked = true
+                appendLog("已锁定追踪与方向键：禁止打开追踪菜单及方向键脉冲")
+                refreshPadUi()
+            },
         )
 
         onRateUpdated = { syncOverlayRate() }
@@ -2193,6 +2502,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTools() {
         overlayState.demoMode = prefs.demoMode
+        overlayState.orientationMode = prefs.orientationMode
         overlayState.settingsOpen = false
         overlayState.toolsOpen = true
     }
@@ -2871,6 +3181,8 @@ class MainActivity : AppCompatActivity() {
         s.showStarImage = prefs.showStarImage
         s.showBullseye = prefs.showBullseye
         s.serverMode = prefs.serverMode
+        s.orientationMode = prefs.orientationMode
+        s.lockOrientWhileGuiding = prefs.lockOrientationWhileGuiding
 
         s.focalMm = fmtValue(prefs.focalMm)
         s.pixelUm = fmtValue(prefs.pixelUm)
@@ -2916,6 +3228,9 @@ class MainActivity : AppCompatActivity() {
         prefs.showStarImage = s.showStarImage
         prefs.showBullseye = s.showBullseye
         prefs.serverMode = s.serverMode
+        prefs.orientationMode = s.orientationMode
+        prefs.lockOrientationWhileGuiding = s.lockOrientWhileGuiding
+        applyOrientationPreference(prefs.orientationMode, forceLock = false)
 
         prefs.focalMm = (s.focalMm.toDoubleOrNull() ?: prefs.focalMm).coerceIn(20.0, 5000.0)
         prefs.pixelUm = (s.pixelUm.toDoubleOrNull() ?: prefs.pixelUm).coerceIn(0.5, 30.0)

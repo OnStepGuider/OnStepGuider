@@ -6,6 +6,7 @@ import android.location.Location
 import android.location.LocationManager
 import android.os.Bundle
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.AnimatedContent
@@ -19,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -79,20 +81,27 @@ import com.beichen.guider.ui.components.BeichenButtonVariant
 import com.beichen.guider.ui.components.BeichenCard
 import com.beichen.guider.ui.components.BeichenConfirmDialog
 import com.beichen.guider.ui.components.BeichenKeypadDialog
+import com.beichen.guider.ui.components.BeichenLandscapeTabBar
+import com.beichen.guider.ui.components.BeichenPortraitDock
 import com.beichen.guider.ui.components.BeichenScreenCanvas
 import com.beichen.guider.ui.components.BeichenSegmentedControl
 import com.beichen.guider.ui.components.BeichenSideSheet
+import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.BeichenTopBar
 import com.beichen.guider.ui.components.HoldActionButton
 import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.KeypadValueField
 import com.beichen.guider.ui.components.MetricTile
 import com.beichen.guider.ui.components.SectionHeader
+import com.beichen.guider.ui.components.isTwoPaneLayout
+import com.beichen.guider.ui.components.switchBeichenTab
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.ui.theme.applyOrientationPreference
 import com.beichen.guider.ui.theme.configureAstroWindow
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -181,11 +190,13 @@ class MountControlActivity : AppCompatActivity() {
     private var confirmReq by mutableStateOf<ConfirmRequest?>(null)
 
     private val deadCmds = HashMap<String, Int>()
+    private var pollJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureAstroWindow(keepScreenOn = true)
         BeichenThemeState.init(this)
+        applyOrientationPreference()
+        configureAstroWindow(keepScreenOn = true)
 
         dateInput = dateText()
         timeInput = timeText()
@@ -196,13 +207,23 @@ class MountControlActivity : AppCompatActivity() {
                 MountControlScreen()
             }
         }
+    }
 
-        lifecycleScope.launch {
-            refreshStatus(false)
-            delay(800)
-            refreshStatus(true)
-        }
+    override fun onStart() {
+        super.onStart()
         startPoll()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyOrientationPreference()
+        configureAstroWindow(keepScreenOn = true)
+    }
+
+    override fun onStop() {
+        pollJob?.cancel()
+        pollJob = null
+        super.onStop()
     }
 
     // ------------------------------------------------------------------ Compose 主界面
@@ -210,135 +231,71 @@ class MountControlActivity : AppCompatActivity() {
     @Composable
     private fun MountControlScreen() {
         val c = Beichen.colors
+        BackHandler(enabled = !logSheetOpen && keypadReq == null && confirmReq == null) {
+            switchBeichenTab(BeichenTab.MOUNT, BeichenTab.GUIDER)
+        }
         BeichenScreenCanvas {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                BeichenTopBar(
-                    title = "赤道仪控制",
-                    onBack = { finish() },
-                    statusText = if (connected) "v$gvn · ${if (tracking) "跟踪中" else "待命"}" else "未连接",
-                    statusColor = when {
-                        errCode != 0 -> c.danger
-                        connected -> c.ok
-                        else -> c.textMuted
-                    },
-                    statusPulsing = connected && slewing,
-                    actions = {
-                        IconChipButton(
-                            icon = Icons.Rounded.ReceiptLong,
-                            contentDescription = "指令日志",
-                            active = logSheetOpen,
-                            onClick = { logSheetOpen = true },
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        IconChipButton(
-                            icon = Icons.Rounded.Refresh,
-                            contentDescription = "刷新全部",
-                            onClick = {
-                                deadCmds.clear()
-                                log("手动刷新全部状态")
-                                lifecycleScope.launch { refreshStatus(true) }
-                            },
-                        )
-                    },
-                )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val twoPane = isTwoPaneLayout(maxWidth, maxHeight)
+                val compactTab = maxWidth < 760.dp
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // 左侧极简图标导航轨（68dp 宽，无副标题，选中用 surface-3 + accent + 左侧 3dp 指示条）
-                    BeichenCard(
+                    BeichenTopBar(
+                        title = "赤道仪",
+                        statusText = if (connected) "v$gvn · ${if (tracking) "跟踪中" else "待命"}" else "未连接",
+                        statusColor = when {
+                            errCode != 0 -> c.danger
+                            connected -> c.ok
+                            else -> c.textMuted
+                        },
+                        statusPulsing = connected && slewing,
+                        tabBar = {
+                            BeichenLandscapeTabBar(
+                                active = BeichenTab.MOUNT,
+                                compact = compactTab,
+                                onSelect = { tab -> switchBeichenTab(BeichenTab.MOUNT, tab) },
+                            )
+                        },
+                        actions = {
+                            IconChipButton(
+                                icon = Icons.Rounded.ReceiptLong,
+                                contentDescription = "指令日志",
+                                active = logSheetOpen,
+                                onClick = { logSheetOpen = true },
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            IconChipButton(
+                                icon = Icons.Rounded.Refresh,
+                                contentDescription = "刷新全部",
+                                onClick = {
+                                    deadCmds.clear()
+                                    log("手动刷新全部状态")
+                                    lifecycleScope.launch { refreshStatus(true) }
+                                },
+                            )
+                        },
+                    )
+
+                    BoxWithConstraints(
                         modifier = Modifier
-                            .width(70.dp)
-                            .fillMaxHeight(),
-                        padding = PaddingValues(vertical = 8.dp, horizontal = 5.dp),
+                            .fillMaxWidth()
+                            .weight(1f),
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            NavTab.entries.forEach { tab ->
-                                val selected = tab == currentTab
-                                val bg by animateColorAsState(
-                                    if (selected) c.surfaceHighest else Color.Transparent,
-                                    tween(160),
-                                    label = "navBg",
-                                )
-                                val fg by animateColorAsState(
-                                    if (selected) c.accent else c.textMuted,
-                                    tween(160),
-                                    label = "navFg",
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(54.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(bg)
-                                        .clickable { currentTab = tab },
-                                ) {
-                                    if (selected) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.CenterStart)
-                                                .padding(start = 2.dp)
-                                                .width(3.dp)
-                                                .height(22.dp)
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(c.accent)
-                                        )
-                                    }
-                                    Column(
-                                        modifier = Modifier.fillMaxSize(),
-                                        verticalArrangement = Arrangement.Center,
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                    ) {
-                                        Icon(
-                                            imageVector = tab.icon,
-                                            contentDescription = tab.label,
-                                            tint = fg,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                        Spacer(Modifier.height(3.dp))
-                                        Text(
-                                            text = tab.label,
-                                            color = if (selected) c.textPrimary else c.textMuted,
-                                            fontSize = 10.sp,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            }
+                        if (!twoPane) {
+                            MountPortraitBody(compactH = maxHeight < 560.dp)
+                        } else {
+                            MountLandscapeBody()
                         }
                     }
 
-                    // 右侧主工作区（去掉常驻底部日志栏，腾出完整 360dp 垂直空间不裁切）
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    ) {
-                        AnimatedContent(
-                            targetState = currentTab,
-                            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
-                            label = "mountTabContent",
-                        ) { tab ->
-                            when (tab) {
-                                NavTab.SITE_STATUS -> SiteAndStatusTab()
-                                NavTab.MERIDIAN_LIMITS -> MeridianAndLimitsTab()
-                                NavTab.HOME_PARK -> HomeAndParkTab()
-                                NavTab.FOCUSER_ROTATOR -> FocuserAndRotatorTab()
-                            }
-                        }
+                    if (!twoPane) {
+                        BeichenPortraitDock(
+                            active = BeichenTab.MOUNT,
+                            onSelect = { tab -> switchBeichenTab(BeichenTab.MOUNT, tab) },
+                            onMore = { switchBeichenTab(BeichenTab.MOUNT, BeichenTab.GUIDER, openTools = true) },
+                        )
                     }
                 }
             }
@@ -403,6 +360,517 @@ class MountControlActivity : AppCompatActivity() {
                 onConfirm = req.onConfirm,
                 onDismiss = { confirmReq = null },
             )
+        }
+    }
+
+    // ------------------------------------------------------------------ 横屏与竖屏骨架
+
+    @Composable
+    private fun MountLandscapeBody() {
+        val c = Beichen.colors
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BeichenCard(
+                modifier = Modifier
+                    .width(70.dp)
+                    .fillMaxHeight(),
+                padding = PaddingValues(vertical = 8.dp, horizontal = 5.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    NavTab.entries.forEach { tab ->
+                        val selected = tab == currentTab
+                        val bg by animateColorAsState(
+                            if (selected) c.surfaceHighest else Color.Transparent,
+                            tween(160),
+                            label = "navBg",
+                        )
+                        val fg by animateColorAsState(
+                            if (selected) c.accent else c.textMuted,
+                            tween(160),
+                            label = "navFg",
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(bg)
+                                .clickable { currentTab = tab },
+                        ) {
+                            if (selected) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterStart)
+                                        .padding(start = 2.dp)
+                                        .width(3.dp)
+                                        .height(22.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.accent)
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = tab.label,
+                                    tint = fg,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = tab.label,
+                                    color = if (selected) c.textPrimary else c.textMuted,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+            ) {
+                AnimatedContent(
+                    targetState = currentTab,
+                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
+                    label = "mountTabContent",
+                ) { tab ->
+                    when (tab) {
+                        NavTab.SITE_STATUS -> SiteAndStatusTab()
+                        NavTab.MERIDIAN_LIMITS -> MeridianAndLimitsTab()
+                        NavTab.HOME_PARK -> HomeAndParkTab()
+                        NavTab.FOCUSER_ROTATOR -> FocuserAndRotatorTab()
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun MountPortraitBody(compactH: Boolean = false) {
+        val c = Beichen.colors
+        val gap = if (compactH) 7.dp else 10.dp
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            // ① 顶部固定「实时指向」遥测条（短屏自动降格紧凑模式，确保内容区充足）
+            BeichenCard(
+                modifier = Modifier.fillMaxWidth(),
+                padding = PaddingValues(if (compactH) 10.dp else 12.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricTile(
+                        label = "RA",
+                        value = if (raText == "—") "--h --m" else raText,
+                        hero = !compactH,
+                        placeholder = raText == "—",
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricTile(
+                        label = "DEC",
+                        value = if (decText == "—") "+--° --′" else decText,
+                        hero = !compactH,
+                        placeholder = decText == "—",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Spacer(Modifier.height(if (compactH) 5.dp else 6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricTile(
+                        label = "ALT",
+                        value = if (altText == "—") "--° --′" else altText,
+                        placeholder = altText == "—",
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricTile(
+                        label = "AZ",
+                        value = if (azText == "—") "---° --′" else azText,
+                        placeholder = azText == "—",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // ② 顶部分段 Tab 栏（替代横屏左侧导航轨）
+            BeichenSegmentedControl(
+                items = NavTab.entries.map { it.label },
+                icons = NavTab.entries.map { it.icon },
+                selectedIndex = NavTab.entries.indexOf(currentTab),
+                onSelect = { currentTab = NavTab.entries[it] },
+                height = if (compactH) 38.dp else 42.dp,
+            )
+
+            // ③ 可滚动单栏内容区
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                AnimatedContent(
+                    targetState = currentTab,
+                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
+                    label = "mountPortraitTab",
+                ) { tab ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        when (tab) {
+                            NavTab.SITE_STATUS -> {
+                                BeichenCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    padding = PaddingValues(14.dp),
+                                ) {
+                                    SectionHeader(title = "站点与时间")
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.Bottom,
+                                    ) {
+                                        KeypadValueField(
+                                            label = "纬度",
+                                            value = latInput,
+                                            unit = "°",
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { openKeypad("纬度（度）", latInput, allowSign = false) { latInput = it } },
+                                        )
+                                        BeichenSegmentedControl(
+                                            items = listOf("N", "S"),
+                                            selectedIndex = if (latNorth) 0 else 1,
+                                            onSelect = { latNorth = it == 0 },
+                                            modifier = Modifier.width(84.dp),
+                                            height = 38.dp,
+                                        )
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.Bottom,
+                                    ) {
+                                        KeypadValueField(
+                                            label = "经度",
+                                            value = lonInput,
+                                            unit = "°",
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { openKeypad("经度（度）", lonInput, allowSign = false) { lonInput = it } },
+                                        )
+                                        BeichenSegmentedControl(
+                                            items = listOf("E", "W"),
+                                            selectedIndex = if (lonEast) 0 else 1,
+                                            onSelect = { lonEast = it == 0 },
+                                            modifier = Modifier.width(84.dp),
+                                            height = 38.dp,
+                                        )
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.Bottom,
+                                    ) {
+                                        KeypadValueField(
+                                            label = "时区偏移",
+                                            value = utcInput,
+                                            modifier = Modifier.width(86.dp),
+                                            onClick = { openKeypad("UT1 偏移", utcInput, allowDecimal = false) { utcInput = it } },
+                                        )
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(38.dp),
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = c.surfaceInput,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(horizontal = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Text(
+                                                    text = "$dateInput $timeInput",
+                                                    color = c.textPrimary,
+                                                    style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                                                    maxLines = 1,
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clickable {
+                                                            openKeypad("本地时间", timeInput, allowSign = false, allowDecimal = false, extraSymbol = ":") {
+                                                                timeInput = it
+                                                            }
+                                                        },
+                                                )
+                                                IconChipButton(
+                                                    icon = Icons.Rounded.Refresh,
+                                                    contentDescription = "同步手机时间",
+                                                    size = 26.dp,
+                                                    onClick = {
+                                                        dateInput = dateText()
+                                                        timeInput = timeText()
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (mountSiteSummary.isNotEmpty()) {
+                                        Spacer(Modifier.height(8.dp))
+                                        Surface(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = c.surfaceInput,
+                                        ) {
+                                            Text(
+                                                text = mountSiteSummary,
+                                                color = c.textSecondary,
+                                                style = TextStyle(fontSize = 10.5.sp, lineHeight = 15.sp, fontFeatureSettings = "tnum"),
+                                                modifier = Modifier.padding(10.dp),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                BeichenCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    padding = PaddingValues(14.dp),
+                                ) {
+                                    SectionHeader(
+                                        title = "GOTO 速度",
+                                        trailing = {
+                                            Text(
+                                                text = speedNote,
+                                                color = c.textMuted,
+                                                style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                                            )
+                                        },
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    BeichenSegmentedControl(
+                                        items = listOf("最快", "较快", "默认", "较慢", "最慢"),
+                                        selectedIndex = (speedPreset - 1).coerceIn(-1, 4),
+                                        onSelect = { idx -> setSpeed((idx + 1).toString()) },
+                                        height = 38.dp,
+                                    )
+                                }
+                            }
+
+                            NavTab.MERIDIAN_LIMITS -> {
+                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
+                                    SectionHeader(title = "子午线中天翻转")
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("自动中天翻转", color = c.textPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                        BeichenSegmentedControl(
+                                            items = listOf("开", "关"),
+                                            selectedIndex = if (!autoFlipKnown) -1 else if (autoFlip) 0 else 1,
+                                            onSelect = { applyAutoFlip(it == 0) },
+                                            modifier = Modifier.width(116.dp),
+                                            height = 34.dp,
+                                        )
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("翻转前零位暂停", color = c.textPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                        BeichenSegmentedControl(
+                                            items = listOf("开", "关"),
+                                            selectedIndex = when (flipPause) {
+                                                true -> 0
+                                                false -> 1
+                                                null -> -1
+                                            },
+                                            onSelect = { setFlipPause(it == 0) },
+                                            modifier = Modifier.width(116.dp),
+                                            height = 34.dp,
+                                        )
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    BeichenButton(
+                                        text = "立即执行中天翻转",
+                                        icon = Icons.Rounded.SyncAlt,
+                                        variant = BeichenButtonVariant.Tonal,
+                                        height = 42.dp,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onClick = { flipNow() },
+                                    )
+                                }
+
+                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
+                                    SectionHeader(title = "角度限位保护")
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        KeypadValueField("天顶限位", overheadInput, { openKeypad("天顶限位 (60~90°)", overheadInput, allowSign = false, allowDecimal = false) { overheadInput = it } }, Modifier.weight(1f), unit = "°")
+                                        KeypadValueField("地平限位", horizonInput, { openKeypad("地平限位 (-30~+30°)", horizonInput, allowDecimal = false) { horizonInput = it } }, Modifier.weight(1f), unit = "°")
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        KeypadValueField("中天东限位", merEInput, { openKeypad("中天东限位（度）", merEInput) { merEInput = it } }, Modifier.weight(1f), unit = "°")
+                                        KeypadValueField("中天西限位", merWInput, { openKeypad("中天西限位（度）", merWInput) { merWInput = it } }, Modifier.weight(1f), unit = "°")
+                                    }
+                                }
+                            }
+
+                            NavTab.HOME_PARK -> {
+                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
+                                    SectionHeader(title = "机械零位 (Home)")
+                                    Spacer(Modifier.height(10.dp))
+                                    BeichenButton(
+                                        text = "移动到机械零位",
+                                        icon = Icons.Rounded.Home,
+                                        variant = BeichenButtonVariant.Primary,
+                                        height = 44.dp,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onClick = { confirm("移动到零位", "赤道仪将转回机械 Home 位置，请确认线缆无缠绕。") { fire(":hC", "已执行：移动到零位") } },
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    BeichenButton(
+                                        text = "指定当前朝向为零位",
+                                        icon = Icons.Rounded.RestartAlt,
+                                        variant = BeichenButtonVariant.Tonal,
+                                        height = 44.dp,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onClick = { confirm("指定当前朝向为零位", "把当前指向认定为零位（Home）。若镜筒不在零位会破坏指向模型。", danger = true) { fire(":hF", "已执行：指定当前朝向为零位") } },
+                                    )
+                                }
+                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
+                                    SectionHeader(title = "停放管理 (Park)")
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        BeichenButton(
+                                            text = "停放",
+                                            icon = Icons.Rounded.LocalParking,
+                                            variant = BeichenButtonVariant.Primary,
+                                            height = 44.dp,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { confirm("停放赤道仪", "镜筒将转到预设停放姿态并停止跟踪。") { fire(":hP", "已执行：停放") } },
+                                        )
+                                        BeichenButton(
+                                            text = "解除停放",
+                                            icon = Icons.Rounded.Tune,
+                                            variant = BeichenButtonVariant.Tonal,
+                                            height = 44.dp,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { fire(":hR", "已执行：解除停放") },
+                                        )
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    BeichenButton(
+                                        text = "将当前位置设为停放位",
+                                        icon = Icons.Rounded.CloudUpload,
+                                        variant = BeichenButtonVariant.Tonal,
+                                        height = 44.dp,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onClick = { confirm("覆写停放位置", "把当前位置写入停放位？若位置不安全可能导致撞镜。", danger = true) { fire(":hQ", "已执行：当前位置已设为停放位") } },
+                                    )
+                                }
+                            }
+
+                            NavTab.FOCUSER_ROTATOR -> {
+                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
+                                    SectionHeader(title = "电动调焦器")
+                                    Spacer(Modifier.height(10.dp))
+                                    MetricTile("当前位置", focusPos, hero = true, placeholder = focusPos == "—", modifier = Modifier.fillMaxWidth())
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        HoldActionButton("缩回 −", { fire(":F-") }, { fire(":FQ"); pollFocus() }, Modifier.weight(1f), Icons.Rounded.Remove, height = 48.dp)
+                                        HoldActionButton("伸出 +", { fire(":F+") }, { fire(":FQ"); pollFocus() }, Modifier.weight(1f), Icons.Rounded.Add, height = 48.dp)
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    BeichenButton("停止调焦", { fire(":FQ", "已发 :FQ#：调焦停"); pollFocus() }, Modifier.fillMaxWidth(), BeichenButtonVariant.Danger, Icons.Rounded.Stop, height = 42.dp)
+                                }
+                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
+                                    SectionHeader(title = "电动旋转器")
+                                    Spacer(Modifier.height(10.dp))
+                                    MetricTile("当前角度", rotAngle, hero = true, placeholder = rotAngle == "—", modifier = Modifier.fillMaxWidth())
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        BeichenButton("左转 0.5°", { fire(":rr-0.5", "旋转 −0.5°") }, Modifier.weight(1f), BeichenButtonVariant.Tonal, Icons.Rounded.RotateLeft, height = 44.dp)
+                                        BeichenButton("右转 0.5°", { fire(":rr+0.5", "旋转 +0.5°") }, Modifier.weight(1f), BeichenButtonVariant.Tonal, Icons.Rounded.RotateRight, height = 44.dp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ④ 竖屏底部固定主操作栏（拇指区）
+            when (currentTab) {
+                NavTab.SITE_STATUS -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        BeichenButton(
+                            text = if (locating) "定位中…" else "一键定位同步",
+                            icon = Icons.Rounded.MyLocation,
+                            variant = BeichenButtonVariant.Primary,
+                            loading = locating,
+                            height = 50.dp,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1.35f),
+                            onClick = { oneKeyCalibrate() },
+                        )
+                        BeichenButton(
+                            text = "手动写入",
+                            icon = Icons.Rounded.CloudUpload,
+                            variant = BeichenButtonVariant.Tonal,
+                            height = 50.dp,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(0.95f),
+                            onClick = { uploadSite() },
+                        )
+                    }
+                }
+                NavTab.MERIDIAN_LIMITS -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        BeichenButton(
+                            text = "读取当前值",
+                            icon = Icons.Rounded.Download,
+                            variant = BeichenButtonVariant.Tonal,
+                            height = 48.dp,
+                            modifier = Modifier.weight(1f),
+                            onClick = { lifecycleScope.launch { readLimits() } },
+                        )
+                        BeichenButton(
+                            text = "上传限位",
+                            icon = Icons.Rounded.CloudUpload,
+                            variant = BeichenButtonVariant.Primary,
+                            height = 48.dp,
+                            modifier = Modifier.weight(1.2f),
+                            onClick = { setLimits() },
+                        )
+                    }
+                }
+                else -> Unit
+            }
         }
     }
 
@@ -1344,10 +1812,14 @@ class MountControlActivity : AppCompatActivity() {
     }
 
     private fun startPoll() {
-        lifecycleScope.launch {
+        pollJob?.cancel()
+        pollJob = lifecycleScope.launch {
+            refreshStatus(false)
+            delay(500)
+            refreshStatus(true)
             while (isActive) {
-                refreshStatus(false)
                 delay(2500)
+                refreshStatus(false)
             }
         }
     }

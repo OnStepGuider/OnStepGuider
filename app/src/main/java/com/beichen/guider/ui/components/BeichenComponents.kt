@@ -1,5 +1,6 @@
 package com.beichen.guider.ui.components
 
+import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
@@ -10,7 +11,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,6 +25,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -37,8 +41,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
@@ -70,6 +77,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
@@ -86,7 +94,16 @@ import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenThemeState
 
 /**
- * 深空控制台通用根容器：纯平哑光深蓝底色 + 左右对称刘海安全边距（视觉居中不偏移）。
+ * 全站统一双栏判定：适配小屏 16:9 横屏（592/640×360dp）、主流 20:9 横屏、平板横屏；
+ * 同时让竖屏手机（320~430dp）与竖屏折叠屏/平板（600×900dp）走单栏竖屏编排。
+ */
+fun isTwoPaneLayout(maxWidth: Dp, maxHeight: Dp): Boolean =
+    maxWidth >= 560.dp && maxWidth >= maxHeight * 1.1f
+
+/**
+ * 深空控制台通用根容器：
+ * - 横屏：纯平哑光深蓝底色 + 左右对称刘海安全边距；超宽平板自动限制内容最大宽度居中
+ * - 竖屏：自动适配顶部状态栏 + 底部手势/三键导航栏安全区；竖屏平板自动居中限宽不拉变形
  */
 @Composable
 fun BeichenScreenCanvas(
@@ -96,26 +113,50 @@ fun BeichenScreenCanvas(
 ) {
     val c = Beichen.colors
     val ld = LocalLayoutDirection.current
+    val cfg = LocalConfiguration.current
+    val isPortrait = cfg.screenHeightDp >= cfg.screenWidthDp
     val cutout = WindowInsets.displayCutout.asPaddingValues()
+    val statusPad = WindowInsets.statusBars.asPaddingValues()
+    val navPad = WindowInsets.navigationBars.asPaddingValues()
+
     val symH = maxOf(
         cutout.calculateStartPadding(ld),
         cutout.calculateEndPadding(ld),
     )
-    val startPad = maxOf(symH, padding.calculateStartPadding(ld))
-    val endPad = maxOf(symH, padding.calculateEndPadding(ld))
-    val topPad = maxOf(cutout.calculateTopPadding(), padding.calculateTopPadding())
-    val bottomPad = maxOf(cutout.calculateBottomPadding(), padding.calculateBottomPadding())
+    val baseH = if (cfg.screenWidthDp < 350) 12.dp else padding.calculateStartPadding(ld)
+    val startPad = if (isPortrait) baseH else maxOf(symH, padding.calculateStartPadding(ld))
+    val endPad = if (isPortrait) baseH else maxOf(symH, padding.calculateEndPadding(ld))
+    val topPad = if (isPortrait) {
+        maxOf(statusPad.calculateTopPadding(), cutout.calculateTopPadding()) + 6.dp
+    } else {
+        maxOf(cutout.calculateTopPadding(), padding.calculateTopPadding())
+    }
+    val bottomPad = if (isPortrait) {
+        navPad.calculateBottomPadding() + 10.dp
+    } else {
+        maxOf(cutout.calculateBottomPadding(), padding.calculateBottomPadding())
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(c.bgCanvas)
             .padding(start = startPad, end = endPad, top = topPad, bottom = bottomPad),
-        content = content,
-    )
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = if (isPortrait) 580.dp else 1040.dp),
+            content = content,
+        )
+    }
 }
 
 /**
- * 极简无框顶栏：透明无缝融入底色，用圆形亮灭图标与简洁状态点保持视觉通透。
+ * 自适应极简无框顶栏：
+ * - 横屏：标题 + 同行状态胶囊 + 操作按钮 + 夜间切钮
+ * - 竖屏（窄屏 360dp）：状态点自动下沉为标题下方精简副标题，释放 ~90dp 宽度永不拥挤
  */
 @Composable
 fun BeichenTopBar(
@@ -126,15 +167,19 @@ fun BeichenTopBar(
     statusColor: Color? = null,
     statusPulsing: Boolean = false,
     showNightToggle: Boolean = true,
+    tabBar: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val c = Beichen.colors
     val ctx = LocalContext.current
+    val screenW = LocalConfiguration.current.screenWidthDp
+    val isPortrait = screenW < 600
+    val compactLand = !isPortrait && screenW < 760
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(40.dp)
+            .height(if (isPortrait) 48.dp else 40.dp)
             .padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -147,16 +192,49 @@ fun BeichenTopBar(
             Spacer(Modifier.width(10.dp))
         }
 
-        Column(verticalArrangement = Arrangement.Center) {
-            Text(
-                text = title,
-                color = c.textPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (!subtitle.isNullOrEmpty()) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = title,
+                    color = c.textPrimary,
+                    fontSize = if (isPortrait) 16.sp else 14.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!isPortrait && !compactLand && !statusText.isNullOrEmpty()) {
+                    Spacer(Modifier.width(10.dp))
+                    StatusPill(
+                        text = statusText,
+                        dotColor = statusColor ?: c.textMuted,
+                        pulsing = statusPulsing,
+                    )
+                }
+            }
+            if ((isPortrait || compactLand) && !statusText.isNullOrEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(top = 1.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(statusColor ?: c.textMuted)
+                    )
+                    Text(
+                        text = statusText,
+                        color = c.textSecondary,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else if (!subtitle.isNullOrEmpty()) {
                 Text(
                     text = subtitle,
                     color = c.textMuted,
@@ -167,16 +245,10 @@ fun BeichenTopBar(
             }
         }
 
-        if (!statusText.isNullOrEmpty()) {
-            Spacer(Modifier.width(12.dp))
-            StatusPill(
-                text = statusText,
-                dotColor = statusColor ?: c.textMuted,
-                pulsing = statusPulsing,
-            )
+        if (!isPortrait && tabBar != null) {
+            tabBar()
+            Spacer(Modifier.width(8.dp))
         }
-
-        Spacer(Modifier.weight(1f))
 
         actions()
 
@@ -788,7 +860,9 @@ fun BeichenSwitchRow(
 }
 
 /**
- * 横屏专用右侧滑出抽屉面板（替代拥挤的 AlertDialog，支持平滑动画和点击遮罩关闭）。
+ * 横竖屏自适应抽屉面板：
+ * - 横屏（宽 ≥ 600dp）：右侧滑出 SideSheet
+ * - 竖屏（宽 < 600dp）：底部弹出 BottomSheet，支持 Half (56% 高，可边调参边看视窗与 RMS) / Expanded (88% 高) 点击把手切换
  */
 @Composable
 fun BeichenSideSheet(
@@ -800,73 +874,161 @@ fun BeichenSideSheet(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = Beichen.colors
+    var expandedPortrait by remember(visible) { mutableStateOf(false) }
+
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(180)),
         exit = fadeOut(tween(150)),
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.52f))
+                .background(Color.Black.copy(alpha = 0.54f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismiss,
                 ),
-            contentAlignment = Alignment.CenterEnd,
         ) {
-            AnimatedVisibility(
-                visible = visible,
-                enter = slideInHorizontally(tween(220)) { it / 2 } + fadeIn(tween(180)),
-                exit = slideOutHorizontally(tween(180)) { it / 2 } + fadeOut(tween(150)),
-            ) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .widthIn(min = 300.dp, max = width)
-                        .fillMaxWidth(0.55f)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {},
-                        ),
-                    shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
-                    color = c.surface,
+            val isPortraitSheet = !isTwoPaneLayout(maxWidth, maxHeight)
+            if (isPortraitSheet) {
+                val sheetFraction = if (expandedPortrait) 0.88f else 0.58f
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.BottomCenter,
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(14.dp)
+                    AnimatedVisibility(
+                        visible = visible,
+                        enter = slideInVertically(tween(220)) { it / 2 } + fadeIn(tween(180)),
+                        exit = slideOutVertically(tween(180)) { it / 2 } + fadeOut(tween(150)),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = title,
-                                color = c.textPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.weight(1f),
-                            )
-                            headerActions()
-                            Spacer(Modifier.width(6.dp))
-                            IconChipButton(
-                                icon = Icons.Rounded.Close,
-                                contentDescription = "关闭",
-                                onClick = onDismiss,
-                            )
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Box(
+                        Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(1.dp)
-                                .background(c.borderSubtle)
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        content()
+                                .fillMaxHeight(sheetFraction)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {},
+                                ),
+                            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                            color = c.surface,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .navigationBarsPadding()
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                            ) {
+                                // 顶部拖拽/高度切换把手（点击在 58% 半屏与 88% 全展之间切换）
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { expandedPortrait = !expandedPortrait }
+                                        .padding(vertical = 4.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(36.dp)
+                                            .height(4.dp)
+                                            .clip(CircleShape)
+                                            .background(c.textDisabled)
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = title,
+                                        color = c.textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    headerActions()
+                                    Spacer(Modifier.width(6.dp))
+                                    IconChipButton(
+                                        icon = Icons.Rounded.Close,
+                                        contentDescription = "关闭",
+                                        size = 32.dp,
+                                        onClick = onDismiss,
+                                    )
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(1.dp)
+                                        .background(c.borderSubtle)
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                content()
+                            }
+                        }
+                    }
+                }
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    AnimatedVisibility(
+                        visible = visible,
+                        enter = slideInHorizontally(tween(220)) { it / 2 } + fadeIn(tween(180)),
+                        exit = slideOutHorizontally(tween(180)) { it / 2 } + fadeOut(tween(150)),
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .widthIn(min = 300.dp, max = width)
+                                .fillMaxWidth(0.55f)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {},
+                                ),
+                            shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
+                            color = c.surface,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(14.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = title,
+                                        color = c.textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    headerActions()
+                                    Spacer(Modifier.width(6.dp))
+                                    IconChipButton(
+                                        icon = Icons.Rounded.Close,
+                                        contentDescription = "关闭",
+                                        onClick = onDismiss,
+                                    )
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(1.dp)
+                                        .background(c.borderSubtle)
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                content()
+                            }
+                        }
                     }
                 }
             }

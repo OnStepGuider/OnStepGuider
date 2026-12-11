@@ -85,9 +85,12 @@ object DemoHarness {
     @Volatile
     private var rateX = 0.25
 
-    /** 模拟赤道仪的跟踪开关：:Td# 关、:Te#/:TQ# 开，:GU# 里按它回报 'n' */
+    /** 模拟赤道仪的跟踪开关与速率：:Td# 关、:Te# 开、:TQ/:TL/:TS/:TK 切速率，:GU# 里同步回报 */
     @Volatile
     private var simTracking = true
+
+    @Volatile
+    private var simRateChar = ""
 
     /** 演示里记住的中天自动翻转 / 调焦位置（控制页回读要用） */
     @Volatile
@@ -145,10 +148,15 @@ object DemoHarness {
         if (c == ":GX90") return rateX.toString()
         if (c.startsWith(":R") && c.length > 2 && c[2].isDigit()) return "1"
         if (c == ":Td") { simTracking = false; return "1" }
+        if (c == ":Te") { simTracking = true; return "1" }
+        if (c == ":TQ") { simRateChar = ""; return "1" }
+        if (c == ":TL") { simRateChar = "("; return "1" }
+        if (c == ":TS") { simRateChar = "O"; return "1" }
+        if (c == ":TK") { simRateChar = "k"; return "1" }
         if (c.startsWith(":T")) { simTracking = true; return "1" }
         // OnStep 的 :GU# 里带 'N' 表示「没在回转」，缺了 'N' 就会被当成 slewing 而触发自动停导星
-        // 'n' = 没在跟踪；'N' = 没在 GOTO。跟踪关了就把 'n' 补上，按钮状态才跟得上
-        if (c == ":GU") return (if (simTracking) "" else "n") + "NEG0"
+        // 'n' = 没在跟踪；'N' = 没在 GOTO；'('/'O'/'k' = 月球/太阳/King 速率
+        if (c == ":GU") return (if (simTracking) "" else "n") + "N" + simRateChar + "EG0"
         // 赤道仪控制页要用到的读值/控制
         if (c == ":GA") return "+33*42"
         if (c == ":GZ") return "182*10"

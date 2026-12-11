@@ -33,6 +33,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -42,6 +43,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -101,9 +103,11 @@ import com.beichen.guider.ui.components.BeichenTextField
 import com.beichen.guider.ui.components.BeichenTopBar
 import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.SectionHeader
+import com.beichen.guider.ui.components.isTwoPaneLayout
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.ui.theme.applyOrientationPreference
 import com.beichen.guider.ui.theme.configureAstroWindow
 import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.Dispatchers
@@ -186,8 +190,9 @@ class ConnectActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureAstroWindow(keepScreenOn = true)
         BeichenThemeState.init(this)
+        applyOrientationPreference()
+        configureAstroWindow(keepScreenOn = true)
 
         prefs = Prefs(this)
         hostInput = prefs.host
@@ -263,108 +268,16 @@ class ConnectActivity : AppCompatActivity() {
                     },
                 )
 
-                Row(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    // 左侧：传输方式 + 参数 + 连接按钮
-                    BeichenCard(
-                        modifier = Modifier
-                            .weight(0.50f)
-                            .fillMaxHeight(),
-                        padding = PaddingValues(16.dp),
-                    ) {
-                        SectionHeader(title = "通信方式")
-                        Spacer(Modifier.height(10.dp))
-
-                        BeichenSegmentedControl(
-                            items = transportNames,
-                            icons = transportIcons,
-                            selectedIndex = transportIdx,
-                            onSelect = { idx ->
-                                if (idx != transportIdx) {
-                                    stopScan()
-                                    transportIdx = idx
-                                    devs.clear()
-                                    selectedDevIdx = -1
-                                    target = Target.None
-                                    tipText = ""
-                                    tipIsError = false
-                                }
-                            },
-                        )
-
-                        Spacer(Modifier.height(12.dp))
-
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            AnimatedContent(
-                                targetState = transportIdx,
-                                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
-                                label = "transportPanel",
-                            ) { idx ->
-                                when (idx) {
-                                    0 -> WifiForm()
-                                    1 -> UsbForm()
-                                    2 -> BtForm(isBle = false)
-                                    else -> BtForm(isBle = true)
-                                }
-                            }
-
-                            if (tipText.isNotEmpty()) {
-                                Surface(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = if (tipIsError) c.dangerSoft else c.surfaceInput,
-                                ) {
-                                    Text(
-                                        text = tipText,
-                                        color = if (tipIsError) c.danger else c.textSecondary,
-                                        fontSize = 11.sp,
-                                        lineHeight = 16.sp,
-                                        modifier = Modifier.padding(10.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.height(10.dp))
-
-                        BeichenButton(
-                            text = when {
-                                connecting -> "正在握手…"
-                                connectedLabel.isNotEmpty() -> "重新连接"
-                                else -> "连接赤道仪"
-                            },
-                            icon = Icons.Rounded.Link,
-                            variant = BeichenButtonVariant.Primary,
-                            loading = connecting,
-                            enabled = !connecting,
-                            height = 46.dp,
-                            fontSize = 13.sp,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = { doConnect() },
-                        )
-                    }
-
-                    // 右侧：WiFi 链路状态 或 扫描到的设备列表
-                    BeichenCard(
-                        modifier = Modifier
-                            .weight(0.50f)
-                            .fillMaxHeight(),
-                        padding = PaddingValues(16.dp),
-                    ) {
-                        if (transportIdx == 0) {
-                            WifiHelperPanel()
-                        } else {
-                            DeviceListPanel()
-                        }
+                    val twoPane = isTwoPaneLayout(maxWidth, maxHeight)
+                    if (!twoPane) {
+                        ConnectPortraitBody(compactH = maxHeight < 620.dp)
+                    } else {
+                        ConnectLandscapeBody(compactW = maxWidth < 700.dp)
                     }
                 }
             }
@@ -373,6 +286,243 @@ class ConnectActivity : AppCompatActivity() {
                 ConnectHelpDialog(onDismiss = { helpDialogOpen = false })
             }
         }
+    }
+
+    private fun switchTransport(idx: Int) {
+        if (idx != transportIdx) {
+            stopScan()
+            transportIdx = idx
+            devs.clear()
+            selectedDevIdx = -1
+            target = Target.None
+            tipText = ""
+            tipIsError = false
+        }
+    }
+
+    @Composable
+    private fun ConnectLandscapeBody(compactW: Boolean = false) {
+        val c = Beichen.colors
+        val labels = if (compactW) listOf("WiFi", "USB", "SPP", "BLE") else transportNames
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // 左侧：传输方式 + 参数 + 连接按钮
+            BeichenCard(
+                modifier = Modifier
+                    .weight(0.50f)
+                    .fillMaxHeight(),
+                padding = PaddingValues(if (compactW) 12.dp else 16.dp),
+            ) {
+                SectionHeader(title = "通信方式")
+                Spacer(Modifier.height(10.dp))
+
+                BeichenSegmentedControl(
+                    items = labels,
+                    icons = transportIcons,
+                    selectedIndex = transportIdx,
+                    onSelect = { switchTransport(it) },
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    AnimatedContent(
+                        targetState = transportIdx,
+                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                        label = "transportPanel",
+                    ) { idx ->
+                        when (idx) {
+                            0 -> WifiForm()
+                            1 -> UsbForm()
+                            2 -> BtForm(isBle = false)
+                            else -> BtForm(isBle = true)
+                        }
+                    }
+
+                    if (tipText.isNotEmpty()) {
+                        TipBanner()
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                ConnectPrimaryButton(height = 46.dp)
+            }
+
+            // 右侧：WiFi 链路状态 或 扫描到的设备列表
+            BeichenCard(
+                modifier = Modifier
+                    .weight(0.50f)
+                    .fillMaxHeight(),
+                padding = PaddingValues(16.dp),
+            ) {
+                if (transportIdx == 0) {
+                    WifiHelperPanel(clickableHero = true)
+                } else {
+                    DeviceListPanel()
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun ConnectPortraitBody(compactH: Boolean = false) {
+        val c = Beichen.colors
+        val shortTransports = listOf("WiFi", "USB", "SPP", "BLE")
+        val mountConnected = connectedLabel.isNotEmpty()
+        val cardPad = if (compactH) 12.dp else 16.dp
+        val gap = if (compactH) 8.dp else 12.dp
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                // ① TRITON 风格状态 Hero 卡（纯展示状态，主操作在底部吸底按钮，互不重复）
+                BeichenCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    padding = PaddingValues(cardPad),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(CircleShape)
+                                .background(if (mountConnected) c.okSoft else c.surfaceElevated),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                tint = if (mountConnected) c.ok else c.textPrimary,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when {
+                                    connecting -> "正在握手连接…"
+                                    mountConnected -> "赤道仪已连接"
+                                    else -> "设备未连接"
+                                },
+                                color = c.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = if (mountConnected) connectedLabel else "$hostInput:$portInput",
+                                color = c.textMuted,
+                                style = TextStyle(fontSize = 12.sp, fontFeatureSettings = "tnum"),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                // ② 通信方式分段选择
+                BeichenSegmentedControl(
+                    items = shortTransports,
+                    icons = transportIcons,
+                    selectedIndex = transportIdx,
+                    onSelect = { switchTransport(it) },
+                    height = 42.dp,
+                )
+
+                // ③ 连接参数卡片
+                BeichenCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    padding = PaddingValues(16.dp),
+                ) {
+                    AnimatedContent(
+                        targetState = transportIdx,
+                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                        label = "transportPanelPortrait",
+                    ) { idx ->
+                        when (idx) {
+                            0 -> WifiForm()
+                            1 -> UsbForm()
+                            2 -> BtForm(isBle = false)
+                            else -> BtForm(isBle = true)
+                        }
+                    }
+                    if (tipText.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        TipBanner()
+                    }
+                }
+
+                // ④ 链路状态（WiFi）或扫描到的设备列表（USB / 蓝牙）
+                BeichenCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .let { if (transportIdx != 0) it.heightIn(min = 200.dp, max = 280.dp) else it },
+                    padding = PaddingValues(16.dp),
+                ) {
+                    if (transportIdx == 0) {
+                        WifiHelperPanel(clickableHero = false)
+                    } else {
+                        DeviceListPanel()
+                    }
+                }
+            }
+
+            // ⑤ 吸底主操作按钮（拇指可达区）
+            ConnectPrimaryButton(height = if (compactH) 46.dp else 52.dp)
+        }
+    }
+
+    @Composable
+    private fun TipBanner() {
+        val c = Beichen.colors
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = if (tipIsError) c.dangerSoft else c.surfaceInput,
+        ) {
+            Text(
+                text = tipText,
+                color = if (tipIsError) c.danger else c.textSecondary,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+    }
+
+    @Composable
+    private fun ConnectPrimaryButton(height: androidx.compose.ui.unit.Dp) {
+        BeichenButton(
+            text = when {
+                connecting -> "正在握手…"
+                connectedLabel.isNotEmpty() -> "重新连接"
+                else -> "连接赤道仪"
+            },
+            icon = Icons.Rounded.Link,
+            variant = BeichenButtonVariant.Primary,
+            loading = connecting,
+            enabled = !connecting,
+            height = height,
+            fontSize = 14.sp,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = { doConnect() },
+        )
     }
 
     @Composable
@@ -500,7 +650,7 @@ class ConnectActivity : AppCompatActivity() {
     }
 
     @Composable
-    private fun ColumnScope.WifiHelperPanel() {
+    private fun ColumnScope.WifiHelperPanel(clickableHero: Boolean = true) {
         val c = Beichen.colors
         val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val wifiNet = cm?.let { TcpLink.wifiNetwork(it) }
@@ -543,67 +693,69 @@ class ConnectActivity : AppCompatActivity() {
             )
         }
 
-        Spacer(Modifier.weight(1f))
+        if (clickableHero) {
+            Spacer(Modifier.weight(1f))
 
-        // TRITON 风格主状态圆钮（点击直接触发连接/断开）
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .clickable(enabled = !connecting) {
-                    if (mountConnected) {
-                        Core.disconnect()
-                        connectedLabel = ""
-                        tip("已断开连接")
-                    } else {
-                        doConnect()
-                    }
-                },
-            shape = RoundedCornerShape(16.dp),
-            color = c.surfaceElevated,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            // TRITON 风格主状态圆钮（横屏右卡快捷触发；竖屏已有顶部 Hero 卡 + 底部主按钮，此处不再重复）
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(enabled = !connecting) {
+                        if (mountConnected) {
+                            Core.disconnect()
+                            connectedLabel = ""
+                            tip("已断开连接")
+                        } else {
+                            doConnect()
+                        }
+                    },
+                shape = RoundedCornerShape(16.dp),
+                color = c.surfaceElevated,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(if (mountConnected) c.okSoft else c.surfaceHighest),
-                    contentAlignment = Alignment.Center,
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PowerSettingsNew,
-                        contentDescription = null,
-                        tint = if (mountConnected) c.ok else c.textPrimary,
-                        modifier = Modifier.size(24.dp),
-                    )
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = when {
-                            connecting -> "正在连接赤道仪…"
-                            mountConnected -> "赤道仪已连接"
-                            else -> "设备未连接"
-                        },
-                        color = c.textPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = when {
-                            connecting -> "$hostInput:$portInput"
-                            mountConnected -> "点击断开 · $connectedLabel"
-                            else -> "点击立即连接 $hostInput:$portInput"
-                        },
-                        color = c.textMuted,
-                        style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(if (mountConnected) c.okSoft else c.surfaceHighest),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = null,
+                            tint = if (mountConnected) c.ok else c.textPrimary,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when {
+                                connecting -> "正在连接赤道仪…"
+                                mountConnected -> "赤道仪已连接"
+                                else -> "设备未连接"
+                            },
+                            color = c.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = when {
+                                connecting -> "$hostInput:$portInput"
+                                mountConnected -> "点击断开 · $connectedLabel"
+                                else -> "点击立即连接 $hostInput:$portInput"
+                            },
+                            color = c.textMuted,
+                            style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

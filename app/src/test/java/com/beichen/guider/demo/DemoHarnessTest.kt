@@ -2,7 +2,10 @@ package com.beichen.guider.demo
 
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.guide.StarDetector
+import com.beichen.guider.onstep.OnStepCmd
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -65,5 +68,33 @@ class DemoHarnessTest {
         DemoHarness.pulse('e', 2000)
         val back = brightestX(frameAt(0L))
         assertTrue("往东应该回到原位（%d，原 %d）".format(back, before), abs(back - before) <= 2)
+    }
+
+    @Test
+    fun trackingRatesRoundTripThroughStatus() {
+        DemoHarness.handle(":Te")
+        DemoHarness.handle(":TQ")
+        var st = OnStepCmd.parseStatus(DemoHarness.handle(":GU")!!)
+        assertTrue(st.tracking)
+        assertEquals(OnStepCmd.TrackingRate.SIDEREAL, st.trackingRate)
+
+        DemoHarness.handle(":TL")
+        st = OnStepCmd.parseStatus(DemoHarness.handle(":GU")!!)
+        assertEquals(OnStepCmd.TrackingRate.LUNAR, st.trackingRate)
+
+        DemoHarness.handle(":TS")
+        st = OnStepCmd.parseStatus(DemoHarness.handle(":GU")!!)
+        assertEquals(OnStepCmd.TrackingRate.SOLAR, st.trackingRate)
+
+        DemoHarness.handle(":TK")
+        st = OnStepCmd.parseStatus(DemoHarness.handle(":GU")!!)
+        assertEquals(OnStepCmd.TrackingRate.KING, st.trackingRate)
+
+        DemoHarness.handle(":Td")
+        st = OnStepCmd.parseStatus(DemoHarness.handle(":GU")!!)
+        assertFalse(st.tracking)
+        // 恢复默认状态
+        DemoHarness.handle(":TQ")
+        DemoHarness.handle(":Te")
     }
 }

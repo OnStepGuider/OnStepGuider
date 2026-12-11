@@ -26,7 +26,23 @@ object OnStepCmd {
     const val TRACK_ON = ":Te"
     const val TRACK_OFF = ":Td"
     const val TRACK_SIDEREAL = ":TQ"
+    const val TRACK_LUNAR = ":TL"
+    const val TRACK_SOLAR = ":TS"
+    const val TRACK_KING = ":TK"
     const val STOP_ALL = ":Q"
+
+    /** OnStep 固件标准追踪速率 */
+    enum class TrackingRate(
+        val cmd: String,
+        val label: String,
+        val shortLabel: String,
+        val desc: String,
+    ) {
+        SIDEREAL(TRACK_SIDEREAL, "恒星速", "恒星", "深空星云 · 恒星与行星"),
+        LUNAR(TRACK_LUNAR, "月球速", "月球", "月面追踪与特写拍摄"),
+        SOLAR(TRACK_SOLAR, "太阳速", "太阳", "日面拍摄（需配滤镜）"),
+        KING(TRACK_KING, "King 速", "King", "含大气折射修正速率"),
+    }
 
     /** 脉冲导星，dir 取 w/e/n/s，durationMs 为毫秒。大写 G 才会回 1/0。 */
     fun pulseGuide(dir: Char, durationMs: Int): String = ":MG$dir$durationMs"
@@ -63,6 +79,7 @@ object OnStepCmd {
         val pulseRateSelect: Int?,
         val guideRateSelect: Int?,
         val errorCode: Int?,
+        val trackingRate: TrackingRate = TrackingRate.SIDEREAL,
     ) {
         fun describe(): String {
             val sb = StringBuilder()
@@ -102,6 +119,12 @@ object OnStepCmd {
         val pulse = tail.getOrNull(0)?.digitToInt()
         val guide = tail.getOrNull(1)?.digitToInt()
         val err = tail.getOrNull(2)?.digitToInt()
+        val rate = when {
+            s.contains('(') -> TrackingRate.LUNAR
+            letters.contains('O') -> TrackingRate.SOLAR
+            letters.contains('k') -> TrackingRate.KING
+            else -> TrackingRate.SIDEREAL
+        }
         return Status(
             raw = s,
             tracking = !letters.contains('n'),
@@ -115,6 +138,7 @@ object OnStepCmd {
             pulseRateSelect = pulse,
             guideRateSelect = guide,
             errorCode = err,
+            trackingRate = rate,
         )
     }
 }

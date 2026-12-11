@@ -1,10 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  横屏主控台（Hero 英雄区重构版）
-  顶栏：单一清爽工具条（品牌 + 状态/连接入口 + 追踪/锁态 + 3 纯图标页面入口 + 工具/设置/夜间 + 右上唯一红色 STOP）
-  左列：大比例无描边相机英雄视窗（内置左下星点 HUD + 右下半透明十字方向键）
-  右列：超大 RMS 英雄数字 + 宽敞误差曲线 + 单行 RA/DEC 算法摘要条 + 底部星点/靶图 + 右下拇指区主快门导星键
-  注意：所有 ID 与控件类型必须和 layout/activity_main.xml 完全一致。
+  横竖屏无损原地切换统一布局（横屏初始态）
+  注意：layout/activity_main.xml 与 layout-land/activity_main.xml 保持所有 ID 与控件类型完全一致；
+  旋转时仅原地调整方向/权重/可见性，绝不移除或重挂 previewBox / UvcFragment。
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -18,7 +16,7 @@
     android:paddingEnd="16dp"
     android:paddingBottom="10dp">
 
-    <!-- ================= 单一极简顶栏（40dp） ================= -->
+    <!-- ================= 顶栏 ================= -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="38dp"
@@ -33,6 +31,7 @@
             android:src="@drawable/ic_brand" />
 
         <TextView
+            android:id="@+id/tvBrandName"
             style="@style/Text_Brand"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -40,103 +39,103 @@
             android:text="@string/app_name"
             android:textSize="14sp" />
 
-        <!-- 状态点 + 连接入口合一（点击直达连接/断开） -->
+        <!-- 状态点 + 连接入口合一 -->
         <TextView
             android:id="@+id/tvLinkStatus"
             style="@style/Pill_Status"
             android:layout_width="wrap_content"
             android:layout_height="28dp"
-            android:layout_marginStart="10dp"
+            android:layout_marginStart="8dp"
             android:drawableStart="@drawable/ic_status_dot"
             android:ellipsize="end"
-            android:maxWidth="118dp"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp"
+            android:maxWidth="112dp"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
             android:text="@string/conn_none"
             android:textSize="11sp" />
 
-        <!-- 恒星追踪与方向键防误触锁（紧凑亮灭胶囊） -->
-        <TextView
-            android:id="@+id/btnTrackHold"
+        <!-- 一体式追踪 + 防误触锁胶囊（锁图标被追踪胶囊包围，锁定时禁止打开追踪菜单并锁定方向键） -->
+        <LinearLayout
+            android:id="@+id/trackPillGroup"
             android:layout_width="wrap_content"
             android:layout_height="28dp"
             android:layout_marginStart="6dp"
-            android:background="@drawable/bg_pill"
-            android:gravity="center"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp"
-            android:text="● 追踪"
-            android:textColor="@color/ok"
-            android:textSize="10.5sp"
-            android:textStyle="bold" />
+            android:background="@drawable/bg_track_pill_on"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <TextView
-            android:id="@+id/btnPadLock"
-            android:layout_width="wrap_content"
-            android:layout_height="28dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/bg_pill"
-            android:gravity="center"
-            android:paddingStart="9dp"
-            android:paddingEnd="9dp"
-            android:text="锁"
-            android:textColor="@color/text_muted"
-            android:textSize="10.5sp"
-            android:textStyle="bold" />
+            <TextView
+                android:id="@+id/btnTrackHold"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:gravity="center"
+                android:paddingStart="9dp"
+                android:paddingEnd="7dp"
+                android:singleLine="true"
+                android:text="● 恒星 ▾"
+                android:textColor="@color/accent"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+
+            <View
+                android:id="@+id/trackPillDivider"
+                android:layout_width="1dp"
+                android:layout_height="13dp"
+                android:background="#33526B8A" />
+
+            <ImageView
+                android:id="@+id/btnPadLock"
+                android:layout_width="28dp"
+                android:layout_height="match_parent"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="锁定追踪与方向键"
+                android:paddingStart="6dp"
+                android:paddingEnd="7dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_lock_open"
+                app:tint="@color/text_secondary" />
+        </LinearLayout>
 
         <View
             android:layout_width="0dp"
             android:layout_height="1dp"
             android:layout_weight="1" />
 
-        <!-- 三个纯图标页面导航圆键（赤道仪 / 星图 / 单反） -->
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnMountControl"
-            style="@style/Btn_Nav"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:contentDescription="赤道仪控制"
-            app:icon="@drawable/ic_nav_mount" />
+        <!-- 横屏专属顶栏四页横向切换条与工具图标组（竖屏收进底部常驻 Dock） -->
+        <LinearLayout
+            android:id="@+id/navGroupLand"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnSkyChart"
-            style="@style/Btn_Nav"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:layout_marginStart="7dp"
-            android:contentDescription="@string/sky_chart"
-            app:icon="@drawable/ic_nav_sky" />
+            <androidx.compose.ui.platform.ComposeView
+                android:id="@+id/landTabBar"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnDslr"
-            style="@style/Btn_Nav"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:layout_marginStart="7dp"
-            android:contentDescription="@string/dslr_control"
-            app:icon="@drawable/ic_nav_camera" />
+            <View
+                android:layout_width="10dp"
+                android:layout_height="1dp" />
 
-        <View
-            android:layout_width="12dp"
-            android:layout_height="1dp" />
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnTools"
+                style="@style/Btn_IconCircle"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:contentDescription="@string/tools"
+                app:icon="@drawable/ic_tools" />
 
-        <!-- 工具 / 设置 / 夜间红光 -->
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnTools"
-            style="@style/Btn_IconCircle"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:contentDescription="@string/tools"
-            app:icon="@drawable/ic_tools" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnSettings"
-            style="@style/Btn_IconCircle"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:layout_marginStart="7dp"
-            android:contentDescription="@string/settings"
-            app:icon="@drawable/ic_settings" />
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnSettings"
+                style="@style/Btn_IconCircle"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:layout_marginStart="7dp"
+                android:contentDescription="@string/settings"
+                app:icon="@drawable/ic_settings" />
+        </LinearLayout>
 
         <androidx.compose.ui.platform.ComposeView
             android:id="@+id/btnNightCompose"
@@ -144,31 +143,32 @@
             android:layout_height="34dp"
             android:layout_marginStart="7dp" />
 
-        <!-- 顶栏最右侧唯一红色高危急停键（与中性操作明确隔离） -->
+        <!-- 顶栏最右侧唯一红色高危急停键 -->
         <TextView
             android:id="@+id/btnPadStop"
             android:layout_width="wrap_content"
             android:layout_height="34dp"
-            android:layout_marginStart="12dp"
+            android:layout_marginStart="8dp"
             android:background="@drawable/bg_stop_pill"
             android:gravity="center"
-            android:paddingStart="13dp"
-            android:paddingEnd="13dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
             android:text="■ STOP"
             android:textColor="#FFFFFFFF"
             android:textSize="11sp"
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- ================= 主体双栏（充足呼吸空间） ================= -->
+    <!-- ================= 主体容器（横屏 horizontal / 竖屏 vertical 原地切换） ================= -->
     <LinearLayout
+        android:id="@+id/mainBody"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginTop="10dp"
         android:layout_weight="1"
         android:orientation="horizontal">
 
-        <!-- 左列（约 52%）：无描边圆角英雄相机视窗 + 内嵌星点 HUD + 内嵌半透明十字方向键 -->
+        <!-- 相机英雄视窗（绝不移除或重挂父容器，保证 UVC Surface 无损） -->
         <FrameLayout
             android:id="@+id/previewBox"
             android:layout_width="0dp"
@@ -200,7 +200,6 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent" />
 
-            <!-- 空状态幽灵提示（下移避开中央十字准星） -->
             <TextView
                 android:id="@+id/tvCameraHint"
                 android:layout_width="wrap_content"
@@ -216,7 +215,6 @@
                 android:textSize="11.5sp"
                 android:textStyle="bold" />
 
-            <!-- 左上角星点 HUD 小字浮条（与左下自动选星/间隔条互不遮挡） -->
             <TextView
                 android:id="@+id/tvStarLine"
                 android:layout_width="wrap_content"
@@ -236,7 +234,26 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="10sp" />
 
-            <!-- 右下角半透明悬浮十字方向键 + 中央速率切换（不占顶栏第二排空间） -->
+            <!-- 竖屏折叠态方向键触发芯片（点开浮出十字键，6秒自动收起） -->
+            <TextView
+                android:id="@+id/btnDpadToggle"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_gravity="bottom|end"
+                android:layout_marginEnd="10dp"
+                android:layout_marginBottom="10dp"
+                android:background="@drawable/bg_pill"
+                android:fontFeatureSettings="tnum"
+                android:gravity="center"
+                android:paddingStart="11dp"
+                android:paddingEnd="11dp"
+                android:text="✥ 4×"
+                android:textColor="@color/accent"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- 半透明悬浮十字方向键 -->
             <LinearLayout
                 android:id="@+id/padBox"
                 android:layout_width="wrap_content"
@@ -316,15 +333,16 @@
             </LinearLayout>
         </FrameLayout>
 
-        <!-- 右列（约 48%）：RMS 英雄数字 + 宽敞误差曲线 + 单行算法摘要 + 底部星点/靶图 + 拇指区主导星键 -->
+        <!-- 遥测与操作列（横屏右侧 / 竖屏下方） -->
         <LinearLayout
+            android:id="@+id/rightCol"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_marginStart="12dp"
             android:layout_weight="0.98"
             android:orientation="vertical">
 
-            <!-- 英雄遥测与误差曲线卡（占据右列核心大空间） -->
+            <!-- 英雄遥测与误差曲线卡（唯一弹性件，保证曲线充足高度） -->
             <LinearLayout
                 android:id="@+id/graphPanel"
                 android:layout_width="match_parent"
@@ -390,7 +408,7 @@
                     android:layout_weight="1" />
             </LinearLayout>
 
-            <!-- 单行 RA/DEC 算法摘要条（点击滑出完整算法步进抽屉） -->
+            <!-- 单行 RA/DEC 算法摘要条 -->
             <LinearLayout
                 android:id="@+id/algoStrip"
                 android:layout_width="match_parent"
@@ -398,8 +416,9 @@
                 android:layout_marginTop="8dp"
                 android:orientation="vertical" />
 
-            <!-- 底部微遥测与右手拇指区主按钮行（76dp） -->
+            <!-- 底部微遥测与拇指区主按钮（横屏 horizontal / 竖屏 vertical 堆叠） -->
             <LinearLayout
+                android:id="@+id/bottomSection"
                 android:layout_width="match_parent"
                 android:layout_height="76dp"
                 android:layout_marginTop="8dp"
@@ -407,43 +426,73 @@
                 android:orientation="horizontal">
 
                 <LinearLayout
-                    android:id="@+id/panelsRow"
+                    android:id="@+id/telemetryMiniRow"
                     android:layout_width="wrap_content"
                     android:layout_height="match_parent"
                     android:orientation="horizontal">
 
                     <LinearLayout
-                        android:id="@+id/starPanel"
-                        android:layout_width="76dp"
-                        android:layout_height="76dp"
-                        android:background="@drawable/bg_panel"
-                        android:orientation="vertical"
-                        android:padding="4dp">
+                        android:id="@+id/panelsRow"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:orientation="horizontal">
 
-                        <com.beichen.guider.guide.StarImageView
-                            android:id="@+id/starImage"
-                            android:layout_width="match_parent"
-                            android:layout_height="match_parent" />
+                        <LinearLayout
+                            android:id="@+id/starPanel"
+                            android:layout_width="76dp"
+                            android:layout_height="76dp"
+                            android:background="@drawable/bg_panel"
+                            android:orientation="vertical"
+                            android:padding="4dp">
+
+                            <com.beichen.guider.guide.StarImageView
+                                android:id="@+id/starImage"
+                                android:layout_width="match_parent"
+                                android:layout_height="match_parent" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:id="@+id/scatterPanel"
+                            android:layout_width="76dp"
+                            android:layout_height="76dp"
+                            android:layout_marginStart="6dp"
+                            android:background="@drawable/bg_panel"
+                            android:orientation="vertical"
+                            android:padding="4dp">
+
+                            <com.beichen.guider.guide.ScatterView
+                                android:id="@+id/scatterView"
+                                android:layout_width="match_parent"
+                                android:layout_height="match_parent" />
+                        </LinearLayout>
                     </LinearLayout>
 
-                    <LinearLayout
-                        android:id="@+id/scatterPanel"
-                        android:layout_width="76dp"
-                        android:layout_height="76dp"
-                        android:layout_marginStart="6dp"
+                    <!-- 竖屏三联块右侧多行状态消息卡（横屏隐藏） -->
+                    <TextView
+                        android:id="@+id/tvLogPortrait"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
                         android:background="@drawable/bg_panel"
-                        android:orientation="vertical"
-                        android:padding="4dp">
-
-                        <com.beichen.guider.guide.ScatterView
-                            android:id="@+id/scatterView"
-                            android:layout_width="match_parent"
-                            android:layout_height="match_parent" />
-                    </LinearLayout>
+                        android:ellipsize="end"
+                        android:fontFeatureSettings="tnum"
+                        android:gravity="center_vertical"
+                        android:lineSpacingExtra="2dp"
+                        android:maxLines="4"
+                        android:paddingStart="10dp"
+                        android:paddingTop="6dp"
+                        android:paddingEnd="10dp"
+                        android:paddingBottom="6dp"
+                        android:text="等待连接赤道仪"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="10.5sp"
+                        android:visibility="gone" />
                 </LinearLayout>
 
-                <!-- 右下拇指区：单行状态提示 + 52dp 主操作「开始导星」（全屏唯一实心强调色） -->
+                <!-- 拇指区主按钮 -->
                 <LinearLayout
+                    android:id="@+id/thumbZone"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
                     android:layout_marginStart="10dp"
@@ -493,5 +542,13 @@
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
+
+    <!-- 竖屏专属底部导航栏（仅在主控台竖屏显示，横屏 GONE） -->
+    <androidx.compose.ui.platform.ComposeView
+        android:id="@+id/portraitDock"
+        android:layout_width="match_parent"
+        android:layout_height="58dp"
+        android:layout_marginTop="8dp"
+        android:visibility="gone" />
 
 </LinearLayout>

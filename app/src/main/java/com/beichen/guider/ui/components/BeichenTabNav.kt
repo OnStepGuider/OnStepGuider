@@ -1,0 +1,269 @@
+package com.beichen.guider.ui.components
+
+import android.app.Activity
+import android.content.Intent
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ControlCamera
+import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.GpsFixed
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.beichen.guider.R
+import com.beichen.guider.ui.DslrControlActivity
+import com.beichen.guider.ui.MainActivity
+import com.beichen.guider.ui.MountControlActivity
+import com.beichen.guider.ui.SkyChartActivity
+import com.beichen.guider.ui.theme.Beichen
+import com.beichen.guider.ui.theme.BeichenTheme
+
+/**
+ * 四个平级主工作区标签（顺序：导星 → 赤道仪 → 单反 → 星图）。
+ * 切换时使用同级横向平移动画 + REORDER_TO_FRONT，避免反复弹出/叠放新窗口。
+ */
+enum class BeichenTab(
+    val index: Int,
+    val label: String,
+    val icon: ImageVector,
+) {
+    GUIDER(0, "导星", Icons.Rounded.GpsFixed),
+    MOUNT(1, "赤道仪", Icons.Rounded.ControlCamera),
+    DSLR(2, "单反", Icons.Rounded.PhotoCamera),
+    SKYCHART(3, "星图", Icons.Rounded.Explore);
+
+    companion object {
+        fun byIndex(i: Int): BeichenTab? = entries.firstOrNull { it.index == i }
+    }
+}
+
+const val EXTRA_OPEN_TOOLS = "beichen_open_tools"
+
+/**
+ * 在四个平级工作区之间横向切换：
+ * - 目标页在右侧 → 从右向左滑入；
+ * - 目标页在左侧 → 从左向右滑入；
+ * - 复用已有 Activity 实例（不叠栈、不销毁相机/导星引擎）。
+ */
+@Suppress("DEPRECATION")
+fun Activity.switchBeichenTab(
+    current: BeichenTab,
+    target: BeichenTab,
+    openTools: Boolean = false,
+) {
+    if (current == target && !openTools) return
+    val cls = when (target) {
+        BeichenTab.GUIDER -> MainActivity::class.java
+        BeichenTab.MOUNT -> MountControlActivity::class.java
+        BeichenTab.DSLR -> DslrControlActivity::class.java
+        BeichenTab.SKYCHART -> SkyChartActivity::class.java
+    }
+    val intent = Intent(this, cls).apply {
+        addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        if (openTools) putExtra(EXTRA_OPEN_TOOLS, true)
+    }
+    startActivity(intent)
+    when {
+        target.index > current.index -> overridePendingTransition(R.anim.tab_enter_from_right, R.anim.tab_exit_to_left)
+        target.index < current.index -> overridePendingTransition(R.anim.tab_enter_from_left, R.anim.tab_exit_to_right)
+        else -> overridePendingTransition(0, 0)
+    }
+}
+
+/**
+ * 横屏顶栏平级四标签切换条（导星 | 赤道仪 | 单反 | 星图），四页完全一致。
+ */
+@Composable
+fun BeichenLandscapeTabBar(
+    active: BeichenTab,
+    onSelect: (BeichenTab) -> Unit,
+    glass: Boolean = false,
+    compact: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    BeichenTheme {
+        val c = Beichen.colors
+        Surface(
+            modifier = modifier.height(34.dp),
+            shape = RoundedCornerShape(999.dp),
+            color = if (glass) c.surfaceGlass else c.surfaceInput,
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 3.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                BeichenTab.entries.forEach { tab ->
+                    val selected = tab == active
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { if (!selected) onSelect(tab) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (selected) c.accentSoft else Color.Transparent,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = if (compact) 8.dp else 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                tint = if (selected) c.accent else c.textSecondary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            if (!compact || selected) {
+                                Text(
+                                    text = tab.label,
+                                    color = if (selected) c.accent else c.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 竖屏底部常驻 Dock（导星 | 赤道仪 | 单反 | 星图 | 更多），四页完全一致。
+ * 支持点击切换，也支持在 Dock 条上左右轻扫快速切到相邻标签页（不干扰星图/取景框手势）。
+ */
+@Composable
+fun BeichenPortraitDock(
+    active: BeichenTab,
+    onSelect: (BeichenTab) -> Unit,
+    onMore: () -> Unit,
+    glass: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    BeichenTheme {
+        val c = Beichen.colors
+        Surface(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(58.dp)
+                .pointerInput(active) {
+                    var totalDrag = 0f
+                    var triggered = false
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            totalDrag = 0f
+                            triggered = false
+                        },
+                        onHorizontalDrag = { _, dragAmount ->
+                            if (triggered) return@detectHorizontalDragGestures
+                            totalDrag += dragAmount
+                            if (totalDrag <= -48f) {
+                                BeichenTab.byIndex(active.index + 1)?.let { next ->
+                                    triggered = true
+                                    onSelect(next)
+                                }
+                            } else if (totalDrag >= 48f) {
+                                BeichenTab.byIndex(active.index - 1)?.let { prev ->
+                                    triggered = true
+                                    onSelect(prev)
+                                }
+                            }
+                        },
+                    )
+                },
+            shape = RoundedCornerShape(20.dp),
+            color = if (glass) c.surfaceGlass else c.surface,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                BeichenTab.entries.forEach { tab ->
+                    val selected = tab == active
+                    DockNavItem(
+                        label = tab.label,
+                        icon = tab.icon,
+                        selected = selected,
+                        modifier = Modifier.weight(1f),
+                        onClick = { if (!selected) onSelect(tab) },
+                    )
+                }
+                DockNavItem(
+                    label = "更多",
+                    icon = Icons.Rounded.GridView,
+                    selected = false,
+                    modifier = Modifier.weight(1f),
+                    onClick = onMore,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockNavItem(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val c = Beichen.colors
+    Surface(
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) c.accentSoft else Color.Transparent,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (selected) c.accent else c.textSecondary,
+                modifier = Modifier.size(19.dp),
+            )
+            Text(
+                text = label,
+                color = if (selected) c.accent else c.textMuted,
+                fontSize = 10.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+    }
+}

@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -30,8 +31,10 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -90,18 +93,25 @@ import com.beichen.guider.sky.SkySearch
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
 import com.beichen.guider.ui.components.BeichenConfirmDialog
+import com.beichen.guider.ui.components.BeichenLandscapeTabBar
+import com.beichen.guider.ui.components.BeichenPortraitDock
 import com.beichen.guider.ui.components.BeichenSideSheet
 import com.beichen.guider.ui.components.BeichenSwitchRow
+import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.BeichenTextField
 import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.SectionHeader
 import com.beichen.guider.ui.components.StatusPill
+import com.beichen.guider.ui.components.isTwoPaneLayout
+import com.beichen.guider.ui.components.switchBeichenTab
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.ui.theme.applyOrientationPreference
 import com.beichen.guider.ui.theme.configureAstroWindow
 import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -153,11 +163,13 @@ class SkyChartActivity : AppCompatActivity() {
     private var searchQuery by mutableStateOf("")
     private var layersOpen by mutableStateOf(false)
     private var gotoConfirmObj by mutableStateOf<SkyObj?>(null)
+    private var pollJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureAstroWindow(keepScreenOn = true)
         BeichenThemeState.init(this)
+        applyOrientationPreference()
+        configureAstroWindow(keepScreenOn = true)
 
         SkyCatalog.load(this)
         SkyDsoImages.load(this)
@@ -187,8 +199,12 @@ class SkyChartActivity : AppCompatActivity() {
                 SkyChartScreen()
             }
         }
+    }
 
-        lifecycleScope.launch {
+    override fun onStart() {
+        super.onStart()
+        pollJob?.cancel()
+        pollJob = lifecycleScope.launch {
             refreshAll(true)
             pollLoop()
         }
@@ -196,6 +212,8 @@ class SkyChartActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        applyOrientationPreference()
+        configureAstroWindow(keepScreenOn = true)
         if (::orient.isInitialized && orient.available) {
             orient.setSite(latDeg, eastLonDeg)
             orient.start()
@@ -207,6 +225,12 @@ class SkyChartActivity : AppCompatActivity() {
         if (::orient.isInitialized) orient.stop()
     }
 
+    override fun onStop() {
+        pollJob?.cancel()
+        pollJob = null
+        super.onStop()
+    }
+
     // ------------------------------------------------------------------ Compose 全屏星图 + 悬浮 HUD
 
     @Composable
@@ -214,9 +238,17 @@ class SkyChartActivity : AppCompatActivity() {
         val c = Beichen.colors
         val ctx = LocalContext.current
 
-        BackHandler(enabled = searchOpen || layersOpen) {
-            searchOpen = false
-            layersOpen = false
+        BackHandler(enabled = searchOpen || layersOpen || selectedObj != null) {
+            when {
+                searchOpen || layersOpen -> {
+                    searchOpen = false
+                    layersOpen = false
+                }
+                selectedObj != null -> selectedObj = null
+            }
+        }
+        BackHandler(enabled = !searchOpen && !layersOpen && selectedObj == null && gotoConfirmObj == null) {
+            switchBeichenTab(BeichenTab.SKYCHART, BeichenTab.GUIDER)
         }
 
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -274,13 +306,11 @@ class SkyChartActivity : AppCompatActivity() {
                     )
             )
 
-            // 2. 上层半透明悬浮 HUD（左右对称安全区）
+            // 2. 上层半透明悬浮 HUD（横竖屏自适应：横屏右侧浮动栏，竖屏底部居中横向浮动胶囊）
             val ld = LocalLayoutDirection.current
             val cutout = WindowInsets.displayCutout.asPaddingValues()
-            val symH = maxOf(
-                cutout.calculateStartPadding(ld),
-                cutout.calculateEndPadding(ld),
-            ).coerceAtLeast(16.dp)
+            val statusPad = WindowInsets.statusBars.asPaddingValues()
+            val navPad = WindowInsets.navigationBars.asPaddingValues()
 
             var showGestureHint by remember { mutableStateOf(true) }
             LaunchedEffect(Unit) {
@@ -288,150 +318,220 @@ class SkyChartActivity : AppCompatActivity() {
                 showGestureHint = false
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = symH, vertical = 10.dp)
-            ) {
-                // 顶部悬浮无框胶囊栏
-                Row(
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val availableWidth = maxWidth
+                val isPortrait = !isTwoPaneLayout(maxWidth, maxHeight)
+                val symH = if (isPortrait) {
+                    16.dp
+                } else {
+                    maxOf(cutout.calculateStartPadding(ld), cutout.calculateEndPadding(ld)).coerceAtLeast(16.dp)
+                }
+                val topSafe = if (isPortrait) {
+                    maxOf(statusPad.calculateTopPadding(), cutout.calculateTopPadding()) + 8.dp
+                } else {
+                    10.dp
+                }
+                val botSafe = if (isPortrait) {
+                    navPad.calculateBottomPadding() + 14.dp
+                } else {
+                    10.dp
+                }
+
+                Box(
                     modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .fillMaxSize()
+                        .padding(start = symH, end = symH, top = topSafe, bottom = botSafe)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = c.surfaceGlass,
+                    // 顶部悬浮无框胶囊栏（横屏右侧带四页横向切换条，不再作为返回弹窗）
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(start = 5.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = c.surfaceGlass,
                         ) {
-                            IconChipButton(
-                                icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "返回",
-                                size = 32.dp,
-                                onClick = { finish() },
-                            )
-                            Text(
-                                text = "星图",
-                                color = c.textPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            StatusPill(
-                                text = if (connected) "赤道仪已连" else "离线预览",
-                                dotColor = if (connected) c.ok else c.textMuted,
-                                pulsing = connected,
-                            )
-                            if (phoneDirText.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 Text(
-                                    text = phoneDirText,
+                                    text = "星图",
+                                    color = c.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                StatusPill(
+                                    text = if (connected) "赤道仪已连" else "离线预览",
+                                    dotColor = if (connected) c.ok else c.textMuted,
+                                    pulsing = connected,
+                                )
+                                if (!isPortrait && availableWidth >= 800.dp && phoneDirText.isNotEmpty()) {
+                                    Text(
+                                        text = phoneDirText,
+                                        color = c.textSecondary,
+                                        style = TextStyle(
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        modifier = Modifier.padding(start = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.weight(1f))
+
+                        if (!isPortrait) {
+                            BeichenLandscapeTabBar(
+                                active = BeichenTab.SKYCHART,
+                                glass = true,
+                                compact = availableWidth < 740.dp,
+                                onSelect = { tab -> switchBeichenTab(BeichenTab.SKYCHART, tab) },
+                            )
+                        }
+
+                        IconChipButton(
+                            icon = if (BeichenThemeState.nightRed) Icons.Rounded.WbTwilight else Icons.Rounded.NightlightRound,
+                            contentDescription = "夜间红光",
+                            active = BeichenThemeState.nightRed,
+                            size = 38.dp,
+                            onClick = { BeichenThemeState.toggle(ctx) },
+                        )
+                    }
+
+                    if (!isPortrait) {
+                        // 横屏：右侧单一垂直浮动圆形纯图标栏
+                        Surface(
+                            modifier = Modifier.align(Alignment.CenterEnd),
+                            shape = RoundedCornerShape(999.dp),
+                            color = c.surfaceGlass,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(vertical = 6.dp, horizontal = 5.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                FloatingSkyToolButton(Icons.Rounded.Search, "搜索", searchOpen) { layersOpen = false; searchOpen = !searchOpen }
+                                FloatingSkyToolButton(Icons.Rounded.Explore, "跟随", follow) { toggleFollow() }
+                                FloatingSkyToolButton(Icons.Rounded.MyLocation, "居中", false) { recenter() }
+                                FloatingSkyToolButton(Icons.Rounded.Layers, "图层", layersOpen) { searchOpen = false; layersOpen = !layersOpen }
+                                FloatingSkyToolButton(Icons.Rounded.Refresh, "刷新指向", false) { lifecycleScope.launch { refreshAll(true) } }
+                            }
+                        }
+
+                        // 横屏左下角视场胶囊
+                        AnimatedVisibility(
+                            visible = selectedObj == null,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                            modifier = Modifier.align(Alignment.BottomStart),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = c.surfaceGlass,
+                            ) {
+                                Text(
+                                    text = if (showGestureHint) {
+                                        "FOV ${"%.2f".format(fovW)}°×${"%.2f".format(fovH)}°  ·  拖动平移 · 双指缩放 · 点选目标"
+                                    } else {
+                                        "FOV ${"%.2f".format(fovW)}° × ${"%.2f".format(fovH)}°"
+                                    },
                                     color = c.textSecondary,
-                                    style = TextStyle(
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                    modifier = Modifier.padding(start = 2.dp),
+                                    style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                                 )
                             }
                         }
+                    } else {
+                        // 竖屏：底部居中信息行 + 星图工具浮囊 + 常驻底栏 Dock（与导星/赤道仪/单反同级横向切换）
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AnimatedVisibility(
+                                visible = selectedObj == null,
+                                enter = fadeIn(),
+                                exit = fadeOut(),
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = c.surfaceGlass,
+                                    ) {
+                                        val infoLine = buildString {
+                                            append("FOV ${"%.2f".format(fovW)}°×${"%.2f".format(fovH)}°")
+                                            if (phoneDirText.isNotEmpty()) append("  ·  $phoneDirText")
+                                            else if (showGestureHint) append("  ·  拖动 · 缩放 · 点选")
+                                        }
+                                        Text(
+                                            text = infoLine,
+                                            color = c.textSecondary,
+                                            style = TextStyle(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = c.surfaceGlass,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            FloatingSkyToolButton(Icons.Rounded.Search, "搜索", searchOpen) { layersOpen = false; searchOpen = !searchOpen }
+                                            FloatingSkyToolButton(Icons.Rounded.Explore, "跟随", follow) { toggleFollow() }
+                                            FloatingSkyToolButton(Icons.Rounded.MyLocation, "居中", false) { recenter() }
+                                            FloatingSkyToolButton(Icons.Rounded.Layers, "图层", layersOpen) { searchOpen = false; layersOpen = !layersOpen }
+                                            FloatingSkyToolButton(Icons.Rounded.Refresh, "刷新指向", false) { lifecycleScope.launch { refreshAll(true) } }
+                                        }
+                                    }
+                                }
+                            }
+
+                            AnimatedVisibility(
+                                visible = selectedObj != null,
+                                enter = slideInVertically { it / 2 } + fadeIn(),
+                                exit = slideOutVertically { it / 2 } + fadeOut(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                selectedObj?.let { o -> TargetHudCard(o) }
+                            }
+
+                            BeichenPortraitDock(
+                                active = BeichenTab.SKYCHART,
+                                glass = true,
+                                onSelect = { tab -> switchBeichenTab(BeichenTab.SKYCHART, tab) },
+                                onMore = { switchBeichenTab(BeichenTab.SKYCHART, BeichenTab.GUIDER, openTools = true) },
+                            )
+                        }
                     }
 
-                    Spacer(Modifier.weight(1f))
-
-                    // 右上仅留夜间模式切钮，其余工具收归右侧单一浮动图标列
-                    IconChipButton(
-                        icon = if (BeichenThemeState.nightRed) Icons.Rounded.WbTwilight else Icons.Rounded.NightlightRound,
-                        contentDescription = "夜间红光",
-                        active = BeichenThemeState.nightRed,
-                        size = 38.dp,
-                        onClick = { BeichenThemeState.toggle(ctx) },
-                    )
-                }
-
-                // 右侧单一垂直浮动圆形纯图标栏（搜索 / 跟随 / 居中 / 图层 / 刷新）
-                Surface(
-                    modifier = Modifier.align(Alignment.CenterEnd),
-                    shape = RoundedCornerShape(999.dp),
-                    color = c.surfaceGlass,
-                ) {
-                    Column(
-                        modifier = Modifier.padding(vertical = 6.dp, horizontal = 5.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        FloatingSkyToolButton(
-                            icon = Icons.Rounded.Search,
-                            label = "搜索",
-                            active = searchOpen,
-                            onClick = { layersOpen = false; searchOpen = !searchOpen },
-                        )
-                        FloatingSkyToolButton(
-                            icon = Icons.Rounded.Explore,
-                            label = "跟随",
-                            active = follow,
-                            onClick = { toggleFollow() },
-                        )
-                        FloatingSkyToolButton(
-                            icon = Icons.Rounded.MyLocation,
-                            label = "居中",
-                            active = false,
-                            onClick = { recenter() },
-                        )
-                        FloatingSkyToolButton(
-                            icon = Icons.Rounded.Layers,
-                            label = "图层",
-                            active = layersOpen,
-                            onClick = { searchOpen = false; layersOpen = !layersOpen },
-                        )
-                        FloatingSkyToolButton(
-                            icon = Icons.Rounded.Refresh,
-                            label = "刷新指向",
-                            active = false,
-                            onClick = { lifecycleScope.launch { refreshAll(true) } },
-                        )
+                    // 横屏底部悬浮目标详情与 GOTO 卡片（竖屏已直接叠在底栏 Dock 上方）
+                    if (!isPortrait) {
+                        AnimatedVisibility(
+                            visible = selectedObj != null,
+                            enter = slideInVertically { it / 2 } + fadeIn(),
+                            exit = slideOutVertically { it / 2 } + fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth(0.86f),
+                        ) {
+                            selectedObj?.let { o -> TargetHudCard(o) }
+                        }
                     }
-                }
-
-                // 左下角视场读数胶囊（手势提示 3.5 秒自动淡出）
-                AnimatedVisibility(
-                    visible = selectedObj == null,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                    modifier = Modifier.align(Alignment.BottomStart),
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = c.surfaceGlass,
-                    ) {
-                        Text(
-                            text = if (showGestureHint) {
-                                "FOV ${"%.2f".format(fovW)}°×${"%.2f".format(fovH)}°  ·  拖动平移 · 双指缩放 · 点选目标"
-                            } else {
-                                "FOV ${"%.2f".format(fovW)}° × ${"%.2f".format(fovH)}°"
-                            },
-                            color = c.textSecondary,
-                            style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                        )
-                    }
-                }
-
-                // 底部悬浮目标详情与 GOTO 卡片（选中目标时丝滑弹出）
-                AnimatedVisibility(
-                    visible = selectedObj != null,
-                    enter = slideInVertically { it / 2 } + fadeIn(),
-                    exit = slideOutVertically { it / 2 } + fadeOut(),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth(0.86f),
-                ) {
-                    selectedObj?.let { o -> TargetHudCard(o) }
                 }
             }
 

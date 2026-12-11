@@ -244,8 +244,17 @@ class SkyEngineView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTexture
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+        val oldW = vw
+        val oldH = vh
         vw = width.coerceAtLeast(1)
         vh = height.coerceAtLeast(1)
+        // 横竖屏切换时保持等效角尺度不变，避免旋转瞬间星图突然放大或缩小
+        if (oldW > 1 && oldH > 1 && (oldW > oldH) != (vw > vh)) {
+            val tanQ = tan(Math.toRadians(fovDeg) / 4.0) * (vh.toDouble() / oldH.toDouble())
+            val newFov = Math.toDegrees(4.0 * kotlin.math.atan(tanQ))
+            val maxFov = SkyMath.maxFovDeg(vw, vh)
+            fovDeg = newFov.coerceIn(6.0, maxFov)
+        }
         surface.setDefaultBufferSize(vw, vh)
         lastSig = ""
         requestRender()
@@ -984,14 +993,22 @@ class SkyEngineView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTexture
         }
         flushPoints()
 
-        // 太阳系天体一律用黄色文字常显标注，不参与恒星标签的避让/限流
+        // 太阳系天体一律用黄色文字常显标注，靠近右侧浮动栏时自动翻到左侧，避免压住按钮
         val yellow = 0xFFFFD35C.toInt()
+        val isLand = vw > vh
+        val rightSafe = if (isLand) dp(88).toFloat() else dp(16).toFloat()
+        val topSafe = if (isLand) dp(56).toFloat() else dp(92).toFloat()
+        val botSafe = if (isLand) dp(40).toFloat() else dp(112).toFloat()
         for (b in bodies) {
             val r = labelRects[b.name] ?: continue
             val p = screen(b.ra, b.dec, allowBelow = true) ?: continue
-            val x = p.first + radiusOf(b.name) * 0.7f
+            val off = radiusOf(b.name) * 0.7f
+            var x = p.first + off
+            if (x + r[4] > vw - rightSafe) {
+                x = p.first - off - r[4]
+            }
             val y = p.second - r[5] / 2f
-            if (x < -r[4] || x > vw + dp(8) || y + r[5] < dp(24) || y > vh) continue
+            if (x < dp(4) || x + r[4] > vw - dp(4) || y < topSafe || y + r[5] > vh - botSafe) continue
             addQuad(x, y, r[4], r[5], r)
             flushQuads(texLabel, 0.98f, yellow)
         }
@@ -999,10 +1016,16 @@ class SkyEngineView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTexture
 
     private fun drawLabels() {
         if (labelRects.isEmpty()) return
+        val isLand = vw > vh
+        val topSafe = if (isLand) dp(56).toFloat() else dp(92).toFloat()
+        val botSafe = if (isLand) dp(40).toFloat() else dp(112).toFloat()
+        val rightSafe = if (isLand) dp(88).toFloat() else dp(8).toFloat()
         val placed = ArrayList<FloatArray>(160)
-        placed.add(floatArrayOf(0f, 0f, vw.toFloat(), dp(56).toFloat()))
-        placed.add(floatArrayOf(0f, (vh - dp(40)).toFloat(), vw.toFloat(), vh.toFloat()))
-        placed.add(floatArrayOf((vw - dp(72)).toFloat(), 0f, vw.toFloat(), vh.toFloat()))
+        placed.add(floatArrayOf(0f, 0f, vw.toFloat(), topSafe))
+        placed.add(floatArrayOf(0f, (vh - botSafe), vw.toFloat(), vh.toFloat()))
+        if (isLand) {
+            placed.add(floatArrayOf((vw - rightSafe), 0f, vw.toFloat(), vh.toFloat()))
+        }
         // 方位字（北/东/南/西）是固定标注，避免恒星/星座名字压在上面
         for (c in compassSlots()) {
             placed.add(floatArrayOf(c.x - dp(4), c.y - dp(4), c.x + c.w + dp(4), c.y + c.h + dp(4)))
@@ -1026,7 +1049,7 @@ class SkyEngineView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTexture
             for (o in offs) {
                 val lx = x + o[0]
                 val ly = y + o[1]
-                if (lx < dp(6) || lx + w > vw - dp(6) || ly < dp(56) || ly + h > vh - dp(40)) continue
+                if (lx < dp(6) || lx + w > vw - rightSafe || ly < topSafe || ly + h > vh - botSafe) continue
                 val rect = floatArrayOf(lx - dp(3), ly - dp(2), lx + w + dp(3), ly + h + dp(2))
                 if (placed.any { rect[0] < it[2] && rect[2] > it[0] && rect[1] < it[3] && rect[3] > it[1] }) continue
                 placed.add(rect)

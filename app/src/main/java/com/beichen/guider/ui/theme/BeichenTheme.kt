@@ -2,6 +2,7 @@ package com.beichen.guider.ui.theme
 
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Build
 import android.view.WindowManager
@@ -13,11 +14,14 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -265,6 +269,12 @@ fun BeichenTheme(
         onError = palette.bgDeep,
     )
 
+    val ctx = LocalContext.current
+    val cfg = LocalConfiguration.current
+    LaunchedEffect(nightRed, cfg.orientation) {
+        (ctx as? Activity)?.configureAstroWindow(keepScreenOn = true, nightRed = nightRed)
+    }
+
     CompositionLocalProvider(LocalBeichenColors provides palette) {
         MaterialTheme(
             colorScheme = m3Scheme,
@@ -280,23 +290,63 @@ object Beichen {
 }
 
 /**
- * 统一横屏沉浸式配置 + 屏幕常亮，避免每个 Activity 重复写样板代码。
+ * 统一横竖屏窗口配置 + 屏幕常亮：
+ * - 横屏或夜间红光模式：沉浸式隐藏状态栏与导航栏（避免白色系统图标破坏暗适应）
+ * - 竖屏常规深蓝模式：保留透明暗色状态栏与手势导航栏，边缘通透融入 #070B13
  */
-fun Activity.configureAstroWindow(keepScreenOn: Boolean = true) {
+@Suppress("DEPRECATION")
+fun Activity.configureAstroWindow(
+    keepScreenOn: Boolean = true,
+    nightRed: Boolean = BeichenThemeState.nightRed,
+) {
     if (keepScreenOn) {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
-    if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    window.statusBarColor = android.graphics.Color.TRANSPARENT
+    window.navigationBarColor = android.graphics.Color.TRANSPARENT
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        window.isNavigationBarContrastEnforced = false
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
+    }
+    val controller = WindowInsetsControllerCompat(window, window.decorView)
+    controller.isAppearanceLightStatusBars = false
+    controller.isAppearanceLightNavigationBars = false
+    val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    if (isLandscape || nightRed) {
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    } else {
+        controller.show(WindowInsetsCompat.Type.systemBars())
+    }
+}
+
+/**
+ * 按用户偏好与导星状态应用屏幕方向：
+ * - forceLock = true（导星/校准中防误转）：锁定当前实际朝向
+ * - mode 0 = 自动旋转（跟随重力传感器，即使系统关闭了全局自动旋转也能自由横竖屏）
+ * - mode 1 = 锁定竖屏 / mode 2 = 锁定横屏（支持左右双方向横屏）
+ */
+fun Activity.applyOrientationPreference(
+    mode: Int = Prefs(this).orientationMode,
+    forceLock: Boolean = false,
+) {
+    val target = if (forceLock) {
+        ActivityInfo.SCREEN_ORIENTATION_LOCKED
+    } else {
+        when (mode) {
+            1 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         }
+    }
+    if (requestedOrientation != target) {
+        requestedOrientation = target
     }
 }

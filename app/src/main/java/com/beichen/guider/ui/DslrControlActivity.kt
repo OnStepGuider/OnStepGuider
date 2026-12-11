@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.AnimatedContent
@@ -29,14 +30,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -78,6 +82,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -93,16 +98,23 @@ import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
 import com.beichen.guider.ui.components.BeichenCard
 import com.beichen.guider.ui.components.BeichenKeypadDialog
+import com.beichen.guider.ui.components.BeichenLandscapeTabBar
+import com.beichen.guider.ui.components.BeichenPortraitDock
 import com.beichen.guider.ui.components.BeichenScreenCanvas
 import com.beichen.guider.ui.components.BeichenSegmentedControl
 import com.beichen.guider.ui.components.BeichenSwitchRow
+import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.BeichenTopBar
+import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.KeypadValueField
 import com.beichen.guider.ui.components.MetricTile
 import com.beichen.guider.ui.components.SectionHeader
+import com.beichen.guider.ui.components.isTwoPaneLayout
+import com.beichen.guider.ui.components.switchBeichenTab
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.ui.theme.applyOrientationPreference
 import com.beichen.guider.ui.theme.configureAstroWindow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -211,8 +223,9 @@ class DslrControlActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureAstroWindow(keepScreenOn = true)
         BeichenThemeState.init(this)
+        applyOrientationPreference()
+        configureAstroWindow(keepScreenOn = true)
 
         ptp = PtpCameraLink(this)
         ContextCompat.registerReceiver(
@@ -229,6 +242,12 @@ class DslrControlActivity : AppCompatActivity() {
         }
 
         handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyOrientationPreference()
+        configureAstroWindow(keepScreenOn = true)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -266,288 +285,76 @@ class DslrControlActivity : AppCompatActivity() {
     @Composable
     private fun DslrScreen() {
         val c = Beichen.colors
+        BackHandler(
+            enabled = keypadReq == null && deviceChooser == null && shutterWarnSec == null &&
+                isoWarnVal == null && !photoDialogOpen && diagDialogText == null
+        ) {
+            switchBeichenTab(BeichenTab.DSLR, BeichenTab.GUIDER)
+        }
         BeichenScreenCanvas {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                BeichenTopBar(
-                    title = "单反控制",
-                    onBack = { finish() },
-                    statusText = statusText,
-                    statusColor = when {
-                        connected -> c.ok
-                        connecting -> c.warn
-                        else -> c.textMuted
-                    },
-                    statusPulsing = liveRunning || burstRunning || connecting,
-                    actions = {
-                        BeichenButton(
-                            text = if (connected) "断开相机" else if (connecting) "连接中…" else "连接相机",
-                            icon = if (connected) Icons.Rounded.LinkOff else Icons.Rounded.Link,
-                            variant = BeichenButtonVariant.Tonal,
-                            loading = connecting,
-                            height = 34.dp,
-                            onClick = { onConnectClick() },
-                        )
-                    },
-                )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val twoPane = isTwoPaneLayout(maxWidth, maxHeight)
+                val compactTab = maxWidth < 760.dp
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // 左侧：大视窗取景器（顶部嵌单一曝光信息 HUD 条）+ 统一底部 5 个无框功能键
-                    BeichenCard(
-                        modifier = Modifier
-                            .weight(1.18f)
-                            .fillMaxHeight(),
-                        padding = PaddingValues(10.dp),
-                    ) {
-                        // 取景器画布（顶栏嵌单一曝光 HUD，释放垂直高度给画面）
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(c.surfaceInput)
-                                .clickable { if (connected) showLastPhoto() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            val bmp = previewBitmap
-                            if (bmp != null) {
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = "单反画面",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize(),
+                    val isNarrow = LocalConfiguration.current.screenWidthDp < 600
+                    BeichenTopBar(
+                        title = "单反",
+                        statusText = statusText,
+                        statusColor = when {
+                            connected -> c.ok
+                            connecting -> c.warn
+                            else -> c.textMuted
+                        },
+                        statusPulsing = liveRunning || burstRunning || connecting,
+                        tabBar = {
+                            BeichenLandscapeTabBar(
+                                active = BeichenTab.DSLR,
+                                compact = compactTab,
+                                onSelect = { tab -> switchBeichenTab(BeichenTab.DSLR, tab) },
+                            )
+                        },
+                        actions = {
+                            if (isNarrow || compactTab) {
+                                IconChipButton(
+                                    icon = if (connected) Icons.Rounded.LinkOff else Icons.Rounded.Link,
+                                    contentDescription = if (connected) "断开相机" else "连接相机",
+                                    active = connected,
+                                    onClick = { onConnectClick() },
                                 )
                             } else {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CameraAlt,
-                                        contentDescription = null,
-                                        tint = c.textMuted,
-                                        modifier = Modifier.size(32.dp),
-                                    )
-                                    Text(
-                                        text = previewHint,
-                                        color = c.textMuted,
-                                        fontSize = 11.sp,
-                                    )
-                                }
+                                BeichenButton(
+                                    text = if (connected) "断开相机" else if (connecting) "连接中…" else "连接相机",
+                                    icon = if (connected) Icons.Rounded.LinkOff else Icons.Rounded.Link,
+                                    variant = BeichenButtonVariant.Tonal,
+                                    loading = connecting,
+                                    height = 34.dp,
+                                    onClick = { onConnectClick() },
+                                )
                             }
+                        },
+                    )
 
-                            // 顶部半透明相机信息条 HUD（统一中性等宽数字）
-                            Surface(
-                                modifier = Modifier
-                                    .align(Alignment.TopCenter)
-                                    .padding(top = 8.dp, start = 10.dp, end = 10.dp),
-                                shape = RoundedCornerShape(999.dp),
-                                color = c.surfaceGlass,
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    if (liveRunning) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Box(
-                                                Modifier
-                                                    .size(6.dp)
-                                                    .clip(CircleShape)
-                                                    .background(c.danger)
-                                            )
-                                            Text("LIVE", color = c.danger, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-                                    HudReadout("快门", shutterReadout)
-                                    HudReadout("光圈", apertureReadout)
-                                    HudReadout("ISO", isoReadout)
-                                    HudReadout("电量", batteryReadout)
-                                }
-                            }
-
-                            // 底部状态提示浮条（有画面时）
-                            if (bmp != null) {
-                                Surface(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .padding(8.dp),
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = c.surfaceGlass,
-                                ) {
-                                    Text(
-                                        text = previewHint,
-                                        color = c.textSecondary,
-                                        fontSize = 10.sp,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.height(8.dp))
-
-                        // 底部 5 个统一无框圆角功能键（样式完全一致，预览开启用 surface-3 + accent 亮态）
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            DslrToolBtn(
-                                label = if (liveRunning) "停预览" else "预览",
-                                icon = if (liveRunning) Icons.Rounded.VideocamOff else Icons.Rounded.Videocam,
-                                active = liveRunning,
-                                modifier = Modifier.weight(1f),
-                                onClick = { guard { toggleLive() } },
-                            )
-                            DslrToolBtn(
-                                label = "照片",
-                                icon = Icons.Rounded.PhotoLibrary,
-                                modifier = Modifier.weight(1f),
-                                onClick = { guard { showLastPhoto() } },
-                            )
-                            DslrToolBtn(
-                                label = "对焦",
-                                icon = Icons.Rounded.CenterFocusWeak,
-                                modifier = Modifier.weight(1f),
-                                onClick = { guard { runOp("自动对焦", "对焦指令已发送") { ptp.autoFocus() } } },
-                            )
-                            DslrToolBtn(
-                                label = "刷新",
-                                icon = Icons.Rounded.Refresh,
-                                modifier = Modifier.weight(1f),
-                                onClick = { guard { refreshAll() } },
-                            )
-                            DslrToolBtn(
-                                label = "诊断",
-                                icon = Icons.Rounded.BugReport,
-                                modifier = Modifier.weight(1f),
-                                onClick = { showDiag() },
-                            )
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    ) {
+                        if (!twoPane) {
+                            DslrPortraitBody(availHeight = maxHeight)
+                        } else {
+                            DslrLandscapeBody()
                         }
                     }
 
-                    // 右侧：分组控制面板 + 硬件质感圆形快门区
-                    BeichenCard(
-                        modifier = Modifier
-                            .weight(0.85f)
-                            .fillMaxHeight(),
-                        padding = PaddingValues(12.dp),
-                    ) {
-                        BeichenSegmentedControl(
-                            items = listOf("曝光", "定时", "设备"),
-                            icons = listOf(Icons.Rounded.Tune, Icons.Rounded.Schedule, Icons.Rounded.Camera),
-                            selectedIndex = rightTabIdx,
-                            onSelect = { rightTabIdx = it },
-                            height = 34.dp,
+                    if (!twoPane) {
+                        BeichenPortraitDock(
+                            active = BeichenTab.DSLR,
+                            onSelect = { tab -> switchBeichenTab(BeichenTab.DSLR, tab) },
+                            onMore = { switchBeichenTab(BeichenTab.DSLR, BeichenTab.GUIDER, openTools = true) },
                         )
-
-                        Spacer(Modifier.height(10.dp))
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f)
-                        ) {
-                            AnimatedContent(
-                                targetState = rightTabIdx,
-                                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
-                                label = "dslrTab",
-                            ) { idx ->
-                                when (idx) {
-                                    0 -> ExposureTab()
-                                    1 -> ScheduleTab()
-                                    else -> InfoAndLogTab()
-                                }
-                            }
-
-                            // 底部渐隐防视觉裁切
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .height(18.dp)
-                                    .background(Brush.verticalGradient(listOf(Color.Transparent, c.surface)))
-                            )
-                        }
-
-                        Spacer(Modifier.height(8.dp))
-
-                        // 硬件级圆形双圈快门区
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            color = c.surfaceElevated,
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = when {
-                                            burstRunning -> "连拍运行中"
-                                            burstEnabled -> "连续间隔模式"
-                                            else -> "单张快门"
-                                        },
-                                        color = c.textPrimary,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = "${shutterInput}s · ISO $isoInput · ${if (saveToPhone) "下载手机" else "SD 卡"}",
-                                        color = c.textMuted,
-                                        style = TextStyle(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-
-                                // 58dp 硬件双圈快门钮（外环 + 内圆实心触发）
-                                Surface(
-                                    modifier = Modifier
-                                        .size(56.dp)
-                                        .clip(CircleShape)
-                                        .clickable { guard { onCaptureClick() } },
-                                    shape = CircleShape,
-                                    color = Color.Transparent,
-                                    border = BorderStroke(
-                                        2.dp,
-                                        if (burstRunning) c.danger else c.textPrimary.copy(alpha = 0.7f),
-                                    ),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(4.dp)
-                                            .clip(CircleShape)
-                                            .background(if (burstRunning) c.danger else c.accentFill),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = if (burstRunning) Icons.Rounded.Stop else Icons.Rounded.Camera,
-                                            contentDescription = if (burstRunning) "停止连拍" else "触发快门",
-                                            tint = if (burstRunning) Color.White else c.onAccent,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -617,6 +424,292 @@ class DslrControlActivity : AppCompatActivity() {
     }
 
     @Composable
+    private fun DslrLandscapeBody() {
+        val c = Beichen.colors
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BeichenCard(
+                modifier = Modifier
+                    .weight(1.18f)
+                    .fillMaxHeight(),
+                padding = PaddingValues(10.dp),
+            ) {
+                DslrViewfinderCanvas(Modifier.fillMaxWidth().weight(1f))
+                Spacer(Modifier.height(8.dp))
+                DslrToolsRow(vertical = false)
+            }
+
+            BeichenCard(
+                modifier = Modifier
+                    .weight(0.85f)
+                    .fillMaxHeight(),
+                padding = PaddingValues(12.dp),
+            ) {
+                DslrControlTabsSection(Modifier.fillMaxWidth().weight(1f))
+                Spacer(Modifier.height(8.dp))
+                DslrShutterDock(shutterSize = 56.dp)
+            }
+        }
+    }
+
+    @Composable
+    private fun DslrPortraitBody(availHeight: androidx.compose.ui.unit.Dp = 700.dp) {
+        val compactH = availHeight < 620.dp
+        val vfMaxH = (availHeight * 0.34f).coerceIn(136.dp, 240.dp)
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(if (compactH) 8.dp else 10.dp),
+        ) {
+            // ① 3:2 单反画幅取景器（短屏自动限高，保证下方曝光芯片与圆形快门绝不被挤出屏）
+            BeichenCard(
+                modifier = Modifier.fillMaxWidth(),
+                padding = PaddingValues(if (compactH) 8.dp else 10.dp),
+            ) {
+                DslrViewfinderCanvas(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 132.dp, max = vfMaxH)
+                        .aspectRatio(1.5f, matchHeightConstraintsFirst = true)
+                )
+                Spacer(Modifier.height(if (compactH) 6.dp else 8.dp))
+                DslrToolsRow(vertical = !compactH)
+            }
+
+            // ② 中间弹性参数面板卡
+            BeichenCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                padding = PaddingValues(if (compactH) 10.dp else 12.dp),
+            ) {
+                DslrControlTabsSection(Modifier.fillMaxWidth().weight(1f))
+            }
+
+            // ③ 吸底硬件双圈圆形快门栏（拇指区）
+            DslrShutterDock(shutterSize = if (compactH) 54.dp else 64.dp)
+        }
+    }
+
+    @Composable
+    private fun DslrViewfinderCanvas(modifier: Modifier) {
+        val c = Beichen.colors
+        Box(
+            modifier = modifier
+                .clip(RoundedCornerShape(16.dp))
+                .background(c.surfaceInput)
+                .clickable { if (connected) showLastPhoto() },
+            contentAlignment = Alignment.Center,
+        ) {
+            val bmp = previewBitmap
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "单反画面",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CameraAlt,
+                        contentDescription = null,
+                        tint = c.textMuted,
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Text(
+                        text = previewHint,
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp, start = 8.dp, end = 8.dp),
+                shape = RoundedCornerShape(999.dp),
+                color = c.surfaceGlass,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (liveRunning) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(c.danger)
+                            )
+                            Text("LIVE", color = c.danger, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    HudReadout("快门", shutterReadout)
+                    HudReadout("光圈", apertureReadout)
+                    HudReadout("ISO", isoReadout)
+                    HudReadout("电量", batteryReadout)
+                }
+            }
+
+            if (bmp != null) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(8.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    color = c.surfaceGlass,
+                ) {
+                    Text(
+                        text = previewHint,
+                        color = c.textSecondary,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun DslrToolsRow(vertical: Boolean) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DslrToolBtn(
+                label = if (liveRunning) "停预览" else "预览",
+                icon = if (liveRunning) Icons.Rounded.VideocamOff else Icons.Rounded.Videocam,
+                active = liveRunning,
+                vertical = vertical,
+                modifier = Modifier.weight(1f),
+                onClick = { guard { toggleLive() } },
+            )
+            DslrToolBtn("照片", Icons.Rounded.PhotoLibrary, Modifier.weight(1f), vertical = vertical) { guard { showLastPhoto() } }
+            DslrToolBtn("对焦", Icons.Rounded.CenterFocusWeak, Modifier.weight(1f), vertical = vertical) { guard { runOp("自动对焦", "对焦指令已发送") { ptp.autoFocus() } } }
+            DslrToolBtn("刷新", Icons.Rounded.Refresh, Modifier.weight(1f), vertical = vertical) { guard { refreshAll() } }
+            DslrToolBtn("诊断", Icons.Rounded.BugReport, Modifier.weight(1f), vertical = vertical) { showDiag() }
+        }
+    }
+
+    @Composable
+    private fun DslrControlTabsSection(modifier: Modifier) {
+        val c = Beichen.colors
+        Column(modifier = modifier) {
+            BeichenSegmentedControl(
+                items = listOf("曝光", "定时", "设备"),
+                icons = listOf(Icons.Rounded.Tune, Icons.Rounded.Schedule, Icons.Rounded.Camera),
+                selectedIndex = rightTabIdx,
+                onSelect = { rightTabIdx = it },
+                height = 36.dp,
+            )
+            Spacer(Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                AnimatedContent(
+                    targetState = rightTabIdx,
+                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
+                    label = "dslrTab",
+                ) { idx ->
+                    when (idx) {
+                        0 -> ExposureTab()
+                        1 -> ScheduleTab()
+                        else -> InfoAndLogTab()
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(18.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, c.surface)))
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun DslrShutterDock(shutterSize: androidx.compose.ui.unit.Dp) {
+        val c = Beichen.colors
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            color = c.surface,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when {
+                            burstRunning -> "连拍运行中"
+                            burstEnabled -> "连续间隔模式"
+                            else -> "单张快门"
+                        },
+                        color = c.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "${shutterInput}s · ISO $isoInput · ${if (saveToPhone) "下载手机" else "SD 卡"}",
+                        color = c.textMuted,
+                        style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .size(shutterSize)
+                        .clip(CircleShape)
+                        .clickable { guard { onCaptureClick() } },
+                    shape = CircleShape,
+                    color = Color.Transparent,
+                    border = BorderStroke(
+                        2.dp,
+                        if (burstRunning) c.danger else c.textPrimary.copy(alpha = 0.72f),
+                    ),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(4.dp)
+                            .clip(CircleShape)
+                            .background(if (burstRunning) c.danger else c.accentFill),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (burstRunning) Icons.Rounded.Stop else Icons.Rounded.Camera,
+                            contentDescription = if (burstRunning) "停止连拍" else "触发快门",
+                            tint = if (burstRunning) Color.White else c.onAccent,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
     private fun HudReadout(label: String, value: String) {
         val c = Beichen.colors
         val empty = value == "—"
@@ -639,36 +732,60 @@ class DslrControlActivity : AppCompatActivity() {
         icon: androidx.compose.ui.graphics.vector.ImageVector,
         modifier: Modifier = Modifier,
         active: Boolean = false,
+        vertical: Boolean = false,
         onClick: () -> Unit,
     ) {
         val c = Beichen.colors
         Surface(
             modifier = modifier
-                .height(36.dp)
+                .height(if (vertical) 50.dp else 36.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onClick),
             shape = RoundedCornerShape(12.dp),
             color = if (active) c.surfaceHighest else c.surfaceElevated,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(horizontal = 6.dp),
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    tint = if (active) c.accent else c.textSecondary,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = label,
-                    color = if (active) c.accent else c.textPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                )
+            if (vertical) {
+                Column(
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = if (active) c.accent else c.textSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = label,
+                        color = if (active) c.accent else c.textPrimary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = if (active) c.accent else c.textSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = label,
+                        color = if (active) c.accent else c.textPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }
@@ -700,28 +817,38 @@ class DslrControlActivity : AppCompatActivity() {
                         style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
                     )
                 }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    shutterPresets.forEach { (secStr, label) ->
-                        QuickChip(label = label, selected = shutterInput == secStr) {
-                            shutterInput = secStr
-                            if (connected) applyShutter()
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(end = 24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        shutterPresets.forEach { (secStr, label) ->
+                            QuickChip(label = label, selected = shutterInput == secStr) {
+                                shutterInput = secStr
+                                if (connected) applyShutter()
+                            }
+                        }
+                        QuickChip(label = "自定义…", selected = shutterPresets.none { it.first == shutterInput }) {
+                            keypadReq = KeypadReq("快门时间（秒）", shutterInput) { v ->
+                                shutterInput = v
+                                if (connected) applyShutter()
+                            }
                         }
                     }
-                    QuickChip(label = "自定义…", selected = shutterPresets.none { it.first == shutterInput }) {
-                        keypadReq = KeypadReq("快门时间（秒）", shutterInput) { v ->
-                            shutterInput = v
-                            if (connected) applyShutter()
-                        }
-                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(24.dp)
+                            .height(32.dp)
+                            .background(Brush.horizontalGradient(listOf(Color.Transparent, c.surface)))
+                    )
                 }
             }
 
-            // ISO 刻度芯片行（点击即生效）
+            // ISO 刻度芯片行（点击即生效 + 右边缘渐隐防硬切）
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -735,24 +862,34 @@ class DslrControlActivity : AppCompatActivity() {
                         style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
                     )
                 }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    isoPresets.forEach { iso ->
-                        QuickChip(label = "$iso", selected = isoInput == iso.toString()) {
-                            isoInput = iso.toString()
-                            if (connected) applyIso()
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(end = 24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        isoPresets.forEach { iso ->
+                            QuickChip(label = "$iso", selected = isoInput == iso.toString()) {
+                                isoInput = iso.toString()
+                                if (connected) applyIso()
+                            }
+                        }
+                        QuickChip(label = "自定义…", selected = isoPresets.none { it.toString() == isoInput }) {
+                            keypadReq = KeypadReq("ISO 感光度", isoInput, allowDecimal = false) { v ->
+                                isoInput = v
+                                if (connected) applyIso()
+                            }
                         }
                     }
-                    QuickChip(label = "自定义…", selected = isoPresets.none { it.toString() == isoInput }) {
-                        keypadReq = KeypadReq("ISO 感光度", isoInput, allowDecimal = false) { v ->
-                            isoInput = v
-                            if (connected) applyIso()
-                        }
-                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(24.dp)
+                            .height(32.dp)
+                            .background(Brush.horizontalGradient(listOf(Color.Transparent, c.surface)))
+                    )
                 }
             }
 

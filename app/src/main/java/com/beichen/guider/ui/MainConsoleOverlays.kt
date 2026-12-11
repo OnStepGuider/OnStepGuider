@@ -27,23 +27,34 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ControlCamera
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.DisplaySettings
+import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.GpsFixed
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.NightlightRound
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material.icons.rounded.WbTwilight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -71,6 +82,7 @@ import com.beichen.guider.camera.CameraModes
 import com.beichen.guider.guide.AlgoParam
 import com.beichen.guider.guide.AlgoSpecs
 import com.beichen.guider.guide.GuideServer
+import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.util.Prefs
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
@@ -93,6 +105,10 @@ import com.beichen.guider.ui.theme.BeichenThemeState
 class MainOverlayState {
     var toolsOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
+    var trackMenuOpen by mutableStateOf(false)
+    var trackingOn by mutableStateOf(true)
+    var trackingRate by mutableStateOf(OnStepCmd.TrackingRate.SIDEREAL)
+    var mountConnected by mutableStateOf(false)
     var initialSettingsTab by mutableIntStateOf(0)
     var settingsRevision by mutableIntStateOf(0)
     var algoRevision by mutableIntStateOf(0)
@@ -110,6 +126,8 @@ class MainOverlayState {
     var showStarImage by mutableStateOf(true)
     var showBullseye by mutableStateOf(true)
     var serverMode by mutableStateOf(true)
+    var orientationMode by mutableIntStateOf(0)
+    var lockOrientWhileGuiding by mutableStateOf(true)
 
     var focalMm by mutableStateOf("200")
     var pixelUm by mutableStateOf("3.75")
@@ -166,7 +184,83 @@ data class MainOverlayCallbacks(
     val onShowRateHelp: () -> Unit,
     val onSaveSettings: (MainOverlayState) -> Unit,
     val onToggleDemoQuick: (Boolean) -> Unit,
+    val onOpenSettingsFromTools: () -> Unit = {},
+    val onChangeOrientationQuick: (Int) -> Unit = {},
+    val onToggleTrackingFromMenu: (Boolean) -> Unit = {},
+    val onSelectTrackingRate: (OnStepCmd.TrackingRate) -> Unit = {},
+    val onLockFromTrackMenu: () -> Unit = {},
 )
+
+/**
+ * 竖屏主控台底部 Dock（参考 TRITON GOTO：导星 / 赤道仪 / 单反 / 星图 / 更多）。
+ */
+@Composable
+fun MainPortraitDock(
+    onMount: () -> Unit,
+    onDslr: () -> Unit,
+    onSky: () -> Unit,
+    onMore: () -> Unit,
+) {
+    BeichenTheme {
+        val c = Beichen.colors
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(58.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = c.surface,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                DockTabItem("导星", Icons.Rounded.GpsFixed, selected = true, modifier = Modifier.weight(1f)) {}
+                DockTabItem("赤道仪", Icons.Rounded.ControlCamera, selected = false, modifier = Modifier.weight(1f), onClick = onMount)
+                DockTabItem("单反", Icons.Rounded.PhotoCamera, selected = false, modifier = Modifier.weight(1f), onClick = onDslr)
+                DockTabItem("星图", Icons.Rounded.Explore, selected = false, modifier = Modifier.weight(1f), onClick = onSky)
+                DockTabItem("更多", Icons.Rounded.GridView, selected = false, modifier = Modifier.weight(1f), onClick = onMore)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockTabItem(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val c = Beichen.colors
+    Column(
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) c.surfaceHighest else Color.Transparent)
+            .clickable(onClick = onClick),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) c.accent else c.textMuted,
+            modifier = Modifier.size(19.dp),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            color = if (selected) c.accent else c.textMuted,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
 
 /**
  * 主控台顶栏右侧的「夜间红光模式」Compose 胶囊按钮。
@@ -602,9 +696,10 @@ fun MainConsoleOverlayHost(
     algoCb: AlgoStripCallbacks? = null,
 ) {
     BeichenTheme {
-        BackHandler(enabled = state.toolsOpen || state.settingsOpen) {
+        BackHandler(enabled = state.toolsOpen || state.settingsOpen || state.trackMenuOpen) {
             state.toolsOpen = false
             state.settingsOpen = false
+            state.trackMenuOpen = false
         }
         Box(modifier = Modifier.fillMaxSize()) {
             // 天文夜间红光滤镜层（纯视觉叠加，不消费触控）
@@ -672,6 +767,20 @@ fun MainConsoleOverlayHost(
                         }
                     }
                 }
+            }
+
+            // 追踪二级菜单（开关 + 恒星/月球/太阳/King 速率；锁定时由顶栏拦截禁止打开）
+            if (state.trackMenuOpen) {
+                TrackingMenuDialog(
+                    state = state,
+                    onToggleTracking = { enable -> cb.onToggleTrackingFromMenu(enable) },
+                    onSelectRate = { rate -> cb.onSelectTrackingRate(rate) },
+                    onLockNow = {
+                        state.trackMenuOpen = false
+                        cb.onLockFromTrackMenu()
+                    },
+                    onDismiss = { state.trackMenuOpen = false },
+                )
             }
 
             // 停止跟踪确认
@@ -770,6 +879,34 @@ private fun MainToolsSheetBody(
             .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        // 快捷参数与屏幕方向控制（竖屏点「更多」一触即达）
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BeichenButton(
+                text = "导星与系统设置",
+                icon = Icons.Rounded.Settings,
+                variant = BeichenButtonVariant.Tonal,
+                height = 38.dp,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    state.toolsOpen = false
+                    cb.onOpenSettingsFromTools()
+                },
+            )
+        }
+        BeichenSegmentedControl(
+            items = listOf("自动旋转", "锁定竖屏", "锁定横屏"),
+            selectedIndex = state.orientationMode.coerceIn(0, 2),
+            onSelect = {
+                state.orientationMode = it
+                cb.onChangeOrientationQuick(it)
+            },
+            height = 34.dp,
+        )
+
         SectionHeader(title = "相机与诊断")
         ToolGridRow(
             ToolItem("相机来源", "USB / Camera2", Icons.Rounded.CameraAlt) { state.toolsOpen = false; cb.onCameraSource() },
@@ -1162,7 +1299,19 @@ private fun MainSettingsSheetBody(
                         }
 
                         else -> {
-                            SectionHeader(title = "显示与模式")
+                            SectionHeader(title = "显示与方向")
+                            BeichenSegmentedControl(
+                                items = listOf("自动旋转", "锁定竖屏", "锁定横屏"),
+                                selectedIndex = state.orientationMode.coerceIn(0, 2),
+                                onSelect = { state.orientationMode = it },
+                                height = 34.dp,
+                            )
+                            BeichenSwitchRow(
+                                title = "导星中锁定当前方向",
+                                subtitle = "防止手机平放托盘时误翻转",
+                                checked = state.lockOrientWhileGuiding,
+                                onCheckedChange = { state.lockOrientWhileGuiding = it },
+                            )
                             BeichenSwitchRow(
                                 title = "天文夜间红光模式",
                                 checked = BeichenThemeState.nightRed,
@@ -1306,6 +1455,213 @@ private fun ChoiceRow(
                 height = 32.dp,
             )
             offset += rowItems.size
+        }
+    }
+}
+
+/**
+ * 追踪二级菜单：
+ * - 顶部状态条 + 电机跟踪开关（:Te# / :Td#）
+ * - 2×2 跟踪速率卡片（恒星 :TQ# / 月球 :TL# / 太阳 :TS# / King :TK#）
+ * - 底部快捷「锁定防误触」按钮（锁后关闭本菜单并锁定顶栏追踪胶囊与方向键）
+ */
+@Composable
+private fun TrackingMenuDialog(
+    state: MainOverlayState,
+    onToggleTracking: (Boolean) -> Unit,
+    onSelectRate: (OnStepCmd.TrackingRate) -> Unit,
+    onLockNow: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        val c = Beichen.colors
+        val trackingOn = state.trackingOn
+        val currentRate = state.trackingRate
+        Surface(
+            modifier = Modifier.widthIn(min = 296.dp, max = 388.dp),
+            shape = RoundedCornerShape(22.dp),
+            color = c.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // 标题与状态徽标
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "赤道仪追踪",
+                            color = c.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = if (state.mountConnected) {
+                                if (trackingOn) "跟踪运行中 · ${currentRate.label}" else "电机跟踪已停止"
+                            } else {
+                                "未连接赤道仪（连接后下发）"
+                            },
+                            color = if (trackingOn && state.mountConnected) c.accent else c.textMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (trackingOn) c.accentSoft else c.surfaceInput,
+                    ) {
+                        Text(
+                            text = if (trackingOn) "● ${currentRate.shortLabel}" else "○ 待命",
+                            color = if (trackingOn) c.accent else c.textMuted,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
+                // 电机跟踪总开关卡片
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.surfaceInput,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "跟踪电机开关",
+                                color = c.textPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (trackingOn) "发送 :Td# 停止电机跟踪" else "以${currentRate.label}启动跟踪 (:Te#)",
+                                color = c.textMuted,
+                                fontSize = 10.5.sp,
+                            )
+                        }
+                        BeichenButton(
+                            text = if (trackingOn) "停止跟踪" else "开启跟踪",
+                            icon = Icons.Rounded.PowerSettingsNew,
+                            variant = if (trackingOn) BeichenButtonVariant.Danger else BeichenButtonVariant.Primary,
+                            height = 36.dp,
+                            fontSize = 11.5.sp,
+                            onClick = { onToggleTracking(!trackingOn) },
+                        )
+                    }
+                }
+
+                // 四种 OnStep 追踪速率 2×2 网格
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "跟踪速率",
+                        color = c.textSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    val rates = listOf(
+                        Triple(OnStepCmd.TrackingRate.SIDEREAL, Icons.Rounded.AutoAwesome, c.accent),
+                        Triple(OnStepCmd.TrackingRate.LUNAR, Icons.Rounded.NightlightRound, c.raColor),
+                        Triple(OnStepCmd.TrackingRate.SOLAR, Icons.Rounded.WbSunny, c.warn),
+                        Triple(OnStepCmd.TrackingRate.KING, Icons.Rounded.WbTwilight, c.ok),
+                    )
+                    rates.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            pair.forEach { (rate, icon, tint) ->
+                                val selected = currentRate == rate
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { onSelectRate(rate) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (selected) c.accentSoft else c.surfaceInput,
+                                    border = if (selected) BorderStroke(1.2.dp, c.accent) else null,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = icon,
+                                                contentDescription = null,
+                                                tint = if (selected) c.accent else tint,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Text(
+                                                text = rate.label,
+                                                color = if (selected) c.textPrimary else c.textSecondary,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.weight(1f),
+                                                maxLines = 1,
+                                            )
+                                            if (selected) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.CheckCircle,
+                                                    contentDescription = null,
+                                                    tint = c.accent,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = rate.desc,
+                                            color = c.textMuted,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 底部操作：锁定防误触 + 关闭
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    BeichenButton(
+                        text = "锁定防误触",
+                        icon = Icons.Rounded.Lock,
+                        variant = BeichenButtonVariant.Tonal,
+                        height = 38.dp,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.weight(1f),
+                        onClick = onLockNow,
+                    )
+                    BeichenButton(
+                        text = "关闭",
+                        variant = BeichenButtonVariant.Ghost,
+                        height = 38.dp,
+                        fontSize = 11.5.sp,
+                        onClick = onDismiss,
+                    )
+                }
+            }
         }
     }
 }

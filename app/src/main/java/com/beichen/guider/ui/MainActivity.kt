@@ -14,8 +14,13 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.interpolator.view.animation.FastOutSlowInInterpolator
 import androidx.lifecycle.lifecycleScope
 import com.beichen.guider.camera.Camera2Preview
 import com.beichen.guider.camera.CameraModes
@@ -27,10 +32,12 @@ import com.beichen.guider.R
 import com.beichen.guider.databinding.ActivityMainBinding
 import com.beichen.guider.demo.DemoHarness
 import com.beichen.guider.ui.components.BeichenLandscapeTabBar
+import com.beichen.guider.ui.components.BeichenMainHost
 import com.beichen.guider.ui.components.BeichenPortraitDock
 import com.beichen.guider.ui.components.BeichenTab
+import com.beichen.guider.ui.components.BeichenTabPage
 import com.beichen.guider.ui.components.EXTRA_OPEN_TOOLS
-import com.beichen.guider.ui.components.switchBeichenTab
+import com.beichen.guider.ui.components.EXTRA_TARGET_TAB
 import com.beichen.guider.ui.theme.applyOrientationPreference
 import com.beichen.guider.ui.theme.configureAstroWindow
 import com.beichen.guider.guide.AlgoParam
@@ -64,7 +71,7 @@ import kotlin.math.max
  *
  * 显示项对应 PHD2 菜单勾选：显示工具栏 / 显示图形 / 显示散点图 / 显示星点图 / 靶心线 / 启用服务器模式。
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private lateinit var b: ActivityMainBinding
     private lateinit var prefs: Prefs
@@ -87,6 +94,12 @@ class MainActivity : AppCompatActivity() {
     /** 主控台 Compose 侧滑抽屉/弹窗状态 */
     private val overlayState = MainOverlayState()
 
+    /** 当前可见工作区页（单窗口四页横向切换：0 导星 / 1 赤道仪 / 2 单反 / 3 星图） */
+    private var activeTab by mutableStateOf(BeichenTab.GUIDER)
+
+    /** 宿主处于 onStart..onStop 之间时为 true，配合 activeTab 控制 :GU# 轮询互斥 */
+    private var activityStarted = false
+
     /** 画面来源：系统相机通道（外部相机 / 手机相机） */
     private var cam: Camera2Preview? = null
 
@@ -102,6 +115,10 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val REQ_CAMERA = 71
+        const val STATE_ACTIVE_TAB = "beichen_active_tab"
+        const val TAG_MOUNT = "tab_mount"
+        const val TAG_DSLR = "tab_dslr"
+        const val TAG_SKY = "tab_sky"
     }
 
     private var dpadPortraitOpen = false
@@ -158,7 +175,7 @@ class MainActivity : AppCompatActivity() {
                 v.setPadding(symH, maxOf(dp(8), cut.top), symH, maxOf(dp(10), cut.bottom))
             }
             // 安全区确定后再按真实可用高度微调各区块尺寸，防止小屏/三键导航挤压曲线
-            b.mainBody.post { applyOrientationLayout() }
+            b.pageStage.post { applyOrientationLayout() }
             insets
         }
     }
@@ -185,9 +202,10 @@ class MainActivity : AppCompatActivity() {
 
         b.mainBody.orientation = if (portrait) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
 
-        // 估算/读取 mainBody 真实可用高度（已扣除状态栏、三键导航栏、顶栏与 Dock）
-        val bodyH = if (b.mainBody.height > dp(160)) {
-            b.mainBody.height
+        // 估算/读取 pageStage 真实可用高度（已扣除状态栏、三键导航栏、顶栏与 Dock）
+        val stageH = maxOf(b.pageStage.height, b.mainBody.height)
+        val bodyH = if (stageH > dp(160)) {
+            stageH
         } else {
             val estReserved = if (portrait) dp(168) else dp(64)
             (dm.heightPixels - estReserved).coerceAtLeast(dp(220))
@@ -440,10 +458,21 @@ class MainActivity : AppCompatActivity() {
 
         bindButtons()
         applyDisplayPrefs()
-        startStatusPoll()
         fitLayout()
         updateButtons()
         updateGuideInfo()
+
+        // 恢复或读取目标工作区页，并安装单窗口分层返回键逻辑
+        val initialTabIdx = savedInstanceState?.getInt(STATE_ACTIVE_TAB, -1)
+            ?.takeIf { it >= 0 }
+            ?: intent.getIntExtra(EXTRA_TARGET_TAB, -1)
+        val initialTab = BeichenTab.byIndex(initialTabIdx) ?: BeichenTab.GUIDER
+        installBackNavigation()
+        initPageStage(initialTab)
+        if (intent.getBooleanExtra(EXTRA_OPEN_TOOLS, false)) {
+            intent.removeExtra(EXTRA_OPEN_TOOLS)
+            b.root.post { showTools() }
+        }
 
         // OTG 授权结果
         runCatching {
@@ -484,7 +513,7 @@ class MainActivity : AppCompatActivity() {
             var tick = 0
             while (isActive) {
                 if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
-                    if (!prefs.demoMode && Core.client.isReady()) refreshStatus()
+                    if (activeTab == BeichenTab.GUIDER && !prefs.demoMode && Core.client.isReady()) refreshStatus()
                     updateCameraHint()
                     // 丢星提示音（只在「刚丢」那一下响一次，不刷屏）
                     if (engine.starLost != lastLostFlag) {
@@ -563,17 +592,182 @@ class MainActivity : AppCompatActivity() {
         recreate()
     }
 
+    // ------------------------------------------------------------------ 单窗口四页横向舞台
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_ACTIVE_TAB, activeTab.index)
+    }
+
+    private fun pageView(tab: BeichenTab): View = when (tab) {
+        BeichenTab.GUIDER -> b.mainBody
+        BeichenTab.MOUNT -> b.pageMountHost
+        BeichenTab.DSLR -> b.pageDslrHost
+        BeichenTab.SKYCHART -> b.pageSkyHost
+    }
+
+    private fun tabFragmentTag(tab: BeichenTab): String? = when (tab) {
+        BeichenTab.GUIDER -> null
+        BeichenTab.MOUNT -> TAG_MOUNT
+        BeichenTab.DSLR -> TAG_DSLR
+        BeichenTab.SKYCHART -> TAG_SKY
+    }
+
+    private fun tabFragment(tab: BeichenTab): BeichenTabPage? {
+        val tag = tabFragmentTag(tab) ?: return null
+        return supportFragmentManager.findFragmentByTag(tag) as? BeichenTabPage
+    }
+
+    private fun ensureTabFragment(tab: BeichenTab) {
+        val tag = tabFragmentTag(tab) ?: return
+        if (supportFragmentManager.findFragmentByTag(tag) != null) return
+        val (containerId, frag) = when (tab) {
+            BeichenTab.MOUNT -> R.id.pageMountHost to MountControlFragment.newInstance(embedded = true)
+            BeichenTab.DSLR -> R.id.pageDslrHost to DslrControlFragment.newInstance(embedded = true)
+            BeichenTab.SKYCHART -> R.id.pageSkyHost to SkyChartFragment.newInstance(embedded = true)
+            BeichenTab.GUIDER -> return
+        }
+        supportFragmentManager.beginTransaction()
+            .replace(containerId, frag, tag)
+            .commitNowAllowingStateLoss()
+    }
+
+    private fun initPageStage(initial: BeichenTab) {
+        activeTab = initial
+        ensureTabFragment(initial)
+        BeichenTab.entries.forEach { tab ->
+            val v = pageView(tab)
+            v.animate().cancel()
+            v.translationX = 0f
+            v.visibility = if (tab == initial) View.VISIBLE else View.INVISIBLE
+            tabFragment(tab)?.onTabVisibilityChanged(tab == initial)
+        }
+        syncMainStatusPoll()
+    }
+
     /**
-     * PTP 单反和 UVC 摄像头共用同一个 USB_DEVICE_ATTACHED 过滤器。
-     * 这里先识别「静态图像/PTP」类设备，识别到就转给单反控制页。
+     * 在单窗口 MainActivity 内按页序左右横向平移切换四平级工作区。
+     * - 隐藏页保持 View.INVISIBLE（绝不移除/重挂 previewBox / UvcFragment / SkyEngineView）；
+     * - 立即通知新旧页面可见性变化，确保赤道仪轮询与罗盘传感器严格互斥。
      */
-    @Suppress("DEPRECATION")
-    private fun handlePtpAttached(incoming: Intent): Boolean {
-        if (incoming.action != android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED) return false
-        val dev = incoming.getParcelableExtra<android.hardware.usb.UsbDevice>(
-            android.hardware.usb.UsbManager.EXTRA_DEVICE
-        ) ?: return false
-        val ptpDevice = dev.deviceClass == 6 && dev.deviceSubclass == 1 ||
+    fun selectTab(target: BeichenTab, animate: Boolean = true) {
+        if (target == activeTab) return
+        val prev = activeTab
+        ensureTabFragment(target)
+        activeTab = target
+
+        tabFragment(prev)?.onTabVisibilityChanged(false)
+        tabFragment(target)?.onTabVisibilityChanged(true)
+        syncMainStatusPoll()
+
+        val outView = pageView(prev)
+        val inView = pageView(target)
+
+        BeichenTab.entries.forEach { tab ->
+            val v = pageView(tab)
+            v.animate().cancel()
+            if (tab != prev && tab != target) {
+                v.visibility = View.INVISIBLE
+                v.translationX = 0f
+            }
+        }
+
+        val stageW = b.pageStage.width.toFloat()
+        if (!animate || stageW <= 1f) {
+            outView.visibility = View.INVISIBLE
+            outView.translationX = 0f
+            inView.visibility = View.VISIBLE
+            inView.translationX = 0f
+            return
+        }
+
+        val dir = if (target.index > prev.index) 1f else -1f
+        val interp = FastOutSlowInInterpolator()
+        val durationMs = 240L
+
+        inView.visibility = View.VISIBLE
+        inView.translationX = dir * stageW
+
+        outView.animate()
+            .translationX(-dir * stageW)
+            .setDuration(durationMs)
+            .setInterpolator(interp)
+            .withEndAction {
+                if (activeTab != prev) {
+                    outView.visibility = View.INVISIBLE
+                    outView.translationX = 0f
+                }
+            }
+            .start()
+
+        inView.animate()
+            .translationX(0f)
+            .setDuration(durationMs)
+            .setInterpolator(interp)
+            .withEndAction {
+                if (activeTab == target) {
+                    inView.translationX = 0f
+                }
+            }
+            .start()
+    }
+
+    fun openToolsSheet() = showTools()
+
+    override fun onMountStatusObserved(status: OnStepCmd.Status) {
+        runOnUiThread {
+            val changed = status.tracking != mountTracking ||
+                status.trackingRate != mountTrackingRate ||
+                status.slewing != mountGoto
+            mountTracking = status.tracking
+            mountTrackingRate = status.trackingRate
+            mountGoto = status.slewing
+            if (changed || b.btnPadStop.alpha < 1f) {
+                refreshPadUi()
+                refreshTrackHoldUi()
+            }
+        }
+    }
+
+    private fun closeMainOverlaysIfOpen(): Boolean {
+        val s = overlayState
+        var closed = false
+        if (s.toolsOpen) { s.toolsOpen = false; closed = true }
+        if (s.settingsOpen) { s.settingsOpen = false; closed = true }
+        if (s.trackMenuOpen) { s.trackMenuOpen = false; closed = true }
+        if (s.linkInfoText != null) { s.linkInfoText = null; closed = true }
+        if (s.stopTrackConfirm) { s.stopTrackConfirm = false; closed = true }
+        if (s.clearCalibConfirm) { s.clearCalibConfirm = false; closed = true }
+        if (s.disconnectDialog) { s.disconnectDialog = false; closed = true }
+        if (s.demoInfoDialog) { s.demoInfoDialog = false; closed = true }
+        return closed
+    }
+
+    private fun installBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                // 1) 优先关闭主控台抽屉/弹窗
+                if (closeMainOverlaysIfOpen()) return
+                // 2) 其次关闭当前嵌入页内部浮层（指令日志抽屉 / 星图搜索与图层抽屉 / 选中目标卡）
+                if (tabFragment(activeTab)?.handleBackPress() == true) return
+                // 3) 若不在「导星」页，横向滑回「导星」页
+                if (activeTab != BeichenTab.GUIDER) {
+                    selectTab(BeichenTab.GUIDER, animate = true)
+                    return
+                }
+                // 4) 已在「导星」页且无浮层，交给系统退出
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+                isEnabled = true
+            }
+        })
+    }
+
+    /**
+     * 判断是否为静态图像 / PTP 单反设备（与 UVC 摄像头区分）。
+     */
+    private fun isPtpCameraDevice(dev: android.hardware.usb.UsbDevice): Boolean =
+        dev.deviceClass == 6 && dev.deviceSubclass == 1 ||
             (0 until dev.interfaceCount).any { i ->
                 runCatching {
                     val intf = dev.getInterface(i)
@@ -583,12 +777,27 @@ class MainActivity : AppCompatActivity() {
                     }
                 }.getOrDefault(false)
             }
-        if (!ptpDevice) return false
-        appendLog("检测到 PTP 单反（VID 0x%04X / PID 0x%04X），打开单反控制".format(dev.vendorId, dev.productId))
-        startActivity(Intent(this, DslrControlActivity::class.java).apply {
-            putExtra(DslrControlActivity.EXTRA_USB_DEVICE, dev)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        })
+
+    private fun routePtpDeviceToDslrTab(dev: android.hardware.usb.UsbDevice) {
+        appendLog("检测到 PTP 单反（VID 0x%04X / PID 0x%04X），切换至单反工作区".format(dev.vendorId, dev.productId))
+        selectTab(BeichenTab.DSLR, animate = true)
+        ensureTabFragment(BeichenTab.DSLR)
+        (supportFragmentManager.findFragmentByTag(TAG_DSLR) as? DslrControlFragment)
+            ?.onUsbDeviceAttached(dev)
+    }
+
+    /**
+     * PTP 单反和 UVC 摄像头共用同一个 USB_DEVICE_ATTACHED 过滤器。
+     * 这里先识别「静态图像/PTP」类设备，识别到就直接切到单反页并转交设备（不再弹窗/开新 Activity）。
+     */
+    @Suppress("DEPRECATION")
+    private fun handlePtpAttached(incoming: Intent): Boolean {
+        if (incoming.action != android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED) return false
+        val dev = incoming.getParcelableExtra<android.hardware.usb.UsbDevice>(
+            android.hardware.usb.UsbManager.EXTRA_DEVICE
+        ) ?: return false
+        if (!isPtpCameraDevice(dev)) return false
+        routePtpDeviceToDslrTab(dev)
         return true
     }
 
@@ -597,6 +806,11 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val targetIdx = intent.getIntExtra(EXTRA_TARGET_TAB, -1)
+        if (targetIdx >= 0) {
+            intent.removeExtra(EXTRA_TARGET_TAB)
+            BeichenTab.byIndex(targetIdx)?.let { selectTab(it, animate = true) }
+        }
         if (intent.getBooleanExtra(EXTRA_OPEN_TOOLS, false)) {
             intent.removeExtra(EXTRA_OPEN_TOOLS)
             showTools()
@@ -640,8 +854,12 @@ class MainActivity : AppCompatActivity() {
             } ?: "USB 设备"
             when (action) {
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    appendLog("插入了 $name，准备重开相机")
-                    onCameraPluggedIn()
+                    if (dev != null && isPtpCameraDevice(dev)) {
+                        routePtpDeviceToDslrTab(dev)
+                    } else {
+                        appendLog("插入了 $name，准备重开相机")
+                        onCameraPluggedIn()
+                    }
                 }
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     appendLog("$name 已拔出")
@@ -1645,19 +1863,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun syncMainStatusPoll() {
+        if (activityStarted && activeTab == BeichenTab.GUIDER) {
+            startStatusPoll()
+        } else {
+            statusPollJob?.cancel()
+            statusPollJob = null
+        }
+    }
+
     /**
-     * 状态轮询只在主界面可见时跑。
-     * 之前它一直挂在 lifecycleScope 里，进「赤道仪控制」页之后还在后台每 1.5 秒抢同一条指令互斥锁，
-     * 真机蓝牙一条往返几百毫秒，轮询把锁占住，用户按控制页的按钮就得排队 —— 表现为「点了半天没反应」。
+     * 状态轮询只在「导星」页当前可见且宿主处于前台时跑。
+     * 切到赤道仪/单反/星图页立即停掉，避免后台每 1.5 秒抢同一条指令互斥锁。
      */
     override fun onStart() {
         super.onStart()
-        startStatusPoll()
+        activityStarted = true
+        syncMainStatusPoll()
     }
 
     override fun onStop() {
-        statusPollJob?.cancel()
-        statusPollJob = null
+        activityStarted = false
+        syncMainStatusPoll()
         super.onStop()
     }
 
@@ -2385,15 +2612,15 @@ class MainActivity : AppCompatActivity() {
         b.landTabBar.setContent {
             val w = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
             BeichenLandscapeTabBar(
-                active = BeichenTab.GUIDER,
+                active = activeTab,
                 compact = w < 760,
-                onSelect = { tab -> switchBeichenTab(BeichenTab.GUIDER, tab) },
+                onSelect = { tab -> selectTab(tab) },
             )
         }
         b.portraitDock.setContent {
             BeichenPortraitDock(
-                active = BeichenTab.GUIDER,
-                onSelect = { tab -> switchBeichenTab(BeichenTab.GUIDER, tab) },
+                active = activeTab,
+                onSelect = { tab -> selectTab(tab) },
                 onMore = { showTools() },
             )
         }

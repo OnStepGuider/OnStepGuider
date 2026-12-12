@@ -159,14 +159,22 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- ================= 主体容器（横屏 horizontal / 竖屏 vertical 原地切换） ================= -->
-    <LinearLayout
-        android:id="@+id/mainBody"
+    <!-- ================= 四页横向共享舞台（导星 / 赤道仪 / 单反 / 星图） ================= -->
+    <FrameLayout
+        android:id="@+id/pageStage"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="8dp"
         android:layout_weight="1"
-        android:orientation="horizontal">
+        android:clipChildren="true"
+        android:clipToPadding="true">
+
+        <!-- Page 0: 导星主体容器（横屏 horizontal / 竖屏 vertical 原地切换，绝不重挂 previewBox） -->
+        <LinearLayout
+            android:id="@+id/mainBody"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="horizontal">
 
         <!-- 相机英雄视窗（绝不移除或重挂父容器，保证 UVC Surface 无损） -->
         <FrameLayout
@@ -541,7 +549,29 @@
                 </LinearLayout>
             </LinearLayout>
         </LinearLayout>
-    </LinearLayout>
+        </LinearLayout>
+
+        <!-- Page 1: 赤道仪 -->
+        <androidx.fragment.app.FragmentContainerView
+            android:id="@+id/pageMountHost"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="invisible" />
+
+        <!-- Page 2: 单反 -->
+        <androidx.fragment.app.FragmentContainerView
+            android:id="@+id/pageDslrHost"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="invisible" />
+
+        <!-- Page 3: 星图 -->
+        <androidx.fragment.app.FragmentContainerView
+            android:id="@+id/pageSkyHost"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="invisible" />
+    </FrameLayout>
 
     <!-- 竖屏专属底部导航栏（仅在主控台竖屏显示，横屏 GONE） -->
     <androidx.compose.ui.platform.ComposeView

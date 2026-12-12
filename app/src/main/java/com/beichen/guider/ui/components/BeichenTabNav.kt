@@ -34,16 +34,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.beichen.guider.R
-import com.beichen.guider.ui.DslrControlActivity
+import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.ui.MainActivity
-import com.beichen.guider.ui.MountControlActivity
-import com.beichen.guider.ui.SkyChartActivity
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 
 /**
  * 四个平级主工作区标签（顺序：导星 → 赤道仪 → 单反 → 星图）。
- * 切换时使用同级横向平移动画 + REORDER_TO_FRONT，避免反复弹出/叠放新窗口。
+ * 全部运行在单 MainActivity 内的共享页面舞台，同窗口左右横向平移切换。
  */
 enum class BeichenTab(
     val index: Int,
@@ -60,13 +58,28 @@ enum class BeichenTab(
     }
 }
 
-const val EXTRA_OPEN_TOOLS = "beichen_open_tools"
+/**
+ * 嵌入 MainActivity 共享舞台的子页面生命周期与返回键契约：
+ * - [onTabVisibilityChanged] 仅在当前可见页启动轮询/传感器，切走立即停止以让出赤道仪指令互斥锁并省电；
+ * - [handleBackPress] 优先关闭本页内部抽屉/弹窗/目标卡片，未消费时由 MainActivity 横向滑回导星页。
+ */
+interface BeichenTabPage {
+    fun onTabVisibilityChanged(visible: Boolean)
+    fun handleBackPress(): Boolean = false
+}
 
 /**
- * 在四个平级工作区之间横向切换：
- * - 目标页在右侧 → 从右向左滑入；
- * - 目标页在左侧 → 从左向右滑入；
- * - 复用已有 Activity 实例（不叠栈、不销毁相机/导星引擎）。
+ * MainActivity 向嵌入子页暴露的轻量回调桥，用于同步共享顶栏状态而无需重复下发 :GU# 轮询。
+ */
+interface BeichenMainHost {
+    fun onMountStatusObserved(status: OnStepCmd.Status)
+}
+
+const val EXTRA_OPEN_TOOLS = "beichen_open_tools"
+const val EXTRA_TARGET_TAB = "beichen_target_tab"
+
+/**
+ * 兼容轻量外壳 Activity 跳转回单窗口 MainActivity 指定标签页。
  */
 @Suppress("DEPRECATION")
 fun Activity.switchBeichenTab(
@@ -74,18 +87,19 @@ fun Activity.switchBeichenTab(
     target: BeichenTab,
     openTools: Boolean = false,
 ) {
-    if (current == target && !openTools) return
-    val cls = when (target) {
-        BeichenTab.GUIDER -> MainActivity::class.java
-        BeichenTab.MOUNT -> MountControlActivity::class.java
-        BeichenTab.DSLR -> DslrControlActivity::class.java
-        BeichenTab.SKYCHART -> SkyChartActivity::class.java
+    if (this is MainActivity) {
+        selectTab(target, animate = true)
+        if (openTools) openToolsSheet()
+        return
     }
-    val intent = Intent(this, cls).apply {
-        addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    if (current == target && !openTools) return
+    val intent = Intent(this, MainActivity::class.java).apply {
+        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        putExtra(EXTRA_TARGET_TAB, target.index)
         if (openTools) putExtra(EXTRA_OPEN_TOOLS, true)
     }
     startActivity(intent)
+    finish()
     when {
         target.index > current.index -> overridePendingTransition(R.anim.tab_enter_from_right, R.anim.tab_exit_to_left)
         target.index < current.index -> overridePendingTransition(R.anim.tab_enter_from_left, R.anim.tab_exit_to_right)

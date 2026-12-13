@@ -1,300 +1,117 @@
-# 北辰导星（OnStep Guider for Android）
+# 北辰导星（OnStepGuider）
 
-> **本源码包 = v5.9.16（versionCode 93，2026-12-11）**，对应已交付的「星图 GOTO 修复版」APK。
-> 已剔除 `app/build/`、`.gradle/`、构建缓存和开发期一次性脚本；补齐了 Gradle Wrapper。
-> **工程请解压到纯英文/数字路径**（AGP 在 Windows 上会拒绝含中文的路径，实测直接 BUILD FAILED）。
-> 命令行编译：`./gradlew assembleDebug`（Windows 用 `gradlew.bat`），需 JDK 21、Android SDK 36、Gradle 8.13。
-> 若 `services.gradle.org` 连不通，把 `gradle/wrapper/gradle-wrapper.properties` 里的
-> `distributionUrl` 换成国内镜像，或直接用本机已装好的 Gradle 8.13 执行 `gradle assembleDebug`。
-> 下方为工程早期（v1.2）的开发记录，版本与工具链信息以本段为准。
+面向 **OnStep / OnStepX** 赤道仪与深空天文摄影的原生 Android 一体化控制应用（Kotlin + Jetpack Compose）。
 
-给 OnStep / OnStepX（MAXESP4 等）赤道仪用的安卓导星 App：
+在手机端整合 **UVC 导星闭环、赤道仪全功能控制、单反相机 USB PTP 控制（含自动 B 门超长曝光）与离线互动星图** 四个工作台，摆脱笔记本电脑即可在野外完成寻星、对焦、导星与长时间曝光拍摄。
 
-**UVC 摄像头取景 + 星点亚像素质心 + 脉冲导星闭环**，赤道仪侧支持 **WiFi / USB 串口 / 蓝牙 SPP / 蓝牙 BLE** 四种链路。
+---
 
-> 这是完整的 Android Studio 工程源码（Kotlin）。原生安卓的 USB 串口、蓝牙、UVC 摄像头都是系统级硬件接口，
-> 只能在手机上跑，所以交付的是可编译工程本身，而不是一个能在这里点开就用的页面。
+## 核心功能
 
-## 已经编译通过（2026-12-03）
+### 1. 导星（Autoguiding）
+- **相机取景**：支持 USB OTG UVC 导星相机（AUSBC 3.2.3 原始帧流）及手机内置 Camera2 预览；
+- **星点检测与多星追踪**：背景直方图噪声估计 + 亚像素加权质心、多星追踪（`MultiStarTracker`）、跟丢自动重捕；
+- **PHD2 算法移植**：内置 Hysteresis、ResistSwitch、Lowpass / Lowpass2、ZFilter、PPEC 等导星算法，以及基于焦距 / 像元 / Binning 的物理角秒换算、2×2 校准矩阵与 Dec 空程补偿；
+- **实时监控**：误差曲线、散点图、星点剖面 / HFD 监控与内置 `GuideServer` 服务；
+- **切页保活**：切换至赤道仪、单反或星图页面时，导星预览与导星闭环持续在后台原地运行不中断。
 
-`assembleDebug` **BUILD SUCCESSFUL**，产物 `app/build/outputs/apk/debug/app-debug.apk`（15.3 MB（v1.2），
+### 2. 赤道仪控制（OnStep / OnStepX）
+- **四种通信链路**：
+  | 方式 | 协议 / 实现 | 默认参数 | 说明 |
+  | --- | --- | --- | --- |
+  | WiFi | TCP 直连 | `192.168.0.1:9999` | 支持赤道仪 AP 热点或局域网 STA 模式 |
+  | USB 串口 | OTG 串口 | `9600, 8N1`（可调） | 支持 CH340 / CP210x / FTDI / CDC-ACM（ESP32 等） |
+  | 蓝牙 SPP | 经典蓝牙串口 | SPP UUID `00001101-…` | 适配 HC-05 / HC-06 / ESP32 经典蓝牙 |
+  | 蓝牙 BLE | GATT 透传 | 自动匹配 NUS / 可写特征 | 适配 HM-10 / nRF / ESP32 BLE |
+- **完整控制中心**：手机对时、N 星对齐、Home / 停泊、恒星/月球/太阳/King 跟踪与微调、3×3 方向手控、调焦器与旋转器控制、B1900 / B1950 / J2000 / JNow 历元坐标转换与 Goto / Sync、多站点与限位配置；
+- **轮询互斥保护**：仅当前可见页面执行 `:GU#` 状态轮询，避免多页面并发争抢同一串口/蓝牙互斥锁。
 
-arm64-v8a /armeabi-v7a /x86 /x86\_64 四套 `.so` 都在，debug 签名已用 `apksigner verify` 校验通过），可直接装到手机上跑。
+### 3. 单反相机控制（USB OTG PTP）
+- 面向 **尼康单反（如 D610）** 及标准 PTP 机身的原生 Android USB Host 驱动（`PtpCameraLink`）；
+- 支持快门、ISO、光圈、电量读取与参数写入、LiveView 实时取景、最新照片预览与下载到手机；
+- **深空自动 B 门（Bulb）超长曝光**：
+  - 超过机身常规快门上限（30s）时自动切换至 **Bulb（`0xFFFFFFFF`）** 模式，支持单张最长 **3600s**（内置 `60s / 120s / 180s / 300s` 快捷挡位及自定义输入）；
+  - 通过 `0x9207` 开启快门、单调时钟精准计时并定时轮询 `0x90C7` 保活，到期或手动中止时强制发送 `0x920C TerminateCapture` 安全关闭快门并等待写卡就绪；
+- 支持 24 小时制定时启动与连续间隔拍摄，切页时 PTP 会话与拍摄任务全程保活。
 
-本机实际用的工具链（不是猜的版本）：
+### 4. 离线互动星图（Sky Chart）
+- 内置星表、星座连线、深空天体（DSO）与太阳系天体位置计算；
+- 支持手势缩放/平移、罗盘指向（切页自动停用传感器省电）、目标搜索与一键发送 GOTO / Sync 到赤道仪。
 
+### 5. 天文野外交互设计
+- **单窗口四页横向切换**：竖屏底部常驻 Dock（支持轻扫切页）+ 横屏双栏自适应布局；
+- **218° 深蓝极光主题 + 夜间红光滤镜**：全局一键红光护眼，保护暗适应视力；
+- 顶栏常驻连接状态、追踪/锁定胶囊与急停 `■ STOP`（`:Q#`）。
 
+---
 
-| 项            | 值                                                                                                |
-| ------------ | ------------------------------------------------------------------------------------------------ |
-| JDK          | OpenJDK 21.0.2（`C:\Users\17278\jdk21`）。Studio 自带 JBR 是 25，Kotlin 2.0.21 的编译器解析不了 `25.0.4`，必须换 21 |
-| Gradle       | 8.13（`C:\Users\17278\gradle-8.13`，从华为云镜像下的，`services.gradle.org` 在这台机器上连不通）                      |
-| AGP / Kotlin | 8.13.0 / 2.0.21                                                                                  |
-| SDK          | compileSdk 36、build-tools 36.0.0                                                                 |
+## 目录结构
 
-编译中踩到并修掉的两个真实问题：
-
-
-
-1. **JitPack 上 AUSBC 3.3.x 的&#x20;**`libnative`**&#x20;/&#x20;**`libuvc`**&#x20;没构建成功**（`libnative-3.3.3.aar` 直接 404）。
-
-   **3.3.x 主库其实不可用**：`libausbc:3.3.3` 里引用 `com.jiangdg.usb.USBMonitor`，这个类只存在于 3.3.x 的 `libuvc` 里，而 `libuvc` 3.3.x 在 JitPack 全部 404；JitPack 上能拿到的 `libuvc:3.2.4` 包里放的是 `com.serenegiant.usb.*`，包名对不上。
-
-真机 / 模拟器复现出来的崩溃栈就是 `NoClassDefFoundError: Lcom/jiangdg/usb/USBMonitor;`（`MultiCameraClient.<init>` ← `CameraFragment.registerMultiCamera`）。
-
-**所以整套锁在 3.2.3**：`libausbc` + `libnative` + `libuvc` 全部 force 到 3.2.3，相机层按 3.2.x 的 API 重写过。
-
-**附带第二个坑**：3.2.x 的 `USBMonitor.register()` 建 `PendingIntent` 时没带 `FLAG_IMMUTABLE`，`targetSdk ≥ 31` 会直接 `IllegalArgumentException` 崩在相机注册那一步。故 `targetSdk` 定 30（侧载安装不受影响，`compileSdk` 仍是 36）。
-
-2. `libausbc` 会带出 `com.gyf.immersionbar:immersionbar:3.0.0`，随 jcenter 下架、mavenCentral 找不到 →
-
-   `settings.gradle.kts` 加了阿里云公共仓库 `https://maven.aliyun.com/repository/public` 才解析得到。
-
-本机重建命令（PowerShell）：
-
-
-
-```
-$env:JAVA_HOME="C:\Users\17278\jdk21"
-cd C:\Users\17278\DoubaoWork\chats\2026-12-03\new-chat\OnStepGuider
-C:\Users\17278\gradle-8.13\bin\gradle.bat assembleDebug
-```
-
-
-
-***
-
-## 一、工程怎么跑起来
-
-环境：Android Studio（自带 JDK 17）、Android SDK Platform 36、Gradle 8.13（工程里已写好 `gradle-wrapper.properties`，首次同步会自动下载）。
-
-
-
-1. Android Studio → Open → 选这个 `OnStepGuider` 目录（**不要**打开它的上级目录）。
-
-2. 首次同步会去 Maven Central 和 JitPack 拉依赖（UVC 引擎 AUSBC 在 JitPack，网络不通时挂代理）。
-
-3. 手机开「USB 调试」连上，点 Run。
-
-4. `local.properties` 里的 `sdk.dir` 已经按本机 SDK 路径写好，换电脑要改这一行。
-
-### 如果卡在「Downloading gradle-8.13-bin.zip」
-
-这台机器实测 `services.gradle.org` 连不上（HEAD 请求超时、`~/.gradle/wrapper/dists` 里留了个 0 字节的 `.part`），
-
-所以首次同步很可能停在下载 Gradle 那一步。两条绕开的办法，任选其一：
-
-
-
-* **指定本地 Gradle**：浏览器里手动下一个 `gradle-8.13-bin.zip`（官网或国内镜像都行），解压到例如 `C:\Gradle\gradle-8.13`，
-
-  然后 Android Studio → Settings → Build, Execution, Deployment → Build Tools → Gradle →
-
-  `Use Gradle from:` 选 **Specified location**，指到 `C:\Gradle\gradle-8.13`。
-
-* **换个能下到的版本**：`gradle\wrapper\gradle-wrapper.properties` 里的 `distributionUrl` 换成你手上已有的版本
-
-  （AGP 8.13 需要 Gradle ≥ 8.13；用更低的 Gradle 就把根 `build.gradle.kts` 里的 AGP 降到 8.7.3 / 8.9.2 这类匹配版本）。
-
-依赖侧实测：`dl.google.com`（AGP）和 `jitpack.io`（AUSBC 3.3.3 的 pom）都能通，卡住的只有 Gradle 发行包本身。
-
-
-
-```
+```text
 app/src/main/java/com/beichen/guider/
-├── link/        WiFi(TCP) / USB串口 / 蓝牙SPP / 蓝牙BLE 四套链路
-├── onstep/      命令客户端 + 指令集常量与状态解析
-├── guide/       星点检测、导星引擎（校准 + PID）、叠加层、误差曲线
-├── camera/      UVC 相机 Fragment + 帧中转
-├── ui/          主界面与连接页
-└── util/        参数存储
+├── camera/   UVC (AUSBC) 与 Camera2 相机取流、帧中转与渲染
+├── guide/    星点检测、多星追踪、PHD2 导星算法、校准矩阵、监控视图与 GuideServer
+├── link/     WiFi TCP / USB 串口 / 蓝牙 SPP / 蓝牙 BLE 与单反 USB PTP 链路
+├── onstep/   OnStep LX200 协议指令集、历元岁差转换（Epoch）与客户端封装
+├── sky/      离线星表、深空天体/太阳系计算、星图渲染引擎与搜索
+├── ui/       单窗口主舞台（MainActivity）、四大工作台 Fragment 与 Compose 组件/主题
+├── util/     参数持久化、屏幕适配与设备配置
+└── demo/     演示/调试辅助
 ```
 
-依赖两件事：`usb-serial-for-android`（USB 串口）、`AUSBC`（UVC 取流，内含 libuvc 原生库）。
+---
 
+## 环境要求与构建
 
+### 工具链
+- **JDK**: 17 或 21（Kotlin 2.0.21 建议使用 JDK 17 / 21）
+- **Gradle**: 8.13（工程已内置 Gradle Wrapper）
+- **Android SDK**: `compileSdk = 36`，`minSdk = 24`，`targetSdk = 30`
 
-***
+> **依赖与目标版本说明**：
+> - 工程路径请使用纯英文/数字目录（Windows 下 AGP 不支持含中文路径）。
+> - UVC 相机依赖固定在 `AUSBC 3.2.3`（`libausbc` / `libuvc` / `libnative` 同步锁定，避免 JitPack 上 3.3.x 原生模块缺失问题）。
+> - 因 AUSBC 3.2.x 内部 `USBMonitor` 构造 `PendingIntent` 未附带 `FLAG_IMMUTABLE`，`targetSdk` 刻意保持 `30` 以确保 Android 12+ 侧载安装后 UVC 相机正常注册。
 
-## 二、四种连接方式
+### 命令行构建与测试
 
+```bash
+# macOS / Linux
+./gradlew assembleDebug testDebugUnitTest
 
+# Windows (cmd / PowerShell)
+.\gradlew.bat assembleDebug testDebugUnitTest
+```
 
-| 方式     | 实现      | 默认参数                    | 说明                                               |
-| ------ | ------- | ----------------------- | ------------------------------------------------ |
-| WiFi   | TCP 直连  | `192.168.0.1:9999`      | 手机先连赤道仪的 WiFi 热点；STA 模式下连同一路由器                   |
-| USB    | OTG 串口  | 9600, 8N1               | 支持 CH340 / CP210x / FTDI / CDC-ACM（ESP32 原生 USB） |
-| 蓝牙 SPP | 经典蓝牙串口  | SPP UUID `00001101-…`   | HC-05/HC-06 需先在系统设置里配对                           |
-| 蓝牙 BLE | GATT 透传 | 自动找 Nordic UART 或首个可写特征 | HM-10 /nRF/ ESP32 BLE 串口服务                       |
+构建产物位于：`app/build/outputs/apk/debug/app-debug.apk`
 
-**端口和波特率不是我编的**：
+单元测试覆盖 PHD2 导星算法、历元岁差转换、OnStep 协议解析及尼康 PTP / B 门编解码（共 72 项单测）。
 
+---
 
+## 硬件使用提示
 
-* 命令口 9999 是 OnStep WiFi/Ethernet 侧的约定端口（另一路持久连接常用 9998）。
+1. **多 USB 外设供电**：若同时通过手机 USB-C 口接入 UVC 导星相机、单反相机或 USB 串口，请使用**带独立供电的 OTG Hub**；也可使用 WiFi / 蓝牙控制赤道仪，将 USB 口留给相机。
+2. **导星前开启跟踪**：赤道仪需先开启恒星跟踪（`:Te#` / `:TQ#`）再执行校准与导星。
+3. **尼康单反 >30s B 门**：请将相机机顶模式转盘旋至 **`M` 档**，并关闭机身自动 ISO；在 App 中输入大于 `30` 的秒数即可自动启用 B 门计时拍摄。
 
-* USB 侧串口波特率取固件 `Config.h:23` 的 `SERIAL_A_BAUD_DEFAULT 9600`，界面上可改成 57600 / 115200 等，以你烧的固件为准。
+---
 
-* 蓝牙命令通道在固件里是 `CommandProcessor(9600,'T')`（`src/libApp/commands/ProcessCmds.cpp:77-79`），手机这端走 SPP 不需要关心这个波特率。
+## 常用 OnStep 指令速查
 
-**注意一个硬限制**：手机通常只有一个 USB-C 口。**UVC 相机 + USB 串口同时接，必须用带供电的 OTG 分线器**；不想折腾就用 WiFi 或蓝牙控赤道仪、USB 口只留给相机。
+| 功能 | 指令 | 说明 |
+| --- | --- | --- |
+| 脉冲导星 | `:MG<w/e/n/s><ms>#` | 返回 `1`/`0`；静默版为 `:Mg<dir><ms>#` |
+| 方向点动 / 急停 | `:Mw# :Me# :Mn# :Ms#` / `:Q#` | 单轴停止为 `:Qw#` `:Qe#` `:Qn#` `:Qs#` |
+| 导星速率档 | `:Rn#` / `:GX90#` | 设置速率档位 / 查询当前脉冲导星速率 |
+| 跟踪控制 | `:Te#` / `:Td#` / `:TQ#` | 开跟踪 / 关跟踪 / 恒星时速率 |
+| 状态与坐标 | `:GU#` / `:GR#` / `:GD#` | 查状态标志串、当前 RA / Dec |
+| Goto / Sync | `:Sr...#` `:Sd...#` `:MS#` / `:CM#` | 设置目标坐标并指向 / 同步 |
 
+---
 
+## 贡献者（Contributors）
 
-***
+- **泡面大佬**：项目提出者与初期维护者，负责整体工程框架搭建及核心底层算法撰写（导星算法、协议封装与星图底层框架等）。
+- **tifisht**：后期加入维护，负责缺陷排查与修复（Bug Fix）、现代界面与交互优化、硬件外设适配（单反 USB PTP / 自动 B 门 / 多设备兼容）及项目管理。
 
-## 三、指令对照表（全部对着你发的固件源码核过）
-
-
-
-| 功能            | 指令                                    | 应答              | 源码位置                                                  |
-| ------------- | ------------------------------------- | --------------- | ----------------------------------------------------- |
-| 发脉冲导星         | `:MG<w/e/n/s><毫秒>#`                   | `1` / `0`       | `src/telescope/mount/guide/Guide.command.cpp:26-49`   |
-| 静默脉冲导星        | `:Mg<方向><毫秒>#`                        | 无               | 同上（小写 g 不回应答）                                         |
-| 连续按导星速率走      | `:Mw# :Me# :Mn# :Ms#`                 | 无               | `Guide.command.cpp:52-75`                             |
-| 停单轴 / 全停      | `:Qw# :Qe# :Qn# :Qs#` / `:Q#`         | 无               | `Guide.command.cpp:87-106`                            |
-| 设导星速率档        | `:Rn#`（0.25X / 0.5X / 1X / 2X / 4X …） | 无               | `Guide.command.cpp:160-189`                           |
-| 读脉冲导星速率       | `:GX90#`                              | `n.nn`          | `Guide.command.cpp:16-21`                             |
-| 跟踪开 / 关 / 恒星时 | `:Te#` / `:Td#` / `:TQ#`              | 无               | `Mount.command.cpp:385-402`                           |
-| 读状态           | `:GU#`                                | 字母串             | `src/telescope/mount/status/Status.command.cpp:35-92` |
-| 读赤经 / 赤纬      | `:GR#` / `:GD#`                       | `HH:MM:SS` 等    | `Mount.command.cpp:36-59`                             |
-| 读子午线侧         | `:Gm#`                                | `E` / `W` / `N` | `Status.command.cpp:22-33`                            |
-
-协议本身：命令和应答都以 `#` 收尾，状态类命令回 `1`/`0`（`src/libApp/commands/ProcessCmds.cpp:124-136`）。
-
-`:GU#` 的字母含义也在源码里逐条标着：`n` 未跟踪、`N` 无 goto、`P` 已停泊、`G` 脉冲导星中、`E/K/A/L` 分别是 GEM / 叉臂 / 地平式 / ALTALT、`T/W/o` 是子午线东 / 西 / 无。
-
-
-
-***
-
-## 四、导星是怎么算的
-
-
-
-1. **取帧**：AUSBC 打开 640×480 MJPEG 预览，同时开 `setRawPreviewData(true)` 拿 NV21 原始帧（Y 平面直接当灰度图，不靠截屏）。
-
-2. **找星**：亮度直方图估背景中位数和噪声 σ（用 16%/84% 分位数的半宽，抗星点干扰），超过 `bg + 5σ` 的局部极大值当候选，再在 7×7 窗口里做 (亮度 - bg) 加权质心 → 亚像素精度。
-
-3. **校准（强烈建议先做一次）**：
-
-* 向西打 600ms 脉冲，量出星点位移 → `W 向量（px/ms）`；
-
-* 向北打 600ms，量出 `N 向量`；
-
-* 两条向量组成 2×2 矩阵求逆，之后任意像素误差都能直接解出 RA / Dec 各打多少毫秒。
-
-* 这一步顺带把「相机装歪的角度」和「画面镜像方向」一起解掉，不用你手填正负号。
-
-1. **闭环**：误差 → 目标毫秒（经校准矩阵）→ PID（Kp/Ki/Kd，可调）→ 死区判断 → 单次上限限幅 → `:MG<dir><ms>#`。
-
-   Dec 换向时可加重空程补偿（设置项 `Dec 空程补偿`）。
-
-2. **跟丢处理**：先在 45px 半径内找同一颗星，找不到就放宽到 120px 重新捕获，还不行就提示。
-
-没有校准的兜底：按「导星速率 1X = 15″/s」和像元比例估 px/ms —— 能用，但方向符号是猜的，**建议校一次**。
-
-
-
-***
-
-## 五、界面
-
-
-
-* 上半屏：UVC 实时画面 + 叠加层（中心十字、检出的星点绿圈、锁定的目标橙圈）
-
-* 中间：RA/Dec、状态串（跟踪 / 转动 / 停泊 / 导星 / 子午线侧 / 错误码）、导星误差曲线（青 = RA，橙 = Dec）
-
-* 按钮：开始导星 / 校准 / 跟踪开关 / 参数
-
-* 手动微调：N/S/E/W 按住走、松手停（连续移动命令没有应答，必须显式 `:Qx#`，源码里就是这么设计的），中间 STOP 发 `:Q#`
-
-* 参数页：像元比例、帧间隔、Kp/Ki/Kd、死区、脉冲上限、静置时间、导星档位、Dec 空程
-
-
-
-***
-
-## 六、已知限制（说清楚，别踩坑）
-
-
-
-1. **这份代码没在这台机器上编译过**：本机没有 Gradle 命令行，而且 `services.gradle.org` 拉不动发行包（见第一节的办法）。所有依赖版本、AUSBC 接口签名、`usb-serial-for-android` API 都是按官方仓库当前实现核对的，但首次同步仍可能因为网络或 AGP 版本要求需要你在 Android Studio 里点一下「Upgrade AGP」。真报错了把错误贴我，我按报错改。
-
-2. **UVC 相机能否识别取决于手机 OTG 供电**。很多手机的 USB 口带不动摄像头，需要外部供电 HUB；AUSBC 打不开时先看 `FrameHub.lastError`（界面上会打日志）。
-
-3. **赤道仪必须先在跟踪状态**（`:Te#` 或按 `:TQ#`），否则校准量出来的位移全是漂移，校准会判「位移太小 / 共线」。
-
-4. 星点检测只认点状星：**热噪点、卫星轨迹、双星靠太近**都会干扰；建议把增益压住、曝光别过曝。
-
-5. 目前没有实现：dither、多星平均、PEC 联动、自动找星（Goto）、赤道仪时间 / 坐标设置。要加可以在这个工程上长。
-
-6. BLE 单包按 20 字节切片发送，如果你的模块 MTU 更大也不影响正确性，只是稍慢。
-
-
-
-***
-
-## 七、换个赤道仪 / 改协议
-
-所有指令串集中在 `onstep/OnStepCmd.kt`，改协议只动这一个文件；
-
-链路在 `link/` 下各自独立，加「串口转 WiFi 盒子」之类只多写一个 `OnStepLink` 实现。
-
-导星的数学在 `guide/GuideEngine.kt`，`errorToPulse()` 就是像素→毫秒的全部换算。
-
-***
-
-## 八、v1.2 新增：赤道仪控制中心（官方 App 的功能并进来）
-
-主界面右上角多了「控制」按钮，进入 `ui/MountControlActivity`，5 个页签。
-它不另开一套连接，而是直接用主界面当前那条链路（WiFi / USB / 蓝牙 SPP / 蓝牙 BLE 任选其一连上即可），
-两页不会同时打串口：主界面在 `onResume` 才抢回日志回调，轮询只在 `RESUMED` 状态跑。
-
-| 页签        | 做什么                        | 指令（固件源码位置）                                                                            |
-| --------- | -------------------------- | ------------------------------------------------------------------------------------- |
-| 初始化/停靠    | 手机时间对时、N 星对齐、Home/停泊、十字线、蜂鸣器、中天翻转 | `:SL` `:SC` `:SG`（Site.command.cpp:139-193）、`:A[n]` `:A+` `:AW` `:A?`（Goto.command.cpp:21-83）、`:hC` `:hF` `:hP` `:hR` `:hQ`（Home/Park）、`:B+` `:B-`、`:SX97,0\|1`、`:SX98,0\|1`、`:SX95,0\|1`、`:MN` |
-| 跟踪        | 开关、恒星时/月亮/太阳/King、补偿模型、±0.02Hz 微调 | `:Te` `:Td`、`:TQ` `:TL` `:TS` `:TK`、`:To` `:Tr` `:Tn` `:T2` `:T1`、`:T+` `:T-` `:TR`（Mount.command.cpp:383-436） |
-| 手控/对焦     | 3×3 手控（按住走松手停）、Sync、旋转器、对焦器 | `:Mn` `:Ms` `:Me` `:Mw` / `:Qn`（Guide.command.cpp:52-106）、`:CM`、`:r>` `:r<` `:rQ` `:rZ` `:rC` `:rG` `:r[n]`、`:F+` `:F-` `:FQ` `:FG` `:FS[n]` `:F[n]` |
-| 坐标输入      | B1900/B1950/J2000/JNow 四种历元 + Goto / Sync | `:Sr` `:Sd` `:MS` `:CM`（Goto.command.cpp:328,352-379），时间戳按 IAU1976 岁差换到 JNow 再下发（`onstep/Epoch.kt`） |
-| 设置        | 4 个站点、Goto 速度 5 档、限位、空程、保持亮屏/锁竖屏 | `:W0..3` `:St` `:Sg` `:Sv` `:SM..:SP`、`:SX93,n`（Goto.command.cpp:505-522）、`:Gh` `:Go` `:GXE9` `:GXEA` 与 `:Sh` `:So` `:SXE9` `:SXEA`（Limits.command.cpp:17-101）、`:$BR[n]` `:$BD[n]`（Mount.command.cpp:451-490） |
-
-几个坑（都已处理）：
-
-- 中文说明里带 `:` 开头的指令要写 `\$BR`，否则 Kotlin 把 `$BR` 当变量插值，编译直接报 `Unresolved reference 'BR'`。
-- 页面控件工厂 `line()` 自己会 `addView`，外面再 `addView` 一次就是运行期的
-  `IllegalStateException: The specified child already has a parent`——v1.2 第一版就是点「手控/对焦」页签即崩，已剔除 6 处重复添加。
-- `:MS#` 返回 `0` 才是 Goto 成功（1 表示还在动），所以日志里显示原始返回值，别当错误码看。
-
-模拟器实测（AVD `Medium_Phone_API_37.0`，API 37）：主界面 →「控制」→ 五个页签来回切换，logcat 无 FATAL。
-真机才有意义的部分仍未验证：UVC 实际取流、四种链路真实连通、脉冲导星闭环精度。
-***
-
-## 九、v1.3：界面适配小屏 + 导星改成物理换算
-
-按真机反馈改的三处：
-
-1. **顶栏不再被遮挡**：标题、状态、按钮原本挤在一行，连上赤道仪后状态文字（"蓝牙SPP 配对 LX200 88:57:21:23..."）一长就把「控制」按钮顶出屏幕。现在拆成两行：第一行 = 标题（weight=1，超长自动省略）+「控制」+「连接」；第二行 = 链路状态单独一条，`ellipsize=middle`，点一下弹框看全文和校准信息。
-2. **底部不再被切掉**：整个首页改成 `NestedScrollView`，相机取景固定 250dp 高，状态卡 / 按钮 / 方向键盘 / 日志全部按内容高度排，短屏（720×1280 实测）也能滑到底；方向键从"按 weight 分配剩余空间"改成固定 46dp 行高，不会再被压成一条缝。
-3. **导星换算走物理量**：参数页删掉「像元比例（角秒/像素）」这种要自己算的输入，改成填三个真参数——
-
-   | 输入 | 含义 | 默认 |
-   | --- | --- | --- |
-   | 导星镜焦距（mm） | 光学焦距 | 200 |
-   | 像元尺寸（µm） | CMOS 单像素物理尺寸，ASI120=3.75、ASI290=2.9、ASI174=5.86 | 3.75 |
-   | Binning | 1 / 2 / 4，等效像元翻倍 | 1 |
-
-   换算链：`像元比例(″/px) = 206.265 × 像元(µm) × bin ÷ 焦距(mm)` →
-   `星点偏差(px) × 像元比例 = 偏差角秒` → `偏差角秒 ÷ 当前档位角秒/毫秒 = 该打多少毫秒` →
-   `:MGd[n]#` 脉冲。档位角秒/毫秒 = 15.041″/s × 档位倍率（0=0.25X … 2=1X）÷ 1000。
-
-   默认设置下（200mm / 3.75µm / bin1）比例 3.87″/px，档位 2（1X）时 0.015″/ms，1 像素偏差约打 258ms。
-   首页状态卡实时显示「比例 + 本帧误差（角秒）+ 本次发出的 W/N 脉冲毫秒」。
-
-   校准仍然保留，但角色变了：它只用来修正相机装歪的角度（2×2 矩阵旋转）和实测增益（理论/实测之比，限幅 0.5–2），
-   量程以焦距/像元算出来的物理值为准。所以**不校准也能直接导星**，校准只让方向更准。
-   校准结束会打印「理论 X.Xpx vs 实测 W/N」，偏差超过 30% 会提示核对固件导星档位（`:Rn#`）和焦距/像元是否填错。
-
-参数页里的死区也改成按**角秒**录入（内部再除回像素），不同焦距下同一个"0.5″"才有意义；
-数值显示顺手修了 Float 存储导致的 `0.4499999988079071` 这种尾巴。

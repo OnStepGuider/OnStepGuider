@@ -538,6 +538,23 @@ object SkyMath {
     }
 
     /**
+     * 从已经过 SensorManager.remapCoordinateSystem 对齐到当前屏幕坐标系的 3×3 矩阵
+     * [screenR]（world_ENU = screenR * screen_XYZ）提取三维天球相机正交基。
+     */
+    fun cameraBasisFromScreenMatrix(
+        screenR: FloatArray,
+        declinationDeg: Double = 0.0,
+    ): CameraBasis {
+        val rawR = Vec3(screenR[0].toDouble(), screenR[3].toDouble(), screenR[6].toDouble())
+        val rawU = Vec3(screenR[1].toDouble(), screenR[4].toDouble(), screenR[7].toDouble())
+        val rawF = Vec3(-screenR[2].toDouble(), -screenR[5].toDouble(), -screenR[8].toDouble())
+        val corrR = rotateEnuByDeclination(rawR, declinationDeg)
+        val corrU = rotateEnuByDeclination(rawU, declinationDeg)
+        val corrF = rotateEnuByDeclination(rawF, declinationDeg)
+        return CameraBasis(corrR, corrU, corrF).orthonormalized()
+    }
+
+    /**
      * 从 Android 旋转矩阵 R（行主序 9 float，world_ENU = R * device_XYZ）+ 当前屏幕旋转角
      * [displayRotation]（Surface.ROTATION_0/90/180/270）+ 磁偏角 [declinationDeg]
      * 直接求屏幕对齐的三维天球相机正交基 (right, up, forward)：

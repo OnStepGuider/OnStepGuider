@@ -43,6 +43,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Layers
@@ -158,6 +159,7 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
     private var connected by mutableStateOf(false)
     private var follow by mutableStateOf(false)
     private var phoneDirText by mutableStateOf("")
+    private var sensorLowAccuracy by mutableStateOf(false)
     private var selectedObj by mutableStateOf<SkyObj?>(null)
     private var lastMsg by mutableStateOf("")
 
@@ -186,7 +188,9 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
 
         reloadSiteAndFov(ctx)
 
-        orient = SkyOrientation(ctx) { pose -> onPhonePose(pose) }
+        orient = SkyOrientation(ctx) { pose -> onPhonePose(pose) }.apply {
+            viewDisplayRotationProvider = { skyView?.display?.rotation }
+        }
         orient.setSite(latDeg, eastLonDeg)
 
         arguments?.getString(ARG_SEARCH_QUERY)?.takeIf { it.isNotEmpty() }?.let {
@@ -202,7 +206,7 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
     ): View = ComposeView(requireContext()).apply {
         setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
         setContent {
-            BeichenTheme {
+            BeichenTheme(immersive = true, manageWindow = !embedded) {
                 SkyChartScreen()
             }
         }
@@ -332,18 +336,12 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
             }
         }
 
-        val outerModifier = if (embedded) {
-            Modifier
+        // 无论嵌入态还是独立壳，星图均铺满 100% 全屏边缘（无圆角裁剪、无外层顶/底栏遮挡）
+        Box(
+            modifier = Modifier
                 .fillMaxSize()
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color.Black)
-        } else {
-            Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-        }
-
-        Box(modifier = outerModifier) {
+                .background(Color.Black),
+        ) {
             // 1. 底层 OpenGL ES 2.0 统一渲染引擎（TextureView 原地保活）
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -413,26 +411,21 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val availableWidth = maxWidth
                 val isPortrait = !isTwoPaneLayout(maxWidth, maxHeight)
-                val symH = if (embedded) {
-                    10.dp
-                } else if (isPortrait) {
-                    16.dp
+                // 全屏沉浸星图：仅对悬浮按钮避让挖孔/手势边缘，星空画布 100% 铺满整个屏幕
+                val symH = if (isPortrait) {
+                    maxOf(cutout.calculateStartPadding(ld), cutout.calculateEndPadding(ld)).coerceAtLeast(14.dp)
                 } else {
                     maxOf(cutout.calculateStartPadding(ld), cutout.calculateEndPadding(ld)).coerceAtLeast(16.dp)
                 }
-                val topSafe = if (embedded) {
-                    10.dp
-                } else if (isPortrait) {
-                    maxOf(statusPad.calculateTopPadding(), cutout.calculateTopPadding()) + 8.dp
+                val topSafe = if (isPortrait) {
+                    maxOf(cutout.calculateTopPadding(), statusPad.calculateTopPadding()).coerceAtLeast(12.dp) + 4.dp
                 } else {
-                    10.dp
+                    maxOf(cutout.calculateTopPadding(), 10.dp)
                 }
-                val botSafe = if (embedded) {
-                    10.dp
-                } else if (isPortrait) {
-                    navPad.calculateBottomPadding() + 14.dp
+                val botSafe = if (isPortrait) {
+                    maxOf(navPad.calculateBottomPadding(), cutout.calculateBottomPadding()).coerceAtLeast(10.dp) + 6.dp
                 } else {
-                    10.dp
+                    maxOf(cutout.calculateBottomPadding(), 10.dp)
                 }
 
                 Box(
@@ -440,7 +433,7 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
                         .fillMaxSize()
                         .padding(start = symH, end = symH, top = topSafe, bottom = botSafe)
                 ) {
-                    // 顶部悬浮无框胶囊栏（嵌入态去掉重复 Tab 栏与重复夜间红光键）
+                    // 顶部悬浮无框胶囊栏：左侧返回主控台 + 状态/AR方位，右侧夜间红光
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopStart)
@@ -448,6 +441,21 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        IconChipButton(
+                            icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "退出全屏星图",
+                            active = false,
+                            size = 36.dp,
+                            onClick = {
+                                val main = activity as? MainActivity
+                                if (embedded && main != null) {
+                                    main.selectTab(BeichenTab.GUIDER, animate = true)
+                                } else {
+                                    activity?.switchBeichenTab(BeichenTab.SKYCHART, BeichenTab.GUIDER)
+                                }
+                            },
+                        )
+
                         Surface(
                             shape = RoundedCornerShape(999.dp),
                             color = c.surfaceGlass,
@@ -465,18 +473,20 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
                                 )
                                 StatusPill(
                                     text = when {
+                                        follow && sensorLowAccuracy -> "AR 需校准罗盘"
                                         follow -> "AR 实景指向"
                                         connected -> "赤道仪已连"
                                         else -> "离线预览"
                                     },
                                     dotColor = when {
+                                        follow && sensorLowAccuracy -> c.warn
                                         follow -> c.accent
                                         connected -> c.ok
                                         else -> c.textMuted
                                     },
                                     pulsing = follow || connected,
                                 )
-                                if (!isPortrait && availableWidth >= 600.dp && phoneDirText.isNotEmpty()) {
+                                if (!isPortrait && availableWidth >= 560.dp && phoneDirText.isNotEmpty()) {
                                     Text(
                                         text = phoneDirText,
                                         color = c.textSecondary,
@@ -491,26 +501,24 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
                             }
                         }
 
-                        if (!embedded) {
-                            Spacer(Modifier.weight(1f))
+                        Spacer(Modifier.weight(1f))
 
-                            if (!isPortrait) {
-                                BeichenLandscapeTabBar(
-                                    active = BeichenTab.SKYCHART,
-                                    glass = true,
-                                    compact = availableWidth < 740.dp,
-                                    onSelect = { tab -> activity?.switchBeichenTab(BeichenTab.SKYCHART, tab) },
-                                )
-                            }
-
-                            IconChipButton(
-                                icon = if (BeichenThemeState.nightRed) Icons.Rounded.WbTwilight else Icons.Rounded.NightlightRound,
-                                contentDescription = "夜间红光",
-                                active = BeichenThemeState.nightRed,
-                                size = 38.dp,
-                                onClick = { BeichenThemeState.toggle(ctx) },
+                        if (!embedded && !isPortrait) {
+                            BeichenLandscapeTabBar(
+                                active = BeichenTab.SKYCHART,
+                                glass = true,
+                                compact = availableWidth < 740.dp,
+                                onSelect = { tab -> activity?.switchBeichenTab(BeichenTab.SKYCHART, tab) },
                             )
                         }
+
+                        IconChipButton(
+                            icon = if (BeichenThemeState.nightRed) Icons.Rounded.WbTwilight else Icons.Rounded.NightlightRound,
+                            contentDescription = "夜间红光",
+                            active = BeichenThemeState.nightRed,
+                            size = 36.dp,
+                            onClick = { BeichenThemeState.toggle(ctx) },
+                        )
                     }
 
                     if (!isPortrait) {
@@ -1123,8 +1131,22 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
                 az < 292.5 -> "W"
                 else -> "NW"
             }
-            val txt = "Alt ${"%.0f".format(alt)}°  Az ${"%.0f".format(az)}° $dirName"
-            sv.post { phoneDirText = txt }
+            val rotTag = when (pose.displayRotation) {
+                android.view.Surface.ROTATION_90 -> "R90°"
+                android.view.Surface.ROTATION_180 -> "R180°"
+                android.view.Surface.ROTATION_270 -> "R270°"
+                else -> "R0°"
+            }
+            val txt = if (follow) {
+                "Alt ${"%.0f".format(alt)}°  Az ${"%.0f".format(az)}° $dirName · $rotTag"
+            } else {
+                "Alt ${"%.0f".format(alt)}°  Az ${"%.0f".format(az)}° $dirName"
+            }
+            val lowAcc = pose.lowAccuracy
+            sv.post {
+                phoneDirText = txt
+                sensorLowAccuracy = lowAcc
+            }
         }
     }
 

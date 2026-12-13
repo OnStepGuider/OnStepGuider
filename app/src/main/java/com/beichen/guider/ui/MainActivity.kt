@@ -178,16 +178,20 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(b.root) { v, insets ->
             val cut = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.displayCutout())
             val sys = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-            val dm = resources.displayMetrics
-            val dpW = dm.widthPixels / dm.density
-            val minH = if (dpW < 350f) dp(12) else dp(16)
-            if (isPortraitMode()) {
-                val topP = maxOf(sys.top, cut.top) + dp(6)
-                val botP = maxOf(sys.bottom, cut.bottom) + dp(10)
-                v.setPadding(minH, topP, minH, botP)
+            if (activeTab == BeichenTab.SKYCHART) {
+                v.setPadding(0, 0, 0, 0)
             } else {
-                val symH = maxOf(cut.left, cut.right, minH)
-                v.setPadding(symH, maxOf(dp(8), cut.top), symH, maxOf(dp(10), cut.bottom))
+                val dm = resources.displayMetrics
+                val dpW = dm.widthPixels / dm.density
+                val minH = if (dpW < 350f) dp(12) else dp(16)
+                if (isPortraitMode()) {
+                    val topP = maxOf(sys.top, cut.top) + dp(6)
+                    val botP = maxOf(sys.bottom, cut.bottom) + dp(10)
+                    v.setPadding(minH, topP, minH, botP)
+                } else {
+                    val symH = maxOf(cut.left, cut.right, minH)
+                    v.setPadding(symH, maxOf(dp(8), cut.top), symH, maxOf(dp(10), cut.bottom))
+                }
             }
             // 安全区确定后再按真实可用高度微调各区块尺寸，防止小屏/三键导航挤压曲线
             b.pageStage.post { applyOrientationLayout() }
@@ -204,10 +208,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val dpW = dm.widthPixels / dm.density
         val dpH = dm.heightPixels / dm.density
 
-        // 顶栏自适应：竖屏或窄横屏自动隐去品牌文字，避免挤爆顶栏（给四页横向切换条留足空间）
+        // 顶栏自适应：星图页进入沉浸全屏（隐藏顶栏与底栏），其余三页常驻共享外壳
+        val skyFull = activeTab == BeichenTab.SKYCHART
+        b.topBar.visibility = if (skyFull) View.GONE else View.VISIBLE
         b.tvBrandName.visibility = if (portrait || dpW < 820f) View.GONE else View.VISIBLE
         b.navGroupLand.visibility = if (portrait) View.GONE else View.VISIBLE
-        b.portraitDock.visibility = if (portrait) View.VISIBLE else View.GONE
+        b.portraitDock.visibility = if (!skyFull && portrait) View.VISIBLE else View.GONE
+        val stageLp = b.pageStage.layoutParams as LinearLayout.LayoutParams
+        val wantStageTop = if (skyFull) 0 else dp(8)
+        if (stageLp.topMargin != wantStageTop) {
+            stageLp.topMargin = wantStageTop
+            b.pageStage.layoutParams = stageLp
+        }
         b.tvLinkStatus.maxWidth = when {
             portrait && dpW < 345f -> dp(82)
             portrait -> dp(104)
@@ -338,6 +350,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         configureAstroWindow(
             keepScreenOn = true,
             nightRed = com.beichen.guider.ui.theme.BeichenThemeState.nightRed,
+            forceImmersive = activeTab == BeichenTab.SKYCHART,
         )
         applyOrientationLayout()
         b.root.requestApplyInsets()
@@ -745,6 +758,19 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             tabFragment(tab)?.onTabVisibilityChanged(tab == initial)
         }
         syncMainStatusPoll()
+        syncFullscreenForActiveTab()
+    }
+
+    /** 星图页自动进入无边沉浸全屏，切回导星/赤道仪/单反时立刻恢复常驻外壳与安全区 */
+    private fun syncFullscreenForActiveTab() {
+        val skyFull = activeTab == BeichenTab.SKYCHART
+        configureAstroWindow(
+            keepScreenOn = true,
+            nightRed = com.beichen.guider.ui.theme.BeichenThemeState.nightRed,
+            forceImmersive = skyFull,
+        )
+        applyOrientationLayout()
+        b.root.requestApplyInsets()
     }
 
     /**
@@ -761,6 +787,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         tabFragment(prev)?.onTabVisibilityChanged(false)
         tabFragment(target)?.onTabVisibilityChanged(true)
         syncMainStatusPoll()
+        syncFullscreenForActiveTab()
 
         val outView = pageView(prev)
         val inView = pageView(target)
@@ -2298,6 +2325,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         super.onStart()
         activityStarted = true
         syncMainStatusPoll()
+        syncFullscreenForActiveTab()
     }
 
     override fun onStop() {

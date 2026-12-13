@@ -203,6 +203,8 @@ val MonoTextStyle = TextStyle(
 @Composable
 fun BeichenTheme(
     nightRed: Boolean = BeichenThemeState.nightRed,
+    immersive: Boolean = false,
+    manageWindow: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val target = if (nightRed) NightRedPalette else DeepSpacePalette
@@ -271,8 +273,14 @@ fun BeichenTheme(
 
     val ctx = LocalContext.current
     val cfg = LocalConfiguration.current
-    LaunchedEffect(nightRed, cfg.orientation) {
-        (ctx as? Activity)?.configureAstroWindow(keepScreenOn = true, nightRed = nightRed)
+    LaunchedEffect(nightRed, cfg.orientation, immersive, manageWindow) {
+        if (manageWindow) {
+            (ctx as? Activity)?.configureAstroWindow(
+                keepScreenOn = true,
+                nightRed = nightRed,
+                forceImmersive = immersive,
+            )
+        }
     }
 
     CompositionLocalProvider(LocalBeichenColors provides palette) {
@@ -298,6 +306,7 @@ object Beichen {
 fun Activity.configureAstroWindow(
     keepScreenOn: Boolean = true,
     nightRed: Boolean = BeichenThemeState.nightRed,
+    forceImmersive: Boolean = false,
 ) {
     if (keepScreenOn) {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -318,7 +327,7 @@ fun Activity.configureAstroWindow(
     controller.isAppearanceLightStatusBars = false
     controller.isAppearanceLightNavigationBars = false
     val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    if (isLandscape || nightRed) {
+    if (forceImmersive || isLandscape || nightRed) {
         controller.hide(WindowInsetsCompat.Type.systemBars())
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

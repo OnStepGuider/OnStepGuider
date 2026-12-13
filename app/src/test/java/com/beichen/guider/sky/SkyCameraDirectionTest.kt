@@ -171,4 +171,63 @@ class SkyCameraDirectionTest {
         assertEquals(tilted.forward.y, roundTrip.forward.y, 1e-6)
         assertEquals(tilted.forward.z, roundTrip.forward.z, 1e-6)
     }
+
+    @Test
+    fun 全天球四元数往返与横竖屏四方位倾斜投影全覆盖校验() {
+        // 1) 遍历全天球所有方位/仰角/滚转角，确保 Shepperd 四分支无一例外全部精确往返
+        for (az in 0 until 360 step 30) {
+            for (alt in -80..80 step 20) {
+                for (roll in -180..150 step 45) {
+                    val b = SkyMath.CameraBasis.fromAltAzRoll(alt.toDouble(), az.toDouble(), roll.toDouble())
+                    val rt = SkyMath.Quat.fromCameraBasis(b).toCameraBasis()
+                    assertEquals("az=$az alt=$alt roll=$roll rx", b.right.x, rt.right.x, 1e-6)
+                    assertEquals("az=$az alt=$alt roll=$roll ry", b.right.y, rt.right.y, 1e-6)
+                    assertEquals("az=$az alt=$alt roll=$roll rz", b.right.z, rt.right.z, 1e-6)
+                    assertEquals("az=$az alt=$alt roll=$roll ux", b.up.x, rt.up.x, 1e-6)
+                    assertEquals("az=$az alt=$alt roll=$roll uy", b.up.y, rt.up.y, 1e-6)
+                    assertEquals("az=$az alt=$alt roll=$roll uz", b.up.z, rt.up.z, 1e-6)
+                    assertEquals("az=$az alt=$alt roll=$roll fx", b.forward.x, rt.forward.x, 1e-6)
+                    assertEquals("az=$az alt=$alt roll=$roll fy", b.forward.y, rt.forward.y, 1e-6)
+                    assertEquals("az=$az alt=$alt roll=$roll fz", b.forward.z, rt.forward.z, 1e-6)
+                }
+            }
+        }
+
+        // 2) 物理校验：竖屏/左横屏/右横屏朝南仰望45° (Alt=+45°, Az=180°) 时，
+        //    中心必为正南，右侧必为正西，上方必为天顶方向，南地平线落在屏幕正下方！
+        val targetBasis = SkyMath.CameraBasis.fromAltAzRoll(45.0, 180.0, 0.0)
+        // 按物理屏幕朝向反推出设备物理轴 (devX, devY, devZ) 并组装 R = [devX, devY, devZ]
+        val rotCases = listOf(
+            // ROTATION_0:   screenR=+devX, screenU=+devY, screenF=-devZ
+            Surface.ROTATION_0 to Triple(targetBasis.right, targetBasis.up, -targetBasis.forward),
+            // ROTATION_90:  screenR=-devY, screenU=+devX => devX=+screenU, devY=-screenR
+            Surface.ROTATION_90 to Triple(targetBasis.up, -targetBasis.right, -targetBasis.forward),
+            // ROTATION_270: screenR=+devY, screenU=-devX => devX=-screenU, devY=+screenR
+            Surface.ROTATION_270 to Triple(-targetBasis.up, targetBasis.right, -targetBasis.forward),
+            // ROTATION_180: screenR=-devX, screenU=-devY
+            Surface.ROTATION_180 to Triple(-targetBasis.right, -targetBasis.up, -targetBasis.forward),
+        )
+        for ((rot, axes) in rotCases) {
+            val (dx, dy, dz) = axes
+            val r = floatArrayOf(
+                dx.x.toFloat(), dy.x.toFloat(), dz.x.toFloat(),
+                dx.y.toFloat(), dy.y.toFloat(), dz.y.toFloat(),
+                dx.z.toFloat(), dy.z.toFloat(), dz.z.toFloat(),
+            )
+            val b = SkyMath.Quat.fromCameraBasis(
+                SkyMath.cameraBasisFromRotationMatrix(r, rot, declinationDeg = 0.0)
+            ).toCameraBasis()
+            val (alt, az, roll) = b.toAltAzRoll()
+            assertEquals("rot=$rot alt", 45.0, alt, 0.05)
+            assertEquals("rot=$rot az", 180.0, az, 0.05)
+            assertEquals("rot=$rot roll", 0.0, roll, 0.05)
+            // 正南地平线 (alt=0, az=180) 必须落在屏幕正下方 (px≈0, py<0)
+            val pSouth = SkyMath.project3D(0.0, 180.0, b)!!
+            assertEquals("rot=$rot south px", 0.0, pSouth.first, 0.01)
+            assertTrue("rot=$rot south py<0", pSouth.second < -0.5)
+            // 朝南看时正西 (alt=45, az=220) 必须在屏幕右侧 (px>0)
+            val pWest = SkyMath.project3D(45.0, 220.0, b)!!
+            assertTrue("rot=$rot west px>0", pWest.first > 0.3)
+        }
+    }
 }

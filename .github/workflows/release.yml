@@ -1,0 +1,163 @@
+name: Build & Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '版本号标签（例如 v0.1.0-pre.1）'
+        required: true
+        default: 'v0.1.0-pre.1'
+        type: string
+      publish_release:
+        description: '是否同时发布到 GitHub Releases'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build, Test & Release (${{ github.ref_name }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            SHOULD_RELEASE="true"
+          else
+            TAG_NAME="${{ inputs.tag }}"
+            SHOULD_RELEASE="${{ inputs.publish_release }}"
+          fi
+
+          VERSION_NAME="${TAG_NAME#v}"
+          VERSION_CODE=$((94 + GITHUB_RUN_NUMBER))
+
+          if [[ "$VERSION_NAME" == *-* || "$VERSION_NAME" == 0.* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+
+          echo "Tag: ${TAG_NAME} | versionName: ${VERSION_NAME} | versionCode: ${VERSION_CODE} | prerelease: ${IS_PRERELEASE}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK 36 & licenses
+        shell: bash
+        run: |
+          SDK_MANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDK_MANAGER" ]; then
+            yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDK_MANAGER" "platforms;android-36" "build-tools;36.0.0"
+          else
+            echo "sdkmanager not found at $SDK_MANAGER; relying on AGP auto-download"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x ./gradlew
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Build APK
+        id: build
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          TAG_NAME="${{ steps.meta.outputs.tag }}"
+          VERSION_NAME="${{ steps.meta.outputs.version_name }}"
+          VERSION_CODE="${{ steps.meta.outputs.version_code }}"
+
+          mkdir -p dist
+          APK_NAME="OnStepGuider-${TAG_NAME}.apk"
+
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "Release keystore secret detected: building signed release APK"
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export RELEASE_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+            ./gradlew assembleRelease \
+              -PappVersionName="$VERSION_NAME" \
+              -PappVersionCode="$VERSION_CODE" \
+              --no-daemon
+            cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
+            SIGN_TYPE="Release 正式签名"
+          else
+            echo "No release keystore secret configured: building installable pre-release debug-signed APK"
+            ./gradlew assembleDebug \
+              -PappVersionName="$VERSION_NAME" \
+              -PappVersionCode="$VERSION_CODE" \
+              --no-daemon
+            cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+            SIGN_TYPE="Debug 预发布签名（可直接侧载安装）"
+          fi
+
+          (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          SHA256="$(awk '{print $1}' "dist/${APK_NAME}.sha256")"
+
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sign_type=${SIGN_TYPE}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnStepGuider-${{ steps.meta.outputs.tag }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: 地平线上 ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ### 地平线上（OnStepGuider）`${{ steps.meta.outputs.tag }}`
+
+            - **版本号**：`${{ steps.meta.outputs.version_name }}`（`versionCode: ${{ steps.meta.outputs.version_code }}`）
+            - **签名类型**：${{ steps.build.outputs.sign_type }}
+            - **安装包**：`${{ steps.build.outputs.apk_name }}`
+            - **SHA-256**：`${{ steps.build.outputs.sha256 }}`
+
+            > 适用环境：Android 7.0+（`minSdk 24` / `targetSdk 30`，支持侧载安装与 USB OTG 导星/单反控制）。
+          files: |
+            dist/${{ steps.build.outputs.apk_name }}
+            dist/${{ steps.build.outputs.apk_name }}.sha256

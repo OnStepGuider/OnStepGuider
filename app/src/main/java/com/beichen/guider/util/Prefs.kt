@@ -162,6 +162,11 @@ class Prefs(context: Context) {
         get() = sp.getInt("astro_gain", 150).coerceIn(0, 1000)
         set(v) = sp.edit().putInt("astro_gain", v.coerceIn(0, 1000)).apply()
 
+    /** 导星相机识别/连接策略：0=自动识别 / 1=天文 SDK / 2=UVC 免驱 / 3=系统相机 */
+    var cameraSourceMode: Int
+        get() = sp.getInt("camera_source_mode", 0).coerceIn(0, 3)
+        set(v) = sp.edit().putInt("camera_source_mode", v.coerceIn(0, 3)).apply()
+
     var kp: Double
         get() = sp.getFloat("kp", 0.45f).toDouble()
         set(v) = sp.edit().putFloat("kp", v.toFloat()).apply()

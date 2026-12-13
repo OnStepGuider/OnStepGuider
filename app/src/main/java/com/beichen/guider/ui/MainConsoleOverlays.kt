@@ -77,8 +77,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.hardware.usb.UsbDevice
 import androidx.compose.ui.window.Dialog
 import com.beichen.guider.camera.CameraModes
+import com.beichen.guider.camera.ExtCam
+import com.beichen.guider.camera.UsbScan
+import com.beichen.guider.camera.astro.ActiveCameraProfile
+import com.beichen.guider.camera.astro.AstroVendor
+import com.beichen.guider.camera.astro.CameraDriverType
+import com.beichen.guider.camera.astro.CameraSourceMode
 import com.beichen.guider.guide.AlgoParam
 import com.beichen.guider.guide.AlgoSpecs
 import com.beichen.guider.guide.GuideServer
@@ -105,6 +112,7 @@ import com.beichen.guider.ui.theme.BeichenThemeState
 class MainOverlayState {
     var toolsOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
+    var cameraSourceOpen by mutableStateOf(false)
     var trackMenuOpen by mutableStateOf(false)
     var trackingOn by mutableStateOf(true)
     var trackingRate by mutableStateOf(OnStepCmd.TrackingRate.SIDEREAL)
@@ -133,7 +141,16 @@ class MainOverlayState {
     var pixelUm by mutableStateOf("3.75")
     var binning by mutableIntStateOf(1)
     var exposureSec by mutableStateOf("2.0")
+    var astroGain by mutableStateOf("150")
     var settleMs by mutableStateOf("700")
+
+    // 设备自适应相机画像 & 相机来源扫描快照
+    var cameraSourceMode by mutableIntStateOf(0)
+    var activeCameraProfile by mutableStateOf(ActiveCameraProfile.none())
+    var cameraScanRevision by mutableIntStateOf(0)
+    var scannedUsbDevices by mutableStateOf<List<UsbScan.DevInfo>>(emptyList())
+    var scannedSystemCams by mutableStateOf<List<ExtCam.Info>>(emptyList())
+    var hasCameraPerm by mutableStateOf(false)
 
     var lostWaitForever by mutableStateOf(false)
     var lostStopFrames by mutableStateOf("12")
@@ -189,6 +206,15 @@ data class MainOverlayCallbacks(
     val onToggleTrackingFromMenu: (Boolean) -> Unit = {},
     val onSelectTrackingRate: (OnStepCmd.TrackingRate) -> Unit = {},
     val onLockFromTrackMenu: () -> Unit = {},
+    val onChangeCameraSourceMode: (Int) -> Unit = {},
+    val onRefreshCameraScan: () -> Unit = {},
+    val onConnectAstroDevice: (UsbDevice, AstroVendor) -> Unit = { _, _ -> },
+    val onRequestUsbPermission: (UsbDevice) -> Unit = {},
+    val onConnectUvcCamera: () -> Unit = {},
+    val onConnectSystemCamera: (String) -> Unit = {},
+    val onRequestSystemCameraPermission: () -> Unit = {},
+    val onCopyUsbDiagnostics: () -> Unit = {},
+    val onDisconnectGuideCamera: () -> Unit = {},
 )
 
 /**
@@ -660,6 +686,15 @@ fun MainConsoleOverlayHost(
                 MainSettingsSheetBody(state, cb, prefs, algoCb)
             }
 
+            // 导星相机来源与手动识别抽屉（支持 ZWO / Player One / ToupTek / UVC / 系统相机）
+            BeichenSideSheet(
+                visible = state.cameraSourceOpen,
+                title = "导星相机来源与识别",
+                onDismiss = { state.cameraSourceOpen = false },
+            ) {
+                CameraSourceSheetBody(state, cb)
+            }
+
             // 链路与校准信息窗
             state.linkInfoText?.let { info ->
                 Dialog(onDismissRequest = { state.linkInfoText = null }) {
@@ -987,9 +1022,67 @@ private fun MainSettingsSheetBody(
                 ) {
                     when (tab) {
                         0 -> {
+                            val profile = state.activeCameraProfile
                             val f = state.focalMm.toDoubleOrNull() ?: 200.0
                             val p = state.pixelUm.toDoubleOrNull() ?: 3.75
                             val scale = if (f > 1.0 && p > 0.1) 206.2648 * p * state.binning / f else 2.0
+
+                            // 当前设备自适应状态栏：清楚区分原厂天文 SDK / UVC 免驱 / 系统相机，一键切换/手动识别
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        state.settingsOpen = false
+                                        cb.onCameraSource()
+                                    },
+                                shape = RoundedCornerShape(14.dp),
+                                color = c.surfaceElevated,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (profile.driverType == CameraDriverType.ASTRO_SDK) c.borderAccent else c.borderSubtle,
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = profile.driverType.badgeLabel,
+                                                color = if (profile.driverType == CameraDriverType.ASTRO_SDK) c.accent else c.textSecondary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                            Text(
+                                                text = profile.modelName,
+                                                color = c.textPrimary,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        Text(
+                                            text = profile.sensorSummary,
+                                            color = c.textMuted,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    Text(
+                                        text = "切换 / 识别 ›",
+                                        color = c.accent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+
                             // 英雄数字读数卡（大号主数字 + 光学摘要，不用强调色）
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1026,7 +1119,7 @@ private fun MainSettingsSheetBody(
                                     onClick = { askNumber("导星镜焦距（mm）", state.focalMm) { state.focalMm = it } },
                                 )
                                 KeypadValueField(
-                                    label = "相机像元",
+                                    label = if (profile.sdkPixelSizeUm != null) "相机像元 (SDK)" else "相机像元",
                                     value = state.pixelUm,
                                     unit = "µm",
                                     modifier = Modifier.weight(1f),
@@ -1034,68 +1127,138 @@ private fun MainSettingsSheetBody(
                                 )
                             }
 
-                            Text("相机 Binning", color = c.textMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            // 若连接了主流天文相机且 SDK 读出的像元与当前填写不一致，提供一键同步按钮
+                            val sdkPx = profile.sdkPixelSizeUm
+                            if (sdkPx != null && kotlin.math.abs(sdkPx - p) > 0.05) {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { state.pixelUm = "%.2f".format(java.util.Locale.US, sdkPx) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = c.accentSoft,
+                                ) {
+                                    Text(
+                                        text = "检测到 ${profile.vendorTag} 真实像元 %.2fµm，点此一键同步".format(sdkPx),
+                                        color = c.accent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+
+                            val binChoices = profile.supportedBins.ifEmpty { listOf(1, 2) }
+                            Text(
+                                text = if (profile.driverType == CameraDriverType.ASTRO_SDK) "硬件 Binning" else "相机 Binning",
+                                color = c.textMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
                             BeichenSegmentedControl(
-                                items = listOf("Bin 1×1", "Bin 2×2", "Bin 4×4"),
-                                selectedIndex = when (state.binning) {
-                                    2 -> 1
-                                    4 -> 2
-                                    else -> 0
-                                },
-                                onSelect = { state.binning = listOf(1, 2, 4)[it] },
+                                items = binChoices.map { "Bin ${it}×${it}" },
+                                selectedIndex = binChoices.indexOf(state.binning).let { if (it >= 0) it else 0 },
+                                onSelect = { idx -> state.binning = binChoices[idx] },
                                 height = 34.dp,
                             )
 
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                KeypadValueField(
-                                    label = "单帧间隔",
-                                    value = state.exposureSec,
-                                    unit = "s",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { askNumber("单帧间隔（秒，0.1~30）", state.exposureSec) { state.exposureSec = it } },
+                            // 按设备类型自适应：主流天文相机显示真实硬件曝光 + 硬件增益；UVC/其它显示单帧间隔
+                            if (profile.supportsRealExposure && profile.supportsHardwareGain) {
+                                SectionHeader(
+                                    title = "${profile.vendorTag} 原厂相机硬件参数",
+                                    subtitle = "支持真实传感器曝光与增益控制",
                                 )
-                                KeypadValueField(
-                                    label = "脉冲静置",
-                                    value = state.settleMs,
-                                    unit = "ms",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { askNumber("脉冲后静置（ms）", state.settleMs, allowDec = false) { state.settleMs = it } },
-                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    KeypadValueField(
+                                        label = "硬件曝光",
+                                        value = state.exposureSec,
+                                        unit = "s",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            askNumber(
+                                                "硬件曝光（秒，%.2f~%.0f）".format(profile.minExpSec, profile.maxExpSec),
+                                                state.exposureSec,
+                                            ) { state.exposureSec = it }
+                                        },
+                                    )
+                                    KeypadValueField(
+                                        label = "硬件增益",
+                                        value = state.astroGain,
+                                        unit = "",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            askNumber(
+                                                "硬件增益 Gain（${profile.minGain}~${profile.maxGain}）",
+                                                state.astroGain,
+                                                allowDec = false,
+                                            ) { state.astroGain = it }
+                                        },
+                                    )
+                                    KeypadValueField(
+                                        label = "脉冲静置",
+                                        value = state.settleMs,
+                                        unit = "ms",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { askNumber("脉冲后静置（ms）", state.settleMs, allowDec = false) { state.settleMs = it } },
+                                    )
+                                }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    KeypadValueField(
+                                        label = if (profile.driverType == CameraDriverType.UVC) "UVC 取帧间隔" else "单帧曝光 / 间隔",
+                                        value = state.exposureSec,
+                                        unit = "s",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { askNumber("单帧曝光/间隔（秒，0.1~30）", state.exposureSec) { state.exposureSec = it } },
+                                    )
+                                    KeypadValueField(
+                                        label = "脉冲静置",
+                                        value = state.settleMs,
+                                        unit = "ms",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { askNumber("脉冲后静置（ms）", state.settleMs, allowDec = false) { state.settleMs = it } },
+                                    )
+                                }
                             }
 
-                            val camText = buildString {
-                                if (state.camSelW > 0 && state.camSelH > 0) {
-                                    append(CameraModes.label(state.camSelW to state.camSelH))
-                                } else {
-                                    val autoPick = CameraModes.pickAuto(state.camSupportedSizes)
-                                    append("自动 → ${autoPick?.let { "${it.first}×${it.second}" } ?: "≤640×480"}")
+                            // 仅在使用 UVC 免驱相机时才展示 UVC 专属分辨率选择（避免接入 ZWO/玩家一号/图谱时误导）
+                            if (profile.supportsUvcResolution) {
+                                val camText = buildString {
+                                    if (state.camSelW > 0 && state.camSelH > 0) {
+                                        append(CameraModes.label(state.camSelW to state.camSelH))
+                                    } else {
+                                        val autoPick = CameraModes.pickAuto(state.camSupportedSizes)
+                                        append("自动 → ${autoPick?.let { "${it.first}×${it.second}" } ?: "≤640×480"}")
+                                    }
+                                    if (state.camActualSize.first > 0) {
+                                        append("  (${state.camActualSize.first}×${state.camActualSize.second})")
+                                    }
                                 }
-                                if (state.camActualSize.first > 0) {
-                                    append("  (${state.camActualSize.first}×${state.camActualSize.second})")
-                                }
-                            }
-                            SectionHeader(title = "UVC 相机分辨率与速率")
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { camPickerOpen = true },
-                                shape = RoundedCornerShape(12.dp),
-                                color = c.surfaceInput,
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                SectionHeader(title = "UVC 相机分辨率（仅 UVC 免驱模式）")
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { camPickerOpen = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = c.surfaceInput,
                                 ) {
-                                    Text(
-                                        text = camText,
-                                        color = c.textPrimary,
-                                        style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text("选择 ▾", color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = camText,
+                                            color = c.textPrimary,
+                                            style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text("选择 ▾", color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                             }
+
+                            SectionHeader(title = "赤道仪脉冲导星速率")
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1591,6 +1754,335 @@ private fun TrackingMenuDialog(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * 现代 Compose 导星相机来源与手动识别抽屉：
+ * - 支持自动识别（ZWO / Player One / ToupTek / UVC / Camera2）与手动切换策略；
+ * - 支持对未收录 VID/PID 的贴牌或新款 USB 相机一键「手动指定厂商驱动」强制打开；
+ * - 延迟请求系统相机权限：仅在用户主动选择「系统/手机相机」时才向系统申请 CAMERA 权限。
+ */
+@Composable
+private fun CameraSourceSheetBody(
+    state: MainOverlayState,
+    cb: MainOverlayCallbacks,
+) {
+    val c = Beichen.colors
+    val ctx = LocalContext.current
+    @Suppress("UNUSED_VARIABLE")
+    val rev = state.cameraScanRevision
+    val profile = state.activeCameraProfile
+    val mode = CameraSourceMode.fromId(state.cameraSourceMode)
+    var manualExpandId by remember { mutableStateOf<Int?>(null) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // 1) 当前激活相机状态卡
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = c.surfaceElevated,
+                border = BorderStroke(
+                    1.dp,
+                    if (profile.isConnected) c.borderAccent else c.borderSubtle,
+                ),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "${profile.driverType.badgeLabel} · ${profile.modelName}",
+                            color = c.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = profile.sensorSummary,
+                            color = c.textSecondary,
+                            fontSize = 10.5.sp,
+                            maxLines = 2,
+                        )
+                    }
+                    if (profile.isConnected && profile.driverType != CameraDriverType.DEMO) {
+                        BeichenButton(
+                            text = "断开",
+                            variant = BeichenButtonVariant.DangerGhost,
+                            height = 30.dp,
+                            fontSize = 11.sp,
+                            onClick = { cb.onDisconnectGuideCamera() },
+                        )
+                    }
+                }
+            }
+
+            // 2) 自动识别 / 手动指定通道策略
+            SectionHeader(title = "识别策略", subtitle = mode.desc)
+            BeichenSegmentedControl(
+                items = CameraSourceMode.entries.map { it.shortLabel },
+                selectedIndex = mode.id,
+                onSelect = { idx ->
+                    state.cameraSourceMode = idx
+                    cb.onChangeCameraSourceMode(idx)
+                },
+                height = 34.dp,
+            )
+
+            // 3) USB 设备列表（主流天文相机 + UVC + 手动指定厂商驱动）
+            val usbList = state.scannedUsbDevices
+            SectionHeader(
+                title = "USB 导星相机（${usbList.size}）",
+                subtitle = "支持 ZWO / 玩家一号 / 图谱原厂 SDK 及 UVC 免驱",
+            )
+            if (usbList.isEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = c.surfaceInput,
+                ) {
+                    Text(
+                        text = "未扫描到 USB 设备。\n插上导星相机后点下方「重新扫描」；若无反应请检查 OTG 线缆或使用带供电 HUB。",
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            } else {
+                usbList.forEach { info ->
+                    val authorized = UsbScan.hasPermission(ctx, info.device)
+                    val av = info.astroVendor
+                    val title = listOfNotNull(info.manufacturer, info.product)
+                        .joinToString(" ")
+                        .ifBlank { av?.displayName ?: "USB 设备" }
+                    val tagText = when {
+                        av != null -> "${av.displayName} · 原厂 SDK"
+                        info.uvcLike -> "USB 免驱 UVC 相机"
+                        else -> "未分类 USB 设备（可手动指定驱动）"
+                    }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = c.surfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (av != null) c.borderAccent else c.borderSubtle,
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(11.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = title,
+                                    color = c.textPrimary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    text = if (authorized) "已授权" else "未授权",
+                                    color = if (authorized) c.ok else c.warn,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Text(
+                                text = "$tagText · VID 0x%04X PID 0x%04X".format(info.vid, info.pid),
+                                color = c.textSecondary,
+                                style = TextStyle(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (!authorized) {
+                                    BeichenButton(
+                                        text = "授权",
+                                        variant = BeichenButtonVariant.Tonal,
+                                        height = 32.dp,
+                                        fontSize = 11.sp,
+                                        onClick = {
+                                            state.cameraSourceOpen = false
+                                            cb.onRequestUsbPermission(info.device)
+                                        },
+                                    )
+                                }
+                                if (av != null) {
+                                    BeichenButton(
+                                        text = "连接 ${av.shortTag}",
+                                        variant = BeichenButtonVariant.Primary,
+                                        height = 32.dp,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            state.cameraSourceOpen = false
+                                            cb.onConnectAstroDevice(info.device, av)
+                                        },
+                                    )
+                                } else if (info.uvcLike) {
+                                    BeichenButton(
+                                        text = "UVC 打开",
+                                        variant = BeichenButtonVariant.Primary,
+                                        height = 32.dp,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            state.cameraSourceOpen = false
+                                            cb.onConnectUvcCamera()
+                                        },
+                                    )
+                                }
+                                val expanded = manualExpandId == info.device.deviceId
+                                BeichenButton(
+                                    text = if (expanded) "收起" else "手动识别 ▾",
+                                    variant = BeichenButtonVariant.Ghost,
+                                    height = 32.dp,
+                                    fontSize = 10.5.sp,
+                                    onClick = {
+                                        manualExpandId = if (expanded) null else info.device.deviceId
+                                    },
+                                )
+                            }
+                            if (manualExpandId == info.device.deviceId) {
+                                Text(
+                                    text = "若该设备为贴牌/新款导星相机，可手动指定对应厂商驱动尝试打开：",
+                                    color = c.textMuted,
+                                    fontSize = 10.sp,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    AstroVendor.entries.forEach { v ->
+                                        BeichenButton(
+                                            text = v.shortTag,
+                                            variant = BeichenButtonVariant.Tonal,
+                                            height = 30.dp,
+                                            fontSize = 10.5.sp,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                state.cameraSourceOpen = false
+                                                cb.onConnectAstroDevice(info.device, v)
+                                            },
+                                        )
+                                    }
+                                    BeichenButton(
+                                        text = "UVC",
+                                        variant = BeichenButtonVariant.Outlined,
+                                        height = 30.dp,
+                                        fontSize = 10.5.sp,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            state.cameraSourceOpen = false
+                                            cb.onConnectUvcCamera()
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4) 系统 / 手机相机（Camera2）——仅在需要时按需申请系统相机权限
+            SectionHeader(title = "系统 / 手机相机（Camera2）", subtitle = "无需 USB 授权，按需申请相机权限")
+            if (!state.hasCameraPerm) {
+                BeichenButton(
+                    text = "申请相机权限并扫描系统相机",
+                    icon = Icons.Rounded.CameraAlt,
+                    variant = BeichenButtonVariant.Outlined,
+                    modifier = Modifier.fillMaxWidth(),
+                    height = 36.dp,
+                    fontSize = 11.5.sp,
+                    onClick = {
+                        state.cameraSourceOpen = false
+                        cb.onRequestSystemCameraPermission()
+                    },
+                )
+            } else if (state.scannedSystemCams.isEmpty()) {
+                Text("未发现可用的系统相机", color = c.textMuted, fontSize = 11.sp)
+            } else {
+                state.scannedSystemCams.forEach { camInfo ->
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = c.surfaceInput,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${camInfo.facingText}相机 (ID ${camInfo.id})",
+                                    color = c.textPrimary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "最大分辨率 ${camInfo.maxText}",
+                                    color = c.textMuted,
+                                    fontSize = 10.sp,
+                                )
+                            }
+                            BeichenButton(
+                                text = "打开",
+                                variant = BeichenButtonVariant.Tonal,
+                                height = 30.dp,
+                                fontSize = 11.sp,
+                                onClick = {
+                                    state.cameraSourceOpen = false
+                                    cb.onConnectSystemCamera(camInfo.id)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 底部固定操作栏
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            BeichenButton(
+                text = "重新扫描",
+                icon = Icons.Rounded.Refresh,
+                variant = BeichenButtonVariant.Primary,
+                modifier = Modifier.weight(1f),
+                height = 38.dp,
+                onClick = { cb.onRefreshCameraScan() },
+            )
+            BeichenButton(
+                text = "复制诊断",
+                icon = Icons.Rounded.BugReport,
+                variant = BeichenButtonVariant.Outlined,
+                height = 38.dp,
+                onClick = { cb.onCopyUsbDiagnostics() },
+            )
         }
     }
 }

@@ -2,7 +2,9 @@ package com.beichen.guider.camera.astro
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AstroCameraTest {
@@ -122,5 +124,53 @@ class AstroCameraTest {
         assertEquals(10_000_000L, caps.clampExposureUs(99_000_000L))
         assertEquals(100, caps.clampGain(300))
         assertEquals(0, caps.clampGain(-5))
+    }
+
+    @Test
+    fun uvcDeviceWizardPromptsOnlyWhenActivelyUsingUvcWithoutSavedProfile() {
+        // First launch (NONE) or Astro SDK / Camera2 / Demo must NEVER pop up device wizard
+        assertFalse(ActiveCameraProfile.shouldPromptUvcDeviceWizard(CameraDriverType.NONE, wizardDone = false, hasSavedProfiles = false))
+        assertFalse(ActiveCameraProfile.shouldPromptUvcDeviceWizard(CameraDriverType.ASTRO_SDK, wizardDone = false, hasSavedProfiles = false))
+        assertFalse(ActiveCameraProfile.shouldPromptUvcDeviceWizard(CameraDriverType.CAMERA2, wizardDone = false, hasSavedProfiles = false))
+        assertFalse(ActiveCameraProfile.shouldPromptUvcDeviceWizard(CameraDriverType.DEMO, wizardDone = false, hasSavedProfiles = false))
+
+        // Only when UVC is activated AND user has never completed wizard or saved a profile
+        assertTrue(ActiveCameraProfile.shouldPromptUvcDeviceWizard(CameraDriverType.UVC, wizardDone = false, hasSavedProfiles = false))
+        assertFalse(ActiveCameraProfile.shouldPromptUvcDeviceWizard(CameraDriverType.UVC, wizardDone = true, hasSavedProfiles = false))
+        assertFalse(ActiveCameraProfile.shouldPromptUvcDeviceWizard(CameraDriverType.UVC, wizardDone = false, hasSavedProfiles = true))
+    }
+
+    @Test
+    fun activeCameraProfileAdaptsCapabilitiesAndViewfinderBadgePerDriver() {
+        val caps = AstroCameraCapabilities(
+            vendor = AstroVendor.TOUPTEK,
+            modelName = "GPM462M",
+            sensorWidth = 1920,
+            sensorHeight = 1080,
+            pixelSizeUm = 2.9,
+            isColor = false,
+            minExposureUs = 100L,
+            maxExposureUs = 15_000_000L,
+            minGain = 100,
+            maxGain = 1000,
+            supportedBins = listOf(1, 2),
+        )
+        val astro = ActiveCameraProfile.fromAstro(caps)
+        assertTrue(astro.supportsRealExposure)
+        assertTrue(astro.supportsHardwareGain)
+        assertFalse(astro.supportsUvcResolution)
+        assertEquals(2.9, astro.sdkPixelSizeUm!!, 1e-6)
+        assertTrue(astro.viewfinderBadgeText().contains("ToupTek"))
+        assertTrue(astro.viewfinderBadgeText().contains("GPM462M"))
+
+        val uvc = ActiveCameraProfile.fromUvc(640, 480)
+        assertFalse(uvc.supportsRealExposure)
+        assertFalse(uvc.supportsHardwareGain)
+        assertTrue(uvc.supportsUvcResolution)
+        assertEquals("UVC 640×480", uvc.viewfinderBadgeText(640, 480))
+
+        val none = ActiveCameraProfile.none()
+        assertEquals("选择 / 识别相机 ▾", none.viewfinderBadgeText())
+        assertEquals(CameraSourceMode.AUTO, CameraSourceMode.fromId(99))
     }
 }

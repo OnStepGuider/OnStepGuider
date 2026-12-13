@@ -120,8 +120,10 @@ import com.beichen.guider.ui.components.switchBeichenTab
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -139,6 +141,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     companion object {
         private const val ARG_EMBEDDED = "embedded"
         private const val MIN_BURST_GAP_SEC = 2
+        private const val PREFS_NAME = "beichen_dslr_prefs"
+        private const val KEY_SHUTTER = "shutter_input"
+        private const val KEY_ISO = "iso_input"
+        private const val KEY_SAVE_PHONE = "save_to_phone"
+        private const val KEY_BURST_GAP = "burst_gap"
 
         fun newInstance(embedded: Boolean = true): DslrControlFragment =
             DslrControlFragment().apply {
@@ -162,10 +169,17 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var pendingDevice: UsbDevice? = null
     private var pendingAttachedBeforeCreate: UsbDevice? = null
 
-    // ---- 协程句柄（切页保活，仅 onDestroy 清理） ----
+    // ---- 协程句柄（切页保活，仅 onDestroy 或断联时清理） ----
     private var liveJob: Job? = null
     private var timerJob: Job? = null
     private var burstJob: Job? = null
+    private var singleCaptureJob: Job? = null
+    private var keepAliveJob: Job? = null
+    private var previewLoadJob: Job? = null
+    @Volatile
+    private var captureInFlight: Boolean = false
+    @Volatile
+    private var captureCancelRequested: Boolean = false
     private var lastPhotoBytes: ByteArray? = null
     private var lastPhotoPath: String? = null
 
@@ -199,6 +213,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var timerButtonLabel by mutableStateOf("开始定时")
     private var timerHintText by mutableStateOf("输入 24 小时制时刻（如 22:30），到点自动触发拍摄；已过则顺延到明天。")
     private var burstRunning by mutableStateOf(false)
+    private var bulbExposing by mutableStateOf(false)
+    private var bulbProgressText by mutableStateOf("")
+    private var singleCapturing by mutableStateOf(false)
 
     private var previewBitmap by mutableStateOf<Bitmap?>(null)
     private var previewHint by mutableStateOf("未开启预览")
@@ -219,19 +236,26 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
-            if (intent?.action != permAction) return
+            val action = intent?.action ?: return
             val dev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
             } else {
                 @Suppress("DEPRECATION")
                 intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
             }
-            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-            if (granted && dev != null) {
-                log("USB 授权成功，正在连接…")
-                doConnect(dev)
-            } else {
-                log("USB 授权被拒绝")
+            when (action) {
+                permAction -> {
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    if (granted && dev != null) {
+                        log("USB 授权成功，正在连接…")
+                        doConnect(dev)
+                    } else {
+                        log("USB 授权被拒绝")
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    if (dev != null) onUsbDeviceDetached(dev)
+                }
             }
         }
     }
@@ -240,13 +264,24 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         super.onCreate(savedInstanceState)
         appCtx = requireContext().applicationContext
         BeichenThemeState.init(appCtx)
+        loadSavedPrefs()
 
-        ptp = PtpCameraLink(appCtx)
+        ptp = PtpCameraLink(appCtx).apply {
+            onConnectionLost = { reason ->
+                lifecycleScope.launch(Dispatchers.Main) {
+                    handleLinkLostUi(reason)
+                }
+            }
+        }
         runCatching {
+            val filter = IntentFilter().apply {
+                addAction(permAction)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
             ContextCompat.registerReceiver(
                 appCtx,
                 usbReceiver,
-                IntentFilter(permAction),
+                filter,
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
             receiverRegistered = true
@@ -271,18 +306,78 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    /** 当前是否保持着已连接的单反 PTP 会话（供 MainActivity 判断，避免 UVC 授权时 recreate() 误断单反） */
+    fun isPtpConnected(): Boolean = ::ptp.isInitialized && ptp.isConnected
+
     /** 收到系统 USB_DEVICE_ATTACHED 或兼容 Intent 传入的 PTP 单反设备 */
     fun onUsbDeviceAttached(dev: UsbDevice) {
         if (!::ptp.isInitialized) {
             pendingAttachedBeforeCreate = dev
             return
         }
+        if (connecting) return
+        if (ptp.isConnected && ptp.connectedDevice?.deviceId == dev.deviceId) {
+            log("相机已在线（VID %04X PID %04X），保持现有会话".format(dev.vendorId, dev.productId))
+            return
+        }
         log("系统已将 USB 设备交给北辰：VID %04X PID %04X".format(dev.vendorId, dev.productId))
         requestOrConnect(dev)
     }
 
+    /** 收到系统 USB_DEVICE_DETACHED：立刻释放本地句柄并同步 UI，不再显示假在线 */
+    fun onUsbDeviceDetached(dev: UsbDevice) {
+        if (!::ptp.isInitialized) return
+        val cur = ptp.connectedDevice
+        if (cur != null && cur.deviceId == dev.deviceId) {
+            ptp.forceCloseLocal()
+            handleLinkLostUi("USB 相机已拔出（VID %04X PID %04X）".format(dev.vendorId, dev.productId))
+        }
+    }
+
+    private fun handleLinkLostUi(reason: String) {
+        keepAliveJob?.cancel(); keepAliveJob = null
+        liveJob?.cancel(); liveJob = null
+        burstJob?.cancel(); burstJob = null
+        singleCaptureJob?.cancel(); singleCaptureJob = null
+        previewLoadJob?.cancel(); previewLoadJob = null
+        captureInFlight = false
+        singleCapturing = false
+        bulbExposing = false
+        bulbProgressText = ""
+        val wasConnected = connected
+        connected = false
+        connecting = false
+        liveRunning = false
+        burstRunning = false
+        statusText = "已断开"
+        previewHint = "连接已断开，请重新连接相机"
+        log("单反断联：$reason")
+        if (wasConnected) {
+            toast("单反已断联：$reason")
+        }
+    }
+
+    private fun startKeepAlive() {
+        keepAliveJob?.cancel()
+        keepAliveJob = lifecycleScope.launch {
+            while (isActive && connected) {
+                delay(2000)
+                if (!connected || !ptp.isConnected) break
+                // 实时取景 / 拍摄曝光 / 连接中时不抢总线，空闲时拉取 0x90C7 清事件队列并保活会话
+                if (liveRunning || captureInFlight || connecting) continue
+                val alive = withContext(Dispatchers.IO) {
+                    runCatching { ptp.keepAliveTick() }.getOrDefault(false)
+                }
+                if (!alive && connected) {
+                    handleLinkLostUi(ptp.lastError().ifBlank { "心跳无响应" })
+                    break
+                }
+            }
+        }
+    }
+
     override fun onTabVisibilityChanged(visible: Boolean) {
-        // 单反走独立 USB PTP 链路，不轮询 OnStep；切页时保持 PtpCameraLink、定时与连拍不断开。
+        // 单反走独立 USB PTP 链路，不轮询 OnStep；切页时保持 PtpCameraLink、保活心跳、定时与连拍不断开。
     }
 
     override fun handleBackPress(): Boolean {
@@ -298,17 +393,21 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     override fun onDestroy() {
+        keepAliveJob?.cancel()
         timerJob?.cancel()
         burstJob?.cancel()
+        singleCaptureJob?.cancel()
         liveJob?.cancel()
+        previewLoadJob?.cancel()
         if (receiverRegistered && ::appCtx.isInitialized) {
             runCatching { appCtx.unregisterReceiver(usbReceiver) }
             receiverRegistered = false
         }
         if (::ptp.isInitialized) {
+            ptp.onConnectionLost = null
             Thread {
-                runCatching { ptp.endLiveView() }
-                runCatching { ptp.disconnect() }
+                if (liveRunning) runCatching { ptp.endLiveView() }
+                runCatching { ptp.disconnect(graceful = true) }
             }.start()
         }
         super.onDestroy()
@@ -348,7 +447,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                                 connecting -> c.warn
                                 else -> c.textMuted
                             },
-                            statusPulsing = liveRunning || burstRunning || connecting,
+                            statusPulsing = liveRunning || burstRunning || bulbExposing || connecting,
                             tabBar = {
                                 BeichenLandscapeTabBar(
                                     active = BeichenTab.DSLR,
@@ -510,7 +609,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     connecting -> c.warn
                     else -> c.textMuted
                 },
-                pulsing = liveRunning || burstRunning || connecting,
+                pulsing = liveRunning || burstRunning || bulbExposing || connecting,
             )
             Spacer(Modifier.weight(1f))
             BeichenButton(
@@ -741,6 +840,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     @Composable
     private fun DslrShutterDock(shutterSize: androidx.compose.ui.unit.Dp) {
         val c = Beichen.colors
+        val parsedSec = shutterInput.trim().toDoubleOrNull()
+        val willUseBulb = parsedSec != null && PtpCameraLink.needsBulbMode(parsedSec, shutterMaxSec)
+        val canStop = burstRunning || bulbExposing || singleCapturing
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -756,17 +858,28 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = when {
+                            burstRunning && bulbExposing -> "连拍 · B门曝光中"
                             burstRunning -> "连拍运行中"
-                            burstEnabled -> "连续间隔模式"
+                            bulbExposing -> "B门曝光中"
+                            singleCapturing -> "曝光 / 写卡中"
+                            burstEnabled -> if (willUseBulb) "连续间隔 · 自动B门" else "连续间隔模式"
+                            willUseBulb -> "单张快门 · 自动B门"
                             else -> "单张快门"
                         },
-                        color = c.textPrimary,
+                        color = if (bulbExposing) c.accent else c.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "${shutterInput}s · ISO $isoInput · ${if (saveToPhone) "下载手机" else "SD 卡"}",
+                        text = if (bulbExposing && bulbProgressText.isNotBlank()) {
+                            bulbProgressText
+                        } else {
+                            val shutterLabel = if (parsedSec != null) {
+                                if (willUseBulb) "${fmtSec(parsedSec)} (B门)" else fmtSec(parsedSec)
+                            } else "${shutterInput}s"
+                            "$shutterLabel · ISO $isoInput · ${if (saveToPhone) "下载手机" else "SD 卡"}"
+                        },
                         color = c.textMuted,
                         style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
                         maxLines = 1,
@@ -783,7 +896,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     color = Color.Transparent,
                     border = BorderStroke(
                         2.dp,
-                        if (burstRunning) c.danger else c.textPrimary.copy(alpha = 0.72f),
+                        if (canStop) c.danger else c.textPrimary.copy(alpha = 0.72f),
                     ),
                 ) {
                     Box(
@@ -791,13 +904,13 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                             .fillMaxSize()
                             .padding(4.dp)
                             .clip(CircleShape)
-                            .background(if (burstRunning) c.danger else c.accentFill),
+                            .background(if (canStop) c.danger else c.accentFill),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = if (burstRunning) Icons.Rounded.Stop else Icons.Rounded.Camera,
-                            contentDescription = if (burstRunning) "停止连拍" else "触发快门",
-                            tint = if (burstRunning) Color.White else c.onAccent,
+                            imageVector = if (canStop) Icons.Rounded.Stop else Icons.Rounded.Camera,
+                            contentDescription = if (canStop) "停止曝光/连拍" else "触发快门",
+                            tint = if (canStop) Color.White else c.onAccent,
                             modifier = Modifier.size(24.dp),
                         )
                     }
@@ -890,8 +1003,21 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     @Composable
     private fun ExposureTab() {
         val c = Beichen.colors
-        val shutterPresets = listOf("0.004" to "1/250", "0.0167" to "1/60", "1" to "1s", "5" to "5s", "15" to "15s", "30" to "30s")
+        val shutterPresets = listOf(
+            "0.004" to "1/250",
+            "0.0167" to "1/60",
+            "1" to "1s",
+            "5" to "5s",
+            "15" to "15s",
+            "30" to "30s",
+            "60" to "60s(B)",
+            "120" to "120s(B)",
+            "180" to "180s(B)",
+            "300" to "300s(B)",
+        )
         val isoPresets = if (isoSupported.isNotEmpty()) isoSupported.take(10) else listOf(100, 200, 400, 800, 1600, 3200, 6400)
+        val parsedShutter = shutterInput.trim().toDoubleOrNull()
+        val isBulbTarget = parsedShutter != null && PtpCameraLink.needsBulbMode(parsedShutter, shutterMaxSec)
 
         Column(
             modifier = Modifier
@@ -908,8 +1034,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 ) {
                     Text("快门", color = c.textMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                     Text(
-                        text = "${shutterInput}s",
-                        color = c.textPrimary,
+                        text = if (parsedShutter != null) {
+                            if (isBulbTarget) "${fmtSec(parsedShutter)} · B门" else fmtSec(parsedShutter)
+                        } else "${shutterInput}s",
+                        color = if (isBulbTarget) c.accent else c.textPrimary,
                         style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
                     )
                 }
@@ -924,13 +1052,20 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         shutterPresets.forEach { (secStr, label) ->
                             QuickChip(label = label, selected = shutterInput == secStr) {
                                 shutterInput = secStr
+                                savePrefs()
                                 if (connected) applyShutter()
                             }
                         }
                         QuickChip(label = "自定义…", selected = shutterPresets.none { it.first == shutterInput }) {
-                            keypadReq = KeypadReq("快门时间（秒）", shutterInput) { v ->
+                            keypadReq = KeypadReq("快门时间（秒，>30s 自动 B 门）", shutterInput) { v ->
                                 shutterInput = v
-                                if (connected) applyShutter()
+                                savePrefs()
+                                if (connected) applyShutter() else {
+                                    val sec = v.trim().toDoubleOrNull()
+                                    if (sec != null && PtpCameraLink.needsBulbMode(sec, shutterMaxSec)) {
+                                        toast("已保存 ${fmtSec(sec)}（拍摄时自动使用 B 门）")
+                                    }
+                                }
                             }
                         }
                     }
@@ -940,6 +1075,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                             .width(24.dp)
                             .height(32.dp)
                             .background(Brush.horizontalGradient(listOf(Color.Transparent, c.surface)))
+                    )
+                }
+                if (isBulbTarget) {
+                    Text(
+                        text = "已启用自动 B 门（超过 ${fmtSec(shutterMaxSec)}）：拍摄时由应用精准计时关快门，请保持相机物理转盘处于 M 档。",
+                        color = c.textSecondary,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp,
                     )
                 }
             }
@@ -968,12 +1111,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         isoPresets.forEach { iso ->
                             QuickChip(label = "$iso", selected = isoInput == iso.toString()) {
                                 isoInput = iso.toString()
+                                savePrefs()
                                 if (connected) applyIso()
                             }
                         }
                         QuickChip(label = "自定义…", selected = isoPresets.none { it.toString() == isoInput }) {
                             keypadReq = KeypadReq("ISO 感光度", isoInput, allowDecimal = false) { v ->
                                 isoInput = v
+                                savePrefs()
                                 if (connected) applyIso()
                             }
                         }
@@ -993,7 +1138,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 BeichenSegmentedControl(
                     items = listOf("相机 SD 卡", "下载到手机"),
                     selectedIndex = if (saveToPhone) 1 else 0,
-                    onSelect = { saveToPhone = it == 1 },
+                    onSelect = {
+                        saveToPhone = it == 1
+                        savePrefs()
+                    },
                     height = 34.dp,
                 )
             }
@@ -1057,7 +1205,12 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 label = "连拍间隔（秒，≥ 2）",
                 value = burstGapInput,
                 unit = "s",
-                onClick = { keypadReq = KeypadReq("连拍间隔（秒）", burstGapInput) { burstGapInput = it } },
+                onClick = {
+                    keypadReq = KeypadReq("连拍间隔（秒）", burstGapInput) {
+                        burstGapInput = it
+                        savePrefs()
+                    }
+                },
             )
         }
     }
@@ -1370,6 +1523,28 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     // ------------------------------------------------------------------ 业务逻辑（100% 保留原有 PTP 行为）
 
+    private fun loadSavedPrefs() {
+        runCatching {
+            val sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            sp.getString(KEY_SHUTTER, null)?.takeIf { it.isNotBlank() }?.let { shutterInput = it }
+            sp.getString(KEY_ISO, null)?.takeIf { it.isNotBlank() }?.let { isoInput = it }
+            saveToPhone = sp.getBoolean(KEY_SAVE_PHONE, false)
+            sp.getString(KEY_BURST_GAP, null)?.takeIf { it.isNotBlank() }?.let { burstGapInput = it }
+        }
+    }
+
+    private fun savePrefs() {
+        if (!::appCtx.isInitialized) return
+        runCatching {
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_SHUTTER, shutterInput)
+                .putString(KEY_ISO, isoInput)
+                .putBoolean(KEY_SAVE_PHONE, saveToPhone)
+                .putString(KEY_BURST_GAP, burstGapInput)
+                .apply()
+        }
+    }
+
     private fun log(msg: String) {
         logs.add("› $msg")
         while (logs.size > 100) logs.removeAt(0)
@@ -1387,16 +1562,21 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun onConnectClick() {
+        if (connecting) {
+            toast("正在连接中，请稍候…")
+            return
+        }
         if (ptp.isConnected) {
-            timerJob?.cancel(); burstJob?.cancel(); liveJob?.cancel()
-            timerJob = null; burstJob = null; liveJob = null
-            liveRunning = false; timerRunning = false; burstRunning = false
+            keepAliveJob?.cancel(); timerJob?.cancel(); burstJob?.cancel(); singleCaptureJob?.cancel(); previewLoadJob?.cancel()
+            keepAliveJob = null; timerJob = null; burstJob = null; singleCaptureJob = null; previewLoadJob = null
+            timerRunning = false; burstRunning = false; captureInFlight = false; singleCapturing = false; bulbExposing = false
+            bulbProgressText = ""
             timerButtonLabel = "开始定时"
             previewHint = "未开启预览"
             lifecycleScope.launch {
+                stopLiveViewInternal()
                 withContext(Dispatchers.IO) {
-                    runCatching { ptp.endLiveView() }
-                    ptp.disconnect()
+                    ptp.disconnect(graceful = true)
                 }
                 connected = false
                 statusText = "已断开"
@@ -1420,18 +1600,25 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun requestOrConnect(dev: UsbDevice) {
+        if (connecting) return
         pendingDevice = dev
         if (ptp.hasPermission(dev)) {
             doConnect(dev); return
         }
         val mgr = appCtx.getSystemService(Context.USB_SERVICE) as UsbManager
-        val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+        val flags = if (Build.VERSION.SDK_INT >= 31) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
         val pi = PendingIntent.getBroadcast(appCtx, dev.deviceId, Intent(permAction).setPackage(appCtx.packageName), flags)
         runCatching { mgr.requestPermission(dev, pi) }
         log("已发起系统 USB 授权请求…")
     }
 
     private fun doConnect(dev: UsbDevice) {
+        if (connecting) return
+        if (ptp.isConnected && ptp.connectedDevice?.deviceId == dev.deviceId) return
         connecting = true
         statusText = "连接中（等待就绪）…"
         lifecycleScope.launch {
@@ -1456,6 +1643,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     }
                 }
                 refreshAll()
+                startKeepAlive()
             } else {
                 connected = false
                 statusText = "连接失败"
@@ -1467,8 +1655,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private fun refreshAll() {
         lifecycleScope.launch {
+            if (!connected || !ptp.isConnected) return@launch
             statusText = "读取参数…"
             val snap = withContext(Dispatchers.IO) { ptp.snapshot() }
+            if (!connected || !ptp.isConnected) return@launch
             statusText = "已连接"
             val s = snap.status
             shutterReadout = s.shutter
@@ -1478,19 +1668,20 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
             val range = snap.shutterRange
             shutterMinSec = range.minSec ?: (1.0 / 8000.0)
-            shutterMaxSec = range.maxSec ?: 30.0
+            shutterMaxSec = range.maxSec ?: PtpCameraLink.DEFAULT_MAX_TIMED_SHUTTER_SEC
             shutterCapSource = range.source
             isoSupported = snap.isoValues
-            shutterCapText = "最小快门 ${fmtSec(shutterMinSec)} · 来源：$shutterCapSource"
+            shutterCapText = "常规快门 ${fmtSec(shutterMinSec)}~${fmtSec(shutterMaxSec)} · >${fmtSec(shutterMaxSec)} 自动 B 门"
             log("参数：快门 ${s.shutter} / 光圈 ${s.aperture} / ISO ${s.iso} / 电量 ${s.battery}%")
-            log("能力：最小快门 ${fmtSec(shutterMinSec)}（$shutterCapSource），ISO ${isoSupported.size} 档")
+            log("能力：常规快门 ${fmtSec(shutterMinSec)}~${fmtSec(shutterMaxSec)}（$shutterCapSource），B门=${if (range.supportsBulb) "支持" else "未声明"}，ISO ${isoSupported.size} 档")
         }
     }
 
-    private fun fmtSec(sec: Double): String = if (sec > 0 && sec < 1) {
-        "1/${(1.0 / sec).toLong()}"
-    } else {
-        "${sec}s"
+    private fun fmtSec(sec: Double): String = when {
+        sec <= 0 -> "—"
+        sec < 1.0 -> "1/${kotlin.math.round(1.0 / sec).toLong().coerceAtLeast(1)}s"
+        kotlin.math.abs(sec - kotlin.math.round(sec)) < 0.01 -> "${kotlin.math.round(sec).toLong()}s"
+        else -> "%.1fs".format(java.util.Locale.US, sec)
     }
 
     private fun applyShutter() {
@@ -1498,6 +1689,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         if (sec == null || sec <= 0) {
             toast("请输入大于 0 的快门秒数"); return
         }
+        if (sec > PtpCameraLink.MAX_BULB_EXPOSURE_SEC) {
+            toast("单张最长支持 ${PtpCameraLink.MAX_BULB_EXPOSURE_SEC.toInt()} 秒（1 小时）")
+            return
+        }
+        savePrefs()
         if (sec < shutterMinSec) {
             shutterWarnSec = sec
         } else {
@@ -1506,17 +1702,32 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun writeShutter(sec: Double) {
+        val useBulb = PtpCameraLink.needsBulbMode(sec, shutterMaxSec)
         lifecycleScope.launch {
-            statusText = "写入快门…"
-            val ok = withContext(Dispatchers.IO) { ptp.setShutterSeconds(sec) }
-            statusText = "已连接"
-            if (ok) {
-                log("快门已写入 ${fmtSec(sec)}（$sec 秒）")
-                toast("快门已写入 ${fmtSec(sec)}")
-                refreshAll()
+            statusText = if (useBulb) "切换 B 门…" else "写入快门…"
+            val ok = withContext(Dispatchers.IO) {
+                if (useBulb) ptp.setBulbShutter() else ptp.setShutterSeconds(sec)
+            }
+            if (connected) statusText = "已连接"
+            if (useBulb) {
+                if (ok) {
+                    log("快门已保存 ${fmtSec(sec)}（>${fmtSec(shutterMaxSec)} 自动 B 门），相机已切至 Bulb")
+                    toast("已保存 ${fmtSec(sec)}（自动 B 门）")
+                    refreshAll()
+                } else {
+                    val detail = ptp.lastWriteInfo()
+                    log("已保存 ${fmtSec(sec)}，但自动切至 B 门失败（${detail.ifBlank { "请将相机物理转盘旋至 M 档" }}）")
+                    toast("已保存 ${fmtSec(sec)}，切 B 门失败：请将相机转盘旋至 M 档")
+                }
             } else {
-                log("快门写入失败，可点诊断查看响应码")
-                toast("快门写入失败")
+                if (ok) {
+                    log("快门已写入 ${fmtSec(sec)}（$sec 秒）")
+                    toast("快门已写入 ${fmtSec(sec)}")
+                    refreshAll()
+                } else {
+                    log("快门写入失败（请确认相机转盘处于 M/S 档，可点诊断查看详情）")
+                    toast("快门写入失败，请检查相机是否为 M/S 档")
+                }
             }
         }
     }
@@ -1537,14 +1748,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         lifecycleScope.launch {
             statusText = "写入 ISO…"
             val ok = withContext(Dispatchers.IO) { ptp.setIso(iso) }
-            statusText = "已连接"
+            if (connected) statusText = "已连接"
             if (ok) {
                 log("ISO 已写入 $iso")
                 toast("ISO 已写入 $iso")
                 refreshAll()
             } else {
-                log("ISO 写入失败，可点诊断查看响应码")
-                toast("ISO 写入失败")
+                log("ISO 写入失败（请关闭机身自动 ISO，可点诊断查看详情）")
+                toast("ISO 写入失败，请检查机身自动 ISO 是否关闭")
             }
         }
     }
@@ -1612,17 +1823,31 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    private suspend fun stopLiveViewInternal() {
+        val job = liveJob
+        liveJob = null
+        if (job != null) {
+            job.cancel()
+            job.join()
+        }
+        liveRunning = false
+    }
+
     private fun toggleLive() {
-        if (liveJob != null) {
-            liveJob?.cancel(); liveJob = null
-            liveRunning = false
-            previewHint = "实时预览已停止"
+        if (liveJob != null || liveRunning) {
             lifecycleScope.launch {
-                withContext(Dispatchers.IO) { runCatching { ptp.endLiveView() } }
+                stopLiveViewInternal()
+                previewHint = "实时预览已停止"
                 log("实时预览已关闭")
             }
             return
         }
+        if (captureInFlight) {
+            toast("正在曝光/写卡中，请稍候再开预览")
+            return
+        }
+        previewLoadJob?.cancel()
+        previewLoadJob = null
         liveRunning = true
         previewHint = "正在开启实时取景…"
         liveJob = lifecycleScope.launch {
@@ -1634,36 +1859,71 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 toast("实时预览开启失败")
                 return@launch
             }
+            // startLiveView 内部已轮询 0x90C8 DeviceReady 等待反光板就位
             var frames = 0
+            var consecutiveTransportErr = 0
+            var lastEventDrainMs = System.currentTimeMillis()
             try {
-                while (isActive) {
-                    val result = withContext(Dispatchers.IO) {
-                        val raw = runCatching { ptp.getLiveViewFrame() }.getOrNull()
-                        val jpg = ptp.extractJpeg(raw)
-                        if (jpg == null) null else {
-                            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
-                            val b = BitmapFactory.decodeByteArray(jpg, 0, jpg.size, opts)
-                            if (b == null) null else Pair(b, jpg.size)
+                while (isActive && ptp.isConnected) {
+                    // LiveView 期间每 ~1s 串行排空一次 0x90C7 事件队列，防止尼康内部缓冲满溢主动复位 USB
+                    val now = System.currentTimeMillis()
+                    if (now - lastEventDrainMs >= 1000L) {
+                        lastEventDrainMs = now
+                        val alive = withContext(Dispatchers.IO) { runCatching { ptp.keepAliveTick() }.getOrDefault(false) }
+                        if (!alive || !ptp.isConnected) break
+                    }
+                    val frameRes = withContext(Dispatchers.IO) { ptp.getLiveViewFrameResult() }
+                    when {
+                        frameRes.ok -> {
+                            consecutiveTransportErr = 0
+                            val decoded = withContext(Dispatchers.IO) {
+                                val jpg = ptp.extractJpeg(frameRes.data)
+                                if (jpg == null) null else {
+                                    val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                                    val b = BitmapFactory.decodeByteArray(jpg, 0, jpg.size, opts)
+                                    if (b == null) null else Pair(b, jpg.size)
+                                }
+                            }
+                            if (decoded != null) {
+                                val (bmp, size) = decoded
+                                previewBitmap = bmp
+                                frames++
+                                previewHint = "实时预览 · 第 $frames 帧 · ${size / 1024} KB"
+                            } else {
+                                previewHint = "等待取景帧…"
+                            }
+                            delay(100)
+                        }
+                        frameRes.isBusyOrNotReady -> {
+                            // 尼康刚启动或测光调整期返回 DeviceBusy/NotReady 属正常现象，放慢节奏等待即可
+                            previewHint = "相机准备取景帧…"
+                            delay(250)
+                        }
+                        frameRes.isTransportError -> {
+                            consecutiveTransportErr++
+                            previewHint = "取景通信异常（第 $consecutiveTransportErr 次）…"
+                            if (!ptp.isConnected || consecutiveTransportErr >= 3) {
+                                break
+                            }
+                            delay(300)
+                        }
+                        else -> {
+                            previewHint = "取景返回 0x%04X".format(frameRes.code and 0xFFFF)
+                            delay(250)
                         }
                     }
-                    if (result != null) {
-                        val (bmp, size) = result
-                        previewBitmap = bmp
-                        frames++
-                        previewHint = "实时预览 · 第 $frames 帧 · ${size / 1024} KB"
-                    } else {
-                        previewHint = "等待取景帧…"
-                    }
-                    delay(100)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 previewHint = "实时预览中断：${t.message ?: "USB 可能已断开"}"
             } finally {
-                Thread { runCatching { ptp.endLiveView() } }.start()
-                if (liveJob != null) {
-                    liveJob = null
-                    liveRunning = false
+                // 严格只发送一次 EndLiveView，避免重复发 0x9202 导致机身报错或 STALL
+                withContext(NonCancellable + Dispatchers.IO) {
+                    if (ptp.isConnected) runCatching { ptp.endLiveView() }
                 }
+                liveJob = null
+                liveRunning = false
             }
         }
     }
@@ -1734,8 +1994,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun loadLatestPreview() {
-        lifecycleScope.launch {
-            delay(900)
+        previewLoadJob?.cancel()
+        previewLoadJob = lifecycleScope.launch {
+            delay(400)
+            if (!connected || !ptp.isConnected || liveRunning || captureInFlight) return@launch
             val local = lastPhotoPath?.let { File(it) }?.takeIf { it.exists() }
             if (local != null) {
                 val b = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(local.absolutePath) }
@@ -1753,13 +2015,24 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 previewBitmap = b
                 previewHint = "刚拍摄（缩略图 · 点击画面查看大图）"
             } else {
-                previewHint = "拍摄完成，点「最新照片」读取"
+                previewHint = "拍摄完成，点「照片」读取"
             }
         }
     }
 
     private fun onCaptureClick() {
-        if (burstEnabled || burstRunning) {
+        if (burstRunning) {
+            captureCancelRequested = true
+            startBurst()
+            return
+        }
+        if (singleCaptureJob?.isActive == true) {
+            captureCancelRequested = true
+            log("正在手动提前结束曝光，发送关快门指令…")
+            statusText = "正在关闭快门…"
+            return
+        }
+        if (burstEnabled) {
             startBurst()
         } else {
             captureOnce()
@@ -1770,48 +2043,141 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         if (burstJob != null) {
             burstJob?.cancel(); burstJob = null
             burstRunning = false
-            statusText = "已连接"
+            bulbExposing = false
+            bulbProgressText = ""
+            if (connected) statusText = "已连接"
             log("连拍已停止"); return
         }
         val raw = burstGapInput.trim().toDoubleOrNull() ?: 2.0
         val gap = maxOf(MIN_BURST_GAP_SEC.toDouble(), raw)
         burstGapInput = gap.toString()
+        savePrefs()
         burstRunning = true
-        log("连拍开始：间隔 $gap 秒（再点下方按钮停止）")
+        log("连拍开始：曝光完成后间隔 $gap 秒拍下一张（再点下方按钮停止）")
         burstJob = lifecycleScope.launch {
-            var n = 1
-            while (isActive) {
-                statusText = "连拍第 $n 张…"
-                doCapture()
-                log("已触发第 $n 张")
-                n++
-                delay((gap * 1000).toLong())
+            try {
+                var n = 1
+                while (isActive && ptp.isConnected) {
+                    statusText = "连拍第 $n 张…"
+                    val ok = doCapture(loadPreview = false)
+                    if (!ptp.isConnected || !isActive) break
+                    log(if (ok) "第 $n 张曝光与写卡完成" else "第 $n 张触发失败")
+                    n++
+                    statusText = "连拍间隔 ${gap}s…"
+                    delay((gap * 1000).toLong())
+                }
+            } finally {
+                burstJob = null
+                burstRunning = false
+                bulbExposing = false
+                bulbProgressText = ""
+                if (connected) statusText = "已连接"
             }
         }
     }
 
     private fun captureOnce() {
-        lifecycleScope.launch {
-            doCapture()
-            log("已触发拍照")
+        if (captureInFlight || singleCaptureJob?.isActive == true) {
+            toast("上一张仍在曝光/写卡中…")
+            return
+        }
+        singleCapturing = true
+        singleCaptureJob = lifecycleScope.launch {
+            try {
+                val ok = doCapture(loadPreview = true)
+                if (ok) log("拍摄完成")
+            } finally {
+                singleCaptureJob = null
+                singleCapturing = false
+            }
         }
     }
 
-    private suspend fun doCapture() {
+    private suspend fun doCapture(loadPreview: Boolean): Boolean {
+        previewLoadJob?.cancel()
+        previewLoadJob = null
+        if (liveRunning || liveJob != null) {
+            log("拍摄前暂停实时预览，避免尼康返回 DeviceBusy")
+            stopLiveViewInternal()
+            delay(300)
+        }
         val phone = saveToPhone
         val target = if (phone) PtpCameraLink.StorageTarget.PHONE else PtpCameraLink.StorageTarget.CAMERA_SD
-        val r = withContext(Dispatchers.IO) { ptp.captureTo(target) }
+        val expSec = shutterInput.trim().toDoubleOrNull()?.coerceIn(0.0, PtpCameraLink.MAX_BULB_EXPOSURE_SEC) ?: 1.0
+        val willUseBulb = PtpCameraLink.needsBulbMode(expSec, shutterMaxSec)
+        captureInFlight = true
+        captureCancelRequested = false
+        val curJob = kotlin.coroutines.coroutineContext[Job]
+        val cancelledRef = { captureCancelRequested || curJob?.isActive != true }
+        val r = try {
+            if (willUseBulb) {
+                bulbExposing = true
+                val totalClock = PtpCameraLink.formatDurationClock(expSec)
+                bulbProgressText = "00:00 / $totalClock · 准备 B 门…"
+                statusText = "B门启动（目标 ${fmtSec(expSec)}）…"
+                log("开始 B 门曝光：目标 ${fmtSec(expSec)}（再点红色按钮可随时提前结束）")
+            } else {
+                statusText = if (expSec >= 2.0) "曝光中（约 ${fmtSec(expSec)}）…" else "拍摄中…"
+            }
+            withContext(NonCancellable + Dispatchers.IO) {
+                ptp.captureTo(
+                    target = target,
+                    exposureSec = expSec,
+                    onBulbProgress = { elapsed, total ->
+                        val elStr = PtpCameraLink.formatDurationClock(elapsed)
+                        val totStr = PtpCameraLink.formatDurationClock(total)
+                        lifecycleScope.launch(Dispatchers.Main) {
+                            if (captureInFlight) {
+                                bulbExposing = true
+                                bulbProgressText = "$elStr / $totStr（点右侧按钮可提前结束）"
+                                statusText = "B门 $elStr / $totStr"
+                            }
+                        }
+                    },
+                    onBulbClosing = {
+                        lifecycleScope.launch(Dispatchers.Main) {
+                            if (captureInFlight) {
+                                bulbProgressText = "正在关闭快门并写卡…"
+                                statusText = "B门收尾/写卡…"
+                            }
+                        }
+                    },
+                    isCancelled = cancelledRef,
+                )
+            }
+        } finally {
+            captureInFlight = false
+            captureCancelRequested = false
+            bulbExposing = false
+            bulbProgressText = ""
+            if (connected && !burstRunning) statusText = "已连接"
+        }
         if (r.ok) {
-            log("快门已触发（目标：${if (phone) "手机" else "相机 SD 卡"}）")
+            log("快门完成（目标：${if (phone) "手机" else "相机 SD 卡"}）")
             if (phone) downloadToPhone()
-            loadLatestPreview()
+            if (loadPreview) loadLatestPreview()
+            return true
+        } else if (r.code == PtpCameraLink.RC_TRANSACTION_CANCELLED) {
+            log("B 门曝光已提前终止并关闭快门（已曝光画面由机身保存）")
+            toast("已提前结束曝光，快门已关闭")
+            if (phone) downloadToPhone()
+            if (loadPreview) loadLatestPreview()
+            return false
         } else {
             when (r.code) {
-                0x2005 -> toast("该命令相机不支持，可查看诊断")
-                0x2002 -> toast("相机拒绝指令，请确认 PTP 模式并有存储卡")
+                PtpCameraLink.RC_ACCESS_DENIED -> toast("无法进入 B 门：请将相机物理模式转盘旋至 M 档")
+                PtpCameraLink.RC_NIKON_SHUTTER_SPEED_BULB -> toast("相机快门处于 B 门状态冲突，请确认机身在 M 档后重试")
+                PtpCameraLink.RC_OPERATION_NOT_SUPPORTED -> toast(
+                    if (willUseBulb) "该机身固件不支持 USB B 门终止指令(0x920C)，超 30s 需使用快门线"
+                    else "该命令相机不支持，可查看诊断"
+                )
+                PtpCameraLink.RC_GENERAL_ERROR -> toast("相机拒绝指令，请确认 PTP 模式并有存储卡")
+                PtpCameraLink.RC_DEVICE_BUSY -> toast("相机正忙（对焦/写卡中），请稍后再试")
+                PtpCameraLink.RC_LOCAL_IO -> toast("USB 通信异常，请检查 OTG 线缆连接")
                 else -> toast("拍照失败 0x%04X".format(r.code))
             }
-            log("拍照返回 0x%04X".format(r.code))
+            log("拍照返回 0x%04X${if (ptp.lastError().isNotBlank()) "（${ptp.lastError()}）" else ""}".format(r.code))
+            return false
         }
     }
 
@@ -1828,9 +2194,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private fun runOp(name: String, successMsg: String, op: () -> PtpCameraLink.Response) {
         lifecycleScope.launch {
+            if (!connected || !ptp.isConnected) return@launch
             statusText = "$name…"
             val r = withContext(Dispatchers.IO) { op() }
-            statusText = "已连接"
+            if (connected && ptp.isConnected) statusText = "已连接"
             if (r.ok || r.code == PtpCameraLink.RC_OK) {
                 log("$successMsg（响应 0x%04X）".format(r.code))
                 toast(successMsg)

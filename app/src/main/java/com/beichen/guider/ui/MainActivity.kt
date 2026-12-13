@@ -587,9 +587,17 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun afterUsbGranted() {
-        appendLog("OTG 相机已授权，重开预览")
-        toast("已授权，重开预览")
-        recreate()
+        val dslrConnected = (supportFragmentManager.findFragmentByTag(TAG_DSLR) as? DslrControlFragment)
+            ?.isPtpConnected() == true
+        if (dslrConnected) {
+            appendLog("OTG 导星相机已授权，原地重开 UVC 预览（保持单反连接不断开）")
+            toast("已授权，正在开启预览")
+            useUvcPreview()
+        } else {
+            appendLog("OTG 相机已授权，重开预览")
+            toast("已授权，重开预览")
+            recreate()
+        }
     }
 
     // ------------------------------------------------------------------ 单窗口四页横向舞台
@@ -764,19 +772,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     /**
-     * 判断是否为静态图像 / PTP 单反设备（与 UVC 摄像头区分）。
+     * 判断是否为静态图像 / PTP 单反设备（兼容尼康 VID 0x04B0，并排除 USB 串口与 UVC 摄像头）。
      */
     private fun isPtpCameraDevice(dev: android.hardware.usb.UsbDevice): Boolean =
-        dev.deviceClass == 6 && dev.deviceSubclass == 1 ||
-            (0 until dev.interfaceCount).any { i ->
-                runCatching {
-                    val intf = dev.getInterface(i)
-                    intf.interfaceClass == 6 && (0 until intf.endpointCount).any { j ->
-                        val ep = intf.getEndpoint(j)
-                        ep.type == android.hardware.usb.UsbConstants.USB_ENDPOINT_XFER_BULK
-                    }
-                }.getOrDefault(false)
-            }
+        com.beichen.guider.link.PtpCameraLink.isLikelyPtpDevice(dev)
 
     private fun routePtpDeviceToDslrTab(dev: android.hardware.usb.UsbDevice) {
         appendLog("检测到 PTP 单反（VID 0x%04X / PID 0x%04X），切换至单反工作区".format(dev.vendorId, dev.productId))
@@ -862,13 +861,19 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     }
                 }
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    appendLog("$name 已拔出")
-                    uvcAutoTried = false
-                    runCatching { FrameHub.reset() }
-                    runCatching { engine.clearStars() }
-                    runCatching { b.overlay.clearLock() }
-                    runCatching { b.starImage.update(null, null) }
-                    updateCameraHint()
+                    if (dev != null && isPtpCameraDevice(dev)) {
+                        appendLog("$name（单反）已拔出")
+                        (supportFragmentManager.findFragmentByTag(TAG_DSLR) as? DslrControlFragment)
+                            ?.onUsbDeviceDetached(dev)
+                    } else {
+                        appendLog("$name 已拔出")
+                        uvcAutoTried = false
+                        runCatching { FrameHub.reset() }
+                        runCatching { engine.clearStars() }
+                        runCatching { b.overlay.clearLock() }
+                        runCatching { b.starImage.update(null, null) }
+                        updateCameraHint()
+                    }
                 }
             }
         }

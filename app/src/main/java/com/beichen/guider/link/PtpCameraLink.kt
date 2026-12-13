@@ -11,16 +11,22 @@ import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * PTP (Picture Transfer Protocol) over Android USB Host.
  *
- * 面向尼康 D610 的最小可用实现：连接识别、会话、属性读写、快门、事件轮询。
- * 命令码来自 libgphoto2 的逆向成果，本文件独立实现，不引入 GPL 依赖。
+ * 面向尼康（D610 等）及标准 PTP 单反的稳健实现：
+ * - 严格按 PTP/USB 规范处理事务号（OpenSession TID=0）、ZLP 包边界与残余缓冲清理；
+ * - 超时绝不盲目 CLEAR_FEATURE(ENDPOINT_HALT)：先经 EP0 GET_STATUS 确认端点确已 STALL 再清，避免破坏 USB DATA0/DATA1 翻转位；
+ * - 针对尼康 0xD10B（DT_UINT8 1 字节）、0xD100（分子<<16|分母，支持 >1s 长曝光）、0x500D（0.1ms 单位）、
+ *   0x5007（UINT16 光圈×100）、0x5001（UINT8 电量）做精确编解码，并在写属性前校验 readOnly；
+ * - 拍照后轮询 0x90C8 DeviceReady + 0x90C7 GetEvent 等待长曝光与写卡完成，且通过心跳与 EP0 探测及时上报断联。
  *
- * 所有方法都是**阻塞式**的，调用方必须在后台线程（withContext(Dispatchers.IO)）里调用。
- * 方法全部 synchronized，保证同一时刻只有一个 PTP 事务在跑——PTP 协议本身不允许事务交错。
+ * 所有 I/O 方法均为阻塞式且 @Synchronized，调用方必须在后台线程（Dispatchers.IO）调用。
  */
 class PtpCameraLink(private val ctx: Context) {
 
@@ -49,7 +55,9 @@ class PtpCameraLink(private val ctx: Context) {
         const val OC_GET_DEVICE_PROP_DESC = 0x1014
         const val OC_GET_DEVICE_PROP_VALUE = 0x1015
         const val OC_SET_DEVICE_PROP_VALUE = 0x1016
+        const val OC_TERMINATE_OPEN_CAPTURE = 0x1018
         const val OC_GET_PARTIAL_OBJECT = 0x101B
+        const val OC_INITIATE_OPEN_CAPTURE = 0x101C
 
         // ---- 尼康厂商扩展操作码 ----
         const val OC_NIKON_CAPTURE = 0x90C0              // 拍到 SDRAM，1 个参数
@@ -64,7 +72,22 @@ class PtpCameraLink(private val ctx: Context) {
         const val OC_NIKON_GET_LIVE_VIEW_IMG = 0x9203    // 取一帧 JPEG（data in）
         // 2 个参数：param1=0xFFFFFFFF 不预对焦 / 0xFFFFFFFE 先对焦；param2=0 存卡 / 1 存 SDRAM
         const val OC_NIKON_CAPTURE_REC_MEDIA = 0x9207
+        // 2 个参数：(0, 0)，结束当前开放拍摄 / B 门曝光（关闭快门）
+        const val OC_NIKON_TERMINATE_CAPTURE = 0x920C
         const val OC_NIKON_GET_LARGE_THUMB = 0x90C4
+
+        // ---- 尼康特殊快门编码（0xD100 / 0x500D）----
+        const val NIKON_SHUTTER_BULB = 0xFFFFFFFF.toInt()
+        const val NIKON_SHUTTER_TIME = 0xFFFFFFFD.toInt()
+        const val NIKON_SHUTTER_X250 = 0xFFFFFFFE.toInt()
+        const val DEFAULT_MAX_TIMED_SHUTTER_SEC = 30.0
+        const val MAX_BULB_EXPOSURE_SEC = 3600.0
+
+        // ---- PTP 事件码 ----
+        const val EV_OBJECT_ADDED = 0x4002
+        const val EV_CAPTURE_COMPLETE = 0x400D
+        const val EV_NIKON_OBJECT_ADDED_SDRAM = 0xC101
+        const val EV_NIKON_CAPTURE_COMPLETE_SDRAM = 0xC102
 
         // ---- 标准设备属性码 ----
         const val DPC_BATTERY_LEVEL = 0x5001
@@ -81,44 +104,399 @@ class PtpCameraLink(private val ctx: Context) {
         // ---- 尼康 vendor 属性（0xD000–0xD1FF）----
         const val DP_NIKON_SHUTTER = 0xD100            // u32: 分子<<16 | 分母
         const val DP_NIKON_ISO = 0xD11F                // ISO 感光度（部分机型）
-        const val DP_NIKON_EXPOSURE_INDEX = 0x500F     // ISO（标准，与 DSLR Control+ 一致）
-        const val DP_NIKON_RECORDING_MEDIA = 0xD10B    // 记录介质：1=卡 2=sdram 等
+        const val DP_NIKON_EXPOSURE_INDEX = 0x500F     // ISO（标准）
+        const val DP_NIKON_RECORDING_MEDIA = 0xD10B    // DT_UINT8(1B): 0=SD卡 1=SDRAM 2=卡+SDRAM
         const val DP_NIKON_EXPOSURE_PROGRAM = 0xD120   // 曝光模式（P/A/S/M 等）
 
         // ---- 数据类型 ----
-        private const val DT_INT8 = 0x0001
-        private const val DT_UINT8 = 0x0002
-        private const val DT_INT16 = 0x0003
-        private const val DT_UINT16 = 0x0004
-        private const val DT_INT32 = 0x0005
-        private const val DT_UINT32 = 0x0006
-        private const val DT_INT64 = 0x0007
-        private const val DT_UINT64 = 0x0008
-        private const val DT_STRING = 0xFFFF
+        const val DT_INT8 = 0x0001
+        const val DT_UINT8 = 0x0002
+        const val DT_INT16 = 0x0003
+        const val DT_UINT16 = 0x0004
+        const val DT_INT32 = 0x0005
+        const val DT_UINT32 = 0x0006
+        const val DT_INT64 = 0x0007
+        const val DT_UINT64 = 0x0008
+        const val DT_STRING = 0xFFFF
 
         // ---- 响应码 ----
         const val RC_OK = 0x2001
-        private const val RC_GENERAL_ERROR = 0x2002
+        const val RC_GENERAL_ERROR = 0x2002
         /** 本地 USB 传输失败（bulk OUT 写不进 / bulk IN 读不到），不是相机返回的响应码 */
-        private const val RC_LOCAL_IO = 0xFFFF
-        private const val RC_SESSION_NOT_OPEN = 0x2003
-        private const val RC_INVALID_TRANSACTION = 0x2004
-        private const val RC_OPERATION_NOT_SUPPORTED = 0x2005
-        private const val RC_PARAMETER_NOT_SUPPORTED = 0x2006
-        private const val RC_DEVICE_BUSY = 0x2019
-        private const val RC_SESSION_ALREADY_OPEN = 0x201E
-        private const val RC_INVALID_PARAMETER = 0x201D
-        private const val RC_NIKON_SHUTTER_OPEN = 0xA200
-        private const val RC_NIKON_NOT_READY = 0xA004
+        const val RC_LOCAL_IO = 0xFFFF
+        const val RC_SESSION_NOT_OPEN = 0x2003
+        const val RC_INVALID_TRANSACTION = 0x2004
+        const val RC_OPERATION_NOT_SUPPORTED = 0x2005
+        const val RC_PARAMETER_NOT_SUPPORTED = 0x2006
+        const val RC_ACCESS_DENIED = 0x200F
+        const val RC_DEVICE_PROP_NOT_SUPPORTED = 0x200A
+        const val RC_DEVICE_BUSY = 0x2019
+        const val RC_INVALID_PARAMETER = 0x201D
+        const val RC_SESSION_ALREADY_OPEN = 0x201E
+        const val RC_TRANSACTION_CANCELLED = 0x201F
+        const val RC_NIKON_SHUTTER_OPEN = 0xA200
+        const val RC_NIKON_NOT_READY = 0xA004
+        const val RC_NIKON_SHUTTER_SPEED_BULB = 0xA008
 
-        private const val VID_NIKON = 0x04B0
+        const val VID_NIKON = 0x04B0
+        private val KNOWN_CAMERA_VIDS = setOf(
+            0x04B0, // Nikon
+            0x04A9, // Canon
+            0x054C, // Sony
+            0x04CB, // Fujifilm
+            0x07B4, // Olympus / OM System
+            0x04DA, // Panasonic
+            0x25FB, // Pentax / Ricoh
+        )
+        private val USB_SERIAL_VIDS = setOf(
+            0x1A86, // CH340 / CH341
+            0x10C4, // CP210x
+            0x0403, // FTDI
+            0x067B, // Prolific PL2303
+            0x303A, // Espressif USB-JTAG/Serial
+            0x2341, // Arduino
+        )
+        private val NON_CAMERA_IFACE_CLASSES = setOf(
+            UsbConstants.USB_CLASS_AUDIO,      // 1
+            UsbConstants.USB_CLASS_COMM,       // 2 (CDC)
+            UsbConstants.USB_CLASS_HID,        // 3
+            UsbConstants.USB_CLASS_PRINTER,    // 7
+            UsbConstants.USB_CLASS_MASS_STORAGE, // 8
+            UsbConstants.USB_CLASS_HUB,        // 9
+            UsbConstants.USB_CLASS_CDC_DATA,   // 10
+            UsbConstants.USB_CLASS_VIDEO,      // 14 (UVC)
+        )
+
         private const val TIMEOUT_CMD = 5000
         private const val TIMEOUT_DATA = 15000
-        /** 属性读取专用短超时：尼康机身对不支持的属性直接不回包，用默认 15s 会把界面卡死 */
-        const val PROP_TIMEOUT = 1500
+        /** 属性读取超时：给 2.5s 避免尼康机身短暂忙碌误判超时 */
+        const val PROP_TIMEOUT = 2500
         private const val USB_CLASS_STILL_IMAGE = 6
         private const val USB_SUBCLASS_PTP = 1
         private const val MAX_BULK_CHUNK = 16384
+        private const val MAX_CONSECUTIVE_IO_ERRORS = 3
+
+        // ---- 纯算法编解码工具（便于单元测试直接验证） ----
+
+        fun uint8(value: Int): ByteArray = byteArrayOf((value and 0xFF).toByte())
+
+        fun uint16(value: Int): ByteArray = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(value.toShort()).array()
+
+        fun uint32(value: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(value).array()
+
+        fun toUInt8(raw: ByteArray?): Int = if (raw != null && raw.isNotEmpty()) raw[0].toInt() and 0xFF else 0
+
+        fun toUInt16(raw: ByteArray?): Int = if (raw != null && raw.size >= 2)
+            (raw[0].toInt() and 0xFF) or ((raw[1].toInt() and 0xFF) shl 8) else 0
+
+        fun toUInt32(raw: ByteArray?): Int = if (raw != null && raw.size >= 4)
+            ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).int else 0
+
+        /** 按 PTP DataType 编码属性值（严格匹配字节长度，避免 STALL bulk OUT）。 */
+        fun encodePropValue(dataType: Int, value: Int): ByteArray = when (dataType) {
+            DT_INT8, DT_UINT8 -> uint8(value)
+            DT_INT16, DT_UINT16 -> uint16(value)
+            DT_INT64, DT_UINT64 -> ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                .putLong(value.toLong()).array()
+            else -> uint32(value)
+        }
+
+        fun decodePropValue(dataType: Int, raw: ByteArray?): Int = when (dataType) {
+            DT_INT8, DT_UINT8 -> toUInt8(raw)
+            DT_INT16, DT_UINT16 -> toUInt16(raw)
+            else -> toUInt32(raw)
+        }
+
+        /** 电量解析：PTP 标准 0x5001 是 1 字节 UINT8 (0..100)，兼容 2/4 字节扩展格式 */
+        fun batteryPercent(raw: ByteArray?): Int {
+            if (raw == null || raw.isEmpty()) return 0
+            val v = when {
+                raw.size == 1 -> toUInt8(raw)
+                raw.size == 2 -> toUInt16(raw)
+                else -> toUInt32(raw)
+            }
+            return v.coerceIn(0, 100)
+        }
+
+        /** 光圈解析：PTP 标准 0x5007 是 UINT16（f值×100，如 f/2.8 = 280）；兼容 4 字节 16.16 定点 */
+        fun fnumberText(raw: ByteArray?): String {
+            if (raw == null || raw.size < 2) return "—"
+            val f = if (raw.size == 2) {
+                toUInt16(raw) / 100.0
+            } else {
+                val u32 = toUInt32(raw)
+                when {
+                    u32 <= 0 || u32 == -1 -> 0.0
+                    u32 >= 65536 -> u32 / 65536.0
+                    else -> u32 / 100.0
+                }
+            }
+            return if (f in 0.5..128.0) "f/%.1f".format(java.util.Locale.US, f) else "—"
+        }
+
+        /**
+         * 标准 0x500D ExposureTime：PTP (PIMA 15740) 单位为 0.1ms（1/10000 秒，1s = 10000）。
+         */
+        fun secondsToPtpShutterRaw(sec: Double): Int {
+            if (sec <= 0) return -1
+            return (sec * 10000.0).roundToInt().coerceIn(1, Int.MAX_VALUE)
+        }
+
+        /** 是否需要走 B 门（Bulb）长曝光：超过机身常规最大快门（通常 30s）即自动切换 B 门 */
+        fun needsBulbMode(sec: Double, maxTimedSec: Double = DEFAULT_MAX_TIMED_SHUTTER_SEC): Boolean =
+            sec > maxTimedSec.coerceAtLeast(1.0) + 0.001
+
+        /** 原始快门值是否为 Bulb（0xFFFFFFFF） */
+        fun isBulbShutterRaw(v: Int): Boolean = v == NIKON_SHUTTER_BULB
+
+        /** 原始快门值是否为非定时特殊挡位（Bulb / Time / X250） */
+        fun isSpecialNikonShutterRaw(v: Int): Boolean =
+            v == NIKON_SHUTTER_BULB || v == NIKON_SHUTTER_TIME || v == NIKON_SHUTTER_X250
+
+        /** PropDesc 枚举表中是否包含 Bulb (0xFFFFFFFF) */
+        fun hasBulbInPropDesc(desc: PropDesc?): Boolean {
+            if (desc == null) return false
+            if (toUInt32(desc.currentRaw) == NIKON_SHUTTER_BULB) return true
+            return desc.enumValues.any { toUInt32(it) == NIKON_SHUTTER_BULB }
+        }
+
+        /** 曝光计时格式化（用于 B 门实时倒计时/进度显示） */
+        fun formatDurationClock(sec: Double): String {
+            val total = sec.coerceAtLeast(0.0).toLong()
+            val h = total / 3600
+            val m = (total % 3600) / 60
+            val s = total % 60
+            return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+        }
+
+        fun exposureText(raw: ByteArray?, dataType: Int): String {
+            if (raw == null || raw.isEmpty()) return "—"
+            if (dataType == DT_STRING) {
+                val sb = StringBuilder()
+                var i = 0
+                while (i + 1 < raw.size) {
+                    val c = (raw[i].toInt() and 0xFF) or ((raw[i + 1].toInt() and 0xFF) shl 8)
+                    if (c != 0) sb.append(c.toChar())
+                    i += 2
+                }
+                return sb.toString().ifBlank { "—" }
+            }
+            val v = toUInt32(raw)
+            if (v == NIKON_SHUTTER_BULB) return "Bulb"
+            if (v <= 0) return "—"
+            val sec = v / 10000.0
+            return formatShutterSeconds(sec)
+        }
+
+        /**
+         * 用户输入的秒数 -> 尼康 0xD100 原始值（高 16 位分子 << 16 | 低 16 位分母）。
+         * 正确支持 <1s（1/8000s..1/2s）与 >=1s（1s、1.3s、5s、15s、30s）的长曝光。
+         */
+        fun secondsToNikonShutterRaw(sec: Double): Int {
+            if (sec <= 0) return -1 // Bulb
+            val n: Int
+            val d: Int
+            if (sec >= 1.0) {
+                val nearestInt = kotlin.math.round(sec)
+                if (abs(sec - nearestInt) < 0.01) {
+                    n = nearestInt.toInt().coerceIn(1, 65535)
+                    d = 1
+                } else {
+                    val n10 = (sec * 10.0).roundToInt().coerceIn(1, 65535)
+                    val g = gcd(n10, 10)
+                    n = (n10 / g).coerceIn(1, 65535)
+                    d = (10 / g).coerceIn(1, 65535)
+                }
+            } else {
+                val den = kotlin.math.round(1.0 / sec)
+                if (den > 65535.0) {
+                    n = 1
+                    d = 65535
+                } else {
+                    n = 1
+                    d = den.toInt().coerceIn(1, 65535)
+                }
+            }
+            return ((n and 0xFFFF) shl 16) or (d and 0xFFFF)
+        }
+
+        private fun gcd(a: Int, b: Int): Int {
+            var x = abs(a)
+            var y = abs(b)
+            while (y != 0) {
+                val t = x % y
+                x = y
+                y = t
+            }
+            return if (x == 0) 1 else x
+        }
+
+        /** 尼康快门原始值 (num<<16)|den -> 秒 */
+        fun shutterRawToSec(v: Int): Double {
+            if (v == 0 || isSpecialNikonShutterRaw(v)) return 0.0
+            val n = (v ushr 16) and 0xFFFF
+            val d = v and 0xFFFF
+            return if (n > 0 && d > 0) n.toDouble() / d else (v.toDouble() / 10000.0)
+        }
+
+        /** 尼康 0xD100 快门属性显示 */
+        fun nikonShutterText(raw: ByteArray?): String {
+            if (raw == null || raw.size < 4) return "—"
+            val v = toUInt32(raw)
+            return when (v) {
+                0 -> "—"
+                NIKON_SHUTTER_BULB -> "Bulb"
+                NIKON_SHUTTER_TIME -> "Time"
+                NIKON_SHUTTER_X250 -> "X250"
+                else -> {
+                    val n = (v ushr 16) and 0xFFFF
+                    val d = v and 0xFFFF
+                    if (n == 0 || d == 0) return "—"
+                    when {
+                        d == 1 -> "${n}s"
+                        n == 1 -> "1/${d}s"
+                        n >= d -> formatShutterSeconds(n.toDouble() / d)
+                        else -> "$n/${d}s"
+                    }
+                }
+            }
+        }
+
+        fun formatShutterSeconds(sec: Double): String = when {
+            sec <= 0 -> "—"
+            sec < 0.5 -> "1/${kotlin.math.round(1.0 / sec).toLong().coerceAtLeast(1)}s"
+            abs(sec - kotlin.math.round(sec)) < 0.02 -> "${kotlin.math.round(sec).toLong()}s"
+            else -> "%.1fs".format(java.util.Locale.US, sec)
+        }
+
+        /** 尼康 0x90C7 GetEvent 数据集解析结果 */
+        data class NikonEventBatch(
+            val objectHandles: List<Int>,
+            val captureCompleted: Boolean,
+            val events: List<Pair<Int, Int>>,
+        )
+
+        /**
+         * 解析尼康 0x90C7 GetEvent 数据集：u16 count + count * { u16 eventCode, u32 param }。
+         * 仅 0x4002(ObjectAdded) 与 0xC101(ObjectAddedInSDRAM) 携带真实照片句柄；
+         * 0x400D(CaptureComplete) 与 0xC102 仅标志拍摄完成（参数是 TransactionID，绝不能当照片句柄）。
+         */
+        fun parseNikonEvents(d: ByteArray?): NikonEventBatch {
+            if (d == null || d.size < 2) return NikonEventBatch(emptyList(), false, emptyList())
+            val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
+            val count = bb.short.toInt() and 0xFFFF
+            if (count <= 0 || count > 256) return NikonEventBatch(emptyList(), false, emptyList())
+            val handles = ArrayList<Int>()
+            val all = ArrayList<Pair<Int, Int>>()
+            var captureDone = false
+            var i = 0
+            while (i < count && bb.remaining() >= 6) {
+                val ev = bb.short.toInt() and 0xFFFF
+                val value = bb.int
+                all += ev to value
+                when (ev) {
+                    EV_OBJECT_ADDED, EV_NIKON_OBJECT_ADDED_SDRAM -> {
+                        if (value != 0) handles += value
+                    }
+                    EV_CAPTURE_COMPLETE, EV_NIKON_CAPTURE_COMPLETE_SDRAM -> {
+                        captureDone = true
+                    }
+                }
+                i++
+            }
+            return NikonEventBatch(handles, captureDone, all)
+        }
+
+        /**
+         * 从 PTP 数据集里剥出完整 JPEG：
+         * - 从前往后找第一个 SOI (FF D8)
+         * - 从后往前找最后一个 EOI (FF D9)，避免在 EXIF 内嵌缩略图的 FF D9 处把主图截断！
+         */
+        fun extractJpegStatic(payload: ByteArray?): ByteArray? {
+            if (payload == null || payload.size < 4) return null
+            var start = -1
+            for (i in 0 until payload.size - 1) {
+                if ((payload[i].toInt() and 0xFF) == 0xFF && (payload[i + 1].toInt() and 0xFF) == 0xD8) {
+                    start = i; break
+                }
+            }
+            if (start < 0) return null
+            var end = payload.size
+            for (i in payload.size - 2 downTo start + 2) {
+                if ((payload[i].toInt() and 0xFF) == 0xFF && (payload[i + 1].toInt() and 0xFF) == 0xD9) {
+                    end = i + 2; break
+                }
+            }
+            return if (end > start + 2) payload.copyOfRange(start, end) else null
+        }
+
+        /** 解析 GetDevicePropDesc 数据集（FormFlag: 0x01=Range, 0x02=Enumeration） */
+        fun parsePropDescStatic(d: ByteArray): PropDesc? {
+            if (d.size < 7) return null
+            val cur = Cursor(d)
+            val prop = cur.u16()
+            val dataType = cur.u16()
+            val getSet = cur.u8()
+            val defaultRaw = cur.value(dataType)
+            val currentRaw = cur.value(dataType)
+            val formFlag = if (cur.remaining() > 0) cur.u8() else 0
+            var enums = emptyList<ByteArray>()
+            var rmin: ByteArray? = null
+            var rmax: ByteArray? = null
+            var rstep: ByteArray? = null
+            when (formFlag) {
+                0x01 -> {
+                    rmin = cur.value(dataType)
+                    rmax = cur.value(dataType)
+                    rstep = cur.value(dataType)
+                }
+                0x02 -> {
+                    val n = cur.u16()
+                    enums = (0 until minOf(n, 256)).map { cur.value(dataType) }
+                }
+            }
+            return PropDesc(prop, dataType, getSet == 0x00, defaultRaw, currentRaw, enums, rmin, rmax, rstep)
+        }
+
+        fun isLikelyPtpDevice(dev: UsbDevice): Boolean {
+            if (dev.vendorId in USB_SERIAL_VIDS) return false
+            if (dev.deviceClass == USB_CLASS_STILL_IMAGE) return true
+            var hasStillImage = false
+            var hasNonCamera = false
+            var hasPtpTriplet = false
+            for (i in 0 until dev.interfaceCount) {
+                val intf = runCatching { dev.getInterface(i) }.getOrNull() ?: continue
+                if (intf.interfaceClass == USB_CLASS_STILL_IMAGE) {
+                    hasStillImage = true
+                    break
+                }
+                if (intf.interfaceClass in NON_CAMERA_IFACE_CLASSES) {
+                    hasNonCamera = true
+                }
+                var hasBulkIn = false
+                var hasBulkOut = false
+                var hasIntIn = false
+                for (j in 0 until intf.endpointCount) {
+                    val ep = runCatching { intf.getEndpoint(j) }.getOrNull() ?: continue
+                    when (ep.type) {
+                        UsbConstants.USB_ENDPOINT_XFER_BULK -> {
+                            if (ep.direction == UsbConstants.USB_DIR_IN) hasBulkIn = true
+                            if (ep.direction == UsbConstants.USB_DIR_OUT) hasBulkOut = true
+                        }
+                        UsbConstants.USB_ENDPOINT_XFER_INT -> {
+                            if (ep.direction == UsbConstants.USB_DIR_IN) hasIntIn = true
+                        }
+                    }
+                }
+                if (hasBulkIn && hasBulkOut && hasIntIn) hasPtpTriplet = true
+            }
+            if (hasStillImage) return true
+            if (hasNonCamera) return false
+            if (dev.vendorId in KNOWN_CAMERA_VIDS) return true
+            return hasPtpTriplet
+        }
     }
 
     // ---- 结果模型 ----
@@ -136,7 +514,10 @@ class PtpCameraLink(private val ctx: Context) {
             manufacturer.contains("NIKON", ignoreCase = true)
         val supportLiveView: Boolean get() = OC_NIKON_START_LIVE_VIEW in operations
         val supportNikonCapture: Boolean get() = OC_NIKON_CAPTURE in operations ||
-            OC_NIKON_AF_CAPTURE_SDRAM in operations
+            OC_NIKON_AF_CAPTURE_SDRAM in operations ||
+            OC_NIKON_CAPTURE_REC_MEDIA in operations
+        val supportNikonBulbTerminate: Boolean get() = OC_NIKON_TERMINATE_CAPTURE in operations
+        val supportOpenCaptureTerminate: Boolean get() = OC_TERMINATE_OPEN_CAPTURE in operations
     }
 
     /** 一次 PTP 事务的结果 */
@@ -158,7 +539,6 @@ class PtpCameraLink(private val ctx: Context) {
         val readOnly: Boolean,
         val defaultRaw: ByteArray,
         val currentRaw: ByteArray,
-        /** 枚举/范围形式的候选值 */
         val enumValues: List<ByteArray> = emptyList(),
         val rangeMin: ByteArray? = null,
         val rangeMax: ByteArray? = null,
@@ -177,21 +557,38 @@ class PtpCameraLink(private val ctx: Context) {
         val message: String,
     )
 
-    /** 相机支持的快门范围（单位：秒）。读不到时 min/max 为 null，由 UI 用机型默认值兜底。 */
+    /** 相机支持的快门范围（单位：秒）。 */
     data class ShutterRange(
         val minSec: Double?,
         val maxSec: Double?,
         val source: String,
+        val supportsBulb: Boolean = true,
     ) {
-        val available: Boolean get() = minSec != null && minSec!! > 0
+        val available: Boolean get() = minSec != null && minSec > 0
     }
 
-    /** 一次性快照：参数 + 快门范围 + ISO 列表，全部串行读完，避免 UI 并发调用导致 PTP 事务交错 */
+    /** 一次性快照：参数 + 快门范围 + ISO 列表，全部串行读完且不重复查询同一 PropDesc */
     data class CameraSnapshot(
         val status: CameraStatus,
         val shutterRange: ShutterRange,
         val isoValues: List<Int>,
     )
+
+    /** 实时取景单帧结果：保留响应码以区分 DeviceBusy/NotReady 与 USB 掉线 */
+    data class LiveViewFrameResult(
+        val code: Int,
+        val data: ByteArray?,
+    ) {
+        val ok: Boolean get() = code == RC_OK && data != null
+        val isBusyOrNotReady: Boolean get() = code == RC_DEVICE_BUSY || code == RC_NIKON_NOT_READY
+        val isTransportError: Boolean get() = code == RC_LOCAL_IO || code == RC_SESSION_NOT_OPEN
+    }
+
+    // ---- 断联通知回调 ----
+
+    /** 当底层探测到 USB 物理断开或连续传输失败导致链路失效时触发 */
+    @Volatile
+    var onConnectionLost: ((String) -> Unit)? = null
 
     // ---- 内部状态 ----
 
@@ -206,64 +603,46 @@ class PtpCameraLink(private val ctx: Context) {
     private val transactionId = AtomicInteger(1)
     private var deviceInfo: DeviceInfo? = null
     private var lastError: String = ""
-    // 最近一次 bulk IN/OUT 的原始返回码，诊断报告里带出（0=超时 / -1=一般错误 / -2=设备断开 / -3=取消）
     private var lastBulkError: String = ""
-    /** 最近一次读容器的解析结果，诊断用 */
     private var lastReadInfo: String = ""
-    /** bulk IN 端点一个 USB packet 的字节数；读响应必须按这个大小申请 buffer */
     private var packetInSize: Int = 512
-    /** 上一次 packet 里超出当前容器的字节，留给下一个容器（相机可能合并发送） */
     private var pendingIn: ByteArray = ByteArray(0)
     private var nikonControlMode: Int = 0
     private var infoReadOk: Boolean = false
     private val handshakeLog = ArrayList<String>()
-    // 能力探测缓存：尼康机身对 Desc 基本都拒绝，读一次失败就记住，别每次刷新都重试拖慢界面
     private var cachedShutterRange: ShutterRange? = null
     private var cachedIsoValues: List<Int>? = null
-    // 尼康 0x90CA 报告的、本机真实支持的 vendor 属性码
     private var vendorPropCodes: IntArray = intArrayOf()
-    // 从 GetDevicePropDesc 枚举出的合法值（尼康只接受枚举里的值，不接受任意数字）
     private var shutterEnumValues: List<Int> = emptyList()
     private var isoEnumValues: List<Int> = emptyList()
     private var enumsLoaded: Boolean = false
-    /** 各属性的描述摘要（dataType / formFlag / 枚举数量 / 当前值），诊断用 */
+    private val propDescCache = LinkedHashMap<Int, PropDesc>()
+    private val propDescFailed = HashSet<Int>()
     private val propDescInfo = LinkedHashMap<Int, String>()
-    /** 最近一次写入属性的完整记录，诊断用 */
     private var lastWriteInfo: String = ""
-    /** 0x90C7 事件里上报的新照片句柄，拍后预览优先用它 */
     private val recentObjectHandles = ArrayList<Int>()
-    /** 端点 halt 恢复次数，诊断用 */
     private var haltRecoveries: Int = 0
+    private var consecutiveIoErrors: Int = 0
+    private var recordingMediaSwitchedToSdram: Boolean = false
+    private var getEventSupported: Boolean = true
+    private var bulbEnumSupported: Boolean = false
+    private val captureActive = AtomicBoolean(false)
 
     val isConnected: Boolean get() = connection != null && sessionId != 0
     val info: DeviceInfo? get() = deviceInfo
     val connectedDevice: UsbDevice? get() = device
     val isNikonCamera: Boolean get() = device?.vendorId == VID_NIKON || deviceInfo?.isNikon == true
+    val isCaptureActive: Boolean get() = captureActive.get()
     fun lastError(): String = lastError
+    fun lastWriteInfo(): String = lastWriteInfo
 
     // ---- USB 枚举 ----
 
-    /** 扫描总线上所有"看起来像 PTP 相机"的设备（含只有 bulk 端点但设备类为 0 的） */
+    /** 扫描总线上 PTP 相机设备（排除串口芯片 CH340/CP210x/FTDI 与 UVC 视频类，避免误抢赤道仪串口） */
     fun scan(): List<UsbDevice> {
         val mgr = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return emptyList()
         usbManager = mgr
-        return mgr.deviceList.values.filter { looksLikePtp(it) }
-    }
-
-    private fun looksLikePtp(dev: UsbDevice): Boolean {
-        // 尼康 D610 在 PTP 模式下设备类 = 6（Still Image），子类 1
-        if (dev.deviceClass == USB_CLASS_STILL_IMAGE && dev.deviceSubclass == USB_SUBCLASS_PTP) return true
-        // 有些机型把类放在接口上，或者干脆设备类为 0 —— 只要有 bulk in/out + 端点数足够也算候选
-        for (i in 0 until dev.interfaceCount) {
-            val intf = dev.getInterface(i)
-            if (intf.interfaceClass == USB_CLASS_STILL_IMAGE) return true
-            val hasBulkIn = (0 until intf.endpointCount).any { epOf(intf, it)?.direction == UsbConstants.USB_DIR_IN &&
-                epOf(intf, it)?.type == UsbConstants.USB_ENDPOINT_XFER_BULK }
-            val hasBulkOut = (0 until intf.endpointCount).any { epOf(intf, it)?.direction == UsbConstants.USB_DIR_OUT &&
-                epOf(intf, it)?.type == UsbConstants.USB_ENDPOINT_XFER_BULK }
-            if (hasBulkIn && hasBulkOut) return true
-        }
-        return false
+        return mgr.deviceList.values.filter { isLikelyPtpDevice(it) }
     }
 
     private fun epOf(intf: UsbInterface, index: Int): UsbEndpoint? =
@@ -282,7 +661,8 @@ class PtpCameraLink(private val ctx: Context) {
      */
     @Synchronized
     fun connect(dev: UsbDevice): String {
-        disconnect()
+        // 若旧连接存在，先快速断开（不阻塞 10s 等待已失效连接）
+        disconnect(graceful = isConnected && consecutiveIoErrors == 0)
         val mgr = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager
             ?: return "取不到 USB 服务".also { lastError = it }
         usbManager = mgr
@@ -292,7 +672,6 @@ class PtpCameraLink(private val ctx: Context) {
         val conn = mgr.openDevice(dev)
             ?: return "openDevice 失败：可能被其他 App 占用".also { lastError = it }
 
-        // 找到 PTP 接口与端点
         var picked: UsbInterface? = null
         var out: UsbEndpoint? = null
         var input: UsbEndpoint? = null
@@ -314,7 +693,6 @@ class PtpCameraLink(private val ctx: Context) {
                     }
                 }
             }
-            // 优先选 PTP 类接口；否则选第一个同时有 bulk in/out 的接口
             val ptpClass = intf.interfaceClass == USB_CLASS_STILL_IMAGE
             if ((ptpClass || picked == null) && o != null && inEp != null) {
                 picked = intf; out = o; input = inEp; intr = it
@@ -334,14 +712,14 @@ class PtpCameraLink(private val ctx: Context) {
         bulkOut = out
         bulkIn = input
         interruptIn = intr
-        // 关键：USB bulk 传输以 packet 为单位。缓冲小于 maxPacketSize 时，
-        // 相机发来的同一个包里剩余字节会被内核丢弃，之后所有事务 TID 全部错乱。
-        // DSLR Control+ 正是用 maxPacketInSize 一次性读整个包（见 PtpCamera$USBWorkerThread.handleCommand）。
-        // 这里取「至少 512、实际 8KB」：>= 一个 USB 包保证不丢字节，内核会自动把连续
-        // packet 组装进同一个 URB，实时取景几百 KB 的帧不必拆成几百次 bulkTransfer。
         packetInSize = maxOf(input.maxPacketSize, 8192).coerceIn(512, 65535)
         pendingIn = ByteArray(0)
         lastReadInfo = ""
+        lastBulkError = ""
+        consecutiveIoErrors = 0
+        recordingMediaSwitchedToSdram = false
+        bulbEnumSupported = false
+        getEventSupported = true
         device = dev
         sessionId = 0
         nikonControlMode = 0
@@ -349,39 +727,46 @@ class PtpCameraLink(private val ctx: Context) {
         transactionId.set(1)
 
         return try {
-            // ===== 握手顺序完全对齐 DSLR Control+ 的 NikonOpenSessionAction =====
-            // 它只有三步：OpenSession → 0x90CA GetVendorPropCodes → 0xD10B SetDevicePropValue(uint16,1)。
-            // 关键教训（来自真机诊断）：之前这里 drainStaleBulk() + waitNikonReady() 15 秒轮询，
-            // 连发几十条短超时事务，配合 bulkWrite 失败后的 CLEAR_FEATURE(HALT)，
-            // 把 bulk 通道彻底搞坏——诊断里 TID=28、之后所有命令 0x2002 tid=0 就是这么来的。
-            // 现在：不 drain、不轮询、不清 HALT，命令之间只留极短间隔。
+            // 1) 若端点处于上次异常遗留的 HALT 态，先经 EP0 GET_STATUS 精准核实后再清
+            clearEndpointIfHalted(out)
+            clearEndpointIfHalted(input)
+
+            // 2) 打开 PTP 会话（规范要求 OpenSession 使用 TID=0）
             val opened = openSessionRobust()
             if (!opened.first) {
-                disconnect()
-                return "OpenSession 失败：GeneralError（已重试 3 次，可先关掉 MTP/OTG Camera 再试）"
+                disconnect(graceful = false)
+                return "OpenSession 失败（已重试 3 次，可关闭系统 MTP/相册占用后重试）"
                     .also { lastError = it }
             }
             sessionId = opened.second
+            transactionId.set(1)
 
-            if (isNikonCamera) {
-                // 真机（D610）必须先发 0x90C2(1) 进入电脑控制模式，屏幕提示进入 PC 模式，
-                // 这是机身接受后续属性/快门指令的前提（v5.9.9 删掉后真机不进 PC 模式，以真机为准保留）。
-                val mode = setNikonPcMode(true)
-                Log.i(TAG, "Nikon PC mode(1) -> ${rcName(mode.code)}")
-                runCatching { Thread.sleep(150) }
-
-                // 以下两步严格对齐 DSLR Control+ 的 NikonOpenSessionAction：
-                // 1) 0x90CA 枚举 vendor 属性码
-                vendorPropCodes = getVendorPropCodes()
-                // 2) 0xD10B NikonRecordingMedia = uint16(1)（DSLR 反编译里 value=1 datatype=2）
-                val mediaOk = setDevicePropValue(DP_NIKON_RECORDING_MEDIA, uint16(1))
-                note("D10B-media(1)", if (mediaOk) Response(RC_OK, intArrayOf(), null) else Response(RC_GENERAL_ERROR, intArrayOf(), null))
-            }
-
-            // 设备信息在握手之后读；D610 可能不回，读不到不影响连接。
+            // 3) 读取 DeviceInfo，确认操作支持集（部分机身在进入 PC 模式后才返回，若为空则在 0x90C2 后再读一次）
             val infoResult = getDeviceInfoInternal()
             deviceInfo = infoResult?.let { parseDeviceInfo(it) }
             infoReadOk = deviceInfo != null
+
+            if (isNikonCamera) {
+                // 4) 尼康进入电脑控制模式（0x90C2(1)）
+                val ops = deviceInfo?.operations.orEmpty()
+                if (ops.isEmpty() || OC_NIKON_CHANGE_CAMERA_MODE in ops) {
+                    val mode = setNikonPcMode(true)
+                    Log.i(TAG, "Nikon PC mode(1) -> ${rcName(mode.code)}")
+                    runCatching { Thread.sleep(150) }
+                }
+
+                // 若进 PC 模式前未拿到 DeviceInfo，补读一次
+                if (!infoReadOk) {
+                    deviceInfo = getDeviceInfoInternal()?.let { parseDeviceInfo(it) }
+                    infoReadOk = deviceInfo != null
+                }
+
+                // 5) 枚举尼康真实支持的 vendor 属性码（0x90CA）
+                val opsAfter = deviceInfo?.operations.orEmpty()
+                if (opsAfter.isEmpty() || OC_NIKON_GET_VENDOR_PROPS in opsAfter) {
+                    vendorPropCodes = getVendorPropCodes()
+                }
+            }
 
             val name = deviceInfo?.let { "${it.manufacturer} ${it.model}".trim() }.takeUnless { it.isNullOrBlank() }
                 ?: runCatching { dev.productName }.getOrNull()?.takeUnless { it.isBlank() }
@@ -389,12 +774,11 @@ class PtpCameraLink(private val ctx: Context) {
             "OK:已连接 $name (VID %04X PID %04X)".format(dev.vendorId, dev.productId)
         } catch (t: Throwable) {
             Log.e(TAG, "connect failed", t)
-            disconnect()
+            disconnect(graceful = false)
             "连接异常：${t.message ?: t.javaClass.simpleName}".also { lastError = it }
         }
     }
 
-    /** 记录握手过程，诊断报告里会原样带出，方便真机定位 */
     private fun note(label: String, r: Response) {
         val line = "%s -> 0x%04X %s params=%s tid=%d".format(
             label, r.code and 0xFFFF, rcName(r.code),
@@ -407,74 +791,53 @@ class PtpCameraLink(private val ctx: Context) {
         Log.i(TAG, "PTP $line")
     }
 
-    /** 尼康开机就绪等待：最多 15 秒，避免机身只报 12 个操作时我们过早发命令 */
-    @Synchronized
-    private fun waitNikonReady() {
-        if (!isNikonCamera) return
-        val deadline = System.currentTimeMillis() + 15000
-        var attempt = 0
-        while (System.currentTimeMillis() < deadline) {
-            attempt++
-            val ready = transaction(OC_NIKON_GET_DEVICE_READY, timeoutMs = 2000)
-            note("90C8-ready#$attempt", ready)
-            if (ready.ok) break
-            // 有些机身就绪前连 DeviceReady 都不支持，用无害属性读代替探测
-            val battery = transaction(
-                OC_GET_DEVICE_PROP_VALUE, intArrayOf(DPC_BATTERY_LEVEL),
-                expectDataIn = true, timeoutMs = 2000
-            )
-            note("1015-battery#$attempt", battery)
-            if (battery.ok || battery.data != null) break
-            val infoProbe = transaction(OC_GET_DEVICE_INFO, expectDataIn = true, timeoutMs = 2000)
-            note("1001-info#$attempt", infoProbe)
-            if (infoProbe.ok && infoProbe.data != null) break
-            runCatching { Thread.sleep(400) }
-        }
-    }
-
-    /** 清掉上一次失败事务残留在 bulk-in 上的响应，避免 OpenSession 读到旧包 */
-    private fun drainStaleBulk() {
-        val conn = connection ?: return
-        val ep = bulkIn ?: return
-        repeat(6) {
-            val buf = ByteArray(512)
-            val n = conn.bulkTransfer(ep, buf, buf.size, 20)
-            if (n <= 0) return
-        }
-    }
-
-    /**
-     * 打开会话。相机可能已经被别的 App 打开过会话，这时会回 0x201E，
-     * 参数里带着已存在的 session id；直接复用它比盲目用 1 更稳。
-     */
     private fun openSessionRobust(): Pair<Boolean, Int> {
         repeat(3) { attempt ->
             val candidate = attempt + 1
-            // 对齐 DSLR Control+ 的 bulkTransfer 超时 10000ms：相机进 PC 模式切换期间响应慢，
-            // 短超时会让 OpenSession 在第一条就误判失败（诊断里 session=2 说明 candidate=1 就是被短超时坑了）。
-            val r = transaction(OC_OPEN_SESSION, intArrayOf(candidate), timeoutMs = 10000)
+            val r = transaction(
+                OC_OPEN_SESSION,
+                intArrayOf(candidate),
+                timeoutMs = 10000,
+                forcedTid = 0,
+            )
             note("1002-open#$candidate", r)
             if (r.ok) return true to candidate
             if (r.code == RC_SESSION_ALREADY_OPEN) {
                 val existing = r.param(0)
                 if (existing != 0) return true to existing
-                runCatching { transaction(OC_CLOSE_SESSION) }
+                runCatching { transaction(OC_CLOSE_SESSION, timeoutMs = 2000) }
+            } else if (r.code == RC_DEVICE_BUSY) {
+                runCatching { Thread.sleep(300) }
+            } else if (r.code == RC_LOCAL_IO) {
+                if (!isDeviceAliveOnControlPipe()) return false to 0
+                runCatching { Thread.sleep(200) }
             }
-            if (r.code == RC_DEVICE_BUSY) {
-                runCatching { Thread.sleep(250) }
-            }
-            // 不再 drain：短超时下读走的可能正是相机稍后发出的合法响应，只会造成 TID 错配。
         }
         return false to 0
     }
 
+    /** 断开连接；[graceful]=false 时直接关闭本地句柄，避免在死连接上卡住 10 秒。 */
     @Synchronized
-    fun disconnect() {
-        if (sessionId != 0 && connection != null) {
-            // 退出尼康 PC 控制，让相机面板恢复正常操作
-            if (nikonControlMode == 1) runCatching { setNikonPcMode(false) }
-            runCatching { transaction(OC_CLOSE_SESSION, intArrayOf()) }
+    fun disconnect(graceful: Boolean = true) {
+        if (graceful && sessionId != 0 && connection != null && consecutiveIoErrors == 0) {
+            if (recordingMediaSwitchedToSdram && isNikonCamera) {
+                runCatching { setNikonRecordingMedia(toSdram = false) }
+            }
+            if (nikonControlMode == 1) {
+                runCatching { transaction(OC_NIKON_CHANGE_CAMERA_MODE, intArrayOf(0), timeoutMs = 1500) }
+            }
+            runCatching { transaction(OC_CLOSE_SESSION, intArrayOf(), timeoutMs = 1500) }
         }
+        closeLocalResources()
+    }
+
+    /** USB 物理拔出或确认掉线时立刻释放本地句柄（绝不再向已拔出设备写 USB 指令） */
+    @Synchronized
+    fun forceCloseLocal() {
+        closeLocalResources()
+    }
+
+    private fun closeLocalResources() {
         sessionId = 0
         nikonControlMode = 0
         infoReadOk = false
@@ -485,10 +848,15 @@ class PtpCameraLink(private val ctx: Context) {
         shutterEnumValues = emptyList()
         isoEnumValues = emptyList()
         vendorPropCodes = intArrayOf()
+        propDescCache.clear()
+        propDescFailed.clear()
         synchronized(propDescInfo) { propDescInfo.clear() }
         recentObjectHandles.clear()
         lastWriteInfo = ""
         haltRecoveries = 0
+        consecutiveIoErrors = 0
+        recordingMediaSwitchedToSdram = false
+        bulbEnumSupported = false
         val conn = connection
         claimInterface?.let { runCatching { conn?.releaseInterface(it) } }
         runCatching { conn?.close() }
@@ -502,9 +870,103 @@ class PtpCameraLink(private val ctx: Context) {
         device = null
     }
 
+    // ---- USB EP0 控制管道探测与精准 HALT 恢复 ----
+
+    /**
+     * 通过 USB 2.0 标准 GET_STATUS(Endpoint) 查询端点是否真的处于 HALT(STALL) 状态：
+     * - 返回  1：确认 STALL（此时才允许发 CLEAR_FEATURE(ENDPOINT_HALT)）
+     * - 返回  0：端点健康（说明只是普通超时/相机忙碌，严禁清 HALT 以免搞乱 DATA0/DATA1 翻转位）
+     * - 返回 -1：EP0 控制传输失败（设备已物理拔出或 USB 链路断开）
+     */
+    private fun queryEndpointHalted(ep: UsbEndpoint): Int {
+        val conn = connection ?: return -1
+        val status = ByteArray(2)
+        val n = runCatching {
+            conn.controlTransfer(0x82, 0x00, 0x00, ep.address, status, 2, 500)
+        }.getOrDefault(-1)
+        if (n < 2) return -1
+        return status[0].toInt() and 0x01
+    }
+
+    /** 探测设备在 EP0 控制管道上是否仍然存活 */
+    private fun isDeviceAliveOnControlPipe(): Boolean {
+        val ep = bulkIn ?: bulkOut ?: return false
+        return queryEndpointHalted(ep) >= 0
+    }
+
+    /** 仅当端点经 EP0 证实处于 HALT 时才发 CLEAR_FEATURE(ENDPOINT_HALT) */
+    private fun clearEndpointIfHalted(ep: UsbEndpoint): Int {
+        val halted = queryEndpointHalted(ep)
+        if (halted <= 0) return halted
+        val cleared = clearHalt(ep)
+        haltRecoveries++
+        Log.w(TAG, "USB ep=0x%02X confirmed HALTED -> CLEAR_FEATURE=$cleared".format(ep.address))
+        return if (cleared >= 0) 1 else -1
+    }
+
+    /** PTP USB 类请求 GetDeviceStatus (0x67)：用于诊断设备是忙碌(0x2019)还是端点 STALL */
+    private fun ptpGetDeviceStatus(): Int? {
+        val conn = connection ?: return null
+        val intf = claimInterface ?: return null
+        val buf = ByteArray(64)
+        val n = runCatching {
+            conn.controlTransfer(0xA1, 0x67, 0x00, intf.id, buf, buf.size, 500)
+        }.getOrDefault(-1)
+        if (n < 4) return null
+        return (buf[2].toInt() and 0xFF) or ((buf[3].toInt() and 0xFF) shl 8)
+    }
+
+    /** PTP USB 类请求 CancelRequest (0x64)：取消卡死的事务，再短读排空残留字节 */
+    private fun ptpCancelTransaction(tid: Int) {
+        val conn = connection ?: return
+        val intf = claimInterface ?: return
+        val cancelPayload = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x4001.toShort()) // Cancellation Code
+            .putInt(tid)
+            .array()
+        runCatching {
+            conn.controlTransfer(0x21, 0x64, 0x00, intf.id, cancelPayload, cancelPayload.size, 500)
+        }
+        bulkIn?.let { clearEndpointIfHalted(it) }
+        bulkOut?.let { clearEndpointIfHalted(it) }
+        drainResidualBulkIn()
+    }
+
+    /** 短超时排空 bulk IN 上一次未读完的大帧残余字节，防止后续事务解析出非法容器长度 */
+    private fun drainResidualBulkIn() {
+        val conn = connection ?: return
+        val ep = bulkIn ?: return
+        pendingIn = ByteArray(0)
+        val buf = ByteArray(packetInSize)
+        repeat(16) {
+            val n = conn.bulkTransfer(ep, buf, buf.size, 30)
+            if (n <= 0) return
+        }
+    }
+
+    private fun clearHalt(ep: UsbEndpoint): Int {
+        val conn = connection ?: return -1
+        return runCatching {
+            conn.controlTransfer(0x02, 0x01, 0x00, ep.address, null, 0, 1000)
+        }.getOrDefault(-1)
+    }
+
+    /** 记录传输失败并在确认物理掉线 / 连续失败时触发断联通知 */
+    private fun recordIoFailure(reason: String, deviceGone: Boolean) {
+        consecutiveIoErrors++
+        lastError = reason
+        if (deviceGone || consecutiveIoErrors >= MAX_CONSECUTIVE_IO_ERRORS) {
+            val wasConnected = isConnected
+            closeLocalResources()
+            if (wasConnected) {
+                Log.w(TAG, "PTP link lost ($reason), notifying UI")
+                onConnectionLost?.invoke(reason)
+            }
+        }
+    }
+
     // ---- PTP 事务核心 ----
 
-    /** 构造 12 字节容器头 + 参数 */
     private fun container(type: Int, code: Int, tid: Int, params: IntArray): ByteArray {
         val len = 12 + params.size * 4
         val buf = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN)
@@ -516,60 +978,69 @@ class PtpCameraLink(private val ctx: Context) {
         return buf.array()
     }
 
-    private fun bulkWrite(data: ByteArray, timeout: Int): Boolean {
-        val conn = connection ?: return false.also { lastBulkError = "OUT: no connection" }
-        val ep = bulkOut ?: return false.also { lastBulkError = "OUT: no endpoint" }
+    private enum class WriteResult { OK, STALLED_ABORTED, IO_ERROR, DEVICE_GONE }
+
+    /**
+     * 写一个 PTP 容器到 bulk OUT：
+     * - 仅在 EP0 GET_STATUS 证实 bulk OUT STALL 时才清 OUT HALT；
+     * - 若处于 DATA_OUT 阶段 STALL（说明相机拒收参数并已在 bulk IN 排队错误响应），绝不重发 DATA_OUT 且绝不清 bulk IN！
+     * - 长度恰为 maxPacketSize 整数倍时补发 0 字节 ZLP（PTP/USB 规范要求）。
+     */
+    private fun bulkWrite(data: ByteArray, timeout: Int, isDataOutPhase: Boolean): WriteResult {
+        val conn = connection ?: return WriteResult.IO_ERROR.also { lastBulkError = "OUT: no connection" }
+        val ep = bulkOut ?: return WriteResult.IO_ERROR.also { lastBulkError = "OUT: no endpoint" }
         var off = 0
         while (off < data.size) {
             val chunk = minOf(data.size - off, MAX_BULK_CHUNK)
-            val slice = data.copyOfRange(off, off + chunk)
+            val slice = if (off == 0 && chunk == data.size) data else data.copyOfRange(off, off + chunk)
             var n = conn.bulkTransfer(ep, slice, slice.size, timeout)
             if (n < 0) {
-                // 机身拒绝一条 data-out（非法属性值/不支持的属性）时会 STALL bulk OUT 端点。
-                // USB 规范要求主机发 CLEAR_FEATURE(ENDPOINT_HALT) 才能继续，否则**之后每条命令
-                // 都写不进去**——真机表现就是「写入快门/ISO 失败后连实时预览都打不开」。
-                // DSLR Control+ 不需要这一步，是因为它写入的值永远是机身枚举里的合法值。
-                val clearedOut = clearHalt(ep)
-                val clearedIn = bulkIn?.let { clearHalt(it) } ?: 0
-                pendingIn = ByteArray(0)
-                haltRecoveries++
-                Log.w(TAG, "bulkWrite: OUT n=$n，清 HALT(OUT=$clearedOut IN=$clearedIn) 后重试")
-                n = conn.bulkTransfer(ep, slice, slice.size, timeout)
-                if (n < 0) {
-                    lastBulkError = "OUT n=$n（清 HALT 后仍失败）want=$chunk off=$off ep=0x%02X timeout=%d".format(ep.address, timeout)
-                    return false
+                val halted = queryEndpointHalted(ep)
+                if (halted < 0) {
+                    lastBulkError = "OUT n=$n EP0无响应(设备已断开) ep=0x%02X".format(ep.address)
+                    return WriteResult.DEVICE_GONE
+                }
+                if (halted == 1) {
+                    clearHalt(ep)
+                    haltRecoveries++
+                    if (isDataOutPhase) {
+                        // DATA_OUT 阶段被相机 STALL：相机已拒收本次写入，并会在 bulk IN 返回错误响应
+                        lastBulkError = "OUT DATA STALL(已清 OUT HALT，改读相机错误响应) ep=0x%02X".format(ep.address)
+                        Log.w(TAG, "bulkWrite: $lastBulkError")
+                        return WriteResult.STALLED_ABORTED
+                    }
+                    // 命令阶段遇残留 STALL：清 OUT 后重试一次
+                    n = conn.bulkTransfer(ep, slice, slice.size, timeout)
+                    if (n < 0) {
+                        lastBulkError = "OUT n=$n(清 OUT HALT 后仍失败) want=$chunk ep=0x%02X".format(ep.address)
+                        return WriteResult.IO_ERROR
+                    }
+                } else {
+                    // halted == 0：端点健康，只是超时；严禁清 HALT
+                    lastBulkError = "OUT n=$n 超时(端点未 STALL) want=$chunk timeout=$timeout"
+                    Log.w(TAG, "bulkWrite: $lastBulkError")
+                    return WriteResult.IO_ERROR
                 }
             }
             if (n != chunk) {
                 lastBulkError = "OUT n=$n want=$chunk off=$off ep=0x%02X timeout=%d".format(ep.address, timeout)
                 Log.w(TAG, "bulkWrite: $lastBulkError")
-                return false
+                return WriteResult.IO_ERROR
             }
             off += n
         }
-        return true
-    }
-
-    /** bmRequestType=0x02(OUT/STANDARD/ENDPOINT)、CLEAR_FEATURE(1)、ENDPOINT_HALT(0) */
-    private fun clearHalt(ep: UsbEndpoint): Int {
-        val conn = connection ?: return -1
-        return runCatching {
-            conn.controlTransfer(0x02, 0x01, 0x00, ep.address, null, 0, 1000)
-        }.getOrDefault(-1)
+        // PTP/USB 规范：发送总长度恰为 maxPacketSize 整数倍时补发 ZLP 结束容器
+        val maxPkt = ep.maxPacketSize.coerceAtLeast(64)
+        if (data.isNotEmpty() && data.size % maxPkt == 0) {
+            conn.bulkTransfer(ep, ByteArray(0), 0, timeout)
+        }
+        return WriteResult.OK
     }
 
     /**
-     * 读一个完整 USB packet。
-     *
-     * 必须按 bulk IN 端点的 maxPacketSize 申请 buffer：PTP 数据容器（DeviceInfo、
-     * DevicePropDesc、vendor 属性码…）都是几百字节，相机用一个 512 字节包发出来。
-     * 之前这里只申请"恰好需要的字节数"（先 12 字节读头），同一个包里剩余的字节
-     * 会被内核丢弃并残留在端点上，把后续所有事务的 TID 全部冲乱——表现就是
-     * 纯命令（0x90C2 进 PC 模式）能成功，但凡带数据阶段的读取一律 0x2002。
-     * DSLR Control+ 的 PtpCamera$USBWorkerThread.handleCommand 正是用 maxPacketInSize
-     * 缓冲一次读整个包，再解析长度、用 UsbRequest 队列补齐剩余。
-     *
-     * 返回空数组表示 ZLP（容器长度恰为包长整数倍时相机补的空包），调用方跳过即可。
+     * 读一个完整 USB packet：
+     * - 返回 ByteArray(0) 表示 ZLP；
+     * - 返回 null 表示超时/错误，绝不在未确认 STALL 时盲目发 CLEAR_FEATURE(HALT)。
      */
     private fun readPacket(timeout: Int): ByteArray? {
         val conn = connection ?: return null.also { lastBulkError = "IN: no connection" }
@@ -582,23 +1053,36 @@ class PtpCameraLink(private val ctx: Context) {
         val buf = ByteArray(packetInSize)
         val n = conn.bulkTransfer(ep, buf, buf.size, timeout)
         if (n < 0) {
-            val cleared = clearHalt(ep)
-            lastBulkError = "IN n=$n want=${buf.size} pkt=$packetInSize ep=0x%02X timeout=%d CLEAR_FEATURE=$cleared".format(ep.address, timeout)
-            Log.w(TAG, "readPacket: $lastBulkError")
+            val halted = queryEndpointHalted(ep)
+            when (halted) {
+                -1 -> {
+                    lastBulkError = "IN n=$n EP0无响应(设备已断开) ep=0x%02X".format(ep.address)
+                    Log.w(TAG, "readPacket: $lastBulkError")
+                    recordIoFailure("USB 设备已断开", deviceGone = true)
+                }
+                1 -> {
+                    val cleared = clearHalt(ep)
+                    haltRecoveries++
+                    lastBulkError = "IN n=$n 确认 STALL 已清 HALT=$cleared ep=0x%02X".format(ep.address)
+                    Log.w(TAG, "readPacket: $lastBulkError")
+                }
+                else -> {
+                    val st = ptpGetDeviceStatus()
+                    lastBulkError = "IN n=$n 超时(端点健康, status=%s) timeout=%d".format(
+                        st?.let { rcName(it) } ?: "无", timeout
+                    )
+                    Log.w(TAG, "readPacket: $lastBulkError")
+                }
+            }
             return null
         }
         if (n == 0) return ByteArray(0)
         return buf.copyOf(n)
     }
 
-    /**
-     * 读一个完整 PTP 容器：按 USB packet 连续读，先攒够 12 字节头解析 length，
-     * 再攒够 length 字节；多读的字节缓存到 pendingIn，供紧随其后的响应容器使用。
-     */
-    private fun readContainer(timeout: Int): Response? {
+    private fun readContainer(timeout: Int, tidForCancel: Int): Response? {
         val acc = ByteArrayOutputStream()
         var zeros = 0
-        // 1) 攒够容器头
         while (acc.size() < 12) {
             val p = readPacket(timeout) ?: return null
             if (p.isEmpty()) {
@@ -617,18 +1101,26 @@ class PtpCameraLink(private val ctx: Context) {
         val type = bb.short.toInt() and 0xFFFF
         val code = bb.short.toInt() and 0xFFFF
         val tid = bb.int
-        if (length < 12 || length > 32 * 1024 * 1024) {
-            lastBulkError = "IN: 非法容器长度=$length type=$type head=" +
+        if (length < 12 || length > 32 * 1024 * 1024 ||
+            (type != CT_RESPONSE && type != CT_DATA && type != CT_EVENT)
+        ) {
+            lastBulkError = "IN: 非法容器 length=$length type=$type head=" +
                 head.take(12).joinToString(" ") { "%02X".format(it) }
-            Log.w(TAG, "bad container length=$length type=$type")
+            Log.w(TAG, "bad container $lastBulkError -> cancel & drain")
+            ptpCancelTransaction(tidForCancel)
             return null
         }
-        // 2) 攒够整个容器（数据容器可能跨多个 packet）
         while (acc.size() < length) {
-            val p = readPacket(timeout) ?: return null
+            val p = readPacket(timeout)
+            if (p == null) {
+                // 读大帧中途失败：若设备仍在线，取消事务并排空残留字节，避免污染下一次读头
+                if (connection != null) ptpCancelTransaction(tidForCancel)
+                return null
+            }
             if (p.isEmpty()) {
                 if (++zeros > 3) {
                     lastBulkError = "IN: 连续空包，容器长度=$length 已收=${acc.size()}"
+                    if (connection != null) ptpCancelTransaction(tidForCancel)
                     return null
                 }
                 continue
@@ -640,24 +1132,16 @@ class PtpCameraLink(private val ctx: Context) {
         val rest = all.copyOfRange(12, length)
         pendingIn = if (all.size > length) all.copyOfRange(length, all.size) else ByteArray(0)
         lastReadInfo = "len=$length type=$type code=0x%04X tid=$tid got=${all.size} leftover=${pendingIn.size} pkt=$packetInSize".format(code)
-        // 数据容器：data 统一返回"剥掉 12 字节头之后的 payload"，让上层解析数据集时不必再处理头
         val data = if (type == CT_DATA) rest else null
         val count = rest.size / 4
         val params = IntArray(count) { i ->
             ByteBuffer.wrap(rest, i * 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
         }
-        // 响应容器的"code"字段其实是 response code；事件容器 code 是事件码
-        return Response(code, params, data, tid, type).also {
-            if (type != CT_RESPONSE && type != CT_DATA && type != CT_EVENT) {
-                Log.w(TAG, "unexpected container type=$type")
-            }
-        }
+        return Response(code, params, data, tid, type)
     }
 
     /**
      * 执行一个 PTP 事务。
-     * @param dataOut 数据输出阶段（SetDevicePropValue 等）要发送的字节；null 表示无数据输出
-     * @param expectDataIn 是否期望相机回传数据容器（GetDeviceInfo / GetDevicePropValue / GetLiveViewImg 等）
      */
     @Synchronized
     fun transaction(
@@ -666,52 +1150,96 @@ class PtpCameraLink(private val ctx: Context) {
         dataOut: ByteArray? = null,
         expectDataIn: Boolean = false,
         timeoutMs: Int = TIMEOUT_CMD,
+        forcedTid: Int? = null,
     ): Response {
         if (connection == null) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
-        val tid = transactionId.getAndIncrement().let { if (it <= 0) 1 else it }
+        val tid = forcedTid ?: transactionId.getAndIncrement().let { if (it <= 0) 1 else it }
         val dataTimeout = if (timeoutMs == TIMEOUT_CMD) TIMEOUT_DATA else timeoutMs
-        if (!bulkWrite(container(CT_COMMAND, opCode, tid, params), timeoutMs)) {
-            // 带上 tid：以前这里不带，诊断里显示 tid=0 会被误读成相机没分配事务号
-            return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
-        }
-        if (dataOut != null) {
-            // 数据容器头：长度 = 12 + payload；type=DATA；code 与操作码相同；tid 相同
-            val framed = ByteBuffer.allocate(12 + dataOut.size).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(12 + dataOut.size).putShort(CT_DATA.toShort())
-                .putShort(opCode.toShort()).putInt(tid).put(dataOut).array()
-            if (!bulkWrite(framed, dataTimeout)) {
+
+        when (bulkWrite(container(CT_COMMAND, opCode, tid, params), timeoutMs, isDataOutPhase = false)) {
+            WriteResult.OK -> Unit
+            WriteResult.DEVICE_GONE -> {
+                recordIoFailure("命令发送失败：USB 设备已断开", deviceGone = true)
+                return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+            }
+            else -> {
+                recordIoFailure("命令发送失败：$lastBulkError", deviceGone = false)
                 return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
             }
         }
+
+        if (dataOut != null) {
+            val framed = ByteBuffer.allocate(12 + dataOut.size).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(12 + dataOut.size).putShort(CT_DATA.toShort())
+                .putShort(opCode.toShort()).putInt(tid).put(dataOut).array()
+            when (bulkWrite(framed, dataTimeout, isDataOutPhase = true)) {
+                WriteResult.OK -> Unit
+                WriteResult.STALLED_ABORTED -> {
+                    // 相机拒收数据阶段但可能仍在 bulk IN 发回了具体错误响应码，继续往下读响应阶段！
+                }
+                WriteResult.DEVICE_GONE -> {
+                    recordIoFailure("数据发送失败：USB 设备已断开", deviceGone = true)
+                    return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+                }
+                WriteResult.IO_ERROR -> {
+                    recordIoFailure("数据发送超时：$lastBulkError", deviceGone = false)
+                    return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+                }
+            }
+        }
+
         var dataContainer: Response? = null
         if (expectDataIn) {
             for (i in 0 until 4) {
-                val c = readContainer(dataTimeout) ?: return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+                val c = readContainer(dataTimeout, tid)
+                if (c == null) {
+                    if (connection != null) recordIoFailure("读数据阶段失败：$lastBulkError", deviceGone = false)
+                    return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+                }
                 if (c.tid != tid && c.tid != 0) {
                     Log.w(TAG, "跳过旧数据容器 tid=${c.tid} 期望=$tid")
                     continue
                 }
-                // 不支持/失败的操作只会回响应容器，没有数据阶段。直接返回，别再等一个不存在的响应。
                 if (c.type == CT_RESPONSE || c.type == CT_EVENT) {
+                    consecutiveIoErrors = 0
                     return c.copy(tid = tid)
                 }
                 dataContainer = c
                 break
             }
-            if (dataContainer == null) return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+            if (dataContainer == null) {
+                if (connection != null) recordIoFailure("未收到匹配 TID=$tid 的数据容器", deviceGone = false)
+                return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+            }
         }
+
         var response: Response? = null
         for (i in 0 until 5) {
-            val c = readContainer(timeoutMs) ?: return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+            val c = readContainer(timeoutMs, tid)
+            if (c == null) {
+                if (connection != null) recordIoFailure("读响应阶段失败：$lastBulkError", deviceGone = false)
+                return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+            }
             if (c.tid == tid || c.tid == 0) {
                 response = c
                 break
             }
             Log.w(TAG, "跳过旧响应 tid=${c.tid} 期望=$tid code=0x%04X".format(c.code))
         }
-        val resp = response ?: return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+        val resp = response ?: run {
+            if (connection != null) recordIoFailure("未收到匹配 TID=$tid 的响应容器", deviceGone = false)
+            return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
+        }
+
+        consecutiveIoErrors = 0
+        // 若相机回报会话已失效，及时通知上层（避免假连接）
+        if (resp.code == RC_SESSION_NOT_OPEN && opCode != OC_OPEN_SESSION) {
+            val wasConnected = isConnected
+            closeLocalResources()
+            if (wasConnected) onConnectionLost?.invoke("相机已关闭 PTP 会话 (0x2003)")
+            return resp.copy(tid = tid)
+        }
         return if (dataContainer != null) {
-            // 保留数据阶段拿到的 payload；响应码用响应容器的
             Response(resp.code, resp.params, dataContainer.data, tid)
         } else resp.copy(tid = tid)
     }
@@ -725,22 +1253,13 @@ class PtpCameraLink(private val ctx: Context) {
     // ---- 设备信息解析 ----
 
     private fun parseDeviceInfo(raw: ByteArray): DeviceInfo {
-        // PTP(PIMA 15740) 的 DeviceInfo 数据集：
-        // StandardVersion u16, VendorExtensionID u32, VendorExtensionVersion u16,
-        // VendorExtensionDesc string, FunctionalMode u16,
-        // OpsSupported / EventsSupported / PropsSupported / CaptureFormats / ImageFormats
-        //   —— 都是「u32 count + N 个 **u16** 元素」（之前误按 u32 元素读，每个数组多吃一倍
-        //      字节，后面的 Manufacturer/Model 被读到二进制数据上，界面显示成缅甸文乱码），
-        // Manufacturer string, Model string, DeviceVersion string, SerialNumber string
         val u16Parsed = parseDeviceInfoWith(raw, sixteenBitItems = true)
         if (looksLikeText(u16Parsed.manufacturer) || looksLikeText(u16Parsed.model)) return u16Parsed
-        // 极少数厂商把数组元素写成 u32，回退解析一次，避免矫枉过正
         val u32Parsed = parseDeviceInfoWith(raw, sixteenBitItems = false)
         if (looksLikeText(u32Parsed.manufacturer) || looksLikeText(u32Parsed.model)) return u32Parsed
         return u16Parsed
     }
 
-    /** 厂商/型号应是可打印文本；出现大量西亚/东南亚文字或私用区码位说明解析错位 */
     private fun looksLikeText(s: String): Boolean {
         if (s.isBlank()) return false
         val weird = s.count { c ->
@@ -778,27 +1297,9 @@ class PtpCameraLink(private val ctx: Context) {
         )
     }
 
-    /** 从 PTP 数据集里剥出 JPEG：尼康实时取景帧前面带一段厂商图像信息头 */
-    fun extractJpeg(payload: ByteArray?): ByteArray? {
-        if (payload == null || payload.size < 4) return null
-        var start = -1
-        for (i in 0 until payload.size - 1) {
-            if ((payload[i].toInt() and 0xFF) == 0xFF && (payload[i + 1].toInt() and 0xFF) == 0xD8) {
-                start = i; break
-            }
-        }
-        if (start < 0) return null
-        var end = payload.size
-        for (i in start + 2 until payload.size - 1) {
-            if ((payload[i].toInt() and 0xFF) == 0xFF && (payload[i + 1].toInt() and 0xFF) == 0xD9) {
-                end = i + 2; break
-            }
-        }
-        return payload.copyOfRange(start, end)
-    }
+    fun extractJpeg(payload: ByteArray?): ByteArray? = extractJpegStatic(payload)
 
-    /** PTP 数据集顺序读取游标 */
-    private class Cursor(private val b: ByteArray) {
+    internal class Cursor(private val b: ByteArray) {
         private var pos = 0
         fun remaining(): Int = b.size - pos
         fun u8(): Int = if (pos + 1 <= b.size) (b[pos++].toInt() and 0xFF) else 0
@@ -809,20 +1310,14 @@ class PtpCameraLink(private val ctx: Context) {
         }
         fun u32(): Long {
             if (pos + 4 > b.size) return 0
-            val v = (u16().toLong()) or ((u16().toLong()) shl 16)
-            return v
+            return (u16().toLong()) or ((u16().toLong()) shl 16)
         }
-        /** u32 count + N 个元素；sixteenBitItems=true 时元素为 u16（PTP DeviceInfo 标准） */
         fun array(sixteenBitItems: Boolean): List<Int> {
             val n = u32().toInt()
             if (n < 0 || n > 4096) return emptyList()
             return (0 until n).map { if (sixteenBitItems) u16() else u32().toInt() }
         }
         fun string(): String {
-            // PTP String = u8 count（**含结尾 null**）+ count 个 UTF-16LE 字符。
-            // 之前只读 count-1 个，漏掉结尾 null 的 2 字节，导致后面 5 个数组整体前移 2 字节：
-            // ops count 被读成巨大值→空列表，Manufacturer/Model 正好落到 OperationsSupported
-            // 数组里（0x1014/0x1015/0x90C2 被当成缅甸文/CJK 显示）。
             val count = u8()
             if (count <= 0) return ""
             if (pos + count * 2 > b.size) {
@@ -836,8 +1331,6 @@ class PtpCameraLink(private val ctx: Context) {
             }
             return sb.toString()
         }
-
-        /** 按 PTP 数据类型取一个值（返回原始小端字节） */
         fun value(type: Int): ByteArray {
             val size = when (type) {
                 DT_INT8, DT_UINT8 -> 1
@@ -845,7 +1338,6 @@ class PtpCameraLink(private val ctx: Context) {
                 DT_INT32, DT_UINT32 -> 4
                 DT_INT64, DT_UINT64 -> 8
                 DT_STRING -> {
-                    // 同 string()：count 含结尾 null，必须走满 count*2 字节
                     val count = u8()
                     if (count <= 0) return byteArrayOf(0)
                     val bytes = ByteArray(count * 2)
@@ -863,21 +1355,13 @@ class PtpCameraLink(private val ctx: Context) {
 
     // ---- 属性读写 ----
 
-    /**
-     * 0x90CA GetVendorPropCodes：返回尼康机身真实支持的 vendor 属性码列表（u16 数组）。
-     * DSLR Control+ 在 OpenSession 后第一件事就是读它，之后只对这个列表里的属性发 GetDevicePropDesc。
-     */
     @Synchronized
     fun getVendorPropCodes(): IntArray {
-        // 握手关键数据，给 5s（不是属性探测的 1.5s）：DSLR Control+ 读这一步用 10s。
         val r = transaction(OC_NIKON_GET_VENDOR_PROPS, expectDataIn = true, timeoutMs = 5000)
         note("90CA-vendorProps", r)
-        if (!r.ok || r.data == null || r.data!!.isEmpty()) return intArrayOf()
-        val d = r.data!!
+        if (!r.ok || r.data == null || r.data.isEmpty()) return intArrayOf()
+        val d = r.data
         val out = ArrayList<Int>()
-        // 数据集格式（对齐 DSLR Control+ 的 PacketUtil.readU16Array）：
-        // u32 count，随后 count 个 u16 属性码。以前从第 0 字节直接按 u16 读，
-        // 会把 count 的低 16 位当成第一个属性码，导致整张列表错位。
         val count = if (d.size >= 4) {
             ByteBuffer.wrap(d, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceIn(0, 4096)
         } else 0
@@ -892,50 +1376,36 @@ class PtpCameraLink(private val ctx: Context) {
         return out.toIntArray()
     }
 
-    /** 读属性描述：类型、只读、当前值、枚举/范围 */
+    /** 读属性描述（支持按连接期缓存，避免同一次刷新重复查同一个 Desc） */
     @Synchronized
-    fun getDevicePropDesc(code: Int, timeoutMs: Int = PROP_TIMEOUT): PropDesc? {
+    fun getDevicePropDesc(code: Int, timeoutMs: Int = PROP_TIMEOUT, forceRefresh: Boolean = false): PropDesc? {
+        if (!forceRefresh) {
+            propDescCache[code]?.let { return it }
+            if (code in propDescFailed) return null
+        }
         val r = transaction(OC_GET_DEVICE_PROP_DESC, intArrayOf(code), expectDataIn = true, timeoutMs = timeoutMs)
         note("1014-desc-${codeHex(code)}", r)
         if (!r.ok || r.data == null) {
+            if (r.code == RC_OPERATION_NOT_SUPPORTED || r.code == RC_DEVICE_PROP_NOT_SUPPORTED ||
+                r.code == RC_PARAMETER_NOT_SUPPORTED
+            ) {
+                propDescFailed += code
+            }
             Log.w(TAG, "GetDevicePropDesc ${codeHex(code)} -> ${rcName(r.code)}")
             return null
         }
-        val d = r.data
-        // 最小结构 = prop(2)+datatype(2)+getSet(1)+default(1)+current(1)，UINT8 属性只有 7 字节
-        if (d.size < 7) return null
-        val cur = Cursor(d)
-        val prop = cur.u16()
-        val dataType = cur.u16()
-        val getSet = cur.u8()
-        val defaultRaw = cur.value(dataType)
-        val currentRaw = cur.value(dataType)
-        val formFlag = if (cur.remaining() > 0) cur.u8() else 0
-        var enums = emptyList<ByteArray>()
-        var rmin: ByteArray? = null
-        var rmax: ByteArray? = null
-        var rstep: ByteArray? = null
-        // PTP(PIMA 15740) DevicePropDesc 的 FormFlag：0x00=None, **0x01=Range, 0x02=Enumeration**。
-        // 之前两者写反了：快门实际是 Range，min 的低 16 位被当成「枚举个数」所以只得到 2 个值；
-        // ISO 实际是 Enumeration，被当成 Range 读所以一个合法值都没有 → 写入非法值被机身拒绝。
-        when (formFlag) {
-            0x01 -> { // Range: min / max / step
-                rmin = cur.value(dataType)
-                rmax = cur.value(dataType)
-                rstep = cur.value(dataType)
-            }
-            0x02 -> { // Enumeration: u16 count + N 个值
-                val n = cur.u16()
-                enums = (0 until minOf(n, 256)).map { cur.value(dataType) }
-            }
-        }
+        val parsed = parsePropDescStatic(r.data) ?: return null
+        propDescCache[code] = parsed
+        propDescFailed.remove(code)
         synchronized(propDescInfo) {
-            propDescInfo[code] = "dt=0x%04X form=0x%02X enums=%d cur=%s".format(
-                dataType, formFlag, enums.size,
-                (currentRaw ?: ByteArray(0)).joinToString("") { "%02X".format(it) }
+            propDescInfo[code] = "dt=0x%04X ro=%s enums=%d cur=%s".format(
+                parsed.dataType,
+                if (parsed.readOnly) "Y" else "N",
+                parsed.enumValues.size,
+                parsed.currentRaw.joinToString("") { "%02X".format(it) }
             )
         }
-        return PropDesc(prop, dataType, getSet == 0x00, defaultRaw, currentRaw, enums, rmin, rmax, rstep)
+        return parsed
     }
 
     @Synchronized
@@ -953,10 +1423,6 @@ class PtpCameraLink(private val ctx: Context) {
         }
     }
 
-    /**
-     * 尼康很多机型（含 D610）对 GetDevicePropDesc 返回 0x2002，
-     * 但 GetDevicePropValue 仍能读。描述失败时按已知类型兜底，保证界面能显示参数。
-     */
     @Synchronized
     fun getDeviceProp(code: Int, timeoutMs: Int = PROP_TIMEOUT): PropDesc? {
         getDevicePropDesc(code, timeoutMs)?.let { return it }
@@ -966,77 +1432,25 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     private fun guessDataType(code: Int): Int = when (code) {
-        DPC_EXPOSURE_INDEX -> DT_UINT16
-        DPC_BATTERY_LEVEL -> DT_UINT8
-        DPC_FNUMBER, DPC_EXPOSURE_TIME, DPC_EXPOSURE_BIAS -> DT_UINT32
+        DPC_BATTERY_LEVEL, DP_NIKON_RECORDING_MEDIA -> DT_UINT8
+        DPC_EXPOSURE_INDEX, DPC_FNUMBER -> DT_UINT16
+        DPC_EXPOSURE_TIME, DPC_EXPOSURE_BIAS, DP_NIKON_SHUTTER -> DT_UINT32
         else -> DT_UINT32
     }
 
-    // ---- 数值编解码辅助（供 UI 层读写光圈/快门/ISO） ----
-
-    fun uint16(value: Int): ByteArray = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN)
-        .putShort(value.toShort()).array()
-
-    fun uint32(value: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-        .putInt(value).array()
-
-    /** 光圈是 16.16 定点有理数，如 f/2.8 -> 280 (0x0118) 需按 16.16 编码为 2.8*65536 */
-    fun rational1632(numerator: Int, denominator: Int): ByteArray =
-        ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-            .putInt((numerator.toLong() * 65536 / denominator).toInt()).array()
-
-    fun toUInt16(raw: ByteArray?): Int = if (raw != null && raw.size >= 2)
-        (raw[0].toInt() and 0xFF) or ((raw[1].toInt() and 0xFF) shl 8) else 0
-
-    fun toUInt32(raw: ByteArray?): Int = if (raw != null && raw.size >= 4)
-        ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).int else 0
-
-    /** 光圈 16.16 -> 浮点显示 */
-    fun fnumberText(raw: ByteArray?): String {
-        if (raw == null || raw.size < 4) return "—"
-        val fixed = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).int
-        val f = fixed / 65536.0
-        return if (f > 0) "f/%.1f".format(f) else "—"
+    /** 按机身真实属性类型切换尼康记录介质（0xD10B 为 1 字节 DT_UINT8：0=SD卡，1=SDRAM） */
+    @Synchronized
+    private fun setNikonRecordingMedia(toSdram: Boolean): Boolean {
+        if (!isNikonCamera) return false
+        if (vendorPropCodes.isNotEmpty() && DP_NIKON_RECORDING_MEDIA !in vendorPropCodes) return false
+        val target = if (toSdram) 1 else 0
+        val ok = writePropSmart(DP_NIKON_RECORDING_MEDIA, target) { v -> abs(v - target).toDouble() }
+        if (ok) recordingMediaSwitchedToSdram = toSdram
+        return ok
     }
 
-    /** 曝光时间：PTP 可能是 u32 毫秒，也可能是字符串（如 "1/250"） */
-    fun exposureText(raw: ByteArray?, dataType: Int): String {
-        if (raw == null || raw.isEmpty()) return "—"
-        if (dataType == DT_STRING) {
-            val sb = StringBuilder()
-            var i = 0
-            while (i + 1 < raw.size) {
-                val c = (raw[i].toInt() and 0xFF) or ((raw[i + 1].toInt() and 0xFF) shl 8)
-                if (c != 0) sb.append(c.toChar())
-                i += 2
-            }
-            return sb.toString().ifBlank { "—" }
-        }
-        val v = toUInt32(raw)
-        return when {
-            // 尼康机身常把 0xFFFFFFFF/-1 当作"当前值未就绪/不支持"返回，不是真的 B 门。
-            // 真机实测 shoot 前读到该值会误导用户，统一按"无数据"处理。
-            v == 0xFFFFFFFF.toInt() || v == -1 -> "—"
-            v <= 0 -> "—"
-            v < 1000 -> "%dms".format(v)
-            else -> "%.1fs".format(v / 1000.0)
-        }
-    }
+    // ---- 能力查询：快门范围 / ISO 列表 ----
 
-    /** 尼康 0xD100 快门属性：高 16 位分子，低 16 位分母 */
-    fun nikonShutterText(raw: ByteArray?): String {
-        val v = toUInt32(raw)
-        // 同上：0xFFFFFFFF 多为"无数据/未就绪"，按 — 处理，不再误显示 B 门
-        if (v == 0 || v == -1 || v == 0xFFFFFFFF.toInt()) return "—"
-        val n = (v ushr 16) and 0xFFFF
-        val d = v and 0xFFFF
-        if (d == 0) return "—"
-        return if (n == 1) "1/%ds".format(d) else "%d/%ds".format(n, d)
-    }
-
-    // ---- 能力查询：快门范围 / ISO 列表（供 UI 防呆与选择） ----
-
-    /** 把属性原始值换算成秒。支持尼康 0xD100 分子/分母、标准 0x500D 毫秒、以及 "1/8000" 字符串。 */
     private fun shutterRawToSeconds(raw: ByteArray?, code: Int, dataType: Int): Double? {
         if (raw == null || raw.isEmpty()) return null
         if (dataType == DT_STRING) {
@@ -1054,55 +1468,65 @@ class PtpCameraLink(private val ctx: Context) {
                 val den = p.getOrNull(1)?.toDoubleOrNull() ?: return null
                 return if (den > 0) num / den else null
             }
-            return txt.toDoubleOrNull()?.let { if (it > 1000) it / 1000.0 else it }
+            return txt.toDoubleOrNull()?.let { if (it > 1000) it / 10000.0 else it }
         }
         val v = toUInt32(raw)
-        if (v == 0 || v == -1 || v == 0xFFFFFFFF.toInt()) return null // B 门/无效，不参与最小快门比较
+        if (v == 0 || isSpecialNikonShutterRaw(v)) return null
         return if (code == DP_NIKON_SHUTTER) {
             val n = (v ushr 16) and 0xFFFF
             val d = v and 0xFFFF
             if (n > 0 && d > 0) n.toDouble() / d else null
         } else {
-            // 标准 0x500D：单位毫秒
-            v.toDouble() / 1000.0
+            // PTP 标准 0x500D：单位 0.1ms (1/10000s)
+            v.toDouble() / 10000.0
         }
     }
 
-    /**
-     * 读取相机支持的最小/最大快门（秒）。
-     * 尼康机身常拒绝 Desc，读不到时用 D610 机型默认值 1/8000s 兜底，source 会标明来源。
-     */
     @Synchronized
     fun shutterRangeSeconds(): ShutterRange {
         cachedShutterRange?.let { return it }
         val candidates = ArrayList<Double>()
-        var source = "相机属性"
+        val source = "相机属性"
+        var hasBulbInDesc = false
         val d100 = runCatching { getDevicePropDesc(DP_NIKON_SHUTTER) }.getOrNull()
         if (d100 != null) {
+            if (hasBulbInPropDesc(d100)) hasBulbInDesc = true
             d100.enumValues.mapNotNull { shutterRawToSeconds(it, DP_NIKON_SHUTTER, d100.dataType) }
                 .forEach { candidates += it }
             shutterRawToSeconds(d100.rangeMin, DP_NIKON_SHUTTER, d100.dataType)?.let { candidates += it }
             shutterRawToSeconds(d100.rangeMax, DP_NIKON_SHUTTER, d100.dataType)?.let { candidates += it }
         }
-        val std = runCatching { getDevicePropDesc(DPC_EXPOSURE_TIME) }.getOrNull()
-        if (std != null) {
-            std.enumValues.mapNotNull { shutterRawToSeconds(it, DPC_EXPOSURE_TIME, std.dataType) }
-                .forEach { candidates += it }
-            shutterRawToSeconds(std.rangeMin, DPC_EXPOSURE_TIME, std.dataType)?.let { candidates += it }
-            shutterRawToSeconds(std.rangeMax, DPC_EXPOSURE_TIME, std.dataType)?.let { candidates += it }
+        if (candidates.isEmpty()) {
+            val std = runCatching { getDevicePropDesc(DPC_EXPOSURE_TIME) }.getOrNull()
+            if (std != null) {
+                if (hasBulbInPropDesc(std)) hasBulbInDesc = true
+                std.enumValues.mapNotNull { shutterRawToSeconds(it, DPC_EXPOSURE_TIME, std.dataType) }
+                    .forEach { candidates += it }
+                shutterRawToSeconds(std.rangeMin, DPC_EXPOSURE_TIME, std.dataType)?.let { candidates += it }
+                shutterRawToSeconds(std.rangeMax, DPC_EXPOSURE_TIME, std.dataType)?.let { candidates += it }
+            }
         }
+        if (hasBulbInDesc) bulbEnumSupported = true
+        val ops = deviceInfo?.operations.orEmpty()
+        val bulbCapable = hasBulbInDesc ||
+            ops.isEmpty() ||
+            OC_NIKON_TERMINATE_CAPTURE in ops ||
+            OC_TERMINATE_OPEN_CAPTURE in ops
         val valid = candidates.filter { it > 0 && it < 100.0 }.distinct().sorted()
         val result = if (valid.isNotEmpty()) {
-            ShutterRange(valid.first(), valid.last(), source)
+            ShutterRange(valid.first(), valid.last(), source, supportsBulb = bulbCapable)
         } else {
-            // 兜底：D610 最快 1/8000s、最慢 30s。明确标注非相机读取，避免误判。
-            ShutterRange(1.0 / 8000.0, 30.0, if (isNikonCamera) "机型默认(D610 1/8000s)" else "通用默认")
+            ShutterRange(
+                1.0 / 8000.0,
+                DEFAULT_MAX_TIMED_SHUTTER_SEC,
+                if (isNikonCamera) "机型默认(D610 1/8000s)" else "通用默认",
+                supportsBulb = bulbCapable,
+            )
         }
         cachedShutterRange = result
         return result
     }
 
-    /** ISO 支持列表；读不到时给 D610 常用档位兜底。 */
     @Synchronized
     fun isoValues(): List<Int> {
         cachedIsoValues?.let { return it }
@@ -1110,121 +1534,88 @@ class PtpCameraLink(private val ctx: Context) {
         val std = runCatching { getDevicePropDesc(DPC_EXPOSURE_INDEX, 3000) }.getOrNull()
         if (std != null && std.enumValues.isNotEmpty()) {
             std.enumValues.forEach { raw ->
-                val v = if (std.dataType == DT_UINT16) toUInt16(raw) else toUInt32(raw)
+                val v = decodePropValue(std.dataType, raw)
                 if (v in 25..1024000) out += v
             }
         }
-        // 0xD11F 在 D610 上实测返回 0x2005，不在 vendor 表里就别再空等一个超时
-        if (DP_NIKON_ISO in vendorPropCodes) {
+        if (out.isEmpty() && DP_NIKON_ISO in vendorPropCodes) {
             val nikon = runCatching { getDevicePropDesc(DP_NIKON_ISO, 3000) }.getOrNull()
             if (nikon != null && nikon.enumValues.isNotEmpty()) {
                 nikon.enumValues.forEach { raw ->
-                    val v = if (nikon.dataType == DT_UINT16) toUInt16(raw) else toUInt32(raw)
+                    val v = decodePropValue(nikon.dataType, raw)
                     if (v in 25..1024000) out += v
                 }
             }
         }
-        val cur = getDevicePropValue(DPC_EXPOSURE_INDEX)?.let {
-            if (it.size >= 4) toUInt32(it) else toUInt16(it)
+        if (out.isEmpty()) {
+            val cur = getDevicePropValue(DPC_EXPOSURE_INDEX)?.let {
+                if (it.size >= 4) toUInt32(it) else toUInt16(it)
+            }
+            if (cur != null && cur in 25..1024000) out += cur
         }
-        if (cur != null && cur in 25..1024000) out += cur
         val result = if (out.isNotEmpty()) out.sorted() else {
-            // D610 原生 ISO 100–6400，扩展至 25600
             listOf(100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 51200)
         }
         cachedIsoValues = result
         return result
     }
 
-    /** 用户输入的秒数 -> 尼康 0xD100 原始值（分子<<16|分母），用有理数近似，避免 0.000125 这种浮点失真 */
-    private fun secondsToNikonShutterRaw(sec: Double): Int {
-        if (sec <= 0) return -1 // B 门
-        var num = 1.0
-        var den = 1.0 / sec
-        // 限制到 16 位可表示范围，并取最接近的整数
-        if (den > 65535.0) {
-            val scale = den / 65535.0
-            num = (num * scale).let { if (it < 1.0) 1.0 else kotlin.math.round(it) }
-            den = 65535.0
-        } else {
-            den = kotlin.math.round(den)
-        }
-        val n = num.toInt().coerceIn(1, 65535)
-        val d = den.toInt().coerceIn(1, 65535)
-        return ((n and 0xFFFF) shl 16) or (d and 0xFFFF)
-    }
-
-    /** 用户输入的秒数 -> 标准 0x500D 毫秒值 */
-    private fun secondsToPtpShutterRaw(sec: Double): Int {
-        if (sec <= 0) return -1
-        return kotlin.math.round(sec * 1000.0).toInt().coerceIn(1, Int.MAX_VALUE)
-    }
-
-    /** 从 GetDevicePropDesc 读取快门/ISO 的合法枚举值并缓存（尼康只接受列表里的值）。 */
     @Synchronized
     fun loadEnumValues() {
         if (!isNikonCamera) return
         val sd = runCatching { getDevicePropDesc(DP_NIKON_SHUTTER) }.getOrNull()
         if (sd != null) {
-            shutterEnumValues = sd.enumValues.map { toUInt32(it) }.filter { it != 0 && it != -1 }
-            // Range(0x01) 属性不能把 min/max 当成「只有两个合法值」——Range 允许中间任意值，
-            // 这样塞进去会让快门只能选最快/最慢两档。范围交给 shutterRangeSeconds() 处理。
+            bulbEnumSupported = hasBulbInPropDesc(sd)
+            shutterEnumValues = sd.enumValues.map { toUInt32(it) }
+                .filter { it != 0 && !isSpecialNikonShutterRaw(it) }
         }
         if (shutterEnumValues.isEmpty()) {
             val sd2 = runCatching { getDevicePropDesc(DPC_EXPOSURE_TIME) }.getOrNull()
-            if (sd2 != null) shutterEnumValues = sd2.enumValues.map { toUInt32(it) }.filter { it > 0 }
+            if (sd2 != null) {
+                if (hasBulbInPropDesc(sd2)) bulbEnumSupported = true
+                shutterEnumValues = sd2.enumValues.map { toUInt32(it) }
+                    .filter { it > 0 && !isSpecialNikonShutterRaw(it) }
+            }
         }
         val id = runCatching { getDevicePropDesc(DPC_EXPOSURE_INDEX) }.getOrNull()
         if (id != null) {
-            isoEnumValues = id.enumValues.map {
-                if (id.dataType == DT_UINT16) toUInt16(it) else toUInt32(it)
-            }.filter { it in 25..1024000 }
+            isoEnumValues = id.enumValues.map { decodePropValue(id.dataType, it) }
+                .filter { it in 25..1024000 }
         }
-        Log.i(TAG, "Nikon enums: shutter=${shutterEnumValues.size} iso=${isoEnumValues.size}")
+        Log.i(TAG, "Nikon enums: shutter=${shutterEnumValues.size} bulb=$bulbEnumSupported iso=${isoEnumValues.size}")
     }
 
-    /** 尼康快门原始值 (num<<16)|den -> 秒 */
-    private fun shutterRawToSec(v: Int): Double {
-        val n = (v ushr 16) and 0xFFFF
-        val d = v and 0xFFFF
-        return if (n > 0 && d > 0) n.toDouble() / d else (v.toDouble() / 1000.0)
-    }
-
-    /** 用户秒数 -> 缓存枚举里最接近的合法快门原始值；无枚举时用有理数编码兜底。 */
     private fun shutterValueFor(sec: Double): Int {
         val raw = secondsToNikonShutterRaw(sec)
         if (shutterEnumValues.isEmpty()) return raw
-        return shutterEnumValues.minByOrNull { kotlin.math.abs(shutterRawToSec(it) - sec) } ?: raw
+        return shutterEnumValues.minByOrNull { abs(shutterRawToSec(it) - sec) } ?: raw
     }
 
-    /** 按 PTP DataType 编码属性值。尼康对长度极敏感：类型不符会直接 STALL bulk OUT。 */
-    private fun encodePropValue(dataType: Int, value: Int): ByteArray = when (dataType) {
-        DT_INT8, DT_UINT8 -> byteArrayOf(value.toByte())
-        DT_INT16, DT_UINT16 -> uint16(value)
-        DT_INT64, DT_UINT64 -> ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
-            .putLong(value.toLong()).array()
-        else -> uint32(value)
-    }
-
-    private fun decodePropValue(dataType: Int, raw: ByteArray?): Int = when (dataType) {
-        DT_INT8, DT_UINT8 -> if (raw != null && raw.isNotEmpty()) raw[0].toInt() and 0xFF else 0
-        DT_INT16, DT_UINT16 -> toUInt16(raw)
-        else -> toUInt32(raw)
-    }
+    private fun maxTimedShutterSec(): Double =
+        cachedShutterRange?.maxSec?.takeIf { it > 0 } ?: DEFAULT_MAX_TIMED_SHUTTER_SEC
 
     /**
-     * 安全写属性：先读 DevicePropDesc 拿机身真实 DataType 和合法枚举，
-     * 从枚举里挑评分最低的值，按 DataType 编码，**只发一次** SetDevicePropValue。
-     *
-     * 之前把任意整数硬塞进只接受枚举的属性，机身会拒收并 STALL bulk OUT 端点；
-     * 端点一 halt，后面所有命令（包括实时预览）都写不进去。
+     * 安全写属性：
+     * - 先查 PropDesc（实时刷新以拿到当前拨盘模式下的最新 readOnly 状态）；
+     * - 若机身标明 readOnly（例如转盘不在 M/S 档或开启自动 ISO），直接拒绝写入而不向机身硬发导致 STALL；
+     * - 从枚举里挑最接近合法值，按真实 DataType 编码。
      */
     @Synchronized
-    private fun writePropSmart(code: Int, desiredRaw: Int, score: (Int) -> Double): Boolean {
-        val desc = runCatching { getDevicePropDesc(code, 3000) }.getOrNull()
+    private fun writePropSmart(
+        code: Int,
+        desiredRaw: Int,
+        excludeValues: Set<Int> = setOf(-1),
+        score: (Int) -> Double,
+    ): Boolean {
+        val desc = runCatching { getDevicePropDesc(code, 3000, forceRefresh = true) }.getOrNull()
+        if (desc?.readOnly == true) {
+            lastWriteInfo = "0x%04X 只读(请确认相机转盘处于 M 档 / 关闭自动 ISO)，已拦截写入".format(code)
+            Log.w(TAG, "writePropSmart: $lastWriteInfo")
+            return false
+        }
         val dt = desc?.dataType ?: guessDataType(code)
         val enums = desc?.enumValues?.map { decodePropValue(dt, it) }
-            ?.filter { it != 0 && it != -1 } ?: emptyList()
+            ?.filter { it !in excludeValues } ?: emptyList()
         val target = if (enums.isNotEmpty()) enums.minByOrNull { score(it) } ?: desiredRaw else desiredRaw
         val bytes = encodePropValue(dt, target)
         val r = transaction(OC_SET_DEVICE_PROP_VALUE, intArrayOf(code), dataOut = bytes)
@@ -1236,80 +1627,521 @@ class PtpCameraLink(private val ctx: Context) {
         return r.ok
     }
 
-    /** 写入快门（秒）。0xD100 用机身枚举里的合法有理数；不支持时退回标准 0x500D。 */
+    /** 查询机身当前快门是否已处于 Bulb (0xFFFFFFFF) */
     @Synchronized
-    fun setShutterSeconds(sec: Double): Boolean {
-        val wanted = shutterValueFor(sec)
-        if (isNikonCamera && writePropSmart(DP_NIKON_SHUTTER, wanted) { v ->
-                kotlin.math.abs(shutterRawToSec(v) - sec)
-            }) return true
-        val ms = secondsToPtpShutterRaw(sec)
-        return writePropSmart(DPC_EXPOSURE_TIME, ms) { v -> kotlin.math.abs(v / 1000.0 - sec) }
+    fun isCurrentShutterBulb(): Boolean {
+        if (!isConnected) return false
+        if (isNikonCamera) {
+            val raw = getDevicePropValue(DP_NIKON_SHUTTER)
+            if (raw != null && raw.size >= 4) return isBulbShutterRaw(toUInt32(raw))
+        }
+        val std = getDevicePropValue(DPC_EXPOSURE_TIME)
+        return std != null && std.size >= 4 && isBulbShutterRaw(toUInt32(std))
     }
 
-    /** 写入 ISO。标准 0x500F 优先；0xD11F 在 D610 上实测 0x2005，只在 vendor 表确认存在时才试。 */
+    @Synchronized
+    private fun writeBulbProp(code: Int): Boolean {
+        val desc = runCatching { getDevicePropDesc(code, 3000, forceRefresh = true) }.getOrNull()
+        if (desc?.readOnly == true) {
+            lastWriteInfo = "0x%04X 只读(B门需将相机模式转盘旋至 M 档)，已拦截写入".format(code)
+            Log.w(TAG, "writeBulbProp: $lastWriteInfo")
+            return false
+        }
+        if (desc != null && desc.currentRaw.size >= 4 && isBulbShutterRaw(toUInt32(desc.currentRaw))) {
+            lastWriteInfo = "0x%04X 当前已为 Bulb(0xFFFFFFFF)".format(code)
+            return true
+        }
+        val dt = desc?.dataType ?: guessDataType(code)
+        val bytes = encodePropValue(dt, NIKON_SHUTTER_BULB)
+        val r = transaction(OC_SET_DEVICE_PROP_VALUE, intArrayOf(code), dataOut = bytes)
+        lastWriteInfo = "0x%04X 写入 Bulb(0xFFFFFFFF) dt=0x%04X bytes=${bytes.size} resp=0x%04X %s".format(
+            code, dt, r.code and 0xFFFF, rcName(r.code)
+        )
+        note("1016-bulb-${codeHex(code)}", r)
+        Log.i(TAG, "writeBulbProp: $lastWriteInfo")
+        return r.ok
+    }
+
+    /**
+     * 将机身快门切换为 B 门（Bulb = 0xFFFFFFFF）。
+     * 尼康单反（D610 等）在 M 档下支持 0xD100 = 0xFFFFFFFF，常规快门上限（30s）以上曝光均须先切至 Bulb。
+     */
+    @Synchronized
+    fun setBulbShutter(): Boolean {
+        if (!isConnected) return false
+        ensureNikonPc()
+        if (isNikonCamera && writeBulbProp(DP_NIKON_SHUTTER)) return true
+        return writeBulbProp(DPC_EXPOSURE_TIME)
+    }
+
+    @Synchronized
+    fun setShutterSeconds(sec: Double): Boolean {
+        if (!isConnected) return false
+        ensureNikonPc()
+        // 超过机身常规快门上限（通常 30s）：自动切换机身快门至 Bulb (0xFFFFFFFF)，拍摄时由 captureBulb 精准定时收尾
+        if (needsBulbMode(sec, maxTimedShutterSec())) {
+            return setBulbShutter()
+        }
+        val specialSet = setOf(0, NIKON_SHUTTER_BULB, NIKON_SHUTTER_TIME, NIKON_SHUTTER_X250)
+        val wanted = shutterValueFor(sec)
+        if (isNikonCamera && writePropSmart(DP_NIKON_SHUTTER, wanted, excludeValues = specialSet) { v ->
+                abs(shutterRawToSec(v) - sec)
+            }) return true
+        val rawStd = secondsToPtpShutterRaw(sec)
+        return writePropSmart(DPC_EXPOSURE_TIME, rawStd, excludeValues = specialSet) { v ->
+            abs(v / 10000.0 - sec)
+        }
+    }
+
     @Synchronized
     fun setIso(iso: Int): Boolean {
-        if (writePropSmart(DPC_EXPOSURE_INDEX, iso) { v -> kotlin.math.abs(v - iso).toDouble() }) return true
+        ensureNikonPc()
+        if (writePropSmart(DPC_EXPOSURE_INDEX, iso) { v -> abs(v - iso).toDouble() }) return true
         if (isNikonCamera && DP_NIKON_ISO in vendorPropCodes) {
-            return writePropSmart(DP_NIKON_ISO, iso) { v -> kotlin.math.abs(v - iso).toDouble() }
+            return writePropSmart(DP_NIKON_ISO, iso) { v -> abs(v - iso).toDouble() }
         }
         return false
     }
 
-    /**
-     * 曝光模式：仅在机身确认支持对应属性时才写，值 1=Manual（PTP 标准里 2 是程序自动）。
-     * 不再作为写入快门/ISO 的前置动作——盲目写 0xD120 是之前 STALL 端点的主要来源。
-     */
     @Synchronized
     fun setManualExposure(): Boolean {
         if (!isNikonCamera) return false
         val code = if (DP_NIKON_EXPOSURE_PROGRAM in vendorPropCodes)
             DP_NIKON_EXPOSURE_PROGRAM else DPC_EXPOSURE_PROGRAM_MODE
-        return writePropSmart(code, 1) { v -> kotlin.math.abs(v - 1).toDouble() }
+        return writePropSmart(code, 1) { v -> abs(v - 1).toDouble() }
     }
 
-    // ---- 存储位置：相机 SD 卡 / 传手机 ----
+    // ---- 存储位置与拍摄 ----
 
     enum class StorageTarget { CAMERA_SD, PHONE }
 
     /**
-     * 按要求拍摄。CAMERA_SD：存相机卡；PHONE：先拍到相机 SDRAM，稍后用 downloadNewObjects 取回。
-     * param1 = 0xFFFFFFFF 不预对焦；param2 = 0 存卡 / 1 存 SDRAM。
+     * 触发拍摄并等待曝光与写卡完成：
+     * - 当 [exposureSec] 超过机身常规快门上限（通常 30s），或机身当前快门已处于 Bulb 时，
+     *   自动走 [captureBulb]（置 B 门 → 0x9207 开快门 → 精准计时 + 0x90C7 保活 → 0x920C 关快门 → 等待写卡就绪）；
+     * - 常规快门（<=30s）优先用 0x9207(0xFFFFFFFF, media)（不预对焦，夜间对星点不会因 AF 失焦卡死）；
+     * - 仅在相机明确回复「不支持该操作/参数」时才回退备选快门指令，超时/Busy 绝不重复砸快门；
+     * - 触发成功后轮询 0x90C8 DeviceReady + 0x90C7 GetEvent 直到本次拍摄完成。
      */
+    fun captureTo(
+        target: StorageTarget,
+        exposureSec: Double = 1.0,
+        onBulbProgress: (elapsedSec: Double, totalSec: Double) -> Unit = { _, _ -> },
+        onBulbClosing: () -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): Response {
+        if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        val needBulb = needsBulbMode(exposureSec, maxTimedShutterSec()) ||
+            (isNikonCamera && isCurrentShutterBulb())
+        if (needBulb) {
+            return captureBulb(
+                target = target,
+                durationSec = exposureSec.coerceIn(0.5, MAX_BULB_EXPOSURE_SEC),
+                onProgress = onBulbProgress,
+                onClosing = onBulbClosing,
+                isCancelled = isCancelled,
+            )
+        }
+        if (!captureActive.compareAndSet(false, true)) {
+            return Response(RC_DEVICE_BUSY, intArrayOf(), null)
+        }
+        return try {
+            val triggerResp = triggerTimedCaptureLocked(target)
+            if (triggerResp.ok) {
+                waitCaptureComplete(exposureSec, isCancelled)
+            }
+            triggerResp
+        } finally {
+            captureActive.set(false)
+        }
+    }
+
     @Synchronized
-    fun captureTo(target: StorageTarget): Response {
-        // 对照 DSLR Control+ 实测：普通拍照发标准 0x100E InitiateCapture，不发 0x90C2。
-        // 只在「存手机」时才切记录介质到 SDRAM；存相机卡时完全不写 0xD10B——
-        // 那是一条 data-out 写命令，失败会 STALL bulk OUT，反而把拍照搞坏。
-        if (isNikonCamera && target == StorageTarget.PHONE) {
-            setDevicePropValue(DP_NIKON_RECORDING_MEDIA, uint16(2))
+    private fun triggerTimedCaptureLocked(target: StorageTarget): Response {
+        if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        ensureNikonPc()
+
+        val cmdTimeout = 10000
+        val attempts = ArrayList<Response>(3)
+        val shouldFallback: (Int) -> Boolean = { code ->
+            code == RC_OPERATION_NOT_SUPPORTED || code == RC_PARAMETER_NOT_SUPPORTED || code == RC_INVALID_PARAMETER
         }
-        val attempts = ArrayList<Response>(4)
-        attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf()))
-        if (!attempts.last().ok) {
-            attempts.add(transaction(OC_NIKON_CAPTURE_REC_MEDIA,
-                intArrayOf(0xFFFFFFFF.toInt(), if (target == StorageTarget.PHONE) 1 else 0)))
+
+        if (isNikonCamera) {
+            val ops = deviceInfo?.operations.orEmpty()
+            // 按 libgphoto2 ptp_nikon_capture2：0x9207 直接通过 param2(0=卡, 1=SDRAM) 指定介质，
+            // 无需先写 0xD10B（避免单/双卡槽尼康机身对 0xD10B 值 1/2 语义差异导致拒单或 STALL）。
+            if (ops.isEmpty() || OC_NIKON_CAPTURE_REC_MEDIA in ops) {
+                attempts.add(
+                    transaction(
+                        OC_NIKON_CAPTURE_REC_MEDIA,
+                        intArrayOf(0xFFFFFFFF.toInt(), if (target == StorageTarget.PHONE) 1 else 0),
+                        timeoutMs = cmdTimeout,
+                    )
+                )
+            }
+            if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
+                // 仅在不支持 0x9207 回退标准 0x100E 时，才按需切换 0xD10B
+                if (target == StorageTarget.PHONE) {
+                    setNikonRecordingMedia(toSdram = true)
+                } else if (recordingMediaSwitchedToSdram) {
+                    setNikonRecordingMedia(toSdram = false)
+                }
+                attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
+            }
+            if (shouldFallback(attempts.last().code) && (ops.isEmpty() || OC_NIKON_CAPTURE in ops)) {
+                attempts.add(transaction(OC_NIKON_CAPTURE, intArrayOf(0), timeoutMs = cmdTimeout))
+            }
+        } else {
+            attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
         }
-        if (!attempts.last().ok) {
-            attempts.add(transaction(OC_NIKON_CAPTURE, intArrayOf(0)))
-        }
-        if (attempts.last().ok) {
-            // 机身写卡需要一点时间，稍等后轮询事件把新照片句柄记下来，供拍后预览直接用
-            runCatching { Thread.sleep(300) }
-            runCatching { pollNewObjectHandles() }
-            return attempts.last()
-        }
+
         val last = attempts.last()
+        note("capture-${target.name}", last)
+        if (last.ok) return last
         return Response(last.code, IntArray(attempts.size) { attempts[it].code }, last.data, last.tid)
     }
 
-    /** 列出相机里的图片对象句柄（0x1007）。先试「全部存储」，失败再按具体 StorageID 查。 */
+    /**
+     * B 门（Bulb）超长曝光（>30s 天文深空拍摄）：
+     * 1) 确保相机处于 PC 控制模式并将快门设为 Bulb (0xFFFFFFFF，需机身物理转盘在 M 档)；
+     * 2) 用 0x9207(0xFFFFFFFF, media) 打开快门（不预对焦）；
+     * 3) 使用单调时钟 System.nanoTime() 精准等待 [durationSec] 秒，期间每 2 秒轮询 0x90C7 保活防 USB 休眠断联；
+     * 4) 无论正常到期还是用户中途取消，finally 块均强制发送 0x920C TerminateCapture(0, 0)（回退 0x1018）关闭快门，
+     *    绝不让快门卡在常开状态；
+     * 5) 关快门后轮询 0x90C8 DeviceReady + 0x90C7 等待写卡/降噪完成再返回。
+     *
+     * 注意：本方法不在整个曝光等待期间持有对象监视器锁，仅单次 PTP 事务加锁，
+     * 因此中途拔线时 forceCloseLocal() 可立即生效而不会卡死。
+     */
+    fun captureBulb(
+        target: StorageTarget,
+        durationSec: Double,
+        onProgress: (elapsedSec: Double, totalSec: Double) -> Unit = { _, _ -> },
+        onClosing: () -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): Response {
+        if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        if (!captureActive.compareAndSet(false, true)) {
+            return Response(RC_DEVICE_BUSY, intArrayOf(), null)
+        }
+        return try {
+            val safeDuration = durationSec.coerceIn(0.5, MAX_BULB_EXPOSURE_SEC)
+            // 1) 确保快门切到 Bulb (0xFFFFFFFF)
+            val bulbReady = setBulbShutter() || isCurrentShutterBulb()
+            if (!bulbReady) {
+                lastError = lastWriteInfo.ifBlank { "无法切至 B 门，请确认相机模式转盘处于 M 档" }
+                return Response(RC_ACCESS_DENIED, intArrayOf(), null)
+            }
+            // 给机身留一点状态稳定时间再开快门
+            runCatching { Thread.sleep(120) }
+            if (!isConnected || isCancelled()) {
+                return Response(RC_TRANSACTION_CANCELLED, intArrayOf(), null)
+            }
+
+            // 2) 开启 B 门曝光
+            val startResp = startBulbCaptureLocked(target)
+            note("bulb-start-${target.name}", startResp)
+            if (!startResp.ok) {
+                return startResp
+            }
+
+            var shutterOpen = true
+            var terminateResp: Response? = null
+            var userCancelled = false
+            try {
+                // 3) 精准计时等待 + 每 2s 保活心跳
+                val startNanos = System.nanoTime()
+                val targetNanos = startNanos + (safeDuration * 1_000_000_000.0).toLong()
+                var lastKeepAliveNanos = startNanos
+                onProgress(0.0, safeDuration)
+
+                while (isConnected) {
+                    if (isCancelled()) {
+                        userCancelled = true
+                        break
+                    }
+                    val now = System.nanoTime()
+                    val elapsedSec = (now - startNanos) / 1_000_000_000.0
+                    onProgress(minOf(elapsedSec, safeDuration), safeDuration)
+                    val remainingNanos = targetNanos - now
+                    if (remainingNanos <= 0L) break
+
+                    // 距离结束 > 600ms 且距上次心跳 >= 2s 时拉一次 0x90C7，防止长曝光期间 USB 休眠断联
+                    if (remainingNanos > 600_000_000L && now - lastKeepAliveNanos >= 2_000_000_000L) {
+                        lastKeepAliveNanos = now
+                        val aliveAndOpen = pollBulbKeepAliveLocked(elapsedSec)
+                        if (!aliveAndOpen) {
+                            // 若机身已自行结束曝光（如物理按下相机快门/电量耗尽）则退出等待
+                            if (isConnected) shutterOpen = false
+                            break
+                        }
+                    }
+
+                    val sleepMs = minOf(200L, (remainingNanos / 1_000_000L).coerceAtLeast(1L))
+                    runCatching { Thread.sleep(sleepMs) }
+                }
+            } finally {
+                // 4) 无论正常结束还是取消，只要快门仍开且链路在线，必须立刻关闭快门！
+                if (shutterOpen && isConnected) {
+                    onClosing()
+                    terminateResp = terminateBulbCaptureLocked(startResp.tid)
+                    shutterOpen = false
+                }
+            }
+
+            // 5) 关快门后等待写卡 / 长曝光降噪完成（即使中途取消也短等最多 8s 让机身恢复就绪）
+            if (isConnected) {
+                if (userCancelled) {
+                    waitCaptureComplete(
+                        exposureSec = 0.0,
+                        isCancelled = { false },
+                        minBudgetMs = 8_000L,
+                        maxBudgetMs = 8_000L,
+                    )
+                } else {
+                    val postBudget = maxOf(25_000L, minOf(120_000L, (safeDuration * 1000.0).toLong() + 20_000L))
+                    waitCaptureComplete(
+                        exposureSec = 0.0,
+                        isCancelled = isCancelled,
+                        minBudgetMs = postBudget,
+                        maxBudgetMs = postBudget,
+                    )
+                }
+            }
+
+            val term = terminateResp
+            if (term != null && !term.ok && term.code == RC_OPERATION_NOT_SUPPORTED) {
+                return term
+            }
+            if (!isConnected) {
+                return Response(RC_LOCAL_IO, intArrayOf(), null, startResp.tid)
+            }
+            if (userCancelled) {
+                return Response(RC_TRANSACTION_CANCELLED, intArrayOf(), null, startResp.tid)
+            }
+            startResp
+        } finally {
+            captureActive.set(false)
+        }
+    }
+
+    @Synchronized
+    private fun startBulbCaptureLocked(target: StorageTarget): Response {
+        if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        ensureNikonPc()
+        val cmdTimeout = 10000
+        val shouldFallback: (Int) -> Boolean = { code ->
+            code == RC_OPERATION_NOT_SUPPORTED || code == RC_PARAMETER_NOT_SUPPORTED || code == RC_INVALID_PARAMETER
+        }
+        val attempts = ArrayList<Response>(3)
+        if (isNikonCamera) {
+            val ops = deviceInfo?.operations.orEmpty()
+            if (ops.isEmpty() || OC_NIKON_CAPTURE_REC_MEDIA in ops) {
+                attempts.add(
+                    transaction(
+                        OC_NIKON_CAPTURE_REC_MEDIA,
+                        intArrayOf(0xFFFFFFFF.toInt(), if (target == StorageTarget.PHONE) 1 else 0),
+                        timeoutMs = cmdTimeout,
+                    )
+                )
+            }
+            if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
+                if (ops.isEmpty() || OC_INITIATE_OPEN_CAPTURE in ops) {
+                    attempts.add(transaction(OC_INITIATE_OPEN_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
+                }
+            }
+            if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
+                if (target == StorageTarget.PHONE) {
+                    setNikonRecordingMedia(toSdram = true)
+                } else if (recordingMediaSwitchedToSdram) {
+                    setNikonRecordingMedia(toSdram = false)
+                }
+                attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
+            }
+        } else {
+            val ops = deviceInfo?.operations.orEmpty()
+            if (ops.isEmpty() || OC_INITIATE_OPEN_CAPTURE in ops) {
+                attempts.add(transaction(OC_INITIATE_OPEN_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
+            }
+            if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
+                attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
+            }
+        }
+        val last = attempts.last()
+        return if (last.ok) last else Response(last.code, IntArray(attempts.size) { attempts[it].code }, last.data, last.tid)
+    }
+
+    /**
+     * B 门曝光期间保活：拉取 0x90C7 事件防止 USB 休眠断联。
+     * 返回 true 表示链路在线且快门仍在正常曝光中；返回 false 表示断联或机身已自行结束拍摄。
+     */
+    @Synchronized
+    private fun pollBulbKeepAliveLocked(elapsedSec: Double): Boolean {
+        if (!isConnected) return false
+        if (isNikonCamera && getEventSupported) {
+            val r = transaction(OC_NIKON_GET_EVENT, expectDataIn = true, timeoutMs = 2000)
+            if (r.code == RC_OPERATION_NOT_SUPPORTED) {
+                getEventSupported = false
+                return isDeviceAliveOnControlPipe()
+            }
+            if (r.code == RC_LOCAL_IO || r.code == RC_SESSION_NOT_OPEN) {
+                return false
+            }
+            if (r.ok && r.data != null) {
+                val batch = parseNikonEvents(r.data)
+                appendRecentHandles(batch.objectHandles)
+                // 注意：D600/D610 拍到 SD 卡时前一张滞后事件可能偶发到达，仅在已曝光 >1.5s 且明确收到 CaptureComplete 时才认为机身提前关了快门
+                if (batch.captureCompleted && elapsedSec > 1.5) {
+                    Log.w(TAG, "Bulb exposure ended early by camera event at ${"%.1f".format(elapsedSec)}s")
+                    return false
+                }
+            }
+            return isConnected
+        }
+        return isDeviceAliveOnControlPipe()
+    }
+
+    /**
+     * 结束 B 门曝光（关闭快门）：
+     * - 尼康首选 0x920C TerminateCapture(0, 0)（按 libgphoto2 ptp_nikon_terminatecapture）；
+     * - 遇 DeviceBusy 自动短重试 3 次，绝不轻易放弃导致快门常开；
+     * - 若遇 InvalidParameter 尝试传入开启快门时的 captureTid；
+     * - 若不支持 0x920C 则回退标准 PTP 0x1018 TerminateOpenCapture(captureTid)。
+     */
+    @Synchronized
+    private fun terminateBulbCaptureLocked(captureTid: Int): Response {
+        if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        var last = Response(RC_GENERAL_ERROR, intArrayOf(), null)
+        repeat(3) { attempt ->
+            last = if (isNikonCamera) {
+                var r = transaction(OC_NIKON_TERMINATE_CAPTURE, intArrayOf(0, 0), timeoutMs = 6000)
+                if (r.code == RC_INVALID_PARAMETER && captureTid != 0) {
+                    r = transaction(OC_NIKON_TERMINATE_CAPTURE, intArrayOf(captureTid, 0), timeoutMs = 6000)
+                }
+                if (r.code == RC_OPERATION_NOT_SUPPORTED || r.code == RC_PARAMETER_NOT_SUPPORTED) {
+                    r = transaction(OC_TERMINATE_OPEN_CAPTURE, intArrayOf(captureTid), timeoutMs = 6000)
+                }
+                r
+            } else {
+                transaction(OC_TERMINATE_OPEN_CAPTURE, intArrayOf(captureTid), timeoutMs = 6000)
+            }
+            note("bulb-term#${attempt + 1}", last)
+            if (last.ok || last.code == RC_LOCAL_IO || last.code == RC_SESSION_NOT_OPEN ||
+                last.code == RC_OPERATION_NOT_SUPPORTED
+            ) {
+                return last
+            }
+            if (last.code == RC_DEVICE_BUSY || last.code == RC_NIKON_NOT_READY) {
+                runCatching { Thread.sleep(200) }
+            } else {
+                return last
+            }
+        }
+        return last
+    }
+
+    /**
+     * 拍后等待相机曝光 + 写卡/传回 SDRAM 就绪：
+     * 防止长曝光（5s/15s/30s 及 B 门写卡/降噪）尚未结束时 UI 提前发 GetObjectHandles 或下一张连拍把相机打成 Busy/断联。
+     */
+    private fun waitCaptureComplete(
+        exposureSec: Double,
+        isCancelled: () -> Boolean,
+        minBudgetMs: Long = 12_000L,
+        maxBudgetMs: Long = 180_000L,
+    ) {
+        val rawBudget = maxOf(minBudgetMs, (exposureSec.coerceAtLeast(0.0) * 1000.0).toLong() + 12_000L)
+        val waitBudgetMs = rawBudget.coerceAtMost(maxBudgetMs)
+        val deadline = System.currentTimeMillis() + waitBudgetMs
+        // 先稍等反光板/快门启动或收尾
+        runCatching { Thread.sleep(300) }
+        var gotEventDone = false
+        while (System.currentTimeMillis() < deadline && isConnected && !isCancelled()) {
+            if (isNikonCamera) {
+                val batch = pollNikonEventsInternal()
+                if (batch.captureCompleted || batch.objectHandles.isNotEmpty()) {
+                    gotEventDone = true
+                }
+                val ready = transaction(OC_NIKON_GET_DEVICE_READY, timeoutMs = 2000)
+                if (ready.code == RC_LOCAL_IO || ready.code == RC_SESSION_NOT_OPEN) break
+                if (ready.ok) {
+                    // 机身就绪后再拉一次事件确保新句柄入队
+                    if (!gotEventDone) pollNikonEventsInternal()
+                    return
+                }
+                // 0x2019 DeviceBusy / 0xA200 ShutterOpen：正常曝光/写卡中，耐心等
+                if (ready.code != RC_DEVICE_BUSY && ready.code != RC_NIKON_SHUTTER_OPEN &&
+                    ready.code != RC_NIKON_NOT_READY
+                ) {
+                    // 机型不支持 0x90C8 时退回按事件/曝光时长等待
+                    if (gotEventDone) return
+                }
+            } else {
+                // 非尼康：至少等满曝光时间
+                val left = (exposureSec * 1000.0).toLong() - 300L
+                if (left > 0) runCatching { Thread.sleep(minOf(left, 30000L)) }
+                return
+            }
+            runCatching { Thread.sleep(250) }
+        }
+    }
+
+    /**
+     * 空闲保活心跳：定时拉取尼康 0x90C7 事件队列（清缓存、收新照片句柄、防止机身进待机断联），
+     * 同时检测 EP0 存活状态。返回 false 表示链路已断。
+     */
+    @Synchronized
+    fun keepAliveTick(): Boolean {
+        if (!isConnected) return false
+        if (isNikonCamera && getEventSupported) {
+            val r = transaction(OC_NIKON_GET_EVENT, expectDataIn = true, timeoutMs = 2500)
+            if (r.code == RC_OPERATION_NOT_SUPPORTED) {
+                getEventSupported = false
+            } else if (r.code == RC_LOCAL_IO || r.code == RC_SESSION_NOT_OPEN) {
+                return isConnected
+            } else if (r.ok && r.data != null) {
+                val batch = parseNikonEvents(r.data)
+                appendRecentHandles(batch.objectHandles)
+                return true
+            }
+        }
+        val alive = isDeviceAliveOnControlPipe()
+        if (!alive) {
+            recordIoFailure("保活检测失败：USB 设备无响应", deviceGone = true)
+            return false
+        }
+        return isConnected
+    }
+
+    private fun appendRecentHandles(handles: List<Int>) {
+        if (handles.isEmpty()) return
+        for (h in handles) {
+            recentObjectHandles.remove(h)
+            recentObjectHandles.add(h)
+        }
+        while (recentObjectHandles.size > 16) recentObjectHandles.removeAt(0)
+    }
+
+    private fun pollNikonEventsInternal(): NikonEventBatch {
+        if (!isNikonCamera || !getEventSupported) return NikonEventBatch(emptyList(), false, emptyList())
+        val r = transaction(OC_NIKON_GET_EVENT, expectDataIn = true, timeoutMs = 2500)
+        if (r.code == RC_OPERATION_NOT_SUPPORTED) {
+            getEventSupported = false
+            return NikonEventBatch(emptyList(), false, emptyList())
+        }
+        val batch = parseNikonEvents(r.data)
+        appendRecentHandles(batch.objectHandles)
+        return batch
+    }
+
+    @Synchronized
+    fun pollNewObjectHandles(): List<Int> = pollNikonEventsInternal().objectHandles
+
     @Synchronized
     fun listObjectHandles(): List<Int> {
         val all = queryObjectHandles(0xFFFFFFFF.toInt())
         if (all.isNotEmpty()) return all
-        // 有些机身不接受 0xFFFFFFFF 作为 StorageID，需先 0x1004 枚举再逐个查
         for (sid in storageIds()) {
             val h = queryObjectHandles(sid)
             if (h.isNotEmpty()) return h
@@ -1328,14 +2160,13 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     private fun queryObjectHandles(storageId: Int): List<Int> {
-        // 参数：StorageID, ObjectFormatCode(0=全部), AssociationHandle(0xFFFFFFFF=全部)
         val r = transaction(
             OC_GET_OBJECT_HANDLES,
             intArrayOf(storageId, 0, 0xFFFFFFFF.toInt()),
             expectDataIn = true, timeoutMs = 5000
         )
-        if (!r.ok || r.data == null || r.data!!.size < 4) return emptyList()
-        val d = r.data!!
+        if (!r.ok || r.data == null || r.data.size < 4) return emptyList()
+        val d = r.data
         val n = toUInt32(d.copyOfRange(0, 4))
         if (n <= 0 || n > 10000) return emptyList()
         val out = ArrayList<Int>(n)
@@ -1345,39 +2176,6 @@ class PtpCameraLink(private val ctx: Context) {
         return out
     }
 
-    /**
-     * 0x90C7 GetEvent：尼康拍照后靠 ObjectAdded 事件报告新照片句柄。
-     * 对照 DSLR Control+ 的 NikonEventCheckCommand.decodeData：
-     *   u16 count，随后 count 组 { u16 eventCode, u32 value }；
-     *   0x4002=ObjectAdded / 0x400D=CaptureComplete，value 就是对象句柄。
-     * 在 D610 的 PC 模式下 GetObjectHandles 常常返回空，事件才是可靠路径。
-     */
-    @Synchronized
-    fun pollNewObjectHandles(): List<Int> {
-        val r = transaction(OC_NIKON_GET_EVENT, expectDataIn = true, timeoutMs = 2500)
-        val d = r.data ?: return emptyList()
-        if (d.size < 2) return emptyList()
-        val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
-        val count = bb.short.toInt() and 0xFFFF
-        if (count <= 0 || count > 256) return emptyList()
-        val out = ArrayList<Int>()
-        var i = 0
-        while (i < count && bb.remaining() >= 6) {
-            val ev = bb.short.toInt() and 0xFFFF
-            val value = bb.int
-            if (ev == 0x4002 || ev == 0x400D || ev == 0xC101 || ev == 0xC102) {
-                if (value > 0) out += value
-            }
-            i++
-        }
-        if (out.isNotEmpty()) {
-            recentObjectHandles.addAll(out)
-            while (recentObjectHandles.size > 16) recentObjectHandles.removeAt(0)
-        }
-        return out
-    }
-
-    /** 候选句柄：事件上报的新照片优先，其次相机对象枚举（都是最新在前） */
     private fun candidateHandles(): List<Int> {
         runCatching { pollNewObjectHandles() }
         val all = LinkedHashSet<Int>()
@@ -1386,7 +2184,6 @@ class PtpCameraLink(private val ctx: Context) {
         return all.toList()
     }
 
-    /** 单个句柄取图：全图 → 尼康 0x90C4 大缩略图 → 标准 0x100A，多级回退保证至少出图 */
     private fun bytesForHandle(h: Int, full: Boolean): ByteArray? {
         if (full) {
             val b = getObject(h)
@@ -1407,7 +2204,6 @@ class PtpCameraLink(private val ctx: Context) {
         return null
     }
 
-    /** 取相机里最新一张照片的 JPEG 字节，用于「拍后预览」 */
     @Synchronized
     fun latestPhotoBytes(): ByteArray? {
         for (h in candidateHandles().take(8)) {
@@ -1417,14 +2213,12 @@ class PtpCameraLink(private val ctx: Context) {
         return null
     }
 
-    /** 读取一个对象（JPEG）的原始字节（0x1009 GetObject）。全尺寸照片较大，给足超时。 */
     @Synchronized
     fun getObject(handle: Int): ByteArray? {
         val r = transaction(OC_GET_OBJECT, intArrayOf(handle), expectDataIn = true, timeoutMs = 25000)
         return if (r.ok) r.data else null
     }
 
-    /** 快速取一张缩略图（先出图，再后台换全图） */
     @Synchronized
     fun latestThumbBytes(): ByteArray? {
         for (h in candidateHandles().take(8)) {
@@ -1434,10 +2228,6 @@ class PtpCameraLink(private val ctx: Context) {
         return null
     }
 
-    /**
-     * 取回 newestCount 张新照片到指定目录（用于"存手机"）。
-     * 返回保存的文件绝对路径列表。
-     */
     @Synchronized
     fun downloadNewObjects(dir: java.io.File, newestCount: Int): List<String> {
         val handles = candidateHandles()
@@ -1457,7 +2247,6 @@ class PtpCameraLink(private val ctx: Context) {
 
     // ---- 相机操作 ----
 
-    /** 0x90C2(1)=电脑控制模式，0x90C2(0)=交还相机。实测尼康机身进入后快门/参数指令才可用。 */
     @Synchronized
     fun setNikonPcMode(enable: Boolean): Response {
         if (!isNikonCamera) return Response(RC_OK, intArrayOf(), null)
@@ -1467,11 +2256,6 @@ class PtpCameraLink(private val ctx: Context) {
         return r
     }
 
-    /**
-     * 真机 D610 必须在电脑控制模式下才接受快门/属性指令。
-     * 每次拍摄/参数操作前确保已发 0x90C2(1)（用 nikonControlMode 去重，避免重复发）。
-     * 断开连接时发 0x90C2(0) 交还相机。
-     */
     @Synchronized
     private fun ensureNikonPc() {
         if (isNikonCamera && nikonControlMode != 1) setNikonPcMode(true)
@@ -1480,118 +2264,110 @@ class PtpCameraLink(private val ctx: Context) {
     @Synchronized
     fun getDeviceReady(): Response = transaction(OC_NIKON_GET_DEVICE_READY)
 
-    /**
-     * 触发快门。按真机兼容性依次尝试：
-     * 1) 尼康 0x9207(0xFFFFFFFF, 0)：不预对焦、存卡 —— DSLR Control+ 用的同类路径
-     * 2) 标准 0x100E InitiateCapture
-     * 3) 尼康 0x90C0(0) 拍到 SDRAM
-     * 4) 尼康 0x90CB 自动对焦后拍到 SDRAM
-     * 全部失败时把每次的响应码放进 params，便于诊断。
-     */
-    @Synchronized
-    fun initiateCapture(): Response {
-        ensureNikonPc()
-        val attempts = ArrayList<Response>(4)
-        attempts.add(transaction(OC_NIKON_CAPTURE_REC_MEDIA, intArrayOf(0xFFFFFFFF.toInt(), 0)))
-        if (attempts.last().ok) return attempts.last()
-        attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf()))
-        if (attempts.last().ok) return attempts.last()
-        attempts.add(transaction(OC_NIKON_CAPTURE, intArrayOf(0)))
-        if (attempts.last().ok) return attempts.last()
-        attempts.add(transaction(OC_NIKON_AF_CAPTURE_SDRAM, intArrayOf()))
-        if (attempts.last().ok) return attempts.last()
-        val last = attempts.last()
-        return Response(last.code, IntArray(attempts.size) { attempts[it].code }, last.data, last.tid)
-    }
-
-    /** 直接走尼康存卡拍摄（不预对焦） */
-    @Synchronized
-    fun captureToCard(): Response {
-        ensureNikonPc()
-        return transaction(OC_NIKON_CAPTURE_REC_MEDIA, intArrayOf(0xFFFFFFFF.toInt(), 0))
-    }
-
     @Synchronized
     fun autoFocus(): Response {
         ensureNikonPc()
-        return transaction(OC_NIKON_AF_DRIVE)
+        return transaction(OC_NIKON_AF_DRIVE, timeoutMs = 8000)
+    }
+
+    /** 轮询尼康 0x90C8 DeviceReady 直到机身就绪（用于 StartLiveView / EndLiveView 反光板动作后） */
+    @Synchronized
+    fun waitDeviceReady(maxWaitMs: Long = 3000L): Boolean {
+        if (!isConnected) return false
+        if (!isNikonCamera) return true
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline && isConnected) {
+            val r = transaction(OC_NIKON_GET_DEVICE_READY, timeoutMs = 2000)
+            if (r.ok) return true
+            if (r.code == RC_LOCAL_IO || r.code == RC_SESSION_NOT_OPEN) return false
+            if (r.code != RC_DEVICE_BUSY && r.code != RC_NIKON_NOT_READY && r.code != RC_NIKON_SHUTTER_OPEN) {
+                return true
+            }
+            runCatching { Thread.sleep(150) }
+        }
+        return isConnected
     }
 
     @Synchronized
     fun startLiveView(): Response {
         ensureNikonPc()
-        return transaction(OC_NIKON_START_LIVE_VIEW)
+        val r = transaction(OC_NIKON_START_LIVE_VIEW, timeoutMs = 5000)
+        if (r.ok && isNikonCamera) waitDeviceReady(3000L)
+        return r
     }
 
     @Synchronized
-    fun endLiveView(): Response = transaction(OC_NIKON_END_LIVE_VIEW)
-
-    /** 取一帧实时取景 JPEG（去掉 12 字节数据容器头） */
-    @Synchronized
-    fun getLiveViewFrame(): ByteArray? {
-        val r = transaction(OC_NIKON_GET_LIVE_VIEW_IMG, expectDataIn = true)
-        return if (r.ok) r.data else null
+    fun endLiveView(): Response {
+        if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        val r = transaction(OC_NIKON_END_LIVE_VIEW, timeoutMs = 3000)
+        if (r.ok && isNikonCamera) waitDeviceReady(2000L)
+        return r
     }
 
-    /** 轮询尼康事件（0x90C7），返回事件数据 */
+    /** 取一帧实时取景数据，保留响应码供上层区分 DeviceBusy/NotReady 与 USB 掉线 */
+    @Synchronized
+    fun getLiveViewFrameResult(): LiveViewFrameResult {
+        val r = transaction(OC_NIKON_GET_LIVE_VIEW_IMG, expectDataIn = true, timeoutMs = 5000)
+        return LiveViewFrameResult(r.code, if (r.ok) r.data else null)
+    }
+
+    @Synchronized
+    fun getLiveViewFrame(): ByteArray? = getLiveViewFrameResult().data
+
     @Synchronized
     fun pollEvents(): ByteArray? {
         val r = transaction(OC_NIKON_GET_EVENT, expectDataIn = true)
         return if (r.ok) r.data else null
     }
 
-    /** 汇总一屏可读状态（在后台线程调用） */
     @Synchronized
     fun cameraStatus(): CameraStatus {
         if (!isConnected) {
             return CameraStatus(false, "", info, 0, "—", "—", "—", lastError.ifBlank { "未连接" })
         }
         ensureNikonPc()
-        // 尼康机身对 GetDevicePropDesc 基本都拒绝，直接读 Value，省掉一半无效等待。
-        // 非尼康机型仍走 Desc（能拿到数据类型，解析更准）。
         val batteryRaw = getDevicePropValue(DPC_BATTERY_LEVEL)
-        val battery = batteryRaw?.let { if (it.size >= 4) toUInt32(it) else toUInt16(it) } ?: 0
+        val battery = batteryPercent(batteryRaw)
 
-        val shutterRaw: ByteArray?
-        val apertureRaw: ByteArray?
-        val isoRaw: ByteArray?
+        // 优先读尼康 0xD100 快门，读不到才按标准 0x500D（0.1ms 单位）解析，绝不把 0x500D 当 0xD100 分子/分母
+        var shutter = "—"
         if (isNikonCamera) {
-            shutterRaw = getDevicePropValue(DPC_EXPOSURE_TIME)
-            apertureRaw = getDevicePropValue(DPC_FNUMBER)
-            isoRaw = getDevicePropValue(DPC_EXPOSURE_INDEX)
+            val nikonRaw = getDevicePropValue(DP_NIKON_SHUTTER)
+            shutter = nikonShutterText(nikonRaw)
+            if (shutter == "—") {
+                shutter = exposureText(getDevicePropValue(DPC_EXPOSURE_TIME), DT_UINT32)
+            }
         } else {
-            shutterRaw = getDeviceProp(DPC_EXPOSURE_TIME)?.currentRaw
-            apertureRaw = getDeviceProp(DPC_FNUMBER)?.currentRaw
-            isoRaw = getDeviceProp(DPC_EXPOSURE_INDEX)?.currentRaw
+            val desc = getDeviceProp(DPC_EXPOSURE_TIME)
+            shutter = exposureText(desc?.currentRaw, desc?.dataType ?: DT_UINT32)
         }
-        var shutter = exposureText(shutterRaw, DT_UINT32)
-        if (shutter == "—") {
-            val vendorShutter = getDevicePropValue(DP_NIKON_SHUTTER)
-            val vendorText = nikonShutterText(vendorShutter)
-            if (vendorText != "—") shutter = vendorText
+        val apertureRaw = if (isNikonCamera) {
+            getDevicePropValue(DPC_FNUMBER)
+        } else {
+            getDeviceProp(DPC_FNUMBER)?.currentRaw
         }
+        val isoRaw = if (isNikonCamera) {
+            getDevicePropValue(DPC_EXPOSURE_INDEX)
+        } else {
+            getDeviceProp(DPC_EXPOSURE_INDEX)?.currentRaw
+        }
+
         val aperture = fnumberText(apertureRaw)
-        val iso = if (isNikonCamera) {
-            isoRaw?.let { toUInt16(it).takeIf { v -> v > 0 }?.toString() } ?: "—"
-        } else {
-            isoRaw?.let { toUInt16(it).takeIf { v -> v > 0 }?.toString() } ?: "—"
-        }
+        val iso = isoRaw?.let {
+            val v = if (it.size >= 4) toUInt32(it) else toUInt16(it)
+            v.takeIf { n -> n > 0 }?.toString()
+        } ?: "—"
+
         val name = info?.let { "${it.manufacturer} ${it.model}".trim() }.takeUnless { it.isNullOrBlank() }
             ?: "相机（%04X）".format(device?.vendorId ?: 0)
         val msg = if (infoReadOk) {
             if (isNikonCamera && nikonControlMode == 1) "已连接 · 尼康电脑控制" else "已连接"
         } else "已连接 · 设备信息未返回"
-        return CameraStatus(true, name, info, battery, shutter, aperture, iso, msg)
+        return CameraStatus(isConnected, name, info, battery, shutter, aperture, iso, msg)
     }
 
-    /**
-     * 原子快照：在一个同步块里串行读完参数、快门范围、ISO 列表。
-     * UI 层必须用这个方法一次性刷新，不能把 cameraStatus()/shutterRangeSeconds()/isoValues()
-     * 拆成多个并发协程——PTP 事务一旦交错，命令和响应错配，就会读到 B门/空参数等错乱值。
-     */
     @Synchronized
     fun snapshot(): CameraSnapshot {
-        // 枚举合法值第一次刷新时懒加载：连接握手阶段命令越少越稳，避免重蹈 15 秒轮询覆辙。
         if (!enumsLoaded) {
             enumsLoaded = true
             if (isNikonCamera) loadEnumValues()
@@ -1604,10 +2380,6 @@ class PtpCameraLink(private val ctx: Context) {
 
     // ---- 诊断 ----
 
-    /**
-     * 不触发快门的协议探测。放在诊断报告里执行，用来确认相机到底支持哪些命令。
-     * 每项都单独限时 1.2 秒，避免机身不回包时卡很久。
-     */
     @Synchronized
     fun probe(): List<String> {
         val out = ArrayList<String>()
@@ -1621,7 +2393,6 @@ class PtpCameraLink(private val ctx: Context) {
         }
         run("1001-deviceinfo") { transaction(OC_GET_DEVICE_INFO, expectDataIn = true, timeoutMs = 2000) }
         run("1004-storageids") { transaction(OC_GET_STORAGE_IDS, expectDataIn = true, timeoutMs = 2000) }
-        // 不再重复写 90C2(1)：相机已在 PC 模式时重复发这条写命令既无信息量又有 STALL 风险
         run("90C8-ready") { transaction(OC_NIKON_GET_DEVICE_READY, timeoutMs = 2000) }
         run("1007-objecthandles") {
             transaction(OC_GET_OBJECT_HANDLES,
@@ -1661,10 +2432,8 @@ class PtpCameraLink(private val ctx: Context) {
         appendLine("设备信息：${if (infoReadOk) "已读取" else "未返回（不影响拍照尝试）"}")
         if (isNikonCamera) {
             appendLine("尼康电脑控制模式(90C2)：${if (nikonControlMode == 1) "已开启" else "未开启/未确认"}")
-        }
-        if (isNikonCamera) {
             appendLine("尼康 vendor 属性码(${vendorPropCodes.size})：${vendorPropCodes.take(30).joinToString(" ") { "0x%04X".format(it) }}")
-            appendLine("快门枚举合法值(${shutterEnumValues.size})，ISO 枚举合法值(${isoEnumValues.size})")
+            appendLine("快门枚举合法值(${shutterEnumValues.size})，B门枚举=${if (bulbEnumSupported) "支持" else "未声明"}，ISO 枚举合法值(${isoEnumValues.size})")
         }
         connectedDevice?.let {
             appendLine("当前设备：VID %04X PID %04X 类${it.deviceClass} 子类${it.deviceSubclass}".format(it.vendorId, it.productId))
@@ -1675,18 +2444,21 @@ class PtpCameraLink(private val ctx: Context) {
             appendLine("固件：${it.deviceVersion}")
             appendLine("序列号：${it.serialNumber}")
             appendLine("VendorExtensionID：${it.vendorExtensionId}  (${if (it.isNikon) "尼康" else "其他"})")
-            appendLine("支持操作：${it.operations.size} 项，实时取景：${if (it.supportLiveView) "支持" else "不支持"}")
+            appendLine(
+                "支持操作：${it.operations.size} 项，实时取景：${if (it.supportLiveView) "支持" else "不支持"}，" +
+                    "USB B门终止(920C/1018)：${if (it.supportNikonBulbTerminate || it.supportOpenCaptureTerminate) "支持" else "未声明"}"
+            )
             appendLine("支持事件：${it.events.size} 项")
         }
         if (lastError.isNotBlank()) appendLine("最近错误：$lastError")
         appendLine("bulk IN 读取块：$packetInSize 字节（≥ 1 个 USB packet）")
         appendLine("最近读容器：$lastReadInfo")
         appendLine("最近 bulk 原始返回：$lastBulkError")
-        appendLine("端点 halt 恢复次数：$haltRecoveries")
+        appendLine("端点 halt 恢复次数：$haltRecoveries · 连续 IO 错误：$consecutiveIoErrors")
         if (lastWriteInfo.isNotBlank()) appendLine("最近一次写入：$lastWriteInfo")
         val descs = synchronized(propDescInfo) { propDescInfo.toList() }
         if (descs.isNotEmpty()) {
-            appendLine("--- 属性描述（dt / form: 1=Range 2=Enum / 枚举数）---")
+            appendLine("--- 属性描述（dt / ro / 枚举数）---")
             descs.forEach { (c, s) -> appendLine("  ${codeHex(c)} $s") }
         }
         appendLine("事件上报的照片句柄(${recentObjectHandles.size})：" +
@@ -1714,11 +2486,15 @@ class PtpCameraLink(private val ctx: Context) {
         RC_INVALID_TRANSACTION -> "InvalidTransactionID"
         RC_OPERATION_NOT_SUPPORTED -> "OperationNotSupported"
         RC_PARAMETER_NOT_SUPPORTED -> "ParameterNotSupported"
+        RC_DEVICE_PROP_NOT_SUPPORTED -> "DevicePropNotSupported"
+        RC_ACCESS_DENIED -> "AccessDenied"
         RC_DEVICE_BUSY -> "DeviceBusy"
         RC_SESSION_ALREADY_OPEN -> "SessionAlreadyOpen"
         RC_INVALID_PARAMETER -> "InvalidParameter"
+        RC_TRANSACTION_CANCELLED -> "TransactionCancelled"
         RC_NIKON_SHUTTER_OPEN -> "NikonShutterOpen"
         RC_NIKON_NOT_READY -> "NikonNotReady"
+        RC_NIKON_SHUTTER_SPEED_BULB -> "NikonShutterSpeedBulb"
         else -> codeHex(code)
     }
 }

@@ -138,6 +138,7 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
     private var tabVisible: Boolean = false
     private var hostStarted: Boolean = false
     private var hostResumed: Boolean = false
+    private var lastPhoneHudMs: Long = 0L
 
     // ---- 天文状态 ----
     private var lstHours by mutableDoubleStateOf(0.0)
@@ -185,7 +186,7 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
 
         reloadSiteAndFov(ctx)
 
-        orient = SkyOrientation(ctx) { alt, az -> onPhoneDir(alt, az) }
+        orient = SkyOrientation(ctx) { pose -> onPhonePose(pose) }
         orient.setSite(latDeg, eastLonDeg)
 
         arguments?.getString(ARG_SEARCH_QUERY)?.takeIf { it.isNotEmpty() }?.let {
@@ -229,6 +230,12 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
         hostStarted = false
         syncPolling()
         super.onStop()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::orient.isInitialized) orient.refreshDisplayRotation()
+        skyView?.requestRender()
     }
 
     override fun onTabVisibilityChanged(visible: Boolean) {
@@ -457,9 +464,17 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 StatusPill(
-                                    text = if (connected) "赤道仪已连" else "离线预览",
-                                    dotColor = if (connected) c.ok else c.textMuted,
-                                    pulsing = connected,
+                                    text = when {
+                                        follow -> "AR 实景指向"
+                                        connected -> "赤道仪已连"
+                                        else -> "离线预览"
+                                    },
+                                    dotColor = when {
+                                        follow -> c.accent
+                                        connected -> c.ok
+                                        else -> c.textMuted
+                                    },
+                                    pulsing = follow || connected,
                                 )
                                 if (!isPortrait && availableWidth >= 600.dp && phoneDirText.isNotEmpty()) {
                                     Text(
@@ -998,6 +1013,8 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
     private fun syncEngineCamera() {
         skyView?.lstHours = lstHours
         skyView?.latDeg = latDeg
+        skyView?.mountRa = mountRa
+        skyView?.mountDec = mountDec
     }
 
     private suspend fun cmdOrNull(cmd: String, timeoutMs: Long): String? = try {
@@ -1081,11 +1098,21 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
         return dRa < 0.05 && abs(decDeg - o.dec) < 0.05
     }
 
-    private fun onPhoneDir(alt: Double, az: Double) {
+    private fun onPhonePose(pose: SkyOrientation.SkyPose) {
         val sv = skyView ?: return
-        sv.post {
-            sv.phoneAlt = alt
-            sv.phoneAz = az
+        if (follow) {
+            // 直接把 60Hz 三维相机基交给渲染引擎（全线程安全，无主线程排队抖动）
+            sv.setArPose(pose)
+        } else {
+            sv.phoneAlt = pose.altDeg
+            sv.phoneAz = pose.azDeg
+        }
+        // HUD 文本读数按 ~5Hz 节流更新，避免 60Hz 触发 Compose 高频重组
+        val now = System.currentTimeMillis()
+        if (now - lastPhoneHudMs >= 200L) {
+            lastPhoneHudMs = now
+            val alt = pose.altDeg
+            val az = pose.azDeg
             val dirName = when {
                 az < 22.5 || az >= 337.5 -> "N"
                 az < 67.5 -> "NE"
@@ -1096,12 +1123,8 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
                 az < 292.5 -> "W"
                 else -> "NW"
             }
-            phoneDirText = "Alt ${"%.0f".format(alt)}°  Az ${"%.0f".format(az)}° $dirName"
-            if (follow) {
-                sv.centerAlt = alt.coerceIn(-20.0, 89.5)
-                sv.centerAz = az
-            }
-            sv.requestRender()
+            val txt = "Alt ${"%.0f".format(alt)}°  Az ${"%.0f".format(az)}° $dirName"
+            sv.post { phoneDirText = txt }
         }
     }
 
@@ -1112,12 +1135,14 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
         }
         if (follow) {
             follow = false
+            skyView?.exitArSmoothly()
         } else {
             follow = true
+            orient.refreshDisplayRotation()
             orient.setSite(latDeg, eastLonDeg)
             toast(
                 if (orient.fallback) "无陀螺仪，已退化为加速度+磁力计模式"
-                else "举起手机对准夜空，星图将实时跟随指向"
+                else "举起手机对准夜空，星图将实时跟随指向（支持横竖屏）"
             )
         }
     }
@@ -1125,9 +1150,7 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
     private fun centerOn(o: SkyObj) {
         follow = false
         val (alt, az) = SkyMath.altAz(o.ra, o.dec, lstHours, latDeg)
-        skyView?.centerAlt = alt.coerceIn(-88.0, 89.5)
-        skyView?.centerAz = az
-        skyView?.requestRender()
+        skyView?.setManualCenter(alt.coerceIn(-88.0, 89.5), az)
     }
 
     private fun focusDeepSky(o: SkyObj) {
@@ -1147,13 +1170,10 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
         follow = false
         if (mountRa.isFinite()) {
             val (alt, az) = SkyMath.altAz(mountRa, mountDec, lstHours, latDeg)
-            skyView?.centerAlt = alt.coerceIn(-10.0, 89.0)
-            skyView?.centerAz = az
+            skyView?.setManualCenter(alt.coerceIn(-10.0, 89.0), az)
         } else {
-            skyView?.centerAlt = 40.0
-            skyView?.centerAz = 180.0
+            skyView?.setManualCenter(40.0, 180.0)
         }
-        skyView?.requestRender()
     }
 
     private fun toast(s: String) {

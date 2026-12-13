@@ -1,11 +1,14 @@
 package com.beichen.guider.sky
 
+import android.view.Surface
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.asin
 import kotlin.math.atan
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tan
@@ -335,4 +338,256 @@ object SkyMath {
     /** 球面上两点之间的单位向量距离的一半（chord），仅供内部使用 */
     internal fun chordHalf(alt1: Double, az1: Double, alt2: Double, az2: Double): Double =
         sqrt((1.0 - dot(alt1, az1, alt2, az2).coerceIn(-1.0, 1.0)) / 2.0)
+
+    // ------------------------------------------------------------------ 3D 相机基与四元数（参考 Stellarium Web Engine）
+
+    /** 世界 ENU 坐标系单位向量：x=东、y=北、z=天顶 */
+    data class Vec3(val x: Double, val y: Double, val z: Double) {
+        fun dot(o: Vec3): Double = x * o.x + y * o.y + z * o.z
+        fun cross(o: Vec3): Vec3 = Vec3(
+            y * o.z - z * o.y,
+            z * o.x - x * o.z,
+            x * o.y - y * o.x,
+        )
+        fun len(): Double = sqrt(x * x + y * y + z * z)
+        fun normalized(): Vec3 {
+            val l = len()
+            return if (l > 1e-12) Vec3(x / l, y / l, z / l) else Vec3(0.0, 1.0, 0.0)
+        }
+        operator fun unaryMinus(): Vec3 = Vec3(-x, -y, -z)
+        operator fun plus(o: Vec3): Vec3 = Vec3(x + o.x, y + o.y, z + o.z)
+        operator fun minus(o: Vec3): Vec3 = Vec3(x - o.x, y - o.y, z - o.z)
+        operator fun times(s: Double): Vec3 = Vec3(x * s, y * s, z * s)
+    }
+
+    /**
+     * 完整三维天球相机坐标系（右手正交基，位于世界 ENU 空间）：
+     * - [right]   = 屏幕向右单位向量（uR）
+     * - [up]      = 屏幕向上单位向量（uU）
+     * - [forward] = 相机视线向前单位向量（uZ，指向天球）
+     * 手性约定：right × up = -forward，等价于 up × right = forward。
+     *
+     * 相比仅存 (alt, az) 两个欧拉角：
+     * 1) 完全无天顶万向锁（alt → ±90° 平滑穿越）；
+     * 2) 原生携带屏幕滚转（roll）与横竖屏旋转状态，AR 模式下竖屏/左横屏/右横屏方向始终与人眼 1:1 对齐。
+     */
+    data class CameraBasis(
+        val right: Vec3,
+        val up: Vec3,
+        val forward: Vec3,
+    ) {
+        fun orthonormalized(): CameraBasis {
+            val f = forward.normalized()
+            val uProj = up - f * up.dot(f)
+            val u = if (uProj.len() > 1e-9) {
+                uProj.normalized()
+            } else {
+                // 退化兜底：挑一个与 f 不共线的参考轴
+                val ref = if (abs(f.z) < 0.9) Vec3(0.0, 0.0, 1.0) else Vec3(0.0, 1.0, 0.0)
+                (ref - f * ref.dot(f)).normalized()
+            }
+            val r = f.cross(u).normalized() // 因为 u × r = f => r = f × u
+            val uClean = r.cross(f).normalized()
+            return CameraBasis(r, uClean, f)
+        }
+
+        /** 提取 (altDeg, azDeg, rollDeg)；在天顶附近自动借用 up 向量给出稳定方位角 */
+        fun toAltAzRoll(): Triple<Double, Double, Double> {
+            val alt = Math.toDegrees(asin(forward.z.coerceIn(-1.0, 1.0)))
+            val horiz = hypot(forward.x, forward.y)
+            val az = if (horiz > 1e-4) {
+                norm360(Math.toDegrees(atan2(forward.x, forward.y)))
+            } else {
+                // 正对天顶/天底时，用屏幕下方(-up)指向的水平方向定义方位角，避免跳变
+                val ref = if (forward.z >= 0.0) -up else up
+                norm360(Math.toDegrees(atan2(ref.x, ref.y)))
+            }
+            // 计算屏幕相对「地平水平」的滚转角 roll（右倾为正）
+            val r0 = Vec3(cos(Math.toRadians(az)), -sin(Math.toRadians(az)), 0.0)
+            val u0 = r0.cross(forward).normalized()
+            val roll = Math.toDegrees(atan2(right.dot(u0), right.dot(r0)))
+            return Triple(alt, az, norm180(roll))
+        }
+
+        companion object {
+            /** 由地平坐标 (alt, az) 及可选屏幕滚转角 [rollDeg] 构造三维正交相机基 */
+            fun fromAltAzRoll(altDeg: Double, azDeg: Double, rollDeg: Double = 0.0): CameraBasis {
+                val aR = Math.toRadians(altDeg)
+                val zR = Math.toRadians(azDeg)
+                val f = Vec3(cos(aR) * sin(zR), cos(aR) * cos(zR), sin(aR))
+                val r0 = Vec3(cos(zR), -sin(zR), 0.0)
+                val u0 = Vec3(-sin(aR) * sin(zR), -sin(aR) * cos(zR), cos(aR))
+                if (abs(rollDeg) < 1e-9) return CameraBasis(r0, u0, f)
+                val rollR = Math.toRadians(rollDeg)
+                val cr = cos(rollR)
+                val sr = sin(rollR)
+                val r = (r0 * cr + u0 * sr).normalized()
+                val u = (u0 * cr - r0 * sr).normalized()
+                return CameraBasis(r, u, f)
+            }
+        }
+    }
+
+    /** 单位四元数（用于无万向锁的 3D 球面线性插值 SLERP） */
+    data class Quat(val w: Double, val x: Double, val y: Double, val z: Double) {
+        fun normalized(): Quat {
+            val l = sqrt(w * w + x * x + y * y + z * z)
+            return if (l > 1e-12) Quat(w / l, x / l, y / l, z / l) else IDENTITY
+        }
+
+        fun angleDegTo(other: Quat): Double {
+            val d = abs(w * other.w + x * other.x + y * other.y + z * other.z).coerceIn(0.0, 1.0)
+            return Math.toDegrees(2.0 * acos(d))
+        }
+
+        /** 最短弧球面线性插值（t ∈ [0, 1]） */
+        fun slerp(target: Quat, t: Double): Quat {
+            val alpha = t.coerceIn(0.0, 1.0)
+            var dot = w * target.w + x * target.x + y * target.y + z * target.z
+            var tw = target.w; var tx = target.x; var ty = target.y; var tz = target.z
+            if (dot < 0.0) {
+                dot = -dot
+                tw = -tw; tx = -tx; ty = -ty; tz = -tz
+            }
+            if (dot > 0.9995) {
+                return Quat(
+                    w + alpha * (tw - w),
+                    x + alpha * (tx - x),
+                    y + alpha * (ty - y),
+                    z + alpha * (tz - z),
+                ).normalized()
+            }
+            val theta0 = acos(dot.coerceIn(-1.0, 1.0))
+            val sinTheta0 = sin(theta0)
+            val s0 = sin((1.0 - alpha) * theta0) / sinTheta0
+            val s1 = sin(alpha * theta0) / sinTheta0
+            return Quat(
+                s0 * w + s1 * tw,
+                s0 * x + s1 * tx,
+                s0 * y + s1 * ty,
+                s0 * z + s1 * tz,
+            ).normalized()
+        }
+
+        /**
+         * 还原为 3D 相机正交基（对应右手旋转矩阵 [right, up, -forward]）。
+         */
+        fun toCameraBasis(): CameraBasis {
+            val xx = x * x; val yy = y * y; val zz = z * z
+            val xy = x * y; val xz = x * z; val yz = y * z
+            val wx = w * x; val wy = w * y; val wz = w * z
+            val r = Vec3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy))
+            val u = Vec3(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx))
+            val back = Vec3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy))
+            return CameraBasis(r, u, -back).orthonormalized()
+        }
+
+        companion object {
+            val IDENTITY = Quat(1.0, 0.0, 0.0, 0.0)
+
+            /** 由右手旋转矩阵 M = [right, up, -forward]（列向量）构造单位四元数（Shepperd 算法） */
+            fun fromCameraBasis(b: CameraBasis): Quat {
+                val c = b.orthonormalized()
+                val m00 = c.right.x; val m01 = c.up.x; val m02 = -c.forward.x
+                val m10 = c.right.y; val m11 = c.up.y; val m12 = -c.forward.y
+                val m20 = c.right.z; val m21 = c.up.z; val m22 = -c.forward.z
+                val trace = m00 + m11 + m22
+                return when {
+                    trace > 0.0 -> {
+                        val s = sqrt(trace + 1.0) * 2.0
+                        Quat(0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s)
+                    }
+                    m00 > m11 && m00 > m22 -> {
+                        val s = sqrt(1.0 + m00 - m11 - m22) * 2.0
+                        Quat((m21 - m12) / s, 0.25 * s, (m01 + m10) / s, (m02 + m20) / s)
+                    }
+                    m11 > m22 -> {
+                        val s = sqrt(1.0 + m11 - m00 - m22) * 2.0
+                        Quat((m02 - m20) / s, (m01 + m10) / s, 0.25 * s, (m12 + m21) / s)
+                    }
+                    else -> {
+                        val s = sqrt(1.0 + m22 - m00 - m11) * 2.0
+                        Quat((m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s)
+                    }
+                }.normalized()
+            }
+        }
+    }
+
+    /** 将 (altDeg, azDeg) 转为世界 ENU 单位向量（x=东, y=北, z=天顶） */
+    fun altAzToEnu(altDeg: Double, azDeg: Double): Vec3 {
+        val a = Math.toRadians(altDeg)
+        val z = Math.toRadians(azDeg)
+        return Vec3(cos(a) * sin(z), cos(a) * cos(z), sin(a))
+    }
+
+    /**
+     * 绕世界天顶 Z 轴旋转 ENU 向量，把磁北坐标系修正到真北坐标系：
+     * 当磁偏角 [declinationDeg] 为东偏（正值）时，真方位 = 磁方位 + declinationDeg。
+     */
+    fun rotateEnuByDeclination(v: Vec3, declinationDeg: Double): Vec3 {
+        if (abs(declinationDeg) < 1e-9) return v
+        val d = Math.toRadians(declinationDeg)
+        val cd = cos(d)
+        val sd = sin(d)
+        return Vec3(
+            v.x * cd + v.y * sd,
+            -v.x * sd + v.y * cd,
+            v.z,
+        )
+    }
+
+    /**
+     * 从 Android 旋转矩阵 R（行主序 9 float，world_ENU = R * device_XYZ）+ 当前屏幕旋转角
+     * [displayRotation]（Surface.ROTATION_0/90/180/270）+ 磁偏角 [declinationDeg]
+     * 直接求屏幕对齐的三维天球相机正交基 (right, up, forward)：
+     * - ROTATION_0   (竖屏):        screenRight = +devX, screenUp = +devY, forward = -devZ
+     * - ROTATION_90  (左横屏/逆时针): screenRight = -devY, screenUp = +devX, forward = -devZ
+     * - ROTATION_180 (倒竖屏):       screenRight = -devX, screenUp = -devY, forward = -devZ
+     * - ROTATION_270 (右横屏/顺时针): screenRight = +devY, screenUp = -devX, forward = -devZ
+     */
+    fun cameraBasisFromRotationMatrix(
+        r: FloatArray,
+        displayRotation: Int,
+        declinationDeg: Double = 0.0,
+    ): CameraBasis {
+        val devX = Vec3(r[0].toDouble(), r[3].toDouble(), r[6].toDouble())
+        val devY = Vec3(r[1].toDouble(), r[4].toDouble(), r[7].toDouble())
+        val devZ = Vec3(r[2].toDouble(), r[5].toDouble(), r[8].toDouble())
+
+        val (rawR, rawU) = when (displayRotation) {
+            Surface.ROTATION_90 -> (-devY) to devX
+            Surface.ROTATION_180 -> (-devX) to (-devY)
+            Surface.ROTATION_270 -> devY to (-devX)
+            else -> devX to devY
+        }
+        val rawF = -devZ
+
+        val corrR = rotateEnuByDeclination(rawR, declinationDeg)
+        val corrU = rotateEnuByDeclination(rawU, declinationDeg)
+        val corrF = rotateEnuByDeclination(rawF, declinationDeg)
+        return CameraBasis(corrR, corrU, corrF).orthonormalized()
+    }
+
+    /**
+     * 完整三维球极平面投影（支持任意滚转与横竖屏 AR 姿态，无天顶奇点）。
+     * 返回无量纲平面坐标 (px=右正, py=上正)；点在相机背面时返回 null。
+     */
+    fun projectVec3D(v: Vec3, basis: CameraBasis): Pair<Double, Double>? {
+        val cosC = v.dot(basis.forward)
+        if (cosC < -0.002) return null
+        val t = 2.0 / (1.0 + cosC)
+        return Pair(t * v.dot(basis.right), t * v.dot(basis.up))
+    }
+
+    fun project3D(altDeg: Double, azDeg: Double, basis: CameraBasis): Pair<Double, Double>? =
+        projectVec3D(altAzToEnu(altDeg, azDeg), basis)
+
+    /** 完整三维球极反投影：无量纲屏幕坐标 (x=右正, y=上正) → 世界 ENU 单位向量 */
+    fun unprojectVec3D(x: Double, y: Double, basis: CameraBasis): Vec3 {
+        val r2 = x * x + y * y
+        val inv = 1.0 / (1.0 + r2 * 0.25)
+        val cs = (1.0 - r2 * 0.25) * inv
+        return (basis.forward * cs + basis.right * (inv * x) + basis.up * (inv * y)).normalized()
+    }
 }

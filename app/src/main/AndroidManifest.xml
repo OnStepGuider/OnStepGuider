@@ -56,7 +56,7 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"
             android:exported="true"
             android:launchMode="singleTop"
-            android:screenOrientation="fullSensor"
+            android:screenOrientation="user"
             android:windowSoftInputMode="adjustResize|stateHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -82,7 +82,7 @@
             android:exported="false"
             android:label="赤道仪控制"
             android:launchMode="singleTop"
-            android:screenOrientation="fullSensor"
+            android:screenOrientation="user"
             android:windowSoftInputMode="adjustResize" />
 
         <activity
@@ -91,7 +91,7 @@
             android:exported="false"
             android:label="星图"
             android:launchMode="singleTop"
-            android:screenOrientation="fullSensor"
+            android:screenOrientation="user"
             android:windowSoftInputMode="adjustResize" />
 
         <activity
@@ -99,7 +99,7 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"
             android:exported="false"
             android:label="@string/title_connect"
-            android:screenOrientation="fullSensor" />
+            android:screenOrientation="user" />
 
         <!-- 单反相机控制（USB OTG + PTP，尼康 D610） -->
         <activity
@@ -108,7 +108,7 @@
             android:exported="false"
             android:label="@string/dslr_control"
             android:launchMode="singleTop"
-            android:screenOrientation="fullSensor"
+            android:screenOrientation="user"
             android:windowSoftInputMode="adjustResize|stateHidden" />
     </application>
 

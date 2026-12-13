@@ -113,6 +113,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var tone: android.media.ToneGenerator? = null
     private var lastLostFlag = false
 
+    /** 首次启动开源致敬开屏短片浮层 */
+    private var tributeSplashDialog: TributeSplashDialog? = null
+
     private companion object {
         const val REQ_CAMERA = 71
         const val STATE_ACTIVE_TAB = "beichen_active_tab"
@@ -373,8 +376,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         )
         Core.engine = engine
 
-        // 首启向导：还没存过设备，就先带用户把焦距/像元存一套（工具→设备配置也能随时补）
-        maybeShowDeviceWizard()
+        // 首次启动先播放 4 秒「假广告 · 真开源致敬」短片（仅首启播放一次），
+        // 期间延后相机权限弹窗与首启向导，避免系统弹窗盖住致敬画面。
+        val showFirstLaunchTribute = !prefs.tributeSplashShown && savedInstanceState == null
+        if (!showFirstLaunchTribute) {
+            // 首启向导：还没存过设备，就先带用户把焦距/像元存一套（工具→设备配置也能随时补）
+            maybeShowDeviceWizard()
+        }
 
         // 开机把上次存盘的校准读回来（PHD2 的「自动使用上一次校准数据」）；设备变过就自动作废
         if (engine.restoreCalibration()) {
@@ -410,7 +418,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
 
             override val versionName: String
-                get() = "北辰导星 " + (packageManager.getPackageInfo(packageName, 0).versionName ?: "")
+                get() = "地平线上 " + (packageManager.getPackageInfo(packageName, 0).versionName ?: "")
         })
 
         Core.client.onLog = { msg -> runOnUiThread { appendLog(msg) } }
@@ -487,10 +495,21 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.overlay.onStarTap = { x, y -> engine.selectStarAt(x, y) }
         b.overlay.onTransformChanged = { applyViewTransform() }
         b.tvStarLine.setOnClickListener { showStarMonitor() }
-        setupCamera()
+        if (showFirstLaunchTribute) {
+            prefs.tributeSplashShown = true
+            tributeSplashDialog = TributeSplashDialog.show(this) {
+                tributeSplashDialog = null
+                if (!isFinishing && !isDestroyed) {
+                    setupCamera()
+                    maybeShowDeviceWizard()
+                }
+            }
+        } else {
+            setupCamera()
+        }
         appendLog("等待连接赤道仪")
 
-        // 插上尼康等 PTP 单反时，系统选择「北辰导星」后直接进单反控制页
+        // 插上尼康等 PTP 单反时，系统选择「地平线上」后直接进单反控制页
         handlePtpAttached(intent)
 
         // 插拔相机：UVC 走的是「USB 设备」，不是「系统外部相机」，
@@ -1462,6 +1481,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     override fun onDestroy() {
+        tributeSplashDialog?.dismissImmediately()
+        tributeSplashDialog = null
         super.onDestroy()
         runCatching { unregisterReceiver(usbPermReceiver) }
         runCatching { unregisterReceiver(usbPlugReceiver) }
@@ -3242,12 +3263,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setMessage(
                 "Android 的规矩是：任何 App 想读 USB 相机，都必须过 system_server 的设备授权，这一步没法绕过（普通 App 拿不到跳过它的权限）。\n\n" +
                     "但这台机器的系统把授权框拦掉了，代码里发出去的请求是被 ROM 吞了。可以这样做：\n\n" +
-                    "① 拔下相机再插上。系统会问「用哪个应用打开此 USB 设备？」，选「北辰导星」并允许——" +
+                    "① 拔下相机再插上。系统会问「用哪个应用打开此 USB 设备？」，选「地平线上」并允许——" +
                     "这次授权由系统记住，之后插上就自动出画面。\n\n" +
                     "② 如果插上后直接跳去别的相机 App、根本不问你，说明它被设成了默认：" +
                     "去 设置 → 应用 → 找到那个相机 App → 「默认打开 / 打开支持的链接」→ 清除默认值，再插上就会让你选。\n\n" +
                     "③ 少数系统（MIUI / HyperOS）在「设置 → 应用 → 特殊权限 → 后台弹出界面（显示弹出式窗口）」里把本应用关掉了，" +
-                    "也会连累这类弹窗，请给北辰导星打开这个开关。"
+                    "也会连累这类弹窗，请给地平线上打开这个开关。"
             )
             .setPositiveButton("知道了", null)
             .show()
@@ -3255,7 +3276,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun copyToClipboard(text: String) {
         val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        cm.setPrimaryClip(android.content.ClipData.newPlainText("北辰导星 USB 诊断", text))
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("地平线上 USB 诊断", text))
     }
 
     private fun showCalibrationData() {

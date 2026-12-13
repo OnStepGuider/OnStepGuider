@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">北辰导星</string>
+    <string name="app_name">地平线上</string>
     <string name="title_connect">连接赤道仪</string>
 
     <string name="conn_none">未连接</string>

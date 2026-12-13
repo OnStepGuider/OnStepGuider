@@ -462,7 +462,7 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("night_red_mode", false)
         set(v) = sp.edit().putBoolean("night_red_mode", v).apply()
 
-    /** 屏幕方向模式：0=自动旋转 / 1=锁定竖屏 / 2=锁定横屏 */
+    /** 屏幕方向模式：0=跟随系统 / 1=锁定竖屏 / 2=锁定横屏 */
     var orientationMode: Int
         get() = sp.getInt("orientation_mode", 0).coerceIn(0, 2)
         set(v) = sp.edit().putInt("orientation_mode", v.coerceIn(0, 2)).apply()
@@ -471,6 +471,11 @@ class Prefs(context: Context) {
     var lockOrientationWhileGuiding: Boolean
         get() = sp.getBoolean("lock_orient_guiding", true)
         set(v) = sp.edit().putBoolean("lock_orient_guiding", v).apply()
+
+    /** 首次启动开源致敬开屏是否已播放过（仅首启播放一次） */
+    var tributeSplashShown: Boolean
+        get() = sp.getBoolean("tribute_splash_shown", false)
+        set(v) = sp.edit().putBoolean("tribute_splash_shown", v).apply()
 
 }
 

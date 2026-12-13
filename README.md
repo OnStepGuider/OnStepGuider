@@ -1,4 +1,6 @@
-# 北辰导星（OnStepGuider）
+# 地平线上（OnStepGuider）
+
+> 当前处于 **0.x 预发布阶段（Pre-release）**，版本号遵循语义化规范 `0.x.y-pre.z`（正式版 `1.0.0` 发布前均为 `0.x`）。
 
 面向 **OnStep / OnStepX** 赤道仪与深空天文摄影的原生 Android 一体化控制应用（Kotlin + Jetpack Compose）。
 
@@ -86,6 +88,17 @@ app/src/main/java/com/beichen/guider/
 构建产物位于：`app/build/outputs/apk/debug/app-debug.apk`
 
 单元测试覆盖 PHD2 导星算法、历元岁差转换、OnStep 协议解析及尼康 PTP / B 门编解码（共 72 项单测）。
+
+### GitHub Actions 自动编译与发布
+
+仓库已配置 [release.yml](.github/workflows/release.yml)：每当推送以 `v` 开头的版本标签（例如 `v0.1.0-pre.1`）时，自动在云端运行单元测试、打包 APK 并创建对应 GitHub Release（`v0.*` 或含 `-pre`/`-beta`/`-rc` 的标签自动标记为 **Pre-release**）。
+
+```bash
+git tag v0.1.0-pre.1
+git push origin v0.1.0-pre.1
+```
+
+> 如需在 Release 中输出正式签名包，只需在仓库 **Settings → Secrets and variables → Actions** 中配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_KEYSTORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD` 四个机密变量即可自动切换为正式签名构建；未配置时自动构建可直接侧载安装的预发布 APK。
 
 ---
 

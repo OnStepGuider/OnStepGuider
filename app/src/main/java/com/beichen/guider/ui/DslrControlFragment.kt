@@ -320,7 +320,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             log("相机已在线（VID %04X PID %04X），保持现有会话".format(dev.vendorId, dev.productId))
             return
         }
-        log("系统已将 USB 设备交给北辰：VID %04X PID %04X".format(dev.vendorId, dev.productId))
+        log("系统已将 USB 设备交给地平线上：VID %04X PID %04X".format(dev.vendorId, dev.productId))
         requestOrConnect(dev)
     }
 
@@ -1488,7 +1488,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                             height = 32.dp,
                             onClick = {
                                 val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("北辰单反诊断报告", text))
+                                cm.setPrimaryClip(ClipData.newPlainText("地平线上单反诊断报告", text))
                                 toast("诊断报告已复制")
                             },
                         )

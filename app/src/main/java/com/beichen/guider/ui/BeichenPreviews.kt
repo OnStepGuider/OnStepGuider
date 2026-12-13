@@ -63,7 +63,7 @@ private fun ConsoleDashboardSample(nightRed: Boolean) {
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 BeichenTopBar(
-                    title = "北辰导星 · 深空控制台",
+                    title = "地平线上 · 深空控制台",
                     subtitle = if (nightRed) "NIGHT RED VISION MODE" else "BEICHEN ASTRO WORKSTATION",
                     onBack = {},
                     statusText = "已连 · OnStepX WiFi",

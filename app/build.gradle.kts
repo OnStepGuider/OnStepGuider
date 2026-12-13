@@ -15,13 +15,28 @@ android {
         // With targetSdk >= 31 that throws IllegalArgumentException while registering the camera,
         // so keep this at 30. Sideload installs are unaffected.
         targetSdk = 30
-        versionCode = 93
-        versionName = "5.9.16"
+        val propVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull()
+        val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        versionCode = propVersionCode ?: 94
+        versionName = propVersionName ?: "0.1.0-pre.1"
+    }
+
+    signingConfigs {
+        val ksPath = System.getenv("RELEASE_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+        if (ksPath != null && file(ksPath).exists()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: ""
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 

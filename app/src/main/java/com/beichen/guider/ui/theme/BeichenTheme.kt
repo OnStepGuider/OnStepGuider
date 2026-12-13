@@ -330,8 +330,9 @@ fun Activity.configureAstroWindow(
 /**
  * 按用户偏好与导星状态应用屏幕方向：
  * - forceLock = true（导星/校准中防误转）：锁定当前实际朝向
- * - mode 0 = 自动旋转（跟随重力传感器，即使系统关闭了全局自动旋转也能自由横竖屏）
- * - mode 1 = 锁定竖屏 / mode 2 = 锁定横屏（支持左右双方向横屏）
+ * - mode 0 = 跟随系统（SCREEN_ORIENTATION_USER：严格遵守系统自动旋转开关，且不允许 180° 倒置竖屏）
+ * - mode 1 = 锁定竖屏（仅正向竖屏，不倒置）
+ * - mode 2 = 锁定横屏（支持左右双方向横屏，不切竖屏不倒置）
  */
 fun Activity.applyOrientationPreference(
     mode: Int = Prefs(this).orientationMode,
@@ -343,7 +344,7 @@ fun Activity.applyOrientationPreference(
         when (mode) {
             1 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            else -> ActivityInfo.SCREEN_ORIENTATION_USER
         }
     }
     if (requestedOrientation != target) {

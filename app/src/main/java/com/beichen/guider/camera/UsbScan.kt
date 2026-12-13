@@ -7,6 +7,8 @@ import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
+import com.beichen.guider.camera.astro.AstroVendor
+import com.beichen.guider.camera.astro.AstroVendorRegistry
 
 /**
  * OTG 相机扫描与自检。
@@ -54,6 +56,16 @@ object UsbScan {
 
         /** 设备类 14 或 239，理论上是相机/复合设备 */
         val videoClassDevice: Boolean get() = devClass == CLASS_VIDEO || devClass == CLASS_MISC
+
+        /** 是否命中已适配的主流天文导星相机原厂 SDK（ZWO / Player One / ToupTek） */
+        val astroVendor: AstroVendor?
+            get() = AstroVendorRegistry.classifyVendor(
+                vid = vid,
+                pid = pid,
+                deviceClass = devClass,
+                interfaceClasses = ifaces.map { it.cls },
+                productName = product,
+            )
     }
 
     /** 当前 USB 上看得见的所有设备 */
@@ -75,7 +87,7 @@ object UsbScan {
                     IfaceInfo(i, intf.interfaceClass, intf.interfaceSubclass, intf.interfaceProtocol, intf.endpointCount)
                 },
             )
-        }.sortedByDescending { it.uvcLike }
+        }.sortedWith(compareByDescending<DevInfo> { it.astroVendor != null }.thenByDescending { it.uvcLike })
     }
 
     /** 系统是否已对该设备授权 */
@@ -196,6 +208,12 @@ object UsbScan {
             sb.appendLine("  接口%d：类 %d 子类 %d 协议 %d，端点 %d".format(f.index, f.cls, f.sub, f.proto, f.endpoints))
         }
         sb.appendLine("USB 授权：" + if (hasPermission(ctx, info.device)) "已授权" else "未授权")
+        val av = info.astroVendor
+        if (av != null) {
+            sb.appendLine("天文导星相机：已识别【${av.displayName}】原厂 SDK（支持真实曝光、硬件增益与 Binning）")
+            sb.append("本机预览：支持直连，点击「连接天文相机」即可启动")
+            return sb.toString().trimEnd()
+        }
         sb.appendLine(
             "UVC 相机：" + when {
                 info.uvcLike -> "是（接口里有视频类）"
@@ -227,7 +245,10 @@ object UsbScan {
                 (ctx.packageManager.hasSystemFeature("android.hardware.usb.host"))
         }
         return buildString {
-            appendLine("共 ${list.size} 个 USB 设备，其中 UVC 相机 ${list.count { it.uvcLike }} 个，本机可见 ${list.count { ausbcVisible(ctx, it) }} 个")
+            appendLine(
+                "共 ${list.size} 个 USB 设备，天文导星相机 ${list.count { it.astroVendor != null }} 个，" +
+                    "UVC 相机 ${list.count { it.uvcLike }} 个，UVC 预览可见 ${list.count { ausbcVisible(ctx, it) }} 个"
+            )
             list.forEachIndexed { i, d ->
                 appendLine()
                 appendLine("【${i + 1}】" + describe(ctx, d))

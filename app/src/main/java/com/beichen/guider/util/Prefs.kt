@@ -152,10 +152,15 @@ class Prefs(context: Context) {
         else -> "正常"
     }
 
-    /** 单帧间隔（毫秒） */
+    /** 单帧间隔 / 天文相机硬件曝光（毫秒） */
     var exposureMs: Int
         get() = sp.getInt("expo_ms", 2000)
         set(v) = sp.edit().putInt("expo_ms", v).apply()
+
+    /** 天文导星相机（ZWO / Player One / ToupTek）硬件增益，打开时自动限幅到相机合法区间 */
+    var astroGain: Int
+        get() = sp.getInt("astro_gain", 150).coerceIn(0, 1000)
+        set(v) = sp.edit().putInt("astro_gain", v.coerceIn(0, 1000)).apply()
 
     var kp: Double
         get() = sp.getFloat("kp", 0.45f).toDouble()

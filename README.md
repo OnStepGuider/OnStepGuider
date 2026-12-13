@@ -11,7 +11,12 @@
 ## 核心功能
 
 ### 1. 导星（Autoguiding）
-- **相机取景**：支持 USB OTG UVC 导星相机（AUSBC 3.2.3 原始帧流）及手机内置 Camera2 预览；
+- **多品牌主流导星相机原厂 SDK 适配**：
+  - **ZWO 振旺**（ASI120MM / 220MM / 290MM / 174MM / 178 / 585 等，官方 Android SDK，支持真实硬件曝光、增益、Binning）
+  - **Player One 玩家一号**（Ceres-M / Mars-M / Sedna-M / Xena-M 等，官方 AAR SDK，独立 SONAME `libusb-1.0-po.so`）
+  - **ToupTek 图谱及贴牌生态**（GPM462M/C、GPM585M、RisingCam、Altair、Ogma、欧尼等，官方 `libtoupcam.so` + 轻量 C++ JNI）
+  - **通用 UVC 与手机 Camera2**（SVBONY SV105 / SV205、免驱 USB 摄像头及手机自带相机）
+  - 插上 USB 自动按 VID/PID 精准分流（隔离单反 PTP、赤道仪串口、AM5 串口、电调焦）；
 - **星点检测与多星追踪**：背景直方图噪声估计 + 亚像素加权质心、多星追踪（`MultiStarTracker`）、跟丢自动重捕；
 - **PHD2 算法移植**：内置 Hysteresis、ResistSwitch、Lowpass / Lowpass2、ZFilter、PPEC 等导星算法，以及基于焦距 / 像元 / Binning 的物理角秒换算、2×2 校准矩阵与 Dec 空程补偿；
 - **实时监控**：误差曲线、散点图、星点剖面 / HFD 监控与内置 `GuideServer` 服务；
@@ -68,7 +73,7 @@ app/src/main/java/com/beichen/guider/
 ### 工具链
 - **JDK**: 17 或 21（Kotlin 2.0.21 建议使用 JDK 17 / 21）
 - **Gradle**: 8.13（工程已内置 Gradle Wrapper）
-- **Android SDK**: `compileSdk = 36`，`minSdk = 24`，`targetSdk = 30`
+- **Android SDK / NDK**: `compileSdk = 36`，`minSdk = 24`，`targetSdk = 30`，`NDK 25.1.8937393`，`CMake 3.22.1`
 
 > **依赖与目标版本说明**：
 > - 工程路径请使用纯英文/数字目录（Windows 下 AGP 不支持含中文路径）。

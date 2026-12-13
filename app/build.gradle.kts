@@ -7,6 +7,7 @@ plugins {
 android {
     namespace = "com.beichen.guider"
     compileSdk = 36
+    ndkVersion = "25.1.8937393"
 
     defaultConfig {
         applicationId = "com.beichen.guider"
@@ -17,8 +18,23 @@ android {
         targetSdk = 30
         val propVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull()
         val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 94
-        versionName = propVersionName ?: "0.1.0-pre.1"
+        versionCode = propVersionCode ?: 95
+        versionName = propVersionName ?: "0.1.0-pre.2"
+
+        // ToupTek 原生 JNI 桥接仅编译 arm64-v8a（与 ZWO ASI SDK 保持一致，避免 x86/x86_64 膨胀）
+        externalNativeBuild {
+            cmake {
+                abiFilters += "arm64-v8a"
+                arguments += "-DANDROID_STL=c++_static"
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     signingConfigs {
@@ -56,6 +72,12 @@ android {
 
     packaging {
         resources.excludes += setOf("META-INF/LICENSE*", "META-INF/NOTICE*")
+        jniLibs {
+            // 压缩打包 .so（显著减小含 libtoupcam.so 后的 APK 下载体积，且完全兼容 targetSdk 30）
+            useLegacyPackaging = true
+            // 保留 ZWO 依赖的定制 libusb-1.0.so 原始 ELF 节表（避免 strip 破坏符号）
+            keepDebugSymbols += "**/libusb-1.0.so"
+        }
     }
 }
 
@@ -83,6 +105,10 @@ dependencies {
 
     // UVC camera engine (AUSBC). libuvc/libnative are pulled in by it.
     implementation("com.github.jiangdongguo.AndroidUSBCamera:libausbc:3.2.3")
+
+    // 主流天文导星相机官方 Android SDK（ZWO ASI / Player One；ToupTek 通过 jniLibs + CMake JNI 接入）
+    implementation(files("libs/zwocamera.jar"))
+    implementation(files("libs/playerone-camera-sdk-release.aar"))
 
     // unit tests for the PHD2 algorithm port
     testImplementation("junit:junit:4.13.2")

@@ -1,0 +1,187 @@
+package com.beichen.guider.camera.astro
+
+import android.content.Context
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbManager
+import android.util.Log
+import com.beichen.guider.camera.FrameHub
+
+/**
+ * 统一天文导星相机控制器（ZWO ASI / Player One / ToupTek）：
+ * - 负责 USB 枚举扫描、权限检查、UsbDeviceConnection 生命周期托管；
+ * - 根据 [AstroVendorRegistry] 自动创建对应厂商驱动并将 8-bit 亮度帧直推 [FrameHub]；
+ * - 支持在线调整真实硬件曝光（ms -> us）与增益，无需中断导星闭环。
+ */
+class AstroCameraController(private val appCtx: Context) {
+
+    companion object {
+        private const val TAG = "AstroCamCtrl"
+    }
+
+    @Volatile
+    var onStateChanged: ((opened: Boolean, caps: AstroCameraCapabilities?, message: String?) -> Unit)? = null
+
+    @Volatile
+    var onFrameSizeChanged: ((width: Int, height: Int) -> Unit)? = null
+
+    private var activeCamera: AstroGuideCamera? = null
+    private var activeDevice: UsbDevice? = null
+    private var activeConnection: UsbDeviceConnection? = null
+    private var activeCaps: AstroCameraCapabilities? = null
+    private var lastFrameW: Int = 0
+    private var lastFrameH: Int = 0
+
+    val isRunning: Boolean get() = activeCamera?.isOpen == true
+    val currentCaps: AstroCameraCapabilities? get() = activeCaps
+    val currentDevice: UsbDevice? get() = activeDevice
+
+    /** 扫描当前 USB 总线上已支持的三家天文导星相机 */
+    fun scanCandidates(): List<AstroDeviceCandidate> {
+        val mgr = appCtx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return emptyList()
+        return mgr.deviceList.values.mapNotNull { dev ->
+            val vendor = AstroVendorRegistry.classifyDevice(dev) ?: return@mapNotNull null
+            val name = runCatching { dev.productName }.getOrNull().takeUnless { it.isNullOrBlank() }
+                ?: "${vendor.displayName} (0x%04X:0x%04X)".format(dev.vendorId, dev.productId)
+            AstroDeviceCandidate(dev, vendor, dev.vendorId, dev.productId, name)
+        }
+    }
+
+    /** 查找第一个已支持的天文导星相机 */
+    fun findFirstCandidate(): AstroDeviceCandidate? = scanCandidates().firstOrNull()
+
+    /**
+     * 打开并启动指定天文导星相机（需已具备 Android USB 权限）。
+     * 调用方应在后台线程（Dispatchers.IO / 独立工作线程）调用。
+     */
+    @Synchronized
+    fun openAndStart(
+        candidate: AstroDeviceCandidate,
+        exposureMs: Int,
+        gain: Int,
+        bin: Int,
+    ): Boolean {
+        closeInternal(notify = false)
+        val mgr = appCtx.getSystemService(Context.USB_SERVICE) as? UsbManager
+        if (mgr == null || !mgr.hasPermission(candidate.device)) {
+            onStateChanged?.invoke(false, null, "天文相机 ${candidate.productName} 尚未获得 USB 权限")
+            return false
+        }
+
+        // ToupTek 依赖我们主动 openDevice 提供 fd；ZWO / PlayerOne 由各自 SDK 内部 openDevice，
+        // 避免重复 openDevice 导致接口被抢占。
+        val conn: UsbDeviceConnection? = if (candidate.vendor == AstroVendor.TOUPTEK) {
+            mgr.openDevice(candidate.device) ?: run {
+                onStateChanged?.invoke(false, null, "无法打开 ToupTek USB 连接（可能被占用）")
+                return false
+            }
+        } else {
+            null
+        }
+
+        val driver: AstroGuideCamera = when (candidate.vendor) {
+            AstroVendor.ZWO -> ZwoGuideCamera()
+            AstroVendor.PLAYER_ONE -> PlayerOneGuideCamera()
+            AstroVendor.TOUPTEK -> ToupTekGuideCamera()
+        }
+
+        val openRes = driver.open(appCtx, candidate.device, conn)
+        val caps = openRes.getOrElse { err ->
+            runCatching { conn?.close() }
+            val msg = "${candidate.vendor.shortTag} 打开失败：${err.message ?: err.javaClass.simpleName}"
+            Log.w(TAG, msg, err)
+            FrameHub.lastError = msg
+            onStateChanged?.invoke(false, null, msg)
+            return false
+        }
+
+        activeCamera = driver
+        activeDevice = candidate.device
+        activeConnection = conn
+        activeCaps = caps
+        lastFrameW = 0
+        lastFrameH = 0
+
+        val expUs = exposureMs.coerceIn(10, 30_000).toLong() * 1000L
+        val clampedGain = caps.clampGain(gain)
+        val started = driver.startCapture(
+            exposureUs = expUs,
+            gain = clampedGain,
+            bin = bin,
+            onFrame = { luma, w, h, lsbScale ->
+                if (w != lastFrameW || h != lastFrameH) {
+                    lastFrameW = w
+                    lastFrameH = h
+                    onFrameSizeChanged?.invoke(w, h)
+                }
+                FrameHub.push(luma, w, h, lsbScale)
+            },
+            onError = { errMsg ->
+                Log.w(TAG, "Capture error: $errMsg")
+                FrameHub.lastError = errMsg
+                onStateChanged?.invoke(driver.isOpen, activeCaps, errMsg)
+            },
+        )
+        if (!started) {
+            closeInternal(notify = false)
+            onStateChanged?.invoke(false, null, "${caps.modelName} 启动采图失败")
+            return false
+        }
+
+        val summary = "已连接 ${caps.vendor.shortTag} ${caps.modelName}（${caps.sensorWidth}×${caps.sensorHeight}, %.2fµm, 曝光 ${exposureMs}ms, 增益 $clampedGain）"
+            .format(caps.pixelSizeUm)
+        Log.i(TAG, summary)
+        onStateChanged?.invoke(true, caps, summary)
+        return true
+    }
+
+    @Synchronized
+    fun updateExposureMs(exposureMs: Int): Boolean {
+        val cam = activeCamera ?: return false
+        val expUs = exposureMs.coerceIn(10, 30_000).toLong() * 1000L
+        return cam.updateExposureUs(expUs)
+    }
+
+    @Synchronized
+    fun updateGain(gain: Int): Boolean {
+        val cam = activeCamera ?: return false
+        return cam.updateGain(gain)
+    }
+
+    /** USB 物理拔出回调：若正是当前在线导星相机，立即停流并释放句柄 */
+    @Synchronized
+    fun onUsbDetached(device: UsbDevice): Boolean {
+        val cur = activeDevice ?: return false
+        if (cur.deviceId != device.deviceId) return false
+        val name = activeCaps?.modelName ?: "天文导星相机"
+        closeInternal(notify = false)
+        onStateChanged?.invoke(false, null, "$name 已拔出")
+        return true
+    }
+
+    @Synchronized
+    fun close() {
+        closeInternal(notify = true)
+    }
+
+    private fun closeInternal(notify: Boolean) {
+        val hadCamera = activeCamera != null
+        val cam = activeCamera
+        activeCamera = null
+        activeDevice = null
+        activeCaps = null
+        lastFrameW = 0
+        lastFrameH = 0
+        if (cam != null) {
+            runCatching { cam.close() }
+        }
+        val conn = activeConnection
+        activeConnection = null
+        if (conn != null) {
+            runCatching { conn.close() }
+        }
+        if (notify && hadCamera) {
+            onStateChanged?.invoke(false, null, null)
+        }
+    }
+}

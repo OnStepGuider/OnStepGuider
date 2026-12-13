@@ -28,6 +28,9 @@ import com.beichen.guider.camera.ExtCam
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.UsbScan
 import com.beichen.guider.camera.UvcFragment
+import com.beichen.guider.camera.astro.AstroCameraController
+import com.beichen.guider.camera.astro.AstroDeviceCandidate
+import com.beichen.guider.camera.astro.AstroVendorRegistry
 import com.beichen.guider.R
 import com.beichen.guider.databinding.ActivityMainBinding
 import com.beichen.guider.demo.DemoHarness
@@ -102,6 +105,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 画面来源：系统相机通道（外部相机 / 手机相机） */
     private var cam: Camera2Preview? = null
+
+    /** 主流天文导星相机控制器（ZWO ASI / Player One / ToupTek 原厂 SDK） */
+    private var astroCam: AstroCameraController? = null
+
+    /** true = 当前画面由 ZWO / Player One / ToupTek 原厂天文相机 SDK 提供 */
+    private var useAstroCam = false
 
     /** true = 用 UVC（AUSBC）那一路出画面，false = 用系统相机通道 */
     private var useUvc = false
@@ -338,6 +347,42 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         setContentView(b.root)
         b.previewBox.clipToOutline = true
         prefs = Prefs(this)
+        astroCam = AstroCameraController(applicationContext).apply {
+            onStateChanged = { opened, caps, msg ->
+                runOnUiThread {
+                    if (msg != null) appendLog("天文相机：$msg")
+                    if (opened && caps != null) {
+                        useAstroCam = true
+                        useUvc = false
+                        cam?.closeSession()
+                        b.cameraHost.visibility = View.GONE
+                        b.uvcHost.visibility = View.GONE
+                        b.tvCameraHint.visibility = View.GONE
+                        installLivePreview()
+                        refreshExpoChip()
+                        if (abs(prefs.pixelUm - caps.pixelSizeUm) > 0.25) {
+                            appendLog(
+                                "提示：${caps.modelName} 像元为 %.2fµm（当前设置 %.2fµm），可在设置→光学参数核对"
+                                    .format(caps.pixelSizeUm, prefs.pixelUm)
+                            )
+                        }
+                    } else if (!opened && useAstroCam) {
+                        useAstroCam = false
+                        refreshExpoChip()
+                    }
+                    updateCameraHint()
+                    updateButtons()
+                }
+            }
+            onFrameSizeChanged = { w, h ->
+                runOnUiThread {
+                    lastActualW = w
+                    lastActualH = h
+                    overlayState.camActualSize = w to h
+                    camResBtn?.text = camResBtnText()
+                }
+            }
+        }
         installComposeConsoleOverlays()
         // 导星时人根本不在手机边，屏幕自动熄了就等于断线看不到状态：直接钉住常亮
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -606,6 +651,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun afterUsbGranted() {
+        // 优先检查已授权的主流天文导星相机（ZWO / Player One / ToupTek），无需 recreate 即可原地开启
+        val astroCand = astroCam?.scanCandidates()?.firstOrNull { UsbScan.hasPermission(this, it.device) }
+        if (astroCand != null) {
+            appendLog("天文导星相机（${astroCand.vendor.shortTag}）已授权，正在启动原厂 SDK…")
+            toast("已授权，正在连接 ${astroCand.vendor.shortTag} 相机")
+            openAstroCamera(astroCand)
+            return
+        }
         val dslrConnected = (supportFragmentManager.findFragmentByTag(TAG_DSLR) as? DslrControlFragment)
             ?.isPtpConnected() == true
         if (dslrConnected) {
@@ -845,8 +898,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 } ?: "USB 设备"
                 appendLog("系统把 $name 交给本机")
                 scanRebuild?.invoke()
-                // 系统把 UVC 相机注册成「外部相机」要一两秒，等一下就自动开
-                b.cameraHost.postDelayed({ if (hasCameraPermission()) autoOpenCamera() }, 2000)
+                if (dev != null && AstroVendorRegistry.isSupportedAstroCamera(dev)) {
+                    onAstroCameraPluggedIn(dev)
+                } else {
+                    // 系统把 UVC 相机注册成「外部相机」要一两秒，等一下就自动开
+                    b.cameraHost.postDelayed({ if (hasCameraPermission()) autoOpenCamera() }, 2000)
+                }
             }
             UsbScan.ACTION_USB_PERMISSION -> {
                 val granted = intent.getBooleanExtra(
@@ -874,6 +931,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                     if (dev != null && isPtpCameraDevice(dev)) {
                         routePtpDeviceToDslrTab(dev)
+                    } else if (dev != null && AstroVendorRegistry.isSupportedAstroCamera(dev)) {
+                        val vendor = AstroVendorRegistry.classifyDevice(dev)
+                        appendLog("插入天文导星相机：${vendor?.displayName ?: "Astro"} $name")
+                        onAstroCameraPluggedIn(dev)
                     } else {
                         appendLog("插入了 $name，准备重开相机")
                         onCameraPluggedIn()
@@ -885,7 +946,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         (supportFragmentManager.findFragmentByTag(TAG_DSLR) as? DslrControlFragment)
                             ?.onUsbDeviceDetached(dev)
                     } else {
-                        appendLog("$name 已拔出")
+                        val wasAstro = dev != null && astroCam?.onUsbDetached(dev) == true
+                        if (wasAstro) {
+                            useAstroCam = false
+                            refreshExpoChip()
+                        } else {
+                            appendLog("$name 已拔出")
+                        }
                         uvcAutoTried = false
                         runCatching { FrameHub.reset() }
                         runCatching { engine.clearStars() }
@@ -974,8 +1041,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
         }
         b.cameraHost.post {
+            val hasAstroPlugged = astroCam?.findFirstCandidate() != null
             if (prefs.demoMode) {
                 applyDemoMode()
+            } else if (hasAstroPlugged) {
+                // ZWO / Player One / ToupTek 走 USB Host 权限，不依赖系统相机权限
+                autoOpenCamera()
             } else if (!hasCameraPermission()) {
                 appendLog("要读 OTG 相机画面，请允许相机权限")
                 requestCameraPermission()
@@ -990,6 +1061,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private var chipAutoStar: TextView? = null
     private var chipExpo: TextView? = null
+    private var chipGain: TextView? = null
     private var chipBar: LinearLayout? = null
 
     /** 「⤢ 原始画面」按钮：只在画面被缩放/拖动过之后出现 */
@@ -1004,8 +1076,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         val auto = chip("自动选星") { engine.autoSelectStar() }
         val expo = chip(formatExpo()) { showExposureDialog() }
+        val gain = chip("增益 ${prefs.astroGain}") { showExposureDialog() }.apply {
+            visibility = if (useAstroCam) View.VISIBLE else View.GONE
+        }
         bar.addView(auto)
         bar.addView(expo)
+        bar.addView(gain)
         val lp = android.widget.FrameLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1015,6 +1091,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         chipBar = bar
         chipAutoStar = auto
         chipExpo = expo
+        chipGain = gain
 
         // 「原始画面」按钮：只在用户缩放/拖动过画面之后才出现（恢复时自己再藏起来）
         val reset = chip("⤢ 原始画面") { resetViewTransform() }.apply {
@@ -1049,17 +1126,21 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     /**
-     * UVC 相机（AUSBC 3.2.3）没有曝光接口，真实积分时间由相机自己的自动曝光决定，
-     * 这个值只控制「多久取一帧」，所以界面上叫「间隔」，别让人以为是快门时间。
+     * 天文导星相机（ZWO / Player One / ToupTek）走原厂 SDK 真实硬件曝光；
+     * UVC 相机（AUSBC 3.2.3）没有曝光接口，仅控制取帧间隔，故文案明确区分「曝光」与「间隔」。
      */
     private fun formatExpo(): String {
         val s = prefs.exposureMs / 1000.0
         val txt = if (s >= 10 || abs(s - s.toInt()) < 0.05) "%.0fs".format(s) else "%.1fs".format(s)
-        return "间隔 $txt"
+        return if (useAstroCam) "曝光 $txt" else "间隔 $txt"
     }
 
     private fun refreshExpoChip() {
         chipExpo?.text = formatExpo()
+        chipGain?.apply {
+            visibility = if (useAstroCam) View.VISIBLE else View.GONE
+            text = "增益 ${prefs.astroGain}"
+        }
     }
 
     // ------------------------------------------------------------------ 画面缩放/拖动
@@ -1092,6 +1173,67 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun showExposureDialog() {
         val curSec = prefs.exposureMs / 1000.0
+        val astroCaps = if (useAstroCam) astroCam?.currentCaps else null
+        if (astroCaps != null) {
+            val expInput = EditText(this).apply {
+                setText(if (abs(curSec - curSec.toInt()) < 0.05) "%.0f".format(curSec) else "%.2f".format(curSec))
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+            }
+            val curGain = astroCaps.clampGain(prefs.astroGain)
+            val gainInput = EditText(this).apply {
+                setText(curGain.toString())
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+            }
+            val minExpSec = (astroCaps.minExposureUs / 1_000_000.0).coerceAtLeast(0.01)
+            val maxExpSec = (astroCaps.maxExposureUs / 1_000_000.0).coerceAtMost(30.0)
+            AlertDialog.Builder(this)
+                .setTitle("天文相机参数（${astroCaps.vendor.shortTag} ${astroCaps.modelName}）")
+                .setView(android.widget.LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(10), dp(20), 0)
+                    addView(TextView(this@MainActivity).apply {
+                        text = "真实硬件曝光（秒，%.2f–%.1f）".format(minExpSec, maxExpSec)
+                        textSize = 12f
+                        setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                    })
+                    addView(expInput)
+                    addView(TextView(this@MainActivity).apply {
+                        text = "硬件增益 Gain（${astroCaps.minGain}–${astroCaps.maxGain}）"
+                        textSize = 12f
+                        setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                        setPadding(0, dp(10), 0, 0)
+                    })
+                    addView(gainInput)
+                    addView(TextView(this@MainActivity).apply {
+                        text = "当前传感器：${astroCaps.sensorWidth}×${astroCaps.sensorHeight} · 像元 %.2fµm · %s"
+                            .format(astroCaps.pixelSizeUm, if (astroCaps.isColor) "彩色(自动2×2消拜耳)" else "黑白单色")
+                        textSize = 10.5f
+                        setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                        setPadding(0, dp(8), 0, 0)
+                    })
+                })
+                .setPositiveButton("立即生效") { _, _ ->
+                    val sec = (expInput.text.toString().toDoubleOrNull() ?: curSec).coerceIn(minExpSec, maxExpSec)
+                    val ms = (sec * 1000).toInt().coerceAtLeast(10)
+                    val g = astroCaps.clampGain(gainInput.text.toString().toIntOrNull() ?: curGain)
+                    prefs.exposureMs = ms
+                    prefs.astroGain = g
+                    FrameHub.configureGap(ms)
+                    FrameHub.expectedFrameGapMs = ms
+                    lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        astroCam?.updateExposureMs(ms)
+                        astroCam?.updateGain(g)
+                    }
+                    refreshExpoChip()
+                    updateGuideInfo()
+                    appendLog("天文相机参数更新：曝光 %.2f 秒，增益 $g".format(sec))
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
         val input = EditText(this).apply {
             setText(if (abs(curSec - curSec.toInt()) < 0.05) "%.0f".format(curSec) else "%.1f".format(curSec))
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
@@ -1169,8 +1311,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun renderLiveFrame(f: FrameHub.Frame) {
-        // 帧本身是单帧直出；UVC 走 4fps 流，要按 exposureMs 节流，免得画面 4fps 地滚；
-        val gap = prefs.exposureMs.toLong()
+        // 天文导星相机（ZWO / Player One / ToupTek）本身按硬件 exposureMs 曝光出帧，无需二次节流；
+        // UVC 走 4fps 连续流，仍按 exposureMs 节流显示。
+        val gap = if (useAstroCam) 50L else prefs.exposureMs.toLong()
         val now = System.currentTimeMillis()
         if (now - liveLastMs < gap) return
         liveLastMs = now
@@ -1198,6 +1341,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val on = prefs.demoMode
         Core.client.demoMode = on
         if (on) {
+            astroCam?.close()
+            useAstroCam = false
+            refreshExpoChip()
             cam?.closeSession()
             b.cameraHost.visibility = View.GONE
             b.uvcHost.visibility = View.GONE
@@ -1242,9 +1388,77 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         updateButtons()
     }
 
-    /** 扫到外部相机就直接开，不弹任何授权框（这也是别的 OTG 相机 App 的做法） */
+    /** 插入 ZWO / Player One / ToupTek 天文导星相机后的自动接入入口 */
+    private fun onAstroCameraPluggedIn(dev: android.hardware.usb.UsbDevice) {
+        if (prefs.demoMode) {
+            appendLog("现在是演示模式，先关掉演示模式再用天文导星相机")
+            return
+        }
+        val vendor = AstroVendorRegistry.classifyDevice(dev) ?: return
+        val name = runCatching { dev.productName }.getOrNull().takeUnless { it.isNullOrBlank() }
+            ?: "${vendor.displayName} (0x%04X:0x%04X)".format(dev.vendorId, dev.productId)
+        val cand = AstroDeviceCandidate(dev, vendor, dev.vendorId, dev.productId, name)
+        b.cameraHost.postDelayed({
+            if (UsbScan.hasPermission(this, dev)) {
+                openAstroCamera(cand)
+            } else {
+                appendLog("检测到 ${vendor.displayName} 导星相机，正在申请 USB 授权…")
+                requestUsbPermission(dev)
+            }
+        }, 600)
+    }
+
+    /** 打开并启动 ZWO / Player One / ToupTek 原厂 SDK 导星相机 */
+    private fun openAstroCamera(candidate: AstroDeviceCandidate) {
+        if (prefs.demoMode) {
+            prefs.demoMode = false
+            applyDemoMode(autoOpen = false)
+            appendLog("切换到天文导星相机，演示模式已自动关闭")
+        }
+        if (!UsbScan.hasPermission(this, candidate.device)) {
+            appendLog("${candidate.vendor.shortTag} 相机尚未授权，先请求 USB 权限…")
+            requestUsbPermission(candidate.device)
+            return
+        }
+        runCatching { engine.clearStars() }
+        useUvc = false
+        cam?.closeSession()
+        b.cameraHost.visibility = View.GONE
+        b.uvcHost.visibility = View.GONE
+        installLivePreview()
+        FrameHub.resetStats()
+        FrameHub.configureGap(prefs.exposureMs)
+        FrameHub.expectedFrameGapMs = prefs.exposureMs
+        appendLog("正在通过原厂 SDK 连接 ${candidate.vendor.displayName}（${candidate.productName}）…")
+        toast("正在连接 ${candidate.vendor.shortTag} 相机…")
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val ok = astroCam?.openAndStart(
+                candidate = candidate,
+                exposureMs = prefs.exposureMs,
+                gain = prefs.astroGain,
+                bin = prefs.binning,
+            ) == true
+            if (!ok) {
+                runOnUiThread {
+                    toast("连接 ${candidate.vendor.shortTag} 相机失败，详见日志")
+                }
+            }
+        }
+    }
+
+    /** 优先自动连接主流天文导星相机（ZWO / Player One / ToupTek），其次外部 Camera2，再回退 UVC */
     private fun autoOpenCamera() {
-        if (useUvc) return
+        if (useUvc || useAstroCam) return
+        val astroCand = astroCam?.findFirstCandidate()
+        if (astroCand != null) {
+            if (UsbScan.hasPermission(this, astroCand.device)) {
+                openAstroCamera(astroCand)
+            } else {
+                appendLog("发现 ${astroCand.vendor.displayName} 导星相机，请允许 USB 授权")
+                requestUsbPermission(astroCand.device)
+            }
+            return
+        }
         val cams = ExtCam.list(this)
         val ext = cams.filter { it.external }
         if (ext.isNotEmpty()) {
@@ -1265,6 +1479,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         // 换相机源时旧星点/SNR 是上一路画面的，不清掉会显示「星点 9/9、检出 0 颗」这种自相矛盾的状态
         runCatching { engine.clearStars() }
+        astroCam?.close()
+        useAstroCam = false
+        refreshExpoChip()
         appendLog("打开相机 $id")
         useUvc = false
         b.uvcHost.visibility = View.GONE
@@ -1281,6 +1498,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             appendLog("切换到 UVC 相机，演示模式已自动关闭")
         }
         runCatching { engine.clearStars() }
+        astroCam?.close()
+        useAstroCam = false
+        refreshExpoChip()
         useUvc = true
         cam?.closeSession()
         b.cameraHost.visibility = View.GONE
@@ -1398,14 +1618,22 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val sizes = runCatching { f?.supportedSizes() ?: emptyList() }.getOrDefault(emptyList())
         // 需要多少到帧率 = 1000/间隔；下限 0.5fps，别把 2s 间隔算成「要求 2fps」
         val needFps = (1000.0 / prefs.exposureMs.coerceAtLeast(100)).coerceAtLeast(0.5)
+        val astroCaps = if (useAstroCam) astroCam?.currentCaps else null
         val msg = buildString {
-            append("当前模式：")
-            append(cur?.let { "${it.first}×${it.second}" } ?: "还没开成")
-            append("　　设置：${prefs.camModeText()}\n")
-            if (sizes.isNotEmpty()) {
-                append("相机支持：")
-                append(sizes.joinToString("、") { "${it.first}×${it.second}" })
-                append("\n")
+            if (astroCaps != null) {
+                append("当前通道：原厂天文相机 SDK（${astroCaps.vendor.displayName}）\n")
+                append("型号：${astroCaps.modelName}（${astroCaps.sensorWidth}×${astroCaps.sensorHeight}，像元 %.2fµm，%s）\n"
+                    .format(astroCaps.pixelSizeUm, if (astroCaps.isColor) "彩色" else "黑白"))
+                append("硬件曝光：${prefs.exposureMs} ms　硬件增益：${prefs.astroGain}（${astroCaps.minGain}–${astroCaps.maxGain}）\n")
+            } else {
+                append("当前模式：")
+                append(cur?.let { "${it.first}×${it.second}" } ?: "还没开成")
+                append("　　设置：${prefs.camModeText()}\n")
+                if (sizes.isNotEmpty()) {
+                    append("相机支持：")
+                    append(sizes.joinToString("、") { "${it.first}×${it.second}" })
+                    append("\n")
+                }
             }
             append("\n—— 实测 ——\n")
             if (s.frames <= 0) {
@@ -1488,6 +1716,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         runCatching { unregisterReceiver(usbPlugReceiver) }
         cam?.release()
         cam = null
+        astroCam?.close()
+        astroCam = null
         engine.stop()
         server.stop()
         Core.client.onLog = null
@@ -3223,10 +3453,19 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                             dialog.dismiss()
                             requestUsbPermission(info.device)
                         })
-                        addView(chip("用这个出画面") {
-                            dialog.dismiss()
-                            useUvcPreview()
-                        })
+                        val av = info.astroVendor
+                        if (av != null) {
+                            addView(chip("连接 ${av.shortTag} 相机") {
+                                dialog.dismiss()
+                                val prod = info.product?.takeIf { it.isNotBlank() } ?: av.displayName
+                                openAstroCamera(AstroDeviceCandidate(info.device, av, info.vid, info.pid, prod))
+                            })
+                        } else {
+                            addView(chip("用这个出画面") {
+                                dialog.dismiss()
+                                useUvcPreview()
+                            })
+                        }
                         addView(chip("试打开") {
                             toast(UsbScan.probeOpen(this@MainActivity, info.device))
                         })

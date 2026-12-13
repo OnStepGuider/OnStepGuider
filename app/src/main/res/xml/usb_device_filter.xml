@@ -3,11 +3,14 @@
   插上 USB 设备时，系统按这里的描述符决定由哪个应用处理，并在允许后
   直接给该应用授权（不需要再弹 UsbManager.requestPermission 那个框）。
 
-  覆盖常见 UVC 相机，以及尼康 D610 等 PTP 单反：
-    class 14            → 设备本身就是视频类（UVC 1.0 常见）
-    class 239 / 2 / 1   → 复合设备，接口关联描述符把视频接口归到同一功能（UVC 1.1/1.5 常见）
-    class 6 / subclass 1 → Still Image Capture（PTP），D610 就走这里
-    vendor-id 1200       → 尼康 VID 0x04B0，兜底某些机型把 class 放在接口上
+  覆盖范围：
+    class 14 / 239       → 标准 UVC 相机（SV105 / SV205 / 工业摄像头等）
+    class 6 / subclass 1 → Still Image Capture（PTP 单反）
+    vendor-id 1200       → 尼康（0x04B0）PTP 单反
+    vendor-id 963        → ZWO 振旺（0x03C3）ASI 导星相机
+    vendor-id 41120      → Player One 玩家一号（0xA0A0）导星相机
+    vendor-id 1351       → ToupTek 图谱（0x0547）及贴牌导星相机
+    vendor-id 11170      → ToupTek USB3 Vision（0x2BA2）相机
 -->
 <resources>
     <usb-device class="14" />
@@ -15,4 +18,8 @@
     <usb-device class="239" subclass="2" protocol="0" />
     <usb-device class="6" subclass="1" />
     <usb-device vendor-id="1200" />
+    <usb-device vendor-id="963" />
+    <usb-device vendor-id="41120" />
+    <usb-device vendor-id="1351" />
+    <usb-device vendor-id="11170" />
 </resources>

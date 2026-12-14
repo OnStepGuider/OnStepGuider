@@ -58,6 +58,25 @@ object SkyMath {
     }
 
     /**
+     * 恒星时推进允许的最大单次时间断层。超过这个间隔（切后台、系统休眠、手动改系统时间）
+     * 不做累加，由调用方重新向固件读 :GS 校准，避免星图一次性飞转甚至反复飞转。
+     */
+    const val MAX_LST_STEP_MS = 10L * 60L * 1000L
+
+    /**
+     * 按真实经过的时间推进本地恒星时（小时），并归一化到 [0,24)。
+     *
+     * 注意：360.98564736629° 是「一个太阳日」的自转量（localSiderealHours 里乘的是天数 d），
+     * 不是每小时的量。换算到每小时必须除以 24 → 15.04106864°/h，即恒星时速率
+     * 1.00273790935 小时/小时。切勿把该常数直接乘「小时数」，否则时间会快 24 倍。
+     */
+    fun advanceLstHours(lstHours: Double, elapsedMillis: Long): Double {
+        if (elapsedMillis <= 0L) return norm360(lstHours * 15.0) / 15.0
+        val hours = elapsedMillis.coerceAtMost(MAX_LST_STEP_MS) / 3_600_000.0
+        return norm360(lstHours * 15.0 + hours * (360.98564736629 / 24.0)) / 15.0
+    }
+
+    /**
      * 赤道坐标 → 地平坐标。
      * @return Pair(高度°, 方位°)，方位从正北向东
      */

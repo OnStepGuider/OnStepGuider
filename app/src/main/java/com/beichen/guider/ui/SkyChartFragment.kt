@@ -994,6 +994,8 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
 
         if (!connected) {
             lstHours = SkyMath.localSiderealHours(System.currentTimeMillis(), eastLonDeg)
+            // 未连接时也要刷新基准时间，避免之后连上赤道仪时用旧时间戳算出一个巨大的 dt
+            lastReadable = System.currentTimeMillis()
             mountRa = Double.NaN
             mountDec = Double.NaN
             syncEngineCamera()
@@ -1003,16 +1005,20 @@ class SkyChartFragment : Fragment(), BeichenTabPage {
 
         cmdOrNull(":GR", 900)?.let { SkyMath.parseHms(it)?.let { h -> mountRa = h * 15.0 } }
         cmdOrNull(":GD", 900)?.let { SkyMath.parseDms(it)?.let { d -> mountDec = d } }
-        if (full || lstHours <= 0.0) {
+        // 时间断层过大（休眠/切后台/系统时间被改）时强制重新对表，而不是靠 dt 累加
+        if (full || lstHours <= 0.0 || System.currentTimeMillis() - lastReadable > SkyMath.MAX_LST_STEP_MS) {
             val gs = cmdOrNull(":GS", 900)
             lstHours = SkyMath.parseHms(gs ?: "") ?: SkyMath.localSiderealHours(System.currentTimeMillis(), eastLonDeg)
             cmdOrNull(":Gt", 900)?.let { SkyMath.parseDms(it)?.let { d -> latDeg = d } }
             if (follow) orient.setSite(latDeg, eastLonDeg)
             lastReadable = System.currentTimeMillis()
         } else {
-            val dt = (System.currentTimeMillis() - lastReadable) / 1000.0 / 3600.0
-            if (dt > 0) lstHours = SkyMath.norm360(lstHours * 15.0 + dt * 360.98564736629) / 15.0
-            lastReadable = System.currentTimeMillis()
+            val nowMs = System.currentTimeMillis()
+            val elapsed = nowMs - lastReadable
+            // 恒星时相对太阳时为 1.00273790935 h/h；旧代码误用「度/天」常数当「度/小时」，
+            // 导致星图时间以约 24 倍速流逝，现统一走 SkyMath.advanceLstHours()。
+            if (elapsed > 0) lstHours = SkyMath.advanceLstHours(lstHours, elapsed)
+            lastReadable = nowMs
         }
         syncEngineCamera()
         skyView?.requestRender()

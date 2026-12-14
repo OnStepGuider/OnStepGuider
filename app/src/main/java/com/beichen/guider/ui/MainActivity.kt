@@ -2,6 +2,8 @@ package com.beichen.guider.ui
 
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Bundle
 import android.text.InputType
 import android.text.Spannable
@@ -44,8 +46,11 @@ import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.BeichenTabPage
 import com.beichen.guider.ui.components.EXTRA_OPEN_TOOLS
 import com.beichen.guider.ui.components.EXTRA_TARGET_TAB
+import com.beichen.guider.ui.theme.BeichenColors
+import com.beichen.guider.ui.theme.BeichenThemeState
 import com.beichen.guider.ui.theme.applyOrientationPreference
 import com.beichen.guider.ui.theme.configureAstroWindow
+import com.beichen.guider.ui.theme.toAndroidInt
 import com.beichen.guider.guide.AlgoParam
 import com.beichen.guider.guide.AlgoSpecs
 import com.beichen.guider.guide.AssistantReport
@@ -356,9 +361,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.root.requestApplyInsets()
     }
 
+    private val themeListener: (BeichenColors) -> Unit = { palette ->
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::b.isInitialized) {
+                applyNativeTheme(palette)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        com.beichen.guider.ui.theme.BeichenThemeState.init(this)
+        BeichenThemeState.init(this)
+        BeichenThemeState.addListener(themeListener)
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
         b.previewBox.clipToOutline = true
@@ -495,7 +509,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             runOnUiThread {
                 if (ok) {
                     b.tvLinkStatus.text = Core.activeLinkName.ifEmpty { "已连接" }
-                    b.tvLinkStatus.setTextColor(getColor(com.beichen.guider.R.color.accent))
+                    b.tvLinkStatus.setTextColor(BeichenThemeState.currentPalette().accent.toAndroidInt())
                     appendLog("链路就绪：${Core.activeLinkName}")
                     lifecycleScope.launch {
                         readGuideRate()
@@ -504,7 +518,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     }
                 } else {
                     b.tvLinkStatus.text = "未连接"
-                    b.tvLinkStatus.setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                    b.tvLinkStatus.setTextColor(BeichenThemeState.currentPalette().textSecondary.toAndroidInt())
                     if (msg != null) appendLog("断开：$msg")
                 }
                 updateButtons()
@@ -561,6 +575,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.overlay.onStarTap = { x, y -> engine.selectStarAt(x, y) }
         b.overlay.onTransformChanged = { applyViewTransform() }
         b.tvStarLine.setOnClickListener { showStarMonitor() }
+        applyNativeTheme(BeichenThemeState.currentPalette())
         if (showFirstLaunchTribute) {
             prefs.tributeSplashShown = true
             tributeSplashDialog = TributeSplashDialog.show(this) {
@@ -1513,7 +1528,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
 
             b.tvLinkStatus.text = "演示模式"
-            b.tvLinkStatus.setTextColor(getColor(com.beichen.guider.R.color.accent))
+            b.tvLinkStatus.setTextColor(BeichenThemeState.currentPalette().accent.toAndroidInt())
             appendLog("演示模式：合成星场（640×480）+ 模拟赤道仪，校准和导星都能直接点")
             appendLog("这是假星星、假赤道仪：用来熟悉流程和看曲线，别拿它当精度依据")
         } else {
@@ -1521,7 +1536,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             DemoHarness.reset()
             demoImage?.visibility = View.GONE
             b.tvLinkStatus.text = if (Core.client.connected) Core.activeLinkName else "未连接"
-            b.tvLinkStatus.setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+            b.tvLinkStatus.setTextColor(
+                if (Core.client.connected) BeichenThemeState.currentPalette().accent.toAndroidInt()
+                else BeichenThemeState.currentPalette().textSecondary.toAndroidInt()
+            )
             appendLog("演示模式已关")
             b.cameraHost.post { if (autoOpen) autoOpenCamera() }
             installLivePreview()
@@ -1891,6 +1909,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     override fun onResume() {
         super.onResume()
+        BeichenThemeState.refreshClock()
+        applyNativeTheme(BeichenThemeState.currentPalette())
         Core.client.onLog = { msg -> runOnUiThread { appendLog(msg) } }
         Core.client.onIo = { line -> runOnUiThread { appendIo(line) } }
         applyDisplayPrefs()
@@ -1902,6 +1922,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     override fun onDestroy() {
+        BeichenThemeState.removeListener(themeListener)
         tributeSplashDialog?.dismissImmediately()
         tributeSplashDialog = null
         super.onDestroy()
@@ -2239,7 +2260,117 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
      * 按下高亮：MaterialButton 的底色和文字都走「按下 / 松开」两张状态表，
      * 按下时整块跳到主题青色、文字转深色，松手立刻还原。
      */
-    private fun applyPressHighlight() {
+    /**
+     * 动态同步原生 XML 控件与自定义 Canvas 视图到当前活动主题（随时间自适应 / 自定义主题色 / 夜间红光），
+     * 保证主控台（导星页）与所有 Compose 页面在外观风格、色调与对比度上 100% 统一。
+     */
+    private fun applyNativeTheme(p: BeichenColors) {
+        val d = resources.displayMetrics.density
+        fun dp(v: Float) = (v * d).toInt().coerceAtLeast(1)
+        fun roundedBox(fill: Int, stroke: Int, radiusDp: Float, strokeDp: Float = 0.8f): GradientDrawable =
+            GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = radiusDp * d
+                setColor(fill)
+                setStroke(dp(strokeDp), stroke)
+            }
+
+        val bgCanvas = p.bgCanvas.toAndroidInt()
+        val surface = p.surface.toAndroidInt()
+        val surfaceElev = p.surfaceElevated.toAndroidInt()
+        val surfaceHigh = p.surfaceHighest.toAndroidInt()
+        val surfaceInput = p.surfaceInput.toAndroidInt()
+        val borderSubtle = p.borderSubtle.toAndroidInt()
+        val textPri = p.textPrimary.toAndroidInt()
+        val textSec = p.textSecondary.toAndroidInt()
+        val textMuted = p.textMuted.toAndroidInt()
+        val accent = p.accent.toAndroidInt()
+        val danger = p.danger.toAndroidInt()
+        val dangerSoft = p.dangerSoft.toAndroidInt()
+        val dangerBorder = p.dangerBorder.toAndroidInt()
+
+        b.root.setBackgroundColor(bgCanvas)
+        b.ivBrandIcon.imageTintList = ColorStateList.valueOf(accent)
+        b.tvBrandName.setTextColor(textPri)
+        b.tvRms.setTextColor(textPri)
+        b.tvErr.setTextColor(textSec)
+        b.tvLog.setTextColor(textMuted)
+        b.tvLogPortrait.setTextColor(textSec)
+        b.tvCameraHint.setTextColor(textSec)
+        b.btnDpadToggle.setTextColor(accent)
+
+        b.previewBox.background = roundedBox(surfaceInput, borderSubtle, 16f)
+        b.liveFrame.setBackgroundColor(surfaceInput)
+        b.graphPanel.background = roundedBox(surface, borderSubtle, 16f)
+        b.starPanel.background = roundedBox(surface, borderSubtle, 16f)
+        b.scatterPanel.background = roundedBox(surface, borderSubtle, 16f)
+        b.tvLogPortrait.background = roundedBox(surface, borderSubtle, 16f)
+
+        b.tvLinkStatus.background = roundedBox(surface, borderSubtle, 999f)
+        b.tvStarLine.background = roundedBox(p.surfaceGlass.toAndroidInt(), borderSubtle, 999f)
+        b.btnDpadToggle.background = roundedBox(p.surfaceGlass.toAndroidInt(), borderSubtle, 999f)
+        b.tvCameraHint.background = roundedBox(surfaceElev, borderSubtle, 10f)
+        b.tvState.background = roundedBox(surfaceElev, borderSubtle, 10f)
+
+        // 顶栏急停键：与参考设计图一致的暗红描边胶囊风格
+        val stopBg = StateListDrawable().apply {
+            addState(
+                intArrayOf(android.R.attr.state_pressed),
+                roundedBox(p.danger.copy(alpha = 0.28f).toAndroidInt(), danger, 10f, 1f),
+            )
+            addState(
+                intArrayOf(),
+                roundedBox(dangerSoft, dangerBorder, 10f, 1f),
+            )
+        }
+        b.btnPadStop.background = stopBg
+
+        // 悬浮方向键圆钮背景
+        fun makeDpadBg(): StateListDrawable = StateListDrawable().apply {
+            addState(
+                intArrayOf(android.R.attr.state_pressed),
+                GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor((surfaceHigh and 0x00FFFFFF) or 0xE6000000.toInt())
+                    setStroke(dp(0.8f), p.border.toAndroidInt())
+                },
+            )
+            addState(
+                intArrayOf(),
+                GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor((surface and 0x00FFFFFF) or 0xCC000000.toInt())
+                    setStroke(dp(0.8f), borderSubtle)
+                },
+            )
+        }
+        listOf(b.btnPadN, b.btnPadS, b.btnPadE, b.btnPadW, b.btnPadGear).forEach {
+            it.background = makeDpadBg()
+        }
+
+        // 刷新链接文字颜色与自定义 Canvas 视图主题
+        val linkActive = prefs.demoMode || Core.client.isReady()
+        b.tvLinkStatus.setTextColor(if (linkActive) accent else textSec)
+        b.traceView.applyTheme(p)
+        b.scatterView.applyTheme(p)
+        b.overlay.applyTheme(p)
+        b.starImage.applyTheme(p)
+
+        applyPressHighlight(p)
+        refreshTrackHoldUi()
+        if (::engine.isInitialized) {
+            b.tvState.setTextColor(
+                when (engine.state) {
+                    GuideState.IDLE -> textSec
+                    GuideState.STAR_LOST, GuideState.ERROR -> danger
+                    else -> accent
+                }
+            )
+            b.tvStarLine.setTextColor(if (engine.starLost) danger else textSec)
+        }
+    }
+
+    private fun applyPressHighlight(p: BeichenColors = BeichenThemeState.currentPalette()) {
         val states = arrayOf(
             intArrayOf(android.R.attr.state_pressed),
             intArrayOf(-android.R.attr.state_enabled),
@@ -2259,22 +2390,24 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             v.setTextColor(
                 ColorStateList(states, intArrayOf(pressedText, dim(normalText), normalText))
             )
+            v.iconTint = ColorStateList(states, intArrayOf(pressedText, dim(normalText), normalText))
         }
-        val surface2 = getColor(com.beichen.guider.R.color.surface_1)
-        val surface3 = getColor(com.beichen.guider.R.color.surface_2)
-        val accent = getColor(com.beichen.guider.R.color.accent)
-        val accentFill = getColor(com.beichen.guider.R.color.accent_fill)
-        val accentPressed = getColor(com.beichen.guider.R.color.accent_pressed)
-        val onAccent = getColor(com.beichen.guider.R.color.on_accent)
-        val textPri = getColor(com.beichen.guider.R.color.text_primary)
-        val textSec = getColor(com.beichen.guider.R.color.text_secondary)
+        val surface2 = p.surfaceElevated.toAndroidInt()
+        val surface3 = p.surfaceHighest.toAndroidInt()
+        val accent = p.accent.toAndroidInt()
+        val accentFill = p.accentFill.toAndroidInt()
+        val accentPressed = p.accentFill.copy(alpha = 0.82f).toAndroidInt()
+        val onAccent = p.onAccent.toAndroidInt()
+        val textPri = p.textPrimary.toAndroidInt()
+        val textSec = p.textSecondary.toAndroidInt()
+        val danger = p.danger.toAndroidInt()
 
         tint(b.btnConnect, surface2, surface3, textPri, accent)
         tint(b.btnGuide, accentFill, accentPressed, onAccent, onAccent)
         tint(b.btnTools, surface2, surface3, textSec, accent)
         tint(b.btnSettings, surface2, surface3, textSec, accent)
 
-        // 悬浮十字方向键：按下时文字/符号点亮为 accent；右上 STOP 键保持纯白文字
+        // 悬浮十字方向键：按下时文字/符号点亮为 accent；右上 STOP 键保持暗红描边语义色
         val padStates = arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf())
         fun padText(v: TextView, normal: Int, pressed: Int = accent) {
             v.setTextColor(ColorStateList(padStates, intArrayOf(pressed, normal)))
@@ -2283,7 +2416,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         padText(b.btnPadS, textPri)
         padText(b.btnPadE, textPri)
         padText(b.btnPadW, textPri)
-        padText(b.btnPadStop, 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt())
+        padText(b.btnPadStop, danger, textPri)
         padText(b.btnPadGear, accent, textPri)
     }
 
@@ -2382,32 +2515,38 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val on = mountTracking
         val locked = prefs.padLocked
         val rate = mountTrackingRate
+        val p = BeichenThemeState.currentPalette()
+        val d = resources.displayMetrics.density
 
         overlayState.trackingOn = on
         overlayState.trackingRate = rate
         overlayState.mountConnected = Core.client.isReady()
 
-        b.trackPillGroup.setBackgroundResource(
-            when {
-                locked && on -> com.beichen.guider.R.drawable.bg_track_pill_locked_on
-                locked && !on -> com.beichen.guider.R.drawable.bg_track_pill_locked_off
-                on -> com.beichen.guider.R.drawable.bg_track_pill_on
-                else -> com.beichen.guider.R.drawable.bg_track_pill_off
-            }
-        )
+        val pillFill = when {
+            on -> p.accentSoft.toAndroidInt()
+            else -> p.surface.toAndroidInt()
+        }
+        val pillStroke = when {
+            locked -> p.warn.toAndroidInt()
+            on -> p.borderAccent.copy(alpha = 0.45f).toAndroidInt()
+            else -> p.borderSubtle.toAndroidInt()
+        }
+        b.trackPillGroup.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * d
+            setColor(pillFill)
+            setStroke((if (locked) 1.4f * d else 0.9f * d).toInt().coerceAtLeast(1), pillStroke)
+        }
 
         val chevron = if (locked) "" else " ▾"
         b.btnTrackHold.text = if (on) "● ${rate.shortLabel}$chevron" else "○ 追踪$chevron"
         b.btnTrackHold.setTextColor(
-            when {
-                on -> getColor(com.beichen.guider.R.color.accent)
-                else -> getColor(com.beichen.guider.R.color.text_muted)
-            }
+            if (on) p.accent.toAndroidInt() else p.textMuted.toAndroidInt()
         )
         b.btnTrackHold.alpha = if (locked) 0.82f else 1.0f
 
         b.trackPillDivider.setBackgroundColor(
-            if (locked) 0x66F2B45A else 0x38526B8A
+            if (locked) p.warn.copy(alpha = 0.45f).toAndroidInt() else p.border.toAndroidInt()
         )
 
         b.btnPadLock.setImageResource(
@@ -2415,10 +2554,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             else com.beichen.guider.R.drawable.ic_lock_open
         )
         b.btnPadLock.imageTintList = android.content.res.ColorStateList.valueOf(
-            getColor(
-                if (locked) com.beichen.guider.R.color.warn
-                else com.beichen.guider.R.color.text_secondary
-            )
+            if (locked) p.warn.toAndroidInt() else p.textSecondary.toAndroidInt()
         )
         b.btnPadLock.contentDescription = if (locked) "已锁定追踪与方向键，点击解锁" else "锁定追踪与方向键"
     }
@@ -2808,48 +2944,50 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
         }
         b.tvStarLine.text = line
-        b.tvStarLine.setTextColor(getColor(
-            if (engine.starLost) com.beichen.guider.R.color.danger else com.beichen.guider.R.color.text_secondary
-        ))
+        val pStar = BeichenThemeState.currentPalette()
+        b.tvStarLine.setTextColor(
+            if (engine.starLost) pStar.danger.toAndroidInt() else pStar.textSecondary.toAndroidInt()
+        )
     }
 
     private fun updateGuideState(st: GuideState) {
+        val p = BeichenThemeState.currentPalette()
         when (st) {
             GuideState.IDLE -> {
                 b.btnGuide.text = "开始导星"
                 b.tvState.text = "待机"
-                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                b.tvState.setTextColor(p.textSecondary.toAndroidInt())
             }
             GuideState.ACQUIRING -> {
                 b.btnGuide.text = "停止（锁定中）"
                 b.tvState.text = "锁定星点…"
-                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.accent))
+                b.tvState.setTextColor(p.accent.toAndroidInt())
             }
             GuideState.CALIBRATING -> {
                 b.btnGuide.text = "停止（自动校准中）"
                 b.tvState.text = "校准中"
-                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.accent))
+                b.tvState.setTextColor(p.accent.toAndroidInt())
                 b.tvRms.text = engine.calibStatus.ifEmpty { "校准：准备…" }
             }
             GuideState.GUIDING -> {
                 b.btnGuide.text = "停止导星"
                 b.tvState.text = "导星中"
-                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.accent))
+                b.tvState.setTextColor(p.accent.toAndroidInt())
             }
             GuideState.ASSISTANT -> {
                 b.btnGuide.text = "停止（助手测量）"
                 b.tvState.text = "助手测量中…"
-                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.accent))
+                b.tvState.setTextColor(p.accent.toAndroidInt())
             }
             GuideState.STAR_LOST -> {
                 b.btnGuide.text = "开始导星"
                 b.tvState.text = "被导星丢失"
-                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.danger))
+                b.tvState.setTextColor(p.danger.toAndroidInt())
             }
             GuideState.ERROR -> {
                 b.btnGuide.text = "开始导星"
                 b.tvState.text = "出错"
-                b.tvState.setTextColor(getColor(com.beichen.guider.R.color.danger))
+                b.tvState.setTextColor(p.danger.toAndroidInt())
             }
         }
         // 导星/校准期间按偏好锁定方向，防止手机平放托盘时误翻转
@@ -3148,6 +3286,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 }
             },
             onOpenSettingsFromTools = { showSettings(0) },
+            onOpenAppearanceFromTools = { showSettings(3) },
             onChangeOrientationQuick = { mode ->
                 prefs.orientationMode = mode
                 applyOrientationPreference(mode, forceLock = false)

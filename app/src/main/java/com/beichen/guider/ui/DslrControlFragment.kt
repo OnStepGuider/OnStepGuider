@@ -804,10 +804,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         Column(modifier = modifier) {
             BeichenSegmentedControl(
                 items = listOf("曝光", "定时", "设备"),
-                icons = listOf(Icons.Rounded.Tune, Icons.Rounded.Schedule, Icons.Rounded.Camera),
                 selectedIndex = rightTabIdx,
                 onSelect = { rightTabIdx = it },
                 height = 36.dp,
+                underlined = true,
             )
             Spacer(Modifier.height(10.dp))
             Box(
@@ -845,8 +845,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val canStop = burstRunning || bulbExposing || singleCapturing
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(16.dp),
             color = c.surface,
+            border = BorderStroke(0.8.dp, c.borderSubtle),
         ) {
             Row(
                 modifier = Modifier
@@ -895,8 +896,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     shape = CircleShape,
                     color = Color.Transparent,
                     border = BorderStroke(
-                        2.dp,
-                        if (canStop) c.danger else c.textPrimary.copy(alpha = 0.72f),
+                        1.8.dp,
+                        if (canStop) c.accent else c.textPrimary.copy(alpha = 0.72f),
                     ),
                 ) {
                     Box(
@@ -904,15 +905,24 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                             .fillMaxSize()
                             .padding(4.dp)
                             .clip(CircleShape)
-                            .background(if (canStop) c.danger else c.accentFill),
+                            .background(if (canStop) c.surfaceInput else c.accentFill),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = if (canStop) Icons.Rounded.Stop else Icons.Rounded.Camera,
-                            contentDescription = if (canStop) "停止曝光/连拍" else "触发快门",
-                            tint = if (canStop) Color.White else c.onAccent,
-                            modifier = Modifier.size(24.dp),
-                        )
+                        if (canStop) {
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(c.accent)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Camera,
+                                contentDescription = "触发快门",
+                                tint = c.onAccent,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -952,7 +962,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onClick),
             shape = RoundedCornerShape(12.dp),
-            color = if (active) c.surfaceHighest else c.surfaceElevated,
+            color = if (active) c.accentSoft else c.surfaceElevated,
+            border = BorderStroke(
+                0.8.dp,
+                if (active) c.borderAccent.copy(alpha = 0.5f) else c.borderSubtle,
+            ),
         ) {
             if (vertical) {
                 Column(
@@ -1276,10 +1290,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         Surface(
             modifier = Modifier
                 .height(32.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onClick),
-            shape = RoundedCornerShape(12.dp),
-            color = if (selected) c.surfaceHighest else c.surfaceElevated,
+            shape = RoundedCornerShape(10.dp),
+            color = if (selected) c.accentSoft else c.surfaceElevated,
+            border = BorderStroke(
+                width = if (selected) 1.dp else 0.8.dp,
+                color = if (selected) c.borderAccent.copy(alpha = 0.65f) else c.borderSubtle,
+            ),
         ) {
             Box(
                 modifier = Modifier.padding(horizontal = 10.dp),

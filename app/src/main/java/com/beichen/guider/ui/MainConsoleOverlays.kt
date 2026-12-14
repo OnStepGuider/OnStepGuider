@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ControlCamera
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -43,10 +45,12 @@ import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.NightlightRound
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
@@ -98,6 +102,7 @@ import com.beichen.guider.ui.components.BeichenKeypadDialog
 import com.beichen.guider.ui.components.BeichenSegmentedControl
 import com.beichen.guider.ui.components.BeichenSideSheet
 import com.beichen.guider.ui.components.BeichenSwitchRow
+import com.beichen.guider.ui.components.BeichenTextField
 import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.KeypadValueField
 import com.beichen.guider.ui.components.MetricTile
@@ -105,6 +110,11 @@ import com.beichen.guider.ui.components.SectionHeader
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.ui.theme.HorizonCustomSwatches
+import com.beichen.guider.ui.theme.HorizonThemePreset
+import com.beichen.guider.ui.theme.formatHexColor
+import com.beichen.guider.ui.theme.parseHexColor
+import com.beichen.guider.ui.theme.resolveTimePreset
 
 /**
  * 主控台 Compose 状态桥：连接 MainActivity 的原生硬件引擎与现代 Compose 抽屉/弹窗层。
@@ -203,6 +213,7 @@ data class MainOverlayCallbacks(
     val onSaveSettings: (MainOverlayState) -> Unit,
     val onToggleDemoQuick: (Boolean) -> Unit,
     val onOpenSettingsFromTools: () -> Unit = {},
+    val onOpenAppearanceFromTools: () -> Unit = {},
     val onChangeOrientationQuick: (Int) -> Unit = {},
     val onToggleTrackingFromMenu: (Boolean) -> Unit = {},
     val onSelectTrackingRate: (OnStepCmd.TrackingRate) -> Unit = {},
@@ -298,6 +309,7 @@ fun MainAlgoSummaryChip(
                 .clickable(onClick = onOpenAlgo),
             shape = RoundedCornerShape(12.dp),
             color = c.surface,
+            border = BorderStroke(0.8.dp, c.borderSubtle),
         ) {
             Row(
                 modifier = Modifier
@@ -872,6 +884,13 @@ private fun MainToolsSheetBody(
             height = 34.dp,
         )
 
+        HorizonThemeQuickCard(
+            onOpenFullTheme = {
+                state.toolsOpen = false
+                cb.onOpenAppearanceFromTools()
+            },
+        )
+
         SectionHeader(title = "相机与诊断")
         ToolGridRow(
             ToolItem("相机来源", "USB / Camera2", Icons.Rounded.CameraAlt) { state.toolsOpen = false; cb.onCameraSource() },
@@ -935,6 +954,7 @@ private fun ToolTile(item: ToolItem, modifier: Modifier = Modifier) {
             .clickable(onClick = item.onClick),
         shape = RoundedCornerShape(12.dp),
         color = if (item.danger) c.dangerSoft else c.surfaceElevated,
+        border = BorderStroke(0.8.dp, if (item.danger) c.dangerBorder else c.borderSubtle),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
@@ -999,7 +1019,8 @@ private fun MainSettingsSheetBody(
             icons = listOf(Icons.Rounded.CameraAlt, Icons.Rounded.Tune, Icons.Rounded.Science, Icons.Rounded.DisplaySettings),
             selectedIndex = tabIdx,
             onSelect = { tabIdx = it },
-            height = 34.dp,
+            height = 36.dp,
+            underlined = true,
         )
 
         Spacer(Modifier.height(10.dp))
@@ -1392,6 +1413,12 @@ private fun MainSettingsSheetBody(
                         }
 
                         else -> {
+                            SectionHeader(
+                                title = "外观与主题色",
+                                subtitle = BeichenThemeState.statusDescription(),
+                            )
+                            HorizonThemeSettingsCard()
+
                             SectionHeader(title = "显示与方向")
                             BeichenSegmentedControl(
                                 items = listOf("跟随系统", "锁定竖屏", "锁定横屏"),
@@ -2084,6 +2111,353 @@ private fun CameraSourceSheetBody(
                 height = 38.dp,
                 onClick = { cb.onCopyUsbDiagnostics() },
             )
+        }
+    }
+}
+
+/**
+ * 工具中心快捷外观卡片：一键在「随时间自动 / 日落 / 月背 / 过境 / 极光 / 自定」之间切换，
+ * 并可直达完整自定义主题色板。
+ */
+@Composable
+private fun HorizonThemeQuickCard(
+    onOpenFullTheme: () -> Unit,
+) {
+    val c = Beichen.colors
+    val ctx = LocalContext.current
+    val curPreset = BeichenThemeState.themePreset
+    val curAuto = resolveTimePreset(BeichenThemeState.currentHour)
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = c.surfaceElevated,
+        border = BorderStroke(0.8.dp, c.borderSubtle),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Palette,
+                        contentDescription = null,
+                        tint = c.accent,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = BeichenThemeState.statusDescription(),
+                        color = c.textPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = "自定义 ›",
+                    color = c.accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenFullTheme)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                val quickPresets = listOf(
+                    HorizonThemePreset.AUTO,
+                    HorizonThemePreset.EMBER,
+                    HorizonThemePreset.LUNAR,
+                    HorizonThemePreset.TRANSIT,
+                    HorizonThemePreset.CUSTOM,
+                )
+                quickPresets.forEach { preset ->
+                    val selected = curPreset == preset
+                    val dotColor = when (preset) {
+                        HorizonThemePreset.AUTO -> Color(curAuto.previewAccentArgb)
+                        HorizonThemePreset.CUSTOM -> Color(BeichenThemeState.customAccentArgb)
+                        else -> Color(preset.previewAccentArgb)
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .clickable {
+                                if (preset == HorizonThemePreset.CUSTOM) {
+                                    BeichenThemeState.setThemePreset(ctx, HorizonThemePreset.CUSTOM)
+                                    onOpenFullTheme()
+                                } else {
+                                    BeichenThemeState.setThemePreset(ctx, preset)
+                                }
+                            },
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (selected) c.accentSoft else c.surfaceInput,
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (selected) c.borderAccent.copy(alpha = 0.7f) else c.borderSubtle,
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor)
+                            )
+                            Text(
+                                text = preset.shortLabel,
+                                color = if (selected) c.accent else c.textSecondary,
+                                fontSize = 10.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 完整外观主题设置卡（支持随时间自动切换 + 预设选择 + 10 色精选色板 + 自定义 #RRGGBB 输入）。
+ */
+@Composable
+private fun HorizonThemeSettingsCard() {
+    val c = Beichen.colors
+    val ctx = LocalContext.current
+    val curPreset = BeichenThemeState.themePreset
+    val curCustom = BeichenThemeState.customAccentArgb
+    val curAuto = resolveTimePreset(BeichenThemeState.currentHour)
+    var hexInput by remember(curCustom) { mutableStateOf(formatHexColor(curCustom)) }
+    val parsedHex = remember(hexInput) { parseHexColor(hexInput) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = c.surfaceElevated,
+        border = BorderStroke(0.8.dp, c.borderSubtle),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // 第一行：3 个主预设（随时间自动 / 日落后 / 月背）
+            val row1 = listOf(HorizonThemePreset.AUTO, HorizonThemePreset.EMBER, HorizonThemePreset.LUNAR)
+            val row2 = listOf(HorizonThemePreset.TRANSIT, HorizonThemePreset.AURORA, HorizonThemePreset.CUSTOM)
+
+            listOf(row1, row2).forEach { rowPresets ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    rowPresets.forEach { preset ->
+                        val selected = curPreset == preset
+                        val dot = when (preset) {
+                            HorizonThemePreset.AUTO -> Color(curAuto.previewAccentArgb)
+                            HorizonThemePreset.CUSTOM -> Color(curCustom)
+                            else -> Color(preset.previewAccentArgb)
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { BeichenThemeState.setThemePreset(ctx, preset) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) c.accentSoft else c.surfaceInput,
+                            border = BorderStroke(
+                                width = if (selected) 1.dp else 0.8.dp,
+                                color = if (selected) c.borderAccent else c.borderSubtle,
+                            ),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(dot)
+                                )
+                                Text(
+                                    text = preset.label,
+                                    color = if (selected) c.accent else c.textPrimary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 随时间自动说明条：清晰标明三个时段与当前生效色
+            if (curPreset == HorizonThemePreset.AUTO) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = c.surfaceInput,
+                    border = BorderStroke(0.8.dp, c.borderSubtle),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Schedule,
+                            contentDescription = null,
+                            tint = c.accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        val slots = listOf(
+                            Triple(HorizonThemePreset.EMBER, "17-21", "日落"),
+                            Triple(HorizonThemePreset.LUNAR, "21-03", "月背"),
+                            Triple(HorizonThemePreset.TRANSIT, "03-17", "过境"),
+                        )
+                        slots.forEach { (slotPreset, range, name) ->
+                            val active = curAuto == slotPreset
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (active) c.accentSoft else Color.Transparent)
+                                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(slotPreset.previewAccentArgb))
+                                )
+                                Text(
+                                    text = "$name $range",
+                                    color = if (active) c.accent else c.textMuted,
+                                    style = TextStyle(
+                                        fontSize = 9.5.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 自定义主题色卡 + Hex 输入（常驻展示：点任意色块即可切换自定义色）
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "自定义主题色（点选色块或输入 #RRGGBB）",
+                    color = c.textMuted,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                HorizonCustomSwatches.chunked(5).forEach { rowSwatches ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        rowSwatches.forEach { swatch ->
+                            val isSelected = curPreset == HorizonThemePreset.CUSTOM &&
+                                (curCustom and 0x00FFFFFF) == (swatch.argb and 0x00FFFFFF)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isSelected) c.surfaceHighest else c.surfaceInput)
+                                    .clickable {
+                                        hexInput = formatHexColor(swatch.argb)
+                                        BeichenThemeState.setCustomAccent(ctx, swatch.argb)
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(swatch.argb)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = swatch.name,
+                                            tint = Color(0xFF121315),
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(parsedHex ?: curCustom))
+                    )
+                    BeichenTextField(
+                        value = hexInput,
+                        onValueChange = { raw ->
+                            val cleaned = raw.uppercase().filter { it == '#' || it in '0'..'9' || it in 'A'..'F' }.take(7)
+                            hexInput = cleaned
+                        },
+                        placeholder = "#FF814B",
+                        monospace = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    BeichenButton(
+                        text = "应用",
+                        variant = BeichenButtonVariant.Primary,
+                        enabled = parsedHex != null,
+                        height = 38.dp,
+                        onClick = {
+                            parsedHex?.let { BeichenThemeState.setCustomAccent(ctx, it) }
+                        },
+                    )
+                }
+            }
         }
     }
 }

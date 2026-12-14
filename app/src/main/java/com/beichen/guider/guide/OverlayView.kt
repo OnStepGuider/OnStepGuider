@@ -10,6 +10,8 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
+import com.beichen.guider.ui.theme.BeichenColors
+import com.beichen.guider.ui.theme.toAndroidInt
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -68,6 +70,16 @@ class OverlayView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         color = Color.parseColor("#99FF5555")
         strokeWidth = 1.2f
+    }
+
+    fun applyTheme(p: BeichenColors) {
+        crossPaint.color = p.accent.copy(alpha = 0.45f).toAndroidInt()
+        starPaint.color = p.ok.copy(alpha = 0.65f).toAndroidInt()
+        targetPaint.color = p.accent.toAndroidInt()
+        manualPaint.color = p.accent.toAndroidInt()
+        labelPaint.color = p.textSecondary.toAndroidInt()
+        bullPaint.color = p.danger.copy(alpha = 0.55f).toAndroidInt()
+        postInvalidateOnAnimation()
     }
 
     private var stars: List<Star> = emptyList()

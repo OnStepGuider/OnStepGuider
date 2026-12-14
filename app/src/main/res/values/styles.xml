@@ -121,9 +121,9 @@
         <item name="elevation">0dp</item>
     </style>
 
-    <!-- 顶部导航入口：纯净无描边哑光圆形/胶囊 -->
+    <!-- 顶部导航入口：纯净哑光圆形/胶囊 -->
     <style name="Btn_Nav" parent="Widget.Material3.Button.TextButton">
-        <item name="backgroundTint">#FF172235</item>
+        <item name="backgroundTint">@color/surface_1</item>
         <item name="android:textColor">@color/text_primary</item>
         <item name="android:textSize">11sp</item>
         <item name="android:textStyle">bold</item>
@@ -143,9 +143,9 @@
         <item name="elevation">0dp</item>
     </style>
 
-    <!-- 顶栏右侧圆形纯图标键（参考 TRITON GOTO） -->
+    <!-- 顶栏右侧圆形纯图标键 -->
     <style name="Btn_IconCircle" parent="Widget.Material3.Button.TextButton">
-        <item name="backgroundTint">#FF172235</item>
+        <item name="backgroundTint">@color/surface_1</item>
         <item name="iconTint">@color/text_secondary</item>
         <item name="iconSize">17dp</item>
         <item name="iconPadding">0dp</item>

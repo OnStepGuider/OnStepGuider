@@ -293,6 +293,7 @@ fun StatusPill(
             .let { m -> if (onClick != null) m.clip(RoundedCornerShape(999.dp)).clickable(onClick = onClick) else m },
         shape = RoundedCornerShape(999.dp),
         color = c.surface,
+        border = BorderStroke(0.8.dp, c.borderSubtle),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp),
@@ -318,7 +319,7 @@ fun StatusPill(
 }
 
 /**
- * 现代纯平哑光深蓝卡片容器（无描边，靠清晰明度台阶拉开层级）。
+ * 现代曜石哑光卡片容器（极细 0.8dp 描边 + 克制明度台阶）。
  */
 @Composable
 fun BeichenCard(
@@ -331,9 +332,12 @@ fun BeichenCard(
     val c = Beichen.colors
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         color = if (elevated) c.surfaceElevated else c.surface,
-        border = if (accentBorder) BorderStroke(1.dp, c.borderAccent) else null,
+        border = BorderStroke(
+            width = if (accentBorder) 1.dp else 0.8.dp,
+            color = if (accentBorder) c.borderAccent else c.borderSubtle,
+        ),
     ) {
         Column(
             modifier = Modifier.padding(padding),
@@ -406,7 +410,7 @@ fun BeichenButton(
         BeichenButtonVariant.Primary -> c.accentFill
         BeichenButtonVariant.Tonal -> c.surfaceElevated
         BeichenButtonVariant.Outlined -> Color.Transparent
-        BeichenButtonVariant.Danger -> c.danger
+        BeichenButtonVariant.Danger -> c.dangerSoft
         BeichenButtonVariant.DangerGhost -> Color.Transparent
         BeichenButtonVariant.Ghost -> Color.Transparent
     }
@@ -414,12 +418,14 @@ fun BeichenButton(
         BeichenButtonVariant.Primary -> c.onAccent
         BeichenButtonVariant.Tonal -> c.textPrimary
         BeichenButtonVariant.Outlined -> c.textPrimary
-        BeichenButtonVariant.Danger -> Color(0xFFFFFFFF)
+        BeichenButtonVariant.Danger -> c.danger
         BeichenButtonVariant.DangerGhost -> c.danger
         BeichenButtonVariant.Ghost -> c.textSecondary
     }
     val border = when (variant) {
+        BeichenButtonVariant.Tonal -> BorderStroke(0.8.dp, c.borderSubtle)
         BeichenButtonVariant.Outlined -> BorderStroke(1.dp, c.border)
+        BeichenButtonVariant.Danger -> BorderStroke(1.dp, c.dangerBorder)
         else -> null
     }
     val alpha = if (enabled && !loading) 1f else 0.45f
@@ -482,20 +488,25 @@ fun IconChipButton(
     val c = Beichen.colors
     val bg by animateColorAsState(
         when {
-            danger -> c.danger
-            active -> c.surfaceHighest
+            danger -> c.dangerSoft
+            active -> c.accentSoft
             else -> c.surfaceElevated
         },
         label = "chipBg",
     )
     val tint by animateColorAsState(
         when {
-            danger -> Color.White
+            danger -> c.danger
             active -> c.accent
             else -> c.textSecondary
         },
         label = "chipTint",
     )
+    val borderColor = when {
+        danger -> c.dangerBorder
+        active -> c.borderAccent.copy(alpha = 0.55f)
+        else -> c.borderSubtle
+    }
 
     Surface(
         modifier = modifier
@@ -504,6 +515,7 @@ fun IconChipButton(
             .clickable(onClick = onClick),
         shape = CircleShape,
         color = bg,
+        border = BorderStroke(0.8.dp, borderColor),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
@@ -581,7 +593,9 @@ fun HoldActionButton(
 }
 
 /**
- * 类 Flutter 分段选择器（平滑颜色过渡 + 可选图标）。
+ * 现代分段选择器：
+ * - underlined = false（默认）：曜石胶囊槽 + 极细描边
+ * - underlined = true：极简下划线标签栏（匹配「曝光 | 定时 | 设备」风格）
  */
 @Composable
 fun BeichenSegmentedControl(
@@ -591,12 +605,85 @@ fun BeichenSegmentedControl(
     modifier: Modifier = Modifier,
     icons: List<ImageVector>? = null,
     height: Dp = 36.dp,
+    underlined: Boolean = false,
 ) {
     val c = Beichen.colors
+    if (underlined) {
+        Column(modifier = modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(height),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items.forEachIndexed { idx, label ->
+                    val selected = idx == selectedIndex
+                    val fg by animateColorAsState(
+                        if (selected) c.textPrimary else c.textMuted,
+                        tween(160),
+                        label = "segLineFg",
+                    )
+                    val lineColor by animateColorAsState(
+                        if (selected) c.accent else Color.Transparent,
+                        tween(160),
+                        label = "segLineBar",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelect(idx) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp),
+                        ) {
+                            icons?.getOrNull(idx)?.let { ic ->
+                                Icon(
+                                    imageVector = ic,
+                                    contentDescription = null,
+                                    tint = if (selected) c.accent else c.textMuted,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            Text(
+                                text = label,
+                                color = fg,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth(0.56f)
+                                .height(2.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(lineColor)
+                        )
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.8.dp)
+                    .background(c.borderSubtle)
+            )
+        }
+        return
+    }
+
     Surface(
         modifier = modifier.height(height),
         shape = RoundedCornerShape(12.dp),
         color = c.surfaceInput,
+        border = BorderStroke(0.8.dp, c.borderSubtle),
     ) {
         Row(
             modifier = Modifier
@@ -750,6 +837,7 @@ fun MetricTile(
         modifier = modifier,
         shape = RoundedCornerShape(12.dp),
         color = c.surfaceElevated,
+        border = BorderStroke(0.8.dp, c.borderSubtle),
     ) {
         Column(
             modifier = Modifier.padding(
@@ -912,8 +1000,9 @@ fun BeichenSideSheet(
                                     indication = null,
                                     onClick = {},
                                 ),
-                            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
                             color = c.surface,
+                            border = BorderStroke(0.8.dp, c.borderSubtle),
                         ) {
                             Column(
                                 modifier = Modifier
@@ -993,6 +1082,7 @@ fun BeichenSideSheet(
                                 ),
                             shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
                             color = c.surface,
+                            border = BorderStroke(0.8.dp, c.borderSubtle),
                         ) {
                             Column(
                                 modifier = Modifier
@@ -1053,8 +1143,9 @@ fun BeichenConfirmDialog(
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             modifier = Modifier.widthIn(min = 280.dp, max = 420.dp),
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(18.dp),
             color = c.surface,
+            border = BorderStroke(0.8.dp, c.border),
         ) {
             Column(
                 modifier = Modifier.padding(18.dp),
@@ -1119,8 +1210,9 @@ fun BeichenKeypadDialog(
             modifier = Modifier
                 .widthIn(min = 280.dp, max = 340.dp)
                 .padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(18.dp),
             color = c.surface,
+            border = BorderStroke(0.8.dp, c.border),
         ) {
             Column(
                 modifier = Modifier.padding(14.dp),

@@ -7,6 +7,8 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.util.AttributeSet
 import android.view.View
+import com.beichen.guider.ui.theme.BeichenColors
+import com.beichen.guider.ui.theme.toAndroidInt
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -71,6 +73,15 @@ class GuideTraceView @JvmOverloads constructor(
     fun clear() {
         xErr.clear()
         yErr.clear()
+        postInvalidateOnAnimation()
+    }
+
+    fun applyTheme(p: BeichenColors) {
+        raPaint.color = p.raColor.toAndroidInt()
+        decPaint.color = p.decColor.toAndroidInt()
+        axisPaint.color = p.surfaceHighest.toAndroidInt()
+        gridPaint.color = p.borderSubtle.toAndroidInt()
+        textPaint.color = p.textMuted.toAndroidInt()
         postInvalidateOnAnimation()
     }
 

@@ -2,17 +2,22 @@ package com.beichen.guider.ui.components
 
 import android.app.Activity
 import android.content.Intent
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ControlCamera
@@ -124,6 +129,7 @@ fun BeichenLandscapeTabBar(
             modifier = modifier.height(34.dp),
             shape = RoundedCornerShape(999.dp),
             color = if (glass) c.surfaceGlass else c.surfaceInput,
+            border = BorderStroke(0.8.dp, c.borderSubtle),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 3.dp, vertical = 3.dp),
@@ -139,6 +145,7 @@ fun BeichenLandscapeTabBar(
                             .clickable { if (!selected) onSelect(tab) },
                         shape = RoundedCornerShape(999.dp),
                         color = if (selected) c.accentSoft else Color.Transparent,
+                        border = if (selected) BorderStroke(0.8.dp, c.borderAccent.copy(alpha = 0.45f)) else null,
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = if (compact) 8.dp else 10.dp),
@@ -211,15 +218,16 @@ fun BeichenPortraitDock(
                         },
                     )
                 },
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(18.dp),
             color = if (glass) c.surfaceGlass else c.surface,
+            border = BorderStroke(0.8.dp, c.borderSubtle),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 BeichenTab.entries.forEach { tab ->
                     val selected = tab == active
@@ -252,13 +260,12 @@ private fun DockNavItem(
     onClick: () -> Unit,
 ) {
     val c = Beichen.colors
-    Surface(
+    Box(
         modifier = modifier
             .fillMaxHeight()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        color = if (selected) c.accentSoft else Color.Transparent,
+        contentAlignment = Alignment.Center,
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
@@ -271,12 +278,23 @@ private fun DockNavItem(
                 tint = if (selected) c.accent else c.textSecondary,
                 modifier = Modifier.size(19.dp),
             )
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = label,
                 color = if (selected) c.accent else c.textMuted,
                 fontSize = 10.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
+            )
+        }
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .width(18.dp)
+                    .height(2.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.accent)
             )
         }
     }

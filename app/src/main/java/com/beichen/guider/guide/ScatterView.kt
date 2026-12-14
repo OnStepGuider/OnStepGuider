@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.util.AttributeSet
 import android.view.View
+import com.beichen.guider.ui.theme.BeichenColors
+import com.beichen.guider.ui.theme.toAndroidInt
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -59,6 +61,16 @@ class ScatterView @JvmOverloads constructor(
 
     fun clear() {
         pts.clear()
+        postInvalidateOnAnimation()
+    }
+
+    fun applyTheme(p: BeichenColors) {
+        axisPaint.color = p.surfaceHighest.toAndroidInt()
+        ringPaint.color = p.border.toAndroidInt()
+        ringTextPaint.color = p.textMuted.toAndroidInt()
+        raPaint.color = p.raColor.toAndroidInt()
+        decPaint.color = p.decColor.toAndroidInt()
+        textPaint.color = p.textSecondary.toAndroidInt()
         postInvalidateOnAnimation()
     }
 

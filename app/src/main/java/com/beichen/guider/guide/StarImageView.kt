@@ -9,6 +9,8 @@ import android.graphics.Rect
 import android.util.AttributeSet
 import android.view.View
 import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.ui.theme.BeichenColors
+import com.beichen.guider.ui.theme.toAndroidInt
 import kotlin.math.max
 import kotlin.math.min
 
@@ -62,6 +64,18 @@ class StarImageView @JvmOverloads constructor(
         strokeWidth = 3f
     }
 
+    private var mutedTextColor: Int = Color.parseColor("#FF736F68")
+
+    fun applyTheme(p: BeichenColors) {
+        mutedTextColor = p.textMuted.toAndroidInt()
+        textPaint.color = p.textSecondary.toAndroidInt()
+        crossPaint.color = p.accent.copy(alpha = 0.55f).toAndroidInt()
+        ringPaint.color = p.accent.toAndroidInt()
+        lostPaint.color = p.danger.toAndroidInt()
+        lostFramePaint.color = p.danger.toAndroidInt()
+        postInvalidateOnAnimation()
+    }
+
     fun updateInfo(text: String, starLost: Boolean) {
         info = text
         lost = starLost
@@ -90,7 +104,7 @@ class StarImageView @JvmOverloads constructor(
         if (f == null || s == null) {
             val d = resources.displayMetrics.density
             textPaint.textSize = 9.5f * d
-            textPaint.color = Color.parseColor("#FF6F82A0")
+            textPaint.color = mutedTextColor
             val lbl = "等待锁星"
             val tw = textPaint.measureText(lbl)
             canvas.drawText(lbl, left + (side - tw) / 2f, top + side / 2f + 3f * d, textPaint)

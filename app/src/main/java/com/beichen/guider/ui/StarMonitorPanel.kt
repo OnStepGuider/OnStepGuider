@@ -19,6 +19,8 @@ import com.beichen.guider.guide.GuideEngine
 import com.beichen.guider.guide.GuideState
 import com.beichen.guider.guide.StarMonitor
 import com.beichen.guider.guide.StarProfileView
+import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.ui.theme.toAndroidInt
 import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -68,20 +70,21 @@ class StarMonitorPanel(
             setPadding(dp2(14), dp2(10), dp2(14), dp2(6))
         }
 
+        val pal = BeichenThemeState.currentPalette()
         tvHead = TextView(ctx).apply {
             textSize = 13f
-            setTextColor(Color.parseColor("#FF4FD1C5"))
+            setTextColor(pal.accent.toAndroidInt())
             setTypeface(typeface, Typeface.BOLD)
             text = "星点侦测"
         }
         tvSub = TextView(ctx).apply {
             textSize = 10f
-            setTextColor(Color.parseColor("#FF8FA1B3"))
+            setTextColor(pal.textSecondary.toAndroidInt())
             text = "等待第一帧…"
             setPadding(0, dp2(2), 0, dp2(4))
         }
         profile = StarProfileView(ctx).apply {
-            setBackgroundColor(Color.parseColor("#FF141A22"))
+            setBackgroundColor(pal.surfaceInput.toAndroidInt())
         }
         val profileWrap = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp2(58))
         profileWrap.topMargin = dp2(4)
@@ -104,7 +107,7 @@ class StarMonitorPanel(
         fun chip(id: String): TextView = TextView(ctx).apply {
             tag = id
             textSize = 11f
-            setTextColor(Color.parseColor("#FFE8EEF5"))
+            setTextColor(pal.textPrimary.toAndroidInt())
             setPadding(dp2(6), dp2(4), dp2(6), dp2(4))
             setOnClickListener { editParam(id) }
         }
@@ -211,7 +214,7 @@ class StarMonitorPanel(
                 head.setSpan(ForegroundColorSpan(Color.parseColor(c)), s0, head.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             head.append("　HFD %.1f　Mass %.0f".format(m.primaryHfd, m.primaryMass))
-            tvHead.setTextColor(Color.parseColor("#FF4FD1C5"))
+            tvHead.setTextColor(BeichenThemeState.currentPalette().accent.toAndroidInt())
         }
         tvHead.text = head
         tvSub.text = "用星 %s　本帧检出 %d 颗　副星丢失 %d　%s".format(

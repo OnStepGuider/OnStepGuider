@@ -2,6 +2,7 @@ package com.beichen.guider.ui
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
@@ -18,6 +19,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -31,21 +33,30 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LocalParking
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
@@ -53,9 +64,14 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.RotateLeft
 import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SyncAlt
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -64,6 +80,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,11 +92,13 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.link.TcpLink
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
@@ -106,12 +125,15 @@ import com.beichen.guider.ui.components.switchBeichenTab
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Calendar
 import java.util.Locale
@@ -196,9 +218,23 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     private var focusPos by mutableStateOf("—")
     private var rotAngle by mutableStateOf("—")
 
-    // 日志抽屉与弹窗
+    // ---- 一级主界面连接与实时读数状态 ----
+    private var transportMode by mutableIntStateOf(0) // 0=Wi-Fi / 1=蓝牙 / 2=USB
+    private var hostInput by mutableStateOf("192.168.0.1")
+    private var portInput by mutableStateOf("9999")
+    private var connecting by mutableStateOf(false)
+    private var connectHint by mutableStateOf("")
+    private var infoPage by mutableIntStateOf(0) // 0=设备信息 6 卡 / 1=天球指向 6 卡
+    private var mountLatReadout by mutableStateOf("N/A")
+    private var mountLonReadout by mutableStateOf("N/A")
+    private var mountDateReadout by mutableStateOf("N/A")
+    private var mountTimeReadout by mutableStateOf("N/A")
+    private var trackingRateText by mutableStateOf("恒星")
+
+    // 日志抽屉、高级设置二级抽屉与弹窗
     private val logs = mutableStateListOf<String>()
     private var logSheetOpen by mutableStateOf(false)
+    private var settingsSheetOpen by mutableStateOf(false)
     private var keypadReq by mutableStateOf<KeypadRequest?>(null)
     private var confirmReq by mutableStateOf<ConfirmRequest?>(null)
 
@@ -220,6 +256,10 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         dateInput = dateText()
         timeInput = timeText()
         loadSiteFromPrefs()
+        val p = Prefs(requireContext())
+        hostInput = p.host
+        portInput = p.port.toString()
+        connected = Core.client.isReady()
     }
 
     override fun onCreateView(
@@ -253,6 +293,11 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         if (visible) {
             dateInput = dateText()
             timeInput = timeText()
+            context?.let {
+                val p = Prefs(it)
+                hostInput = p.host
+                portInput = p.port.toString()
+            }
             connected = Core.client.isReady()
         }
         syncPolling()
@@ -265,6 +310,10 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         }
         if (confirmReq != null) {
             confirmReq = null
+            return true
+        }
+        if (settingsSheetOpen) {
+            settingsSheetOpen = false
             return true
         }
         if (logSheetOpen) {
@@ -289,7 +338,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     private fun MountControlScreen() {
         val c = Beichen.colors
         if (!embedded) {
-            BackHandler(enabled = !logSheetOpen && keypadReq == null && confirmReq == null) {
+            BackHandler(enabled = !logSheetOpen && !settingsSheetOpen && keypadReq == null && confirmReq == null) {
                 activity?.switchBeichenTab(BeichenTab.MOUNT, BeichenTab.GUIDER)
             }
         }
@@ -302,9 +351,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (embedded) {
-                        MountEmbeddedHeader()
-                    } else {
+                    if (!embedded) {
                         BeichenTopBar(
                             title = "赤道仪",
                             statusText = if (connected) "v$gvn · ${if (tracking) "跟踪中" else "待命"}" else "未连接",
@@ -330,9 +377,10 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 IconChipButton(
-                                    icon = Icons.Rounded.Refresh,
-                                    contentDescription = "刷新全部",
-                                    onClick = { refreshAllManually() },
+                                    icon = Icons.Rounded.Settings,
+                                    contentDescription = "赤道仪高级设置",
+                                    active = settingsSheetOpen,
+                                    onClick = { settingsSheetOpen = true },
                                 )
                             },
                         )
@@ -344,9 +392,9 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                             .weight(1f),
                     ) {
                         if (!twoPane) {
-                            MountPortraitBody(compactH = maxHeight < 560.dp)
+                            MountPrimaryPortraitBody(compactH = maxHeight < 580.dp)
                         } else {
-                            MountLandscapeBody()
+                            MountPrimaryLandscapeBody()
                         }
                     }
 
@@ -358,6 +406,24 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                         )
                     }
                 }
+            }
+
+            // 二级抽屉：赤道仪高级设置（完整收纳站点/限位/停放/配件四类低频配置）
+            BeichenSideSheet(
+                visible = settingsSheetOpen,
+                title = "赤道仪高级设置",
+                width = 440.dp,
+                headerActions = {
+                    IconChipButton(
+                        icon = Icons.Rounded.Refresh,
+                        contentDescription = "刷新全部",
+                        size = 32.dp,
+                        onClick = { refreshAllManually() },
+                    )
+                },
+                onDismiss = { settingsSheetOpen = false },
+            ) {
+                MountAdvancedSettingsSheetBody()
             }
 
             // 指令日志滑出抽屉（按需查看，不长期占屏幕底部）
@@ -446,209 +512,830 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    @Composable
-    private fun MountEmbeddedHeader() {
-        val c = Beichen.colors
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(34.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "赤道仪控制",
-                color = c.textPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            StatusPill(
-                text = if (connected) "v$gvn · ${if (tracking) "跟踪中" else "待命"}" else "未连接",
-                dotColor = when {
-                    errCode != 0 -> c.danger
-                    connected -> c.ok
-                    else -> c.textMuted
-                },
-                pulsing = connected && slewing,
-            )
-            Spacer(Modifier.weight(1f))
-            IconChipButton(
-                icon = Icons.Rounded.ReceiptLong,
-                contentDescription = "指令日志",
-                active = logSheetOpen,
-                size = 32.dp,
-                onClick = { logSheetOpen = true },
-            )
-            IconChipButton(
-                icon = Icons.Rounded.Refresh,
-                contentDescription = "刷新全部",
-                size = 32.dp,
-                onClick = { refreshAllManually() },
-            )
-        }
-    }
-
     private fun refreshAllManually() {
         deadCmds.clear()
         log("手动刷新全部状态")
         lifecycleScope.launch { refreshStatus(true) }
     }
 
-    // ------------------------------------------------------------------ 横屏与竖屏骨架
+    private fun openAdvancedSettings(tab: NavTab) {
+        currentTab = tab
+        settingsSheetOpen = true
+    }
+
+    private fun openConnectActivity() {
+        val ctx = context ?: return
+        startActivity(Intent(ctx, ConnectActivity::class.java))
+    }
+
+    private fun formatSiteCoordinateBadge(): String {
+        val latMag = latInput.trim().toDoubleOrNull()
+        val lonMag = lonInput.trim().toDoubleOrNull()
+        if (latMag == null || lonMag == null) return "未设置站点"
+        fun dms(v: Double): String {
+            val a = abs(v)
+            val d = a.toInt()
+            val m = ((a - d) * 60.0).toInt().coerceIn(0, 59)
+            return "%d°%02d′".format(Locale.US, d, m)
+        }
+        val lonStr = "${dms(lonMag)}${if (lonEast) "E" else "W"}"
+        val latStr = "${dms(latMag)}${if (latNorth) "N" else "S"}"
+        return "$lonStr  $latStr"
+    }
+
+    /** 一级主屏原地直连 Wi-Fi 赤道仪（无需跳转连接页）；蓝牙 / USB 引导至扫描配对页 */
+    private fun onHeroPowerClick() {
+        if (connecting) return
+        if (connected) {
+            confirm(
+                title = "断开赤道仪连接",
+                message = "确定要断开当前连接（${Core.activeLinkName}）吗？",
+                danger = true,
+            ) {
+                Core.disconnect()
+                connected = false
+                tracking = false
+                slewing = false
+                parked = false
+                connectHint = ""
+                mountLatReadout = "N/A"
+                mountLonReadout = "N/A"
+                mountDateReadout = "N/A"
+                mountTimeReadout = "N/A"
+                raText = "—"
+                decText = "—"
+                altText = "—"
+                azText = "—"
+                log("已主动断开赤道仪")
+            }
+            return
+        }
+        if (transportMode != 0) {
+            openConnectActivity()
+            return
+        }
+        val ctx = context?.applicationContext ?: return
+        val host = hostInput.trim()
+        val port = portInput.trim().toIntOrNull()
+        if (host.isEmpty() || port == null || port !in 1..65535) {
+            toast("请填写正确的 IP 地址与端口")
+            return
+        }
+        Prefs(ctx).apply {
+            this.host = host
+            this.port = port
+        }
+        connecting = true
+        connectHint = "正在连接 $host:$port…"
+        log("直连 Wi-Fi 赤道仪 $host:$port")
+        lifecycleScope.launch {
+            val link = TcpLink(host, port, ctx)
+            val err = withContext(Dispatchers.IO) {
+                try {
+                    Core.connect(link)
+                    null
+                } catch (e: Exception) {
+                    e.message ?: e.javaClass.simpleName
+                }
+            }
+            if (err != null) {
+                Core.disconnect()
+                connecting = false
+                connected = false
+                connectHint = "连接失败：$err"
+                log("Wi-Fi 连接失败：$err")
+                toast("连接失败：$err")
+                return@launch
+            }
+            val probe = withTimeoutOrNull(4000) {
+                try {
+                    Core.client.cmd(OnStepCmd.STATUS, 3000)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            connecting = false
+            connected = Core.client.isReady()
+            if (probe != null) {
+                connectHint = ""
+                log("已连接 ${link.displayName}")
+                refreshStatus(true)
+            } else {
+                connectHint = "已建链但无应答，请核对端口或前往连接页排查"
+                log("TCP 已建链但 :GU# 无应答")
+            }
+        }
+    }
+
+    private fun toggleTrackingQuick() {
+        if (!guard()) return
+        val targetOn = !tracking
+        val cmd = if (targetOn) ":Te" else ":Td"
+        log(if (targetOn) "开启恒星跟踪 (:Te#)" else "停止电机跟踪 (:Td#)")
+        lifecycleScope.launch {
+            runCatching { Core.client.fire(cmd) }
+            delay(350)
+            refreshStatus(false)
+        }
+    }
+
+    // ------------------------------------------------------------------ 一级主视图（参考 TRITON GOTO：连接 + 常用状态）
 
     @Composable
-    private fun MountLandscapeBody() {
-        val c = Beichen.colors
+    private fun MountPrimaryPortraitBody(compactH: Boolean = false) {
+        val gap = if (compactH) 10.dp else 13.dp
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            MountLocationBar()
+            MountConnectConfigSection()
+            MountHeroPowerCard(compact = compactH)
+            MountDeviceInfoSection(compact = compactH)
+        }
+    }
+
+    @Composable
+    private fun MountPrimaryLandscapeBody() {
         Row(
             modifier = Modifier.fillMaxSize(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            BeichenCard(
+            Column(
                 modifier = Modifier
-                    .width(70.dp)
-                    .fillMaxHeight(),
-                padding = PaddingValues(vertical = 8.dp, horizontal = 5.dp),
+                    .weight(0.95f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                MountLocationBar()
+                MountConnectConfigSection()
+                MountHeroPowerCard(compact = true)
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1.05f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MountDeviceInfoSection(compact = true)
+            }
+        }
+    }
+
+    /** 顶部本地位置与一键定位同步条 */
+    @Composable
+    private fun MountLocationBar() {
+        val c = Beichen.colors
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { oneKeyCalibrate() },
+            shape = RoundedCornerShape(14.dp),
+            color = c.surface,
+            border = BorderStroke(0.8.dp, c.borderSubtle),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.LocationOn,
+                    contentDescription = null,
+                    tint = c.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "本地位置",
+                    color = c.textPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = if (locating) "定位同步中…" else formatSiteCoordinateBadge(),
+                    color = c.textSecondary,
+                    style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (locating) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp,
+                        color = c.accent,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "一键定位同步",
+                        tint = c.textSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    /** 连接配置区：Wi-Fi / 蓝牙 / USB 切换 + 分色标签双拼输入条（参考 TRITON GOTO） */
+    @Composable
+    private fun MountConnectConfigSection() {
+        val c = Beichen.colors
+        val transports = listOf("Wi-Fi", "蓝牙", "USB")
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "连接配置",
+                    color = c.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    NavTab.entries.forEach { tab ->
-                        val selected = tab == currentTab
-                        val bg by animateColorAsState(
-                            if (selected) c.surfaceHighest else Color.Transparent,
-                            tween(160),
-                            label = "navBg",
-                        )
-                        val fg by animateColorAsState(
-                            if (selected) c.accent else c.textMuted,
-                            tween(160),
-                            label = "navFg",
-                        )
-                        Box(
+                    transports.forEachIndexed { idx, label ->
+                        val active = transportMode == idx
+                        Row(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(54.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(bg)
-                                .clickable { currentTab = tab },
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { transportMode = idx }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            if (selected) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.CenterStart)
-                                        .padding(start = 2.dp)
-                                        .width(3.dp)
-                                        .height(22.dp)
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(c.accent)
-                                )
-                            }
-                            Column(
-                                modifier = Modifier.fillMaxSize(),
-                                verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Icon(
-                                    imageVector = tab.icon,
-                                    contentDescription = tab.label,
-                                    tint = fg,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = tab.label,
-                                    color = if (selected) c.textPrimary else c.textMuted,
-                                    fontSize = 10.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (active) c.accent else c.textMuted.copy(alpha = 0.55f))
+                            )
+                            Text(
+                                text = label,
+                                color = if (active) c.textPrimary else c.textMuted,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            )
                         }
                     }
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-            ) {
-                AnimatedContent(
-                    targetState = currentTab,
-                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
-                    label = "mountTabContent",
-                ) { tab ->
-                    when (tab) {
-                        NavTab.SITE_STATUS -> SiteAndStatusTab()
-                        NavTab.MERIDIAN_LIMITS -> MeridianAndLimitsTab()
-                        NavTab.HOME_PARK -> HomeAndParkTab()
-                        NavTab.FOCUSER_ROTATOR -> FocuserAndRotatorTab()
+            if (transportMode == 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SplitBadgeInput(
+                        badge = "IP",
+                        value = hostInput,
+                        modifier = Modifier.weight(1.38f),
+                        onClick = {
+                            openKeypad("赤道仪 Wi-Fi IP", hostInput, allowSign = false, allowDecimal = false, extraSymbol = ".") {
+                                hostInput = it
+                                context?.let { ctx -> Prefs(ctx).host = it }
+                            }
+                        },
+                    )
+                    SplitBadgeInput(
+                        badge = "端口",
+                        value = portInput,
+                        modifier = Modifier.weight(0.92f),
+                        onClick = {
+                            openKeypad("TCP 端口（默认 9999）", portInput, allowSign = false, allowDecimal = false) {
+                                portInput = it
+                                it.toIntOrNull()?.let { p -> context?.let { ctx -> Prefs(ctx).port = p } }
+                            }
+                        },
+                    )
+                }
+            } else {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { openConnectActivity() },
+                    shape = RoundedCornerShape(12.dp),
+                    color = c.surface,
+                    border = BorderStroke(0.8.dp, c.borderSubtle),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (transportMode == 1) Icons.Rounded.Bluetooth else Icons.Rounded.Usb,
+                            contentDescription = null,
+                            tint = c.accent,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Text(
+                            text = if (transportMode == 1) "扫描经典蓝牙 / BLE 低功耗赤道仪" else "扫描 OTG USB 串口赤道仪",
+                            color = c.textSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "扫描配对 ›",
+                            color = c.accent,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 }
             }
         }
     }
 
+    /** 双色拼接输入胶囊（左侧主题色标签 + 右侧等宽数值，对齐参考图 IP / 端口） */
     @Composable
-    private fun MountPortraitBody(compactH: Boolean = false) {
+    private fun SplitBadgeInput(
+        badge: String,
+        value: String,
+        modifier: Modifier = Modifier,
+        onClick: () -> Unit,
+    ) {
         val c = Beichen.colors
-        val gap = if (compactH) 7.dp else 10.dp
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(gap),
+        Surface(
+            modifier = modifier
+                .height(40.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onClick),
+            shape = RoundedCornerShape(10.dp),
+            color = c.surface,
+            border = BorderStroke(0.8.dp, c.borderSubtle),
         ) {
-            // ① 顶部固定「实时指向」遥测条（短屏自动降格紧凑模式，确保内容区充足）
-            BeichenCard(
-                modifier = Modifier.fillMaxWidth(),
-                padding = PaddingValues(if (compactH) 10.dp else 12.dp),
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MetricTile(
-                        label = "RA",
-                        value = if (raText == "—") "--h --m" else raText,
-                        hero = !compactH,
-                        placeholder = raText == "—",
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricTile(
-                        label = "DEC",
-                        value = if (decText == "—") "+--° --′" else decText,
-                        hero = !compactH,
-                        placeholder = decText == "—",
-                        modifier = Modifier.weight(1f),
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .background(c.accentFill)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = badge,
+                        color = c.onAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
-                Spacer(Modifier.height(if (compactH) 5.dp else 6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MetricTile(
-                        label = "ALT",
-                        value = if (altText == "—") "--° --′" else altText,
-                        placeholder = altText == "—",
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricTile(
-                        label = "AZ",
-                        value = if (azText == "—") "---° --′" else azText,
-                        placeholder = azText == "—",
-                        modifier = Modifier.weight(1f),
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = value,
+                        color = c.textPrimary,
+                        style = TextStyle(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
+        }
+    }
 
-            // ② 顶部分段 Tab 栏（替代横屏左侧导航轨）
+    /** 中央大号电源连接/断开英雄卡片（参考图核心主交互区） */
+    @Composable
+    private fun MountHeroPowerCard(compact: Boolean) {
+        val c = Beichen.colors
+        val cardBg by animateColorAsState(
+            if (connected) c.accentSoft else c.surface,
+            tween(220),
+            label = "powerCardBg",
+        )
+        val borderCol by animateColorAsState(
+            if (connected) c.borderAccent.copy(alpha = 0.65f) else c.borderSubtle,
+            tween(220),
+            label = "powerCardBorder",
+        )
+        val iconCircleBg by animateColorAsState(
+            if (connected) c.accentFill else c.surfaceElevated,
+            tween(220),
+            label = "powerIconBg",
+        )
+
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (compact) 84.dp else 98.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .clickable { onHeroPowerClick() },
+            shape = RoundedCornerShape(18.dp),
+            color = cardBg,
+            border = BorderStroke(if (connected) 1.dp else 0.8.dp, borderCol),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                Surface(
+                    modifier = Modifier.size(if (compact) 48.dp else 54.dp),
+                    shape = CircleShape,
+                    color = iconCircleBg,
+                    border = BorderStroke(0.8.dp, if (connected) c.accent else c.border),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (connecting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.4.dp,
+                                color = c.accent,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = if (connected) "断开连接" else "点击连接",
+                                tint = if (connected) c.onAccent else c.textPrimary,
+                                modifier = Modifier.size(26.dp),
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = when {
+                            connecting -> "正在连接赤道仪…"
+                            connected -> "已连接 · ${Core.activeLinkName}"
+                            else -> "设备未连接"
+                        },
+                        color = c.textPrimary,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = when {
+                            connecting -> connectHint.ifEmpty { "等待赤道仪应答…" }
+                            connected -> buildString {
+                                if (gvn != "—") append("OnStep v$gvn · ")
+                                append(if (parked) "已停放" else if (slewing) "GOTO 指向中" else if (tracking) "${trackingRateText}追踪中" else "待命")
+                                append(" · 点击断开")
+                            }
+                            connectHint.isNotEmpty() -> connectHint
+                            transportMode == 0 -> "点击直连 Wi-Fi ($hostInput:$portInput)"
+                            else -> "点击打开蓝牙 / USB 设备扫描"
+                        },
+                        color = if (connected) c.accent else c.textSecondary,
+                        style = TextStyle(fontSize = 11.5.sp, fontFeatureSettings = "tnum"),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+
+    /** 设备信息标题行 + 2×3 现代大水印状态卡片（HorizontalPager 原生跟手左右滑 + 底部指示条点击切换） */
+    @Composable
+    private fun MountDeviceInfoSection(compact: Boolean) {
+        val c = Beichen.colors
+        val cardH = if (compact) 74.dp else 82.dp
+        val pagerState = rememberPagerState(initialPage = infoPage, pageCount = { 2 })
+        val scope = rememberCoroutineScope()
+        infoPage = pagerState.currentPage
+
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = if (pagerState.currentPage == 0) "设备信息" else "实时天球指向",
+                    color = c.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                IconChipButton(
+                    icon = Icons.Rounded.ReceiptLong,
+                    contentDescription = "指令日志",
+                    active = logSheetOpen,
+                    size = 34.dp,
+                    onClick = { logSheetOpen = true },
+                )
+                IconChipButton(
+                    icon = Icons.Rounded.Refresh,
+                    contentDescription = "刷新状态",
+                    size = 34.dp,
+                    onClick = { refreshAllManually() },
+                )
+                IconChipButton(
+                    icon = Icons.Rounded.Settings,
+                    contentDescription = "赤道仪高级设置（站点/限位/停放/配件）",
+                    active = settingsSheetOpen,
+                    size = 34.dp,
+                    onClick = { settingsSheetOpen = true },
+                )
+            }
+
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxWidth(),
+                pageSpacing = 12.dp,
+            ) { page ->
+                if (page == 0) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            WatermarkStatusCard(
+                                title = "经度",
+                                value = if (connected && mountLonReadout != "N/A") mountLonReadout else "N/A",
+                                watermarkText = if (lonEast) "E" else "W",
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
+                            )
+                            WatermarkStatusCard(
+                                title = "纬度",
+                                value = if (connected && mountLatReadout != "N/A") mountLatReadout else "N/A",
+                                watermarkText = if (latNorth) "N" else "S",
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            WatermarkStatusCard(
+                                title = "日期",
+                                value = if (connected && mountDateReadout != "N/A") mountDateReadout else "N/A",
+                                watermarkIcon = Icons.Rounded.CalendarToday,
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
+                            )
+                            WatermarkStatusCard(
+                                title = "时间",
+                                value = if (connected && mountTimeReadout != "N/A") mountTimeReadout else "N/A",
+                                watermarkIcon = Icons.Rounded.Schedule,
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            WatermarkStatusCard(
+                                title = "停放",
+                                value = when {
+                                    !connected -> "N/A"
+                                    parked -> "已停放"
+                                    else -> "未停放"
+                                },
+                                watermarkText = "P",
+                                highlighted = connected && parked,
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { openAdvancedSettings(NavTab.HOME_PARK) },
+                            )
+                            WatermarkStatusCard(
+                                title = "跟踪",
+                                value = when {
+                                    !connected -> "N/A"
+                                    slewing -> "GOTO 中"
+                                    tracking -> "$trackingRateText 跟踪"
+                                    else -> "已停止"
+                                },
+                                watermarkIcon = Icons.Rounded.PlayArrow,
+                                highlighted = connected && tracking,
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { toggleTrackingQuick() },
+                            )
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            WatermarkStatusCard(
+                                title = "赤经 RA",
+                                value = if (connected && raText != "—") raText else "N/A",
+                                watermarkText = "RA",
+                                highlighted = connected && raText != "—",
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { refreshAllManually() },
+                            )
+                            WatermarkStatusCard(
+                                title = "赤纬 DEC",
+                                value = if (connected && decText != "—") decText else "N/A",
+                                watermarkText = "DE",
+                                highlighted = connected && decText != "—",
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { refreshAllManually() },
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            WatermarkStatusCard(
+                                title = "高度 ALT",
+                                value = if (connected && altText != "—") altText else "N/A",
+                                watermarkText = "AL",
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { refreshAllManually() },
+                            )
+                            WatermarkStatusCard(
+                                title = "方位 AZ",
+                                value = if (connected && azText != "—") azText else "N/A",
+                                watermarkText = "AZ",
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { refreshAllManually() },
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            WatermarkStatusCard(
+                                title = "GOTO 速度",
+                                value = if (connected && speedPreset in 1..5) presetName(speedPreset) else "N/A",
+                                watermarkIcon = Icons.Rounded.Speed,
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
+                            )
+                            WatermarkStatusCard(
+                                title = "限位 / 配件",
+                                value = "天顶 ${overheadInput}° · 调焦 $focusPos",
+                                watermarkIcon = Icons.Rounded.Tune,
+                                height = cardH,
+                                modifier = Modifier.weight(1f),
+                                onClick = { openAdvancedSettings(NavTab.MERIDIAN_LIMITS) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 底部两格页码指示条（对齐参考图：支持点击在「设备信息 / 实时天球指向」间平滑切换）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                listOf(0, 1).forEach { idx ->
+                    val active = pagerState.currentPage == idx
+                    Box(
+                        modifier = Modifier
+                            .width(if (active) 22.dp else 10.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (active) c.accent else c.textMuted.copy(alpha = 0.45f))
+                            .clickable { scope.launch { pagerState.animateScrollToPage(idx) } }
+                    )
+                }
+            }
+        }
+    }
+
+    /** 现代大水印状态卡片（参考图左下读数 + 右下圆形柔和水印图标） */
+    @Composable
+    private fun WatermarkStatusCard(
+        title: String,
+        value: String,
+        modifier: Modifier = Modifier,
+        watermarkText: String? = null,
+        watermarkIcon: ImageVector? = null,
+        highlighted: Boolean = false,
+        height: androidx.compose.ui.unit.Dp = 82.dp,
+        onClick: () -> Unit,
+    ) {
+        val c = Beichen.colors
+        val empty = value == "N/A" || value == "—"
+        Surface(
+            modifier = modifier
+                .height(height)
+                .clip(RoundedCornerShape(16.dp))
+                .clickable(onClick = onClick),
+            shape = RoundedCornerShape(16.dp),
+            color = c.surface,
+            border = BorderStroke(
+                width = 0.8.dp,
+                color = if (highlighted) c.borderAccent.copy(alpha = 0.45f) else c.borderSubtle,
+            ),
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                // 右下角柔和圆形大水印
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .offset(x = 8.dp, y = 10.dp)
+                        .size(58.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (highlighted) c.accent.copy(alpha = 0.14f)
+                            else c.surfaceElevated.copy(alpha = 0.9f)
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (watermarkText != null) {
+                        Text(
+                            text = watermarkText,
+                            color = if (highlighted) c.accent.copy(alpha = 0.5f) else c.bgCanvas.copy(alpha = 0.85f),
+                            fontSize = if (watermarkText.length > 1) 20.sp else 28.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                    } else if (watermarkIcon != null) {
+                        Icon(
+                            imageVector = watermarkIcon,
+                            contentDescription = null,
+                            tint = if (highlighted) c.accent.copy(alpha = 0.5f) else c.bgCanvas.copy(alpha = 0.85f),
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
+                }
+
+                // 左上标题 + 实测数值
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = title,
+                        color = c.textSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = value,
+                        color = when {
+                            empty -> c.textMuted
+                            highlighted -> c.accent
+                            else -> c.textPrimary
+                        },
+                        style = TextStyle(
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 二级高级设置抽屉（完整保留 站点/限位/停放/配件）
+
+    @Composable
+    private fun MountAdvancedSettingsSheetBody() {
+        val c = Beichen.colors
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             BeichenSegmentedControl(
                 items = NavTab.entries.map { it.label },
                 icons = NavTab.entries.map { it.icon },
                 selectedIndex = NavTab.entries.indexOf(currentTab),
                 onSelect = { currentTab = NavTab.entries[it] },
-                height = if (compactH) 38.dp else 42.dp,
+                height = 38.dp,
+                underlined = true,
             )
 
-            // ③ 可滚动单栏内容区
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -657,7 +1344,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 AnimatedContent(
                     targetState = currentTab,
                     transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
-                    label = "mountPortraitTab",
+                    label = "mountAdvancedTab",
                 ) { tab ->
                     Column(
                         modifier = Modifier
@@ -730,6 +1417,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                                                 .height(38.dp),
                                             shape = RoundedCornerShape(12.dp),
                                             color = c.surfaceInput,
+                                            border = BorderStroke(0.8.dp, c.borderSubtle),
                                         ) {
                                             Row(
                                                 modifier = Modifier
@@ -949,7 +1637,6 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 }
             }
 
-            // ④ 竖屏底部固定主操作栏（拇指区）
             when (currentTab) {
                 NavTab.SITE_STATUS -> {
                     Row(
@@ -961,7 +1648,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                             icon = Icons.Rounded.MyLocation,
                             variant = BeichenButtonVariant.Primary,
                             loading = locating,
-                            height = 50.dp,
+                            height = 46.dp,
                             fontSize = 13.sp,
                             modifier = Modifier.weight(1.35f),
                             onClick = { oneKeyCalibrate() },
@@ -970,7 +1657,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                             text = "手动写入",
                             icon = Icons.Rounded.CloudUpload,
                             variant = BeichenButtonVariant.Tonal,
-                            height = 50.dp,
+                            height = 46.dp,
                             fontSize = 13.sp,
                             modifier = Modifier.weight(0.95f),
                             onClick = { uploadSite() },
@@ -986,7 +1673,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                             text = "读取当前值",
                             icon = Icons.Rounded.Download,
                             variant = BeichenButtonVariant.Tonal,
-                            height = 48.dp,
+                            height = 44.dp,
                             modifier = Modifier.weight(1f),
                             onClick = { lifecycleScope.launch { readLimits() } },
                         )
@@ -994,7 +1681,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                             text = "上传限位",
                             icon = Icons.Rounded.CloudUpload,
                             variant = BeichenButtonVariant.Primary,
-                            height = 48.dp,
+                            height = 44.dp,
                             modifier = Modifier.weight(1.2f),
                             onClick = { setLimits() },
                         )
@@ -1956,6 +2643,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 slewing = st.slewing
                 parked = st.parked
                 errCode = st.errorCode ?: 0
+                trackingRateText = st.trackingRate.shortLabel
                 (activity as? BeichenMainHost)?.onMountStatusObserved(st)
             }
         }
@@ -1978,6 +2666,10 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         val gUtc = cmdOrNull(":GG") ?: "—"
         val gTime = cmdOrNull(":GL") ?: "—"
         val gDate = cmdOrNull(":GC") ?: "—"
+        mountLatReadout = if (gLat != "—") gLat else "N/A"
+        mountLonReadout = if (gLon != "—") gLon else "N/A"
+        mountTimeReadout = if (gTime != "—") gTime else "N/A"
+        mountDateReadout = if (gDate != "—") gDate else "N/A"
         mountSiteSummary = "赤道仪回读：纬度 $gLat  经度 $gLon\nUT1 $gUtc  本地时间 $gTime  日期 $gDate"
     }
 

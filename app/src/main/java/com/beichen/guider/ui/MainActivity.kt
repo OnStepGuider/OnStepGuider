@@ -171,8 +171,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
+    private var safeInsetTop = 0
+    private var safeInsetBottom = 0
+    private var safeInsetLeft = 0
+    private var safeInsetRight = 0
+
     /**
      * 横竖屏自适应窗口与安全边距（兼容小屏 16:9、主流 20:9/21:9、三键导航栏、挖孔屏及平板）。
+     * 根容器保持 0 padding，保证导星相机画面与星图真正铺满屏幕四周；顶栏、底栏与赤道仪/单反页按真实安全区排布。
      */
     private fun applyLandscapeFullscreen() {
         configureAstroWindow(
@@ -183,22 +189,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(b.root) { v, insets ->
             val cut = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.displayCutout())
             val sys = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-            if (activeTab == BeichenTab.SKYCHART) {
-                v.setPadding(0, 0, 0, 0)
-            } else {
-                val dm = resources.displayMetrics
-                val dpW = dm.widthPixels / dm.density
-                val minH = if (dpW < 350f) dp(12) else dp(16)
-                if (isPortraitMode()) {
-                    val topP = maxOf(sys.top, cut.top) + dp(6)
-                    val botP = maxOf(sys.bottom, cut.bottom) + dp(10)
-                    v.setPadding(minH, topP, minH, botP)
-                } else {
-                    val symH = maxOf(cut.left, cut.right, minH)
-                    v.setPadding(symH, maxOf(dp(8), cut.top), symH, maxOf(dp(10), cut.bottom))
-                }
-            }
-            // 安全区确定后再按真实可用高度微调各区块尺寸，防止小屏/三键导航挤压曲线
+            v.setPadding(0, 0, 0, 0)
+            safeInsetTop = maxOf(sys.top, cut.top)
+            safeInsetBottom = maxOf(sys.bottom, cut.bottom)
+            safeInsetLeft = maxOf(sys.left, cut.left)
+            safeInsetRight = maxOf(sys.right, cut.right)
             b.pageStage.post { applyOrientationLayout() }
             insets
         }
@@ -206,6 +201,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /**
      * 原地横竖屏 + 多分辨率响应式重排（绝不移除或重挂 previewBox / UvcFragment，保证导星与相机零中断）。
+     * 导星页相机画面铺满屏幕四周，遥测曲线与控制区以半透明曜石浮层贴边悬浮。
      */
     private fun applyOrientationLayout() {
         val dm = resources.displayMetrics
@@ -213,18 +209,48 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val dpW = dm.widthPixels / dm.density
         val dpH = dm.heightPixels / dm.density
 
-        // 顶栏自适应：星图页进入沉浸全屏（隐藏顶栏与底栏），其余三页常驻共享外壳
         val skyFull = activeTab == BeichenTab.SKYCHART
         b.topBar.visibility = if (skyFull) View.GONE else View.VISIBLE
         b.tvBrandName.visibility = if (portrait || dpW < 820f) View.GONE else View.VISIBLE
         b.navGroupLand.visibility = if (portrait) View.GONE else View.VISIBLE
         b.portraitDock.visibility = if (!skyFull && portrait) View.VISIBLE else View.GONE
-        val stageLp = b.pageStage.layoutParams as LinearLayout.LayoutParams
-        val wantStageTop = if (skyFull) 0 else dp(8)
-        if (stageLp.topMargin != wantStageTop) {
-            stageLp.topMargin = wantStageTop
-            b.pageStage.layoutParams = stageLp
+
+        val minH = if (dpW < 350f) dp(12) else dp(16)
+        val safeH = if (portrait) minH else maxOf(safeInsetLeft, safeInsetRight, minH)
+        val topSafe = if (portrait) safeInsetTop + dp(6) else maxOf(dp(8), safeInsetTop)
+        val botSafe = if (portrait) safeInsetBottom + dp(10) else maxOf(dp(10), safeInsetBottom)
+
+        val isShortPortrait = portrait && dpH < 700f
+        val isCompactLand = !portrait && (dpW < 680f || dpH < 340f)
+        val topBarH = dp(38)
+        val dockH = if (isShortPortrait) dp(52) else dp(56)
+
+        // 悬浮顶栏安全边距
+        (b.topBar.layoutParams as android.widget.FrameLayout.LayoutParams).apply {
+            topMargin = topSafe
+            leftMargin = safeH
+            rightMargin = safeH
+            height = topBarH
+            b.topBar.layoutParams = this
         }
+
+        // 悬浮竖屏底栏安全边距
+        (b.portraitDock.layoutParams as android.widget.FrameLayout.LayoutParams).apply {
+            height = dockH
+            leftMargin = safeH
+            rightMargin = safeH
+            bottomMargin = botSafe
+            b.portraitDock.layoutParams = this
+        }
+
+        // 赤道仪 / 单反页内容避让悬浮顶栏与底栏；导星与星图保持 0 padding 铺满四周
+        val contentTopPad = topSafe + topBarH + dp(8)
+        val contentBotPad = if (portrait) botSafe + dockH + dp(8) else botSafe
+        b.pageMountHost.setPadding(safeH, contentTopPad, safeH, contentBotPad)
+        b.pageDslrHost.setPadding(safeH, contentTopPad, safeH, contentBotPad)
+        b.pageSkyHost.setPadding(0, 0, 0, 0)
+        b.mainBody.setPadding(0, 0, 0, 0)
+
         b.tvLinkStatus.maxWidth = when {
             portrait && dpW < 345f -> dp(82)
             portrait -> dp(104)
@@ -232,75 +258,71 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             else -> dp(120)
         }
 
-        b.mainBody.orientation = if (portrait) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-
-        // 估算/读取 pageStage 真实可用高度（已扣除状态栏、三键导航栏、顶栏与 Dock）
-        val stageH = maxOf(b.pageStage.height, b.mainBody.height)
-        val bodyH = if (stageH > dp(160)) {
-            stageH
-        } else {
-            val estReserved = if (portrait) dp(168) else dp(64)
-            (dm.heightPixels - estReserved).coerceAtLeast(dp(220))
+        // 导星相机视窗：恒定铺满整个屏幕四周（绝不留边距）
+        (b.previewBox.layoutParams as android.widget.FrameLayout.LayoutParams).apply {
+            width = android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            height = android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            setMargins(0, 0, 0, 0)
+            b.previewBox.layoutParams = this
         }
-        val bodyHDp = bodyH / dm.density
 
-        // 底部微遥测与主按钮高度按屏幕高度自适应（兼容 16:9 短屏 360×640dp 与高屏 412×915dp）
-        val isShortPortrait = portrait && bodyHDp < 520f
-        val isCompactLand = !portrait && (dpW < 680f || dpH < 340f)
+        // 导星悬浮遥测 HUD 尺寸计算
         val sq = when {
-            isShortPortrait -> dp(64)
-            portrait && bodyHDp >= 680f -> dp(90)
-            portrait -> dp(80)
-            isCompactLand -> dp(64)
-            !portrait && dpH >= 500f -> dp(88)
-            else -> dp(76)
+            isShortPortrait -> dp(62)
+            portrait && dpH >= 840f -> dp(78)
+            portrait -> dp(70)
+            isCompactLand -> dp(60)
+            !portrait && dpH >= 500f -> dp(80)
+            else -> dp(68)
         }
-        val guideBtnH = if (isShortPortrait || isCompactLand) dp(44) else dp(52)
-
-        // 相机视窗：横屏左半宽撑满高；竖屏在 4:3 与 37% 可用高度之间取小值，保证短屏也给误差曲线留足 ≥100dp
-        val prevLp = b.previewBox.layoutParams as LinearLayout.LayoutParams
-        if (portrait) {
-            val contentW = (dm.widthPixels - b.root.paddingLeft - b.root.paddingRight).coerceAtLeast(dp(240))
-            val h43 = contentW * 3 / 4
-            val maxByBody = (bodyH * if (isShortPortrait) 0.34f else 0.38f).toInt()
-            prevLp.width = LinearLayout.LayoutParams.MATCH_PARENT
-            prevLp.height = minOf(h43, maxByBody).coerceIn(dp(136), dp(300))
-            prevLp.weight = 0f
-        } else {
-            prevLp.width = 0
-            prevLp.height = LinearLayout.LayoutParams.MATCH_PARENT
-            prevLp.weight = 1.06f
+        val guideBtnH = if (isShortPortrait || isCompactLand) dp(42) else dp(48)
+        val graphHPortrait = when {
+            isShortPortrait -> dp(96)
+            dpH >= 840f -> dp(126)
+            else -> dp(112)
         }
-        b.previewBox.layoutParams = prevLp
+        val landHudW = (dm.widthPixels * 0.37f).toInt().coerceIn(dp(268), dp(356))
 
-        // 遥测与控制区
-        val rightLp = b.rightCol.layoutParams as LinearLayout.LayoutParams
+        // 悬浮遥测控制区（竖屏浮于底部 Dock 上方；横屏浮于右侧）
+        val rightLp = b.rightCol.layoutParams as android.widget.FrameLayout.LayoutParams
+        val hudSideH = if (portrait) dp(12) else safeH
+        val portraitHudBottom = botSafe + dockH + dp(8)
         if (portrait) {
-            rightLp.width = LinearLayout.LayoutParams.MATCH_PARENT
-            rightLp.height = 0
-            rightLp.weight = 1f
-            rightLp.marginStart = 0
-            rightLp.topMargin = if (isShortPortrait) dp(6) else dp(10)
+            rightLp.gravity = android.view.Gravity.BOTTOM
+            rightLp.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            rightLp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+            rightLp.setMargins(hudSideH, 0, hudSideH, portraitHudBottom)
         } else {
-            rightLp.width = 0
-            rightLp.height = LinearLayout.LayoutParams.MATCH_PARENT
-            rightLp.weight = 0.98f
-            rightLp.marginStart = dp(12)
-            rightLp.topMargin = 0
+            rightLp.gravity = android.view.Gravity.END or android.view.Gravity.TOP
+            rightLp.width = landHudW
+            rightLp.height = android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            rightLp.setMargins(0, contentTopPad, safeH, botSafe)
         }
         b.rightCol.layoutParams = rightLp
 
+        // 误差曲线面板高度（竖屏固定精简高度让上方夜空通透；横屏自适应占满余高）
+        (b.graphPanel.layoutParams as LinearLayout.LayoutParams).apply {
+            if (portrait) {
+                height = graphHPortrait
+                weight = 0f
+            } else {
+                height = 0
+                weight = 1f
+            }
+            b.graphPanel.layoutParams = this
+        }
+
         b.tvRms.textSize = when {
-            isShortPortrait -> 18f
-            portrait -> 22f
-            isCompactLand -> 18f
-            else -> 20f
+            isShortPortrait -> 17f
+            portrait -> 20f
+            isCompactLand -> 17f
+            else -> 19f
         }
 
         b.bottomSection.orientation = if (portrait) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         val botLp = b.bottomSection.layoutParams as LinearLayout.LayoutParams
         botLp.height = if (portrait) LinearLayout.LayoutParams.WRAP_CONTENT else sq
-        botLp.topMargin = if (isShortPortrait) dp(6) else dp(8)
+        botLp.topMargin = dp(6)
         b.bottomSection.layoutParams = botLp
 
         val miniLp = b.telemetryMiniRow.layoutParams as LinearLayout.LayoutParams
@@ -327,25 +349,81 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             thumbLp.height = LinearLayout.LayoutParams.WRAP_CONTENT
             thumbLp.weight = 0f
             thumbLp.marginStart = 0
-            thumbLp.topMargin = if (isShortPortrait) dp(6) else dp(8)
+            thumbLp.topMargin = dp(6)
         } else {
             thumbLp.width = 0
             thumbLp.height = LinearLayout.LayoutParams.MATCH_PARENT
             thumbLp.weight = 1f
-            thumbLp.marginStart = dp(10)
+            thumbLp.marginStart = dp(8)
             thumbLp.topMargin = 0
         }
         b.thumbZone.layoutParams = thumbLp
 
         val barLp = b.toolbarRow.layoutParams as LinearLayout.LayoutParams
-        barLp.height = if (portrait) guideBtnH else (sq - dp(20)).coerceAtLeast(dp(40))
+        barLp.height = if (portrait) guideBtnH else (sq - dp(20)).coerceAtLeast(dp(38))
         barLp.topMargin = if (portrait) 0 else dp(4)
         b.toolbarRow.layoutParams = barLp
 
-        val dockLp = b.portraitDock.layoutParams as LinearLayout.LayoutParams
-        dockLp.height = if (isShortPortrait) dp(52) else dp(58)
-        dockLp.topMargin = if (isShortPortrait) dp(6) else dp(8)
-        b.portraitDock.layoutParams = dockLp
+        // 精确定位相机画面上的悬浮芯片（绝不与顶栏或悬浮 HUD 重叠）
+        val estPortraitHudH = (if (b.graphPanel.visibility == View.VISIBLE) graphHPortrait else 0) +
+            dp(38) + sq + guideBtnH + dp(24)
+        val portraitChipsBottom = portraitHudBottom + estPortraitHudH + dp(8)
+        val chipSide = if (portrait) dp(12) else safeH
+        val chipTop = contentTopPad
+
+        chipCamBadge?.let { v ->
+            (v.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
+                lp.topMargin = chipTop
+                lp.leftMargin = chipSide
+                v.layoutParams = lp
+            }
+        }
+        (b.tvStarLine.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
+            lp.topMargin = chipTop + dp(34)
+            lp.leftMargin = chipSide
+            b.tvStarLine.layoutParams = lp
+        }
+        chipResetView?.let { v ->
+            (v.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
+                lp.topMargin = chipTop
+                lp.rightMargin = if (portrait) chipSide else landHudW + safeH + dp(10)
+                v.layoutParams = lp
+            }
+        }
+        chipBar?.let { v ->
+            (v.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
+                lp.leftMargin = chipSide
+                lp.bottomMargin = if (portrait) portraitChipsBottom else botSafe + dp(4)
+                v.layoutParams = lp
+            }
+        }
+        val dpadRight = if (portrait) chipSide else landHudW + safeH + dp(10)
+        val dpadBottom = if (portrait) portraitChipsBottom else botSafe + dp(4)
+        (b.btnDpadToggle.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
+            lp.rightMargin = dpadRight
+            lp.bottomMargin = dpadBottom
+            b.btnDpadToggle.layoutParams = lp
+        }
+        (b.padBox.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
+            lp.rightMargin = dpadRight
+            lp.bottomMargin = dpadBottom
+            b.padBox.layoutParams = lp
+        }
+        (b.tvCameraHint.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
+            if (portrait) {
+                lp.gravity = android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL
+                val openSkyH = (dm.heightPixels - chipTop - portraitChipsBottom).coerceAtLeast(dp(120))
+                lp.topMargin = chipTop + openSkyH / 2 - dp(17)
+                lp.rightMargin = 0
+                b.tvCameraHint.translationX = 0f
+            } else {
+                lp.gravity = android.view.Gravity.CENTER
+                lp.topMargin = 0
+                lp.rightMargin = 0
+                b.tvCameraHint.translationX = -(landHudW + safeH) / 2f
+            }
+            b.tvCameraHint.layoutParams = lp
+        }
 
         syncDpadVisibility()
     }
@@ -1207,6 +1285,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         lpReset.rightMargin = dp(8)
         b.previewBox.addView(reset, lpReset)
         chipResetView = reset
+        applyOrientationLayout()
+        applyNativeTheme(BeichenThemeState.currentPalette())
     }
 
     private fun chip(text: String, onClick: () -> Unit): TextView = TextView(this).apply {
@@ -1972,6 +2052,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             if (prefs.showStarImage || prefs.showScatter) View.VISIBLE else View.GONE
         b.graphPanel.visibility = if (prefs.showGraph) View.VISIBLE else View.GONE
         b.overlay.showBullseye = prefs.showBullseye
+        applyOrientationLayout()
     }
 
     private fun syncServer() {
@@ -2232,18 +2313,27 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.tvCameraHint.setTextColor(textSec)
         b.btnDpadToggle.setTextColor(accent)
 
-        b.previewBox.background = roundedBox(surfaceInput, borderSubtle, 16f)
-        b.liveFrame.setBackgroundColor(surfaceInput)
-        b.graphPanel.background = roundedBox(surface, borderSubtle, 16f)
-        b.starPanel.background = roundedBox(surface, borderSubtle, 16f)
-        b.scatterPanel.background = roundedBox(surface, borderSubtle, 16f)
-        b.tvLogPortrait.background = roundedBox(surface, borderSubtle, 16f)
+        b.previewBox.setBackgroundColor(0xFF050608.toInt())
+        b.liveFrame.setBackgroundColor(android.graphics.Color.TRANSPARENT)
 
-        b.tvLinkStatus.background = roundedBox(surface, borderSubtle, 999f)
-        b.tvStarLine.background = roundedBox(p.surfaceGlass.toAndroidInt(), borderSubtle, 999f)
-        b.btnDpadToggle.background = roundedBox(p.surfaceGlass.toAndroidInt(), borderSubtle, 999f)
-        b.tvCameraHint.background = roundedBox(surfaceElev, borderSubtle, 10f)
+        // 悬浮于全屏导星画面之上的磨砂曜石遥测面板
+        val hudGlass = p.surface.copy(alpha = 0.80f).toAndroidInt()
+        val hudBorder = p.border.toAndroidInt()
+        b.graphPanel.background = roundedBox(hudGlass, hudBorder, 16f)
+        b.starPanel.background = roundedBox(hudGlass, hudBorder, 14f)
+        b.scatterPanel.background = roundedBox(hudGlass, hudBorder, 14f)
+        b.tvLogPortrait.background = roundedBox(hudGlass, hudBorder, 14f)
+
+        val pillGlass = p.surfaceGlass.toAndroidInt()
+        b.tvLinkStatus.background = roundedBox(pillGlass, borderSubtle, 999f)
+        b.tvStarLine.background = roundedBox(pillGlass, borderSubtle, 999f)
+        b.btnDpadToggle.background = roundedBox(pillGlass, borderSubtle, 999f)
+        b.tvCameraHint.background = roundedBox(hudGlass, hudBorder, 12f)
         b.tvState.background = roundedBox(surfaceElev, borderSubtle, 10f)
+        listOfNotNull(chipCamBadge, chipAutoStar, chipExpo, chipGain, chipUvcRes, chipResetView).forEach { chipView ->
+            chipView.background = roundedBox(pillGlass, borderSubtle, 10f)
+            chipView.setTextColor(textPri)
+        }
 
         // 顶栏急停键：与参考设计图一致的暗红描边胶囊风格
         val stopBg = StateListDrawable().apply {
@@ -3135,6 +3225,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             val w = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
             BeichenLandscapeTabBar(
                 active = activeTab,
+                glass = activeTab == BeichenTab.GUIDER,
                 compact = w < 760,
                 onSelect = { tab -> selectTab(tab) },
             )
@@ -3142,6 +3233,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.portraitDock.setContent {
             BeichenPortraitDock(
                 active = activeTab,
+                glass = activeTab == BeichenTab.GUIDER,
                 onSelect = { tab -> selectTab(tab) },
                 onMore = { showTools() },
             )

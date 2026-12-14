@@ -2095,17 +2095,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         },
         onLimitHelp = { axis -> showLimitHelp(axis) },
         onChooseDecMode = {
-            val labels = arrayOf("自动（双向都可修正）", "仅北", "仅南", "关闭")
-            AlertDialog.Builder(this)
-                .setTitle("DEC 导星方向")
-                .setSingleChoiceItems(labels, prefs.decGuideMode.coerceIn(0, 3)) { d, which ->
-                    prefs.decGuideMode = which
-                    d.dismiss()
-                    refreshAlgoStrip()
-                    appendLog("DEC 导星方向 = ${labels[which]}")
-                }
-                .setNegativeButton("取消", null)
-                .show()
+            overlayState.decModePickerOpen = true
         },
     )
 
@@ -2180,66 +2170,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         rebuildAlgoStrip()
     }
 
-    /** 算法选择：一排紧凑方块；横屏用两列，7 个算法一屏放完，不用滚 */
+    /** 算法选择：交由 Compose 弹窗渲染（兼容横竖屏并实时同步设置页状态） */
     private fun chooseAlgo(forRa: Boolean) {
-        val names = algoNames
-        val current = if (forRa) prefs.raAlgo else prefs.decAlgo
-        val m = resources.displayMetrics.density
-        val twoCols = resources.configuration.screenWidthDp >= 480
-
-        val content = LinearLayout(this).apply {
-            orientation = if (twoCols) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            setPadding((m * 10).toInt(), (m * 4).toInt(), (m * 10).toInt(), (m * 4).toInt())
-            // 放进 ScrollView 必须显式给 MATCH_PARENT 宽：否则 ScrollView 用 UNSPECIFIED 量高度时，
-            // 子项 width=0dp + weight=1 平分到 0 宽，整张列表的文字全部被压成 0 宽看不见
-            //（真机竖屏「RA 算法」弹窗一片灰、一个字都没有，就是这个）
-            layoutParams = android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        val cols = Array(if (twoCols) 2 else 1) {
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-                ).also { lp -> if (twoCols && it != 0) lp.marginStart = (m * 8).toInt() }
-            }
-        }
-        lateinit var dialog: AlertDialog
-        names.forEachIndexed { i, name ->
-            val tv = TextView(this).apply {
-                text = if (i == current) "✓　$name" else "　　　$name"
-                textSize = 12f
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                setPadding((m * 10).toInt(), 0, 0, 0)
-                setTextColor(getColor(com.beichen.guider.R.color.text_primary))
-                background = getDrawable(com.beichen.guider.R.drawable.bg_chip_press)
-                isClickable = true
-                setOnClickListener {
-                    if (forRa) prefs.raAlgo = i else prefs.decAlgo = i
-                    refreshAlgoStrip()
-                    appendLog("${if (forRa) "RA" else "DEC"} 算法改为 $name")
-                    dialog.dismiss()
-                }
-            }
-            cols[i % cols.size].addView(
-                tv,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (m * 32).toInt())
-                    .also { it.topMargin = (m * 4).toInt() }
-            )
-        }
-        cols.forEach { content.addView(it) }
-        val scroll = ScrollView(this).apply { addView(content) }
-        dialog = AlertDialog.Builder(this)
-            .setTitle(if (forRa) "RA 算法" else "DEC 算法")
-            .setView(scroll)
-            .setNegativeButton("取消", null)
-            .create()
-        dialog.show()
-        val metrics = resources.displayMetrics
-        val width = (m * if (twoCols) 420 else 280).toInt()
-        dialog.window?.setLayout(width, (metrics.heightPixels * 0.78).toInt())
+        overlayState.algoPickerForRa = forRa
     }
 
     private fun showAggrHelp(axis: String) {
@@ -3364,6 +3297,26 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             onDisconnectGuideCamera = {
                 disconnectGuideCamera()
                 refreshCameraScan()
+            },
+            onSelectAlgo = { forRa, idx ->
+                val clamped = idx.coerceIn(0, algoNames.lastIndex)
+                if (forRa) {
+                    prefs.raAlgo = clamped
+                    overlayState.raAlgo = clamped
+                } else {
+                    prefs.decAlgo = clamped
+                    overlayState.decAlgo = clamped
+                }
+                refreshAlgoStrip()
+                appendLog("${if (forRa) "RA" else "DEC"} 算法改为 ${algoNames[clamped]}")
+            },
+            onSelectDecMode = { idx ->
+                val labels = arrayOf("自动（双向修正）", "仅北", "仅南", "关闭")
+                val clamped = idx.coerceIn(0, labels.lastIndex)
+                prefs.decGuideMode = clamped
+                overlayState.decGuideMode = clamped
+                refreshAlgoStrip()
+                appendLog("DEC 导星方向 = ${labels[clamped]}")
             },
         )
 

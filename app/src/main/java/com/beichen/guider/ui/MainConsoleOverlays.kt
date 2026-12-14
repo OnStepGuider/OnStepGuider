@@ -135,6 +135,8 @@ class MainOverlayState {
     var clearCalibConfirm by mutableStateOf(false)
     var disconnectDialog by mutableStateOf(false)
     var demoInfoDialog by mutableStateOf(false)
+    var algoPickerForRa by mutableStateOf<Boolean?>(null)
+    var decModePickerOpen by mutableStateOf(false)
 
     // 设置页实时快照字段（打开时由 MainActivity 注入）
     var demoMode by mutableStateOf(false)
@@ -227,6 +229,8 @@ data class MainOverlayCallbacks(
     val onRequestSystemCameraPermission: () -> Unit = {},
     val onCopyUsbDiagnostics: () -> Unit = {},
     val onDisconnectGuideCamera: () -> Unit = {},
+    val onSelectAlgo: (forRa: Boolean, algoIdx: Int) -> Unit = { _, _ -> },
+    val onSelectDecMode: (modeIdx: Int) -> Unit = {},
 )
 
 /**
@@ -664,10 +668,19 @@ fun MainConsoleOverlayHost(
     algoCb: AlgoStripCallbacks? = null,
 ) {
     BeichenTheme {
-        BackHandler(enabled = state.toolsOpen || state.settingsOpen || state.trackMenuOpen) {
-            state.toolsOpen = false
-            state.settingsOpen = false
-            state.trackMenuOpen = false
+        BackHandler(
+            enabled = state.toolsOpen || state.settingsOpen || state.trackMenuOpen ||
+                state.algoPickerForRa != null || state.decModePickerOpen
+        ) {
+            when {
+                state.algoPickerForRa != null -> state.algoPickerForRa = null
+                state.decModePickerOpen -> state.decModePickerOpen = false
+                else -> {
+                    state.toolsOpen = false
+                    state.settingsOpen = false
+                    state.trackMenuOpen = false
+                }
+            }
         }
         Box(modifier = Modifier.fillMaxSize()) {
             // 天文夜间红光滤镜层（纯视觉叠加，不消费触控）
@@ -838,6 +851,35 @@ fun MainConsoleOverlayHost(
                     cancelText = "继续演示",
                     onConfirm = { cb.onToggleDemoQuick(false) },
                     onDismiss = { state.demoInfoDialog = false },
+                )
+            }
+
+            // RA / DEC 导星算法选择弹窗（全平台 Compose 适配横竖屏，彻底修复竖屏旧弹窗 0 宽空白）
+            state.algoPickerForRa?.let { forRa ->
+                val currentAlgo = if (forRa) (prefs?.raAlgo ?: state.raAlgo) else (prefs?.decAlgo ?: state.decAlgo)
+                AlgoPickerDialog(
+                    title = if (forRa) "RA 导星算法" else "DEC 导星算法",
+                    selectedIndex = currentAlgo.coerceIn(0, 6),
+                    onSelect = { idx ->
+                        if (forRa) state.raAlgo = idx else state.decAlgo = idx
+                        cb.onSelectAlgo(forRa, idx)
+                        state.algoPickerForRa = null
+                    },
+                    onDismiss = { state.algoPickerForRa = null },
+                )
+            }
+
+            // DEC 导星方向选择弹窗
+            if (state.decModePickerOpen) {
+                val curMode = (prefs?.decGuideMode ?: state.decGuideMode).coerceIn(0, 3)
+                DecModePickerDialog(
+                    selectedIndex = curMode,
+                    onSelect = { idx ->
+                        state.decGuideMode = idx
+                        cb.onSelectDecMode(idx)
+                        state.decModePickerOpen = false
+                    },
+                    onDismiss = { state.decModePickerOpen = false },
                 )
             }
         }
@@ -2456,6 +2498,202 @@ private fun HorizonThemeSettingsCard() {
                             parsedHex?.let { BeichenThemeState.setCustomAccent(ctx, it) }
                         },
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * RA / DEC 导星算法选择弹窗：竖屏单列清爽直排、横屏自动双列紧凑展示，随当前主题实时着色。
+ */
+@Composable
+private fun AlgoPickerDialog(
+    title: String,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = Beichen.colors
+    val options = remember {
+        listOf(
+            "不修正" to "仅监测误差，不输出该轴脉冲",
+            "滞后" to "经典 Hysteresis，平滑抗视宁抖动（RA 推荐）",
+            "低通" to "一阶低通滤波，抑制高频误差",
+            "低通2" to "二阶低通滤波，响应更平滑",
+            "抵抗切换" to "抑制反复换向，抗赤纬空程（DEC 推荐）",
+            "预测PEC" to "实时学习蜗轮周期误差并提前预测修正",
+            "ZFilter" to "等效曝光低通滤波，适合长曝光导星",
+        )
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.widthIn(min = 290.dp, max = 420.dp),
+            shape = RoundedCornerShape(18.dp),
+            color = c.surface,
+            border = BorderStroke(0.8.dp, c.border),
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = c.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                options.forEachIndexed { idx, (name, desc) ->
+                    val active = idx == selectedIndex
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelect(idx) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (active) c.accentSoft else c.surfaceElevated,
+                        border = BorderStroke(
+                            width = if (active) 1.dp else 0.8.dp,
+                            color = if (active) c.borderAccent else c.borderSubtle,
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = name,
+                                    color = if (active) c.accent else c.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = desc,
+                                    color = c.textMuted,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (active) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "已选中",
+                                    tint = c.accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    BeichenButton("取消", variant = BeichenButtonVariant.Ghost, onClick = onDismiss)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * DEC 导星方向选择弹窗（自动双向 / 仅北 / 仅南 / 关闭）。
+ */
+@Composable
+private fun DecModePickerDialog(
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = Beichen.colors
+    val options = remember {
+        listOf(
+            "自动（双向修正）" to "南北双方向均可输出赤纬修正",
+            "仅北" to "只向北输出修正，避免空程来回换向",
+            "仅南" to "只向南输出修正，避免空程来回换向",
+            "关闭" to "不输出赤纬导星脉冲",
+        )
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.widthIn(min = 280.dp, max = 380.dp),
+            shape = RoundedCornerShape(18.dp),
+            color = c.surface,
+            border = BorderStroke(0.8.dp, c.border),
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "DEC 导星方向",
+                    color = c.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                options.forEachIndexed { idx, (name, desc) ->
+                    val active = idx == selectedIndex
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelect(idx) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (active) c.accentSoft else c.surfaceElevated,
+                        border = BorderStroke(
+                            width = if (active) 1.dp else 0.8.dp,
+                            color = if (active) c.borderAccent else c.borderSubtle,
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = name,
+                                    color = if (active) c.accent else c.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = desc,
+                                    color = c.textMuted,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (active) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "已选中",
+                                    tint = c.accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    BeichenButton("取消", variant = BeichenButtonVariant.Ghost, onClick = onDismiss)
                 }
             }
         }

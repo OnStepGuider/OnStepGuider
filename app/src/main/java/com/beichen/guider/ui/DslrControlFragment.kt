@@ -25,10 +25,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -52,17 +52,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Camera
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CenterFocusWeak
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
@@ -72,6 +79,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -79,8 +87,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
@@ -111,10 +121,14 @@ import com.beichen.guider.ui.components.BeichenSwitchRow
 import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.BeichenTabPage
 import com.beichen.guider.ui.components.BeichenTopBar
+import com.beichen.guider.ui.components.CameraDialOption
+import com.beichen.guider.ui.components.HorizontalCameraRuler
 import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.KeypadValueField
 import com.beichen.guider.ui.components.SectionHeader
 import com.beichen.guider.ui.components.StatusPill
+import com.beichen.guider.ui.components.VerticalCameraRuler
+import com.beichen.guider.ui.components.findNearestDialIndex
 import com.beichen.guider.ui.components.isTwoPaneLayout
 import com.beichen.guider.ui.components.switchBeichenTab
 import com.beichen.guider.ui.theme.Beichen
@@ -183,12 +197,17 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var lastPhotoBytes: ByteArray? = null
     private var lastPhotoPath: String? = null
 
+    private enum class ExposureParam { SHUTTER, ISO }
+    private enum class LandPanelMode { SHUTTER, ISO, SCHEDULE, DEVICE, NONE }
+
     // ---- Compose 可观察 UI 状态 ----
     private var connected by mutableStateOf(false)
     private var connecting by mutableStateOf(false)
     private var statusText by mutableStateOf("未连接")
     private var deviceInfoText by mutableStateOf("尚未读取设备信息")
     private var rightTabIdx by mutableIntStateOf(0)
+    private var activeExposureParam by mutableStateOf(ExposureParam.SHUTTER)
+    private var landPanelMode by mutableStateOf(LandPanelMode.SHUTTER)
 
     private var shutterReadout by mutableStateOf("—")
     private var apertureReadout by mutableStateOf("—")
@@ -215,6 +234,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var burstRunning by mutableStateOf(false)
     private var bulbExposing by mutableStateOf(false)
     private var bulbProgressText by mutableStateOf("")
+    private var bulbProgressFraction by mutableFloatStateOf(0f)
     private var singleCapturing by mutableStateOf(false)
 
     private var previewBitmap by mutableStateOf<Bitmap?>(null)
@@ -344,6 +364,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         singleCapturing = false
         bulbExposing = false
         bulbProgressText = ""
+        bulbProgressFraction = 0f
         val wasConnected = connected
         connected = false
         connecting = false
@@ -436,7 +457,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (embedded) {
-                        DslrEmbeddedHeader()
+                        if (!twoPane) DslrEmbeddedHeader()
                     } else {
                         val isNarrow = LocalConfiguration.current.screenWidthDp < 600
                         BeichenTopBar(
@@ -586,119 +607,600 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    private fun shutterDialOptions(): List<CameraDialOption> = listOf(
+        CameraDialOption("0.004", "1/250", "1/250", ""),
+        CameraDialOption("0.0167", "1/60", "1/60", ""),
+        CameraDialOption("0.0667", "1/15", "1/15", ""),
+        CameraDialOption("0.25", "1/4", "1/4", ""),
+        CameraDialOption("1", "1", "1", "s"),
+        CameraDialOption("5", "5", "5", "s"),
+        CameraDialOption("15", "15", "15", "s"),
+        CameraDialOption("30", "30", "30", "s"),
+        CameraDialOption("60", "60", "60", "s"),
+        CameraDialOption("120", "120", "120", "s"),
+        CameraDialOption("180", "180", "180", "s"),
+        CameraDialOption("300", "300", "300", "s"),
+        CameraDialOption("600", "600", "600", "s"),
+    )
+
+    private fun isoDialOptions(): List<CameraDialOption> {
+        val values = if (isoSupported.isNotEmpty()) {
+            isoSupported
+        } else {
+            listOf(100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 6400, 12800)
+        }
+        return values.map { v -> CameraDialOption(v.toString(), v.toString(), v.toString(), "") }
+    }
+
+    private fun formatShutterMainParts(): Pair<String, String> {
+        val sec = shutterInput.trim().toDoubleOrNull()
+            ?: return shutterInput.trim().ifEmpty { "—" } to ""
+        return when {
+            sec >= 1.0 -> {
+                val main = if (kotlin.math.abs(sec - sec.toInt()) < 1e-3) {
+                    sec.toInt().toString()
+                } else {
+                    "%.1f".format(sec)
+                }
+                main to "s"
+            }
+            sec > 0.0 -> "1/${kotlin.math.round(1.0 / sec).toInt().coerceAtLeast(1)}" to ""
+            else -> "—" to ""
+        }
+    }
+
+    private fun openShutterKeypad() {
+        keypadReq = KeypadReq("快门时间（秒，>30s 自动 B 门）", shutterInput) { v ->
+            shutterInput = v
+            savePrefs()
+            if (connected) applyShutter() else {
+                val sec = v.trim().toDoubleOrNull()
+                if (sec != null && PtpCameraLink.needsBulbMode(sec, shutterMaxSec)) {
+                    toast("已保存 ${fmtSec(sec)}（拍摄时自动使用 B 门）")
+                }
+            }
+        }
+    }
+
+    private fun openIsoKeypad() {
+        keypadReq = KeypadReq("ISO 感光度", isoInput, allowDecimal = false) { v ->
+            isoInput = v
+            savePrefs()
+            if (connected) applyIso()
+        }
+    }
+
+    /** 竖屏极简连接状态行（对齐图 1 风格：状态点 + 单反连接操作 + 状态摘要） */
     @Composable
     private fun DslrEmbeddedHeader() {
         val c = Beichen.colors
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp),
+                .height(28.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "单反控制",
-                color = c.textPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            StatusPill(
-                text = statusText,
-                dotColor = when {
-                    connected -> c.ok
-                    connecting -> c.warn
-                    else -> c.textMuted
-                },
-                pulsing = liveRunning || burstRunning || bulbExposing || connecting,
-            )
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onConnectClick() }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                connected -> c.ok
+                                connecting -> c.warn
+                                else -> c.textMuted
+                            }
+                        )
+                )
+                Text(
+                    text = when {
+                        connected -> "单反已连接"
+                        connecting -> "正在连接单反…"
+                        else -> "连接单反相机"
+                    },
+                    color = if (connected) c.textPrimary else c.textSecondary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = c.textMuted,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
             Spacer(Modifier.weight(1f))
-            BeichenButton(
-                text = if (connected) "断开相机" else if (connecting) "连接中…" else "连接相机",
-                icon = if (connected) Icons.Rounded.LinkOff else Icons.Rounded.Link,
-                variant = BeichenButtonVariant.Tonal,
-                loading = connecting,
-                height = 32.dp,
-                onClick = { onConnectClick() },
+            Text(
+                text = if (connected) statusText else "USB OTG · PTP",
+                color = c.textMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onConnectClick() }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
             )
         }
     }
 
+    /**
+     * 横屏专业相机影院式工作台（参考图 2 专业摄影界面）：
+     * - 最左：竖排极简功能图标条（连接 / 预览 / 对焦 / 刷新 / 诊断）
+     * - 中央：大画幅四角取景框（带角标框线、状态与 B 门进度条）
+     * - 右侧滑出区：选中快门/ISO 时展开纵向滑动精密刻度尺；选中定时/设备时展开紧凑面板
+     * - 靠右参数类别列：点击切换类别（快门 S / ISO / 光圈 F / 存储 / 定时 / 设备）
+     * - 最右：模式切换 + 经典圆形快门 + 最新成片缩略图
+     */
     @Composable
     private fun DslrLandscapeBody() {
+        val c = Beichen.colors
+        val shutterOpts = shutterDialOptions()
+        val isoOpts = isoDialOptions()
+        val (shutterNum, shutterUnit) = formatShutterMainParts()
+        val shutterShort = "$shutterNum$shutterUnit"
+        val parsedSec = shutterInput.trim().toDoubleOrNull()
+        val willUseBulb = parsedSec != null && PtpCameraLink.needsBulbMode(parsedSec, shutterMaxSec)
+
         Row(
             modifier = Modifier.fillMaxSize(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            BeichenCard(
+            // 1. 最左竖排快捷图标条
+            Column(
                 modifier = Modifier
-                    .weight(1.18f)
-                    .fillMaxHeight(),
-                padding = PaddingValues(10.dp),
+                    .width(44.dp)
+                    .fillMaxHeight()
+                    .padding(vertical = 2.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween,
             ) {
-                DslrViewfinderCanvas(Modifier.fillMaxWidth().weight(1f))
-                Spacer(Modifier.height(8.dp))
-                DslrToolsRow(vertical = false)
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = c.surface,
+                    border = BorderStroke(0.8.dp, if (connected) c.borderAccent.copy(alpha = 0.55f) else c.borderSubtle),
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .clickable { onConnectClick() },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (connected) Icons.Rounded.Link else Icons.Rounded.LinkOff,
+                            contentDescription = if (connected) "断开相机" else "连接相机",
+                            tint = if (connected) c.ok else if (connecting) c.warn else c.textSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = c.surface,
+                    border = BorderStroke(0.8.dp, c.borderSubtle),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(vertical = 6.dp, horizontal = 3.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        LandRailIconBtn(
+                            icon = if (liveRunning) Icons.Rounded.VideocamOff else Icons.Rounded.Videocam,
+                            desc = if (liveRunning) "停止预览" else "开启预览",
+                            active = liveRunning,
+                            onClick = { guard { toggleLive() } },
+                        )
+                        LandRailIconBtn(
+                            icon = Icons.Rounded.CenterFocusWeak,
+                            desc = "自动对焦",
+                            onClick = { guard { runOp("自动对焦", "对焦指令已发送") { ptp.autoFocus() } } },
+                        )
+                        LandRailIconBtn(
+                            icon = Icons.Rounded.Refresh,
+                            desc = "刷新",
+                            onClick = { guard { refreshAll() } },
+                        )
+                        LandRailIconBtn(
+                            icon = Icons.Rounded.BugReport,
+                            desc = "诊断",
+                            onClick = { showDiag() },
+                        )
+                    }
+                }
             }
 
-            BeichenCard(
+            // 2. 中央大画幅影院取景框
+            DslrViewfinderCanvas(
                 modifier = Modifier
-                    .weight(0.85f)
+                    .weight(1f)
                     .fillMaxHeight(),
-                padding = PaddingValues(12.dp),
+                cinemaBrackets = true,
+            )
+
+            // 3. 右侧纵向滑动刻度尺 / 定时与设备展开面板
+            when (landPanelMode) {
+                LandPanelMode.SHUTTER -> {
+                    Column(
+                        modifier = Modifier
+                            .width(78.dp)
+                            .fillMaxHeight(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        VerticalCameraRuler(
+                            options = shutterOpts,
+                            selectedIndex = findNearestDialIndex(shutterOpts, shutterInput),
+                            onPreviewIndex = { idx ->
+                                shutterInput = shutterOpts[idx].value
+                            },
+                            onCommitIndex = { idx ->
+                                shutterInput = shutterOpts[idx].value
+                                savePrefs()
+                                if (connected) applyShutter()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                        )
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable { openShutterKeypad() },
+                            shape = RoundedCornerShape(9.dp),
+                            color = c.surface,
+                            border = BorderStroke(0.8.dp, c.borderSubtle),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = if (willUseBulb) "自定·B" else "自定义",
+                                    color = c.accent,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+                LandPanelMode.ISO -> {
+                    Column(
+                        modifier = Modifier
+                            .width(78.dp)
+                            .fillMaxHeight(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        VerticalCameraRuler(
+                            options = isoOpts,
+                            selectedIndex = findNearestDialIndex(isoOpts, isoInput),
+                            onPreviewIndex = { idx ->
+                                isoInput = isoOpts[idx].value
+                            },
+                            onCommitIndex = { idx ->
+                                isoInput = isoOpts[idx].value
+                                savePrefs()
+                                if (connected) applyIso()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                        )
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable { openIsoKeypad() },
+                            shape = RoundedCornerShape(9.dp),
+                            color = c.surface,
+                            border = BorderStroke(0.8.dp, c.borderSubtle),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "自定义",
+                                    color = c.accent,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+                LandPanelMode.SCHEDULE, LandPanelMode.DEVICE -> {
+                    Surface(
+                        modifier = Modifier
+                            .width(228.dp)
+                            .fillMaxHeight(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = c.surface,
+                        border = BorderStroke(0.8.dp, c.borderSubtle),
+                    ) {
+                        Box(modifier = Modifier.padding(10.dp)) {
+                            if (landPanelMode == LandPanelMode.SCHEDULE) {
+                                ScheduleTab()
+                            } else {
+                                InfoAndLogTab()
+                            }
+                        }
+                    }
+                }
+                LandPanelMode.NONE -> Unit
+            }
+
+            // 4. 专业相机竖排类别选择列（类似图 2 的 WB / AF / EV / S / ISO 竖栏）
+            Column(
+                modifier = Modifier
+                    .width(66.dp)
+                    .fillMaxHeight()
+                    .padding(vertical = 2.dp),
+                verticalArrangement = Arrangement.SpaceEvenly,
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                DslrControlTabsSection(Modifier.fillMaxWidth().weight(1f))
-                Spacer(Modifier.height(8.dp))
-                DslrShutterDock(shutterSize = 56.dp)
+                LandCategoryCell(
+                    label = if (willUseBulb) "S·B门" else "S 快门",
+                    value = shutterShort,
+                    active = landPanelMode == LandPanelMode.SHUTTER,
+                    onClick = {
+                        landPanelMode = if (landPanelMode == LandPanelMode.SHUTTER) LandPanelMode.NONE else LandPanelMode.SHUTTER
+                    },
+                )
+                LandCategoryCell(
+                    label = "ISO",
+                    value = isoInput,
+                    active = landPanelMode == LandPanelMode.ISO,
+                    onClick = {
+                        landPanelMode = if (landPanelMode == LandPanelMode.ISO) LandPanelMode.NONE else LandPanelMode.ISO
+                    },
+                )
+                LandCategoryCell(
+                    label = "F 光圈",
+                    value = apertureReadout,
+                    active = false,
+                    onClick = { if (connected) refreshAll() },
+                )
+                LandCategoryCell(
+                    label = "存储",
+                    value = if (saveToPhone) "手机" else "SD",
+                    active = saveToPhone,
+                    onClick = {
+                        saveToPhone = !saveToPhone
+                        savePrefs()
+                        toast(if (saveToPhone) "拍摄后自动下载到手机" else "拍摄后保存到相机 SD 卡")
+                    },
+                )
+                LandCategoryCell(
+                    label = "定时",
+                    value = if (timerRunning) "运行" else if (burstEnabled) "连拍" else "关闭",
+                    active = landPanelMode == LandPanelMode.SCHEDULE || timerRunning,
+                    onClick = {
+                        landPanelMode = if (landPanelMode == LandPanelMode.SCHEDULE) LandPanelMode.NONE else LandPanelMode.SCHEDULE
+                    },
+                )
+                LandCategoryCell(
+                    label = "设备",
+                    value = if (connected) "在线" else "日志",
+                    active = landPanelMode == LandPanelMode.DEVICE,
+                    onClick = {
+                        landPanelMode = if (landPanelMode == LandPanelMode.DEVICE) LandPanelMode.NONE else LandPanelMode.DEVICE
+                    },
+                )
+            }
+
+            // 5. 最右侧：模式胶囊 + 专业圆形快门 + 最新成片缩略图（参考图 2 最右列）
+            Column(
+                modifier = Modifier
+                    .width(72.dp)
+                    .fillMaxHeight()
+                    .padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            burstEnabled = !burstEnabled
+                            toast(if (burstEnabled) "已切换为连续间隔拍摄" else "已切换为单张拍摄")
+                        },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (burstEnabled) c.accentSoft else c.surface,
+                    border = BorderStroke(0.8.dp, if (burstEnabled) c.borderAccent else c.borderSubtle),
+                ) {
+                    Text(
+                        text = if (burstEnabled) "连拍" else "单张",
+                        color = if (burstEnabled) c.accent else c.textSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+
+                ProShutterButton(size = 62.dp)
+
+                // 最新成片缩略图入口（对齐图 2 快门下方缩略图）
+                Surface(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { guard { showLastPhoto() } },
+                    shape = RoundedCornerShape(10.dp),
+                    color = c.surface,
+                    border = BorderStroke(0.8.dp, c.border),
+                ) {
+                    val bmp = previewBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "最新照片",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.PhotoLibrary,
+                                contentDescription = "查看最新照片",
+                                tint = c.textSecondary,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 
     @Composable
+    private fun LandRailIconBtn(
+        icon: androidx.compose.ui.graphics.vector.ImageVector,
+        desc: String,
+        active: Boolean = false,
+        onClick: () -> Unit,
+    ) {
+        val c = Beichen.colors
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(if (active) c.accentSoft else Color.Transparent)
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = desc,
+                tint = if (active) c.accent else c.textSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+
+    @Composable
+    private fun LandCategoryCell(
+        label: String,
+        value: String,
+        active: Boolean,
+        onClick: () -> Unit,
+    ) {
+        val c = Beichen.colors
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (active) c.accentSoft.copy(alpha = 0.65f) else Color.Transparent)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 4.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .height(22.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (active) c.accent else Color.Transparent)
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = label,
+                    color = if (active) c.accent else c.textMuted,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+                Text(
+                    text = value,
+                    color = if (active) c.accent else c.textPrimary,
+                    style = TextStyle(
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+
+    /**
+     * 竖屏专业相机布局（完全对齐参考图 1）：
+     * - 大画幅黑曜石取景窗（LIVE VIEW / 电量 / 中心角标 / 全屏入口）
+     * - 极简无框 5 图标工具条（预览 / 照片 / 对焦 / 刷新 / 诊断）
+     * - 下划线 3 标签（曝光 | 定时 | 设备）+ 右侧自动 B 门标记
+     * - 曝光页：点击选择「快门 / ISO / 光圈」大号数字列 + 横向滑动精密刻度尺 + 存储/M 档行或 B 门进度条
+     * - 底部极简快门栏（单张/连拍切换 + 经典圆形快门）
+     */
+    @Composable
     private fun DslrPortraitBody(availHeight: androidx.compose.ui.unit.Dp = 700.dp) {
-        val compactH = availHeight < 620.dp
-        val vfMaxH = (availHeight * 0.34f).coerceIn(136.dp, 240.dp)
+        val compactH = availHeight < 610.dp
+        val vfMaxH = (availHeight * 0.36f).coerceIn(146.dp, 256.dp)
         Column(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(if (compactH) 8.dp else 10.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compactH) 8.dp else 11.dp),
         ) {
-            BeichenCard(
-                modifier = Modifier.fillMaxWidth(),
-                padding = PaddingValues(if (compactH) 8.dp else 10.dp),
-            ) {
-                DslrViewfinderCanvas(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 132.dp, max = vfMaxH)
-                        .aspectRatio(1.5f, matchHeightConstraintsFirst = true)
-                )
-                Spacer(Modifier.height(if (compactH) 6.dp else 8.dp))
-                DslrToolsRow(vertical = !compactH)
-            }
+            DslrViewfinderCanvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 142.dp, max = vfMaxH)
+                    .aspectRatio(1.52f, matchHeightConstraintsFirst = true),
+                cinemaBrackets = false,
+            )
 
-            BeichenCard(
+            DslrToolsRow(compact = compactH)
+
+            DslrControlTabsSection(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                padding = PaddingValues(if (compactH) 10.dp else 12.dp),
-            ) {
-                DslrControlTabsSection(Modifier.fillMaxWidth().weight(1f))
-            }
+            )
 
-            DslrShutterDock(shutterSize = if (compactH) 54.dp else 64.dp)
+            DslrShutterDock(shutterSize = if (compactH) 54.dp else 62.dp)
         }
     }
 
     @Composable
-    private fun DslrViewfinderCanvas(modifier: Modifier) {
+    private fun DslrViewfinderCanvas(
+        modifier: Modifier,
+        cinemaBrackets: Boolean,
+    ) {
         val c = Beichen.colors
+        val bmp = previewBitmap
+        val modeBadge = when {
+            liveRunning -> "LIVE VIEW"
+            bmp != null -> "LAST FRAME"
+            else -> "PREVIEW OFF"
+        }
+
         Box(
             modifier = modifier
-                .clip(RoundedCornerShape(16.dp))
-                .background(c.surfaceInput)
-                .clickable { if (connected) showLastPhoto() },
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF0A0B0D))
+                .clickable {
+                    when {
+                        bmp != null && connected -> showLastPhoto()
+                        connected -> toggleLive()
+                        else -> onConnectClick()
+                    }
+                },
             contentAlignment = Alignment.Center,
         ) {
-            val bmp = previewBitmap
             if (bmp != null) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
@@ -709,111 +1211,296 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             } else {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CameraAlt,
-                        contentDescription = null,
-                        tint = c.textMuted,
-                        modifier = Modifier.size(32.dp),
-                    )
-                    Text(
-                        text = previewHint,
-                        color = c.textMuted,
-                        fontSize = 11.sp,
-                    )
-                }
-            }
-
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 8.dp, start = 8.dp, end = 8.dp),
-                shape = RoundedCornerShape(999.dp),
-                color = c.surfaceGlass,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    if (liveRunning) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(c.danger)
+                    Surface(
+                        modifier = Modifier.size(48.dp),
+                        shape = CircleShape,
+                        color = c.surfaceElevated.copy(alpha = 0.85f),
+                        border = BorderStroke(0.8.dp, c.border),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "开启相机预览",
+                                tint = c.textPrimary,
+                                modifier = Modifier.size(24.dp),
                             )
-                            Text("LIVE", color = c.danger, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                         }
                     }
-                    HudReadout("快门", shutterReadout)
-                    HudReadout("光圈", apertureReadout)
-                    HudReadout("ISO", isoReadout)
-                    HudReadout("电量", batteryReadout)
+                    Text(
+                        text = if (connected) "开启相机预览" else previewHint,
+                        color = c.textSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
             }
 
-            if (bmp != null) {
+            // 精致四角取景框线 / 中心对焦框角标（参考图 1 与图 2）
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val strokePx = 1.4.dp.toPx()
+                if (cinemaBrackets) {
+                    val m = 10.dp.toPx()
+                    val len = 18.dp.toPx()
+                    val col = c.textPrimary.copy(alpha = 0.28f)
+                    // 左上
+                    drawLine(col, Offset(m, m), Offset(m + len, m), strokePx, StrokeCap.Round)
+                    drawLine(col, Offset(m, m), Offset(m, m + len), strokePx, StrokeCap.Round)
+                    // 右上
+                    drawLine(col, Offset(size.width - m, m), Offset(size.width - m - len, m), strokePx, StrokeCap.Round)
+                    drawLine(col, Offset(size.width - m, m), Offset(size.width - m, m + len), strokePx, StrokeCap.Round)
+                    // 左下
+                    drawLine(col, Offset(m, size.height - m), Offset(m + len, size.height - m), strokePx, StrokeCap.Round)
+                    drawLine(col, Offset(m, size.height - m), Offset(m, size.height - m - len), strokePx, StrokeCap.Round)
+                    // 右下
+                    drawLine(col, Offset(size.width - m, size.height - m), Offset(size.width - m - len, size.height - m), strokePx, StrokeCap.Round)
+                    drawLine(col, Offset(size.width - m, size.height - m), Offset(size.width - m, size.height - m - len), strokePx, StrokeCap.Round)
+                }
+                if (bmp != null) {
+                    // 中心主题色对焦角标
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    val half = 24.dp.toPx()
+                    val arm = 8.dp.toPx()
+                    val ac = c.accent.copy(alpha = 0.85f)
+                    drawLine(ac, Offset(cx - half, cy - half), Offset(cx - half + arm, cy - half), strokePx, StrokeCap.Round)
+                    drawLine(ac, Offset(cx - half, cy - half), Offset(cx - half, cy - half + arm), strokePx, StrokeCap.Round)
+                    drawLine(ac, Offset(cx + half, cy - half), Offset(cx + half - arm, cy - half), strokePx, StrokeCap.Round)
+                    drawLine(ac, Offset(cx + half, cy - half), Offset(cx + half, cy - half + arm), strokePx, StrokeCap.Round)
+                    drawLine(ac, Offset(cx - half, cy + half), Offset(cx - half + arm, cy + half), strokePx, StrokeCap.Round)
+                    drawLine(ac, Offset(cx - half, cy + half), Offset(cx - half, cy + half - arm), strokePx, StrokeCap.Round)
+                    drawLine(ac, Offset(cx + half, cy + half), Offset(cx + half - arm, cy + half), strokePx, StrokeCap.Round)
+                    drawLine(ac, Offset(cx + half, cy + half), Offset(cx + half, cy + half - arm), strokePx, StrokeCap.Round)
+                }
+            }
+
+            // 顶部左右极简 HUD（LIVE VIEW / 电量）
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (liveRunning) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(c.danger)
+                        )
+                    }
+                    Text(
+                        text = modeBadge,
+                        color = if (liveRunning) c.textPrimary else c.textMuted,
+                        style = TextStyle(
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 1.sp,
+                        ),
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BatteryFull,
+                        contentDescription = null,
+                        tint = c.textSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = batteryReadout,
+                        color = c.textSecondary,
+                        style = TextStyle(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFeatureSettings = "tnum",
+                        ),
+                    )
+                }
+            }
+
+            // 底部左右极简角标（倍率/实读快门 + 查看照片）
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = if (shutterReadout != "—" || isoReadout != "—") {
+                        "$shutterReadout · ISO $isoReadout"
+                    } else {
+                        "1.0×"
+                    },
+                    color = c.textSecondary,
+                    style = TextStyle(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
+                )
+                Icon(
+                    imageVector = Icons.Rounded.Fullscreen,
+                    contentDescription = "查看最新成片",
+                    tint = c.textSecondary,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { guard { showLastPhoto() } },
+                )
+            }
+
+            // 横屏模式下 B 门曝光中浮出紧凑进度条
+            if (cinemaBrackets && bulbExposing) {
                 Surface(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(8.dp),
-                    shape = RoundedCornerShape(999.dp),
+                        .padding(bottom = 32.dp, start = 20.dp, end = 20.dp)
+                        .fillMaxWidth(0.76f),
+                    shape = RoundedCornerShape(10.dp),
                     color = c.surfaceGlass,
+                    border = BorderStroke(0.8.dp, c.border),
                 ) {
-                    Text(
-                        text = previewHint,
-                        color = c.textSecondary,
-                        fontSize = 10.sp,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                    ExposureProgressBar(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                 }
             }
         }
     }
 
+    /** 竖屏极简无框 5 图标工具栏（参考图 1：预览 | 照片 | 对焦 | 刷新 | 诊断） */
     @Composable
-    private fun DslrToolsRow(vertical: Boolean) {
+    private fun DslrToolsRow(compact: Boolean) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = if (compact) 0.dp else 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             DslrToolBtn(
                 label = if (liveRunning) "停预览" else "预览",
                 icon = if (liveRunning) Icons.Rounded.VideocamOff else Icons.Rounded.Videocam,
                 active = liveRunning,
-                vertical = vertical,
                 modifier = Modifier.weight(1f),
                 onClick = { guard { toggleLive() } },
             )
-            DslrToolBtn("照片", Icons.Rounded.PhotoLibrary, Modifier.weight(1f), vertical = vertical) { guard { showLastPhoto() } }
-            DslrToolBtn("对焦", Icons.Rounded.CenterFocusWeak, Modifier.weight(1f), vertical = vertical) { guard { runOp("自动对焦", "对焦指令已发送") { ptp.autoFocus() } } }
-            DslrToolBtn("刷新", Icons.Rounded.Refresh, Modifier.weight(1f), vertical = vertical) { guard { refreshAll() } }
-            DslrToolBtn("诊断", Icons.Rounded.BugReport, Modifier.weight(1f), vertical = vertical) { showDiag() }
+            DslrToolBtn("照片", Icons.Rounded.PhotoLibrary, Modifier.weight(1f)) { guard { showLastPhoto() } }
+            DslrToolBtn("对焦", Icons.Rounded.CenterFocusWeak, Modifier.weight(1f)) {
+                guard { runOp("自动对焦", "对焦指令已发送") { ptp.autoFocus() } }
+            }
+            DslrToolBtn("刷新", Icons.Rounded.Refresh, Modifier.weight(1f)) { guard { refreshAll() } }
+            DslrToolBtn("诊断", Icons.Rounded.BugReport, Modifier.weight(1f)) { showDiag() }
         }
     }
 
     @Composable
+    private fun DslrToolBtn(
+        label: String,
+        icon: androidx.compose.ui.graphics.vector.ImageVector,
+        modifier: Modifier = Modifier,
+        active: Boolean = false,
+        onClick: () -> Unit,
+    ) {
+        val c = Beichen.colors
+        Column(
+            modifier = modifier
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onClick)
+                .padding(vertical = 4.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) c.accent else c.textSecondary,
+                modifier = Modifier.size(19.dp),
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = label,
+                color = if (active) c.accent else c.textMuted,
+                fontSize = 10.5.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+    }
+
+    /** 竖屏下划线标签区（左侧「曝光 | 定时 | 设备」+ 右侧「自动 B 门」状态） */
+    @Composable
     private fun DslrControlTabsSection(modifier: Modifier) {
         val c = Beichen.colors
+        val parsedSec = shutterInput.trim().toDoubleOrNull()
+        val willUseBulb = parsedSec != null && PtpCameraLink.needsBulbMode(parsedSec, shutterMaxSec)
+        val tabLabels = listOf("曝光", "定时", "设备")
+
         Column(modifier = modifier) {
-            BeichenSegmentedControl(
-                items = listOf("曝光", "定时", "设备"),
-                selectedIndex = rightTabIdx,
-                onSelect = { rightTabIdx = it },
-                height = 36.dp,
-                underlined = true,
-            )
-            Spacer(Modifier.height(10.dp))
+            // 图 1 同款左对齐下划线标签 + 右侧模式徽标
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(22.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    tabLabels.forEachIndexed { idx, label ->
+                        val selected = idx == rightTabIdx
+                        Column(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { rightTabIdx = idx }
+                                .padding(top = 2.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) c.textPrimary else c.textMuted,
+                                fontSize = 14.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .width(26.dp)
+                                    .height(2.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (selected) c.accent else Color.Transparent)
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = if (willUseBulb) "自动 B 门" else "M 档快门",
+                    color = if (willUseBulb) c.accent.copy(alpha = 0.9f) else c.textMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .height(0.8.dp)
+                    .background(c.borderSubtle)
+            )
+            Spacer(Modifier.height(10.dp))
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
             ) {
                 AnimatedContent(
                     targetState = rightTabIdx,
@@ -826,338 +1513,408 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         else -> InfoAndLogTab()
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(18.dp)
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, c.surface)))
-                )
             }
         }
     }
 
-    @Composable
-    private fun DslrShutterDock(shutterSize: androidx.compose.ui.unit.Dp) {
-        val c = Beichen.colors
-        val parsedSec = shutterInput.trim().toDoubleOrNull()
-        val willUseBulb = parsedSec != null && PtpCameraLink.needsBulbMode(parsedSec, shutterMaxSec)
-        val canStop = burstRunning || bulbExposing || singleCapturing
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = c.surface,
-            border = BorderStroke(0.8.dp, c.borderSubtle),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = when {
-                            burstRunning && bulbExposing -> "连拍 · B门曝光中"
-                            burstRunning -> "连拍运行中"
-                            bulbExposing -> "B门曝光中"
-                            singleCapturing -> "曝光 / 写卡中"
-                            burstEnabled -> if (willUseBulb) "连续间隔 · 自动B门" else "连续间隔模式"
-                            willUseBulb -> "单张快门 · 自动B门"
-                            else -> "单张快门"
-                        },
-                        color = if (bulbExposing) c.accent else c.textPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = if (bulbExposing && bulbProgressText.isNotBlank()) {
-                            bulbProgressText
-                        } else {
-                            val shutterLabel = if (parsedSec != null) {
-                                if (willUseBulb) "${fmtSec(parsedSec)} (B门)" else fmtSec(parsedSec)
-                            } else "${shutterInput}s"
-                            "$shutterLabel · ISO $isoInput · ${if (saveToPhone) "下载手机" else "SD 卡"}"
-                        },
-                        color = c.textMuted,
-                        style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                Surface(
-                    modifier = Modifier
-                        .size(shutterSize)
-                        .clip(CircleShape)
-                        .clickable { guard { onCaptureClick() } },
-                    shape = CircleShape,
-                    color = Color.Transparent,
-                    border = BorderStroke(
-                        1.8.dp,
-                        if (canStop) c.accent else c.textPrimary.copy(alpha = 0.72f),
-                    ),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(4.dp)
-                            .clip(CircleShape)
-                            .background(if (canStop) c.surfaceInput else c.accentFill),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (canStop) {
-                            Box(
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(c.accent)
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Camera,
-                                contentDescription = "触发快门",
-                                tint = c.onAccent,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun HudReadout(label: String, value: String) {
-        val c = Beichen.colors
-        val empty = value == "—"
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(label, color = c.textMuted, fontSize = 9.5.sp)
-            Text(
-                text = value,
-                color = if (empty) c.textDisabled else c.textPrimary,
-                style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
-            )
-        }
-    }
-
-    @Composable
-    private fun DslrToolBtn(
-        label: String,
-        icon: androidx.compose.ui.graphics.vector.ImageVector,
-        modifier: Modifier = Modifier,
-        active: Boolean = false,
-        vertical: Boolean = false,
-        onClick: () -> Unit,
-    ) {
-        val c = Beichen.colors
-        Surface(
-            modifier = modifier
-                .height(if (vertical) 50.dp else 36.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .clickable(onClick = onClick),
-            shape = RoundedCornerShape(12.dp),
-            color = if (active) c.accentSoft else c.surfaceElevated,
-            border = BorderStroke(
-                0.8.dp,
-                if (active) c.borderAccent.copy(alpha = 0.5f) else c.borderSubtle,
-            ),
-        ) {
-            if (vertical) {
-                Column(
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = label,
-                        tint = if (active) c.accent else c.textSecondary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = label,
-                        color = if (active) c.accent else c.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(horizontal = 6.dp),
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = label,
-                        tint = if (active) c.accent else c.textSecondary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = label,
-                        color = if (active) c.accent else c.textPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-    }
-
+    /** 曝光页：点击选择类别（快门 / ISO / 光圈）+ 横向滑动精密刻度尺 + 存储/进度条 */
     @Composable
     private fun ExposureTab() {
         val c = Beichen.colors
-        val shutterPresets = listOf(
-            "0.004" to "1/250",
-            "0.0167" to "1/60",
-            "1" to "1s",
-            "5" to "5s",
-            "15" to "15s",
-            "30" to "30s",
-            "60" to "60s(B)",
-            "120" to "120s(B)",
-            "180" to "180s(B)",
-            "300" to "300s(B)",
-        )
-        val isoPresets = if (isoSupported.isNotEmpty()) isoSupported.take(10) else listOf(100, 200, 400, 800, 1600, 3200, 6400)
+        val shutterOpts = shutterDialOptions()
+        val isoOpts = isoDialOptions()
+        val (shutterNum, shutterUnit) = formatShutterMainParts()
         val parsedShutter = shutterInput.trim().toDoubleOrNull()
         val isBulbTarget = parsedShutter != null && PtpCameraLink.needsBulbMode(parsedShutter, shutterMaxSec)
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = 18.dp),
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("快门", color = c.textMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    Text(
-                        text = if (parsedShutter != null) {
-                            if (isBulbTarget) "${fmtSec(parsedShutter)} · B门" else fmtSec(parsedShutter)
-                        } else "${shutterInput}s",
-                        color = if (isBulbTarget) c.accent else c.textPrimary,
-                        style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
-                    )
-                }
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(end = 24.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        shutterPresets.forEach { (secStr, label) ->
-                            QuickChip(label = label, selected = shutterInput == secStr) {
-                                shutterInput = secStr
+            // 1. 三列大号参数类别选择条（对齐图 1：快门 60s ▾ | ISO 100 ▾ | 光圈 —）
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ExposureCategoryColumn(
+                    label = "快门",
+                    valueMain = shutterNum,
+                    valueUnit = shutterUnit,
+                    selected = activeExposureParam == ExposureParam.SHUTTER,
+                    showChevron = true,
+                    modifier = Modifier.weight(1.1f),
+                    onClick = {
+                        if (activeExposureParam == ExposureParam.SHUTTER) {
+                            openShutterKeypad()
+                        } else {
+                            activeExposureParam = ExposureParam.SHUTTER
+                        }
+                    },
+                )
+                Box(
+                    modifier = Modifier
+                        .width(0.8.dp)
+                        .height(38.dp)
+                        .background(c.borderSubtle)
+                )
+                ExposureCategoryColumn(
+                    label = "ISO",
+                    valueMain = isoInput,
+                    valueUnit = "",
+                    selected = activeExposureParam == ExposureParam.ISO,
+                    showChevron = true,
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .padding(start = 12.dp),
+                    onClick = {
+                        if (activeExposureParam == ExposureParam.ISO) {
+                            openIsoKeypad()
+                        } else {
+                            activeExposureParam = ExposureParam.ISO
+                        }
+                    },
+                )
+                Box(
+                    modifier = Modifier
+                        .width(0.8.dp)
+                        .height(38.dp)
+                        .background(c.borderSubtle)
+                )
+                ExposureCategoryColumn(
+                    label = "光圈",
+                    valueMain = apertureReadout,
+                    valueUnit = "",
+                    selected = false,
+                    showChevron = false,
+                    modifier = Modifier
+                        .weight(0.85f)
+                        .padding(start = 12.dp),
+                    onClick = { if (connected) refreshAll() },
+                )
+            }
+
+            // 2. 横向滑动精密刻度尺（按当前选中类别在快门 / ISO 间无缝切换）
+            AnimatedContent(
+                targetState = activeExposureParam,
+                transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
+                label = "exposureDial",
+            ) { param ->
+                when (param) {
+                    ExposureParam.SHUTTER -> {
+                        HorizontalCameraRuler(
+                            options = shutterOpts,
+                            selectedIndex = findNearestDialIndex(shutterOpts, shutterInput),
+                            onPreviewIndex = { idx ->
+                                shutterInput = shutterOpts[idx].value
+                            },
+                            onCommitIndex = { idx ->
+                                shutterInput = shutterOpts[idx].value
                                 savePrefs()
                                 if (connected) applyShutter()
-                            }
-                        }
-                        QuickChip(label = "自定义…", selected = shutterPresets.none { it.first == shutterInput }) {
-                            keypadReq = KeypadReq("快门时间（秒，>30s 自动 B 门）", shutterInput) { v ->
-                                shutterInput = v
-                                savePrefs()
-                                if (connected) applyShutter() else {
-                                    val sec = v.trim().toDoubleOrNull()
-                                    if (sec != null && PtpCameraLink.needsBulbMode(sec, shutterMaxSec)) {
-                                        toast("已保存 ${fmtSec(sec)}（拍摄时自动使用 B 门）")
-                                    }
-                                }
-                            }
-                        }
+                            },
+                        )
                     }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .width(24.dp)
-                            .height(32.dp)
-                            .background(Brush.horizontalGradient(listOf(Color.Transparent, c.surface)))
-                    )
-                }
-                if (isBulbTarget) {
-                    Text(
-                        text = "已启用自动 B 门（超过 ${fmtSec(shutterMaxSec)}）：拍摄时由应用精准计时关快门，请保持相机物理转盘处于 M 档。",
-                        color = c.textSecondary,
-                        fontSize = 10.sp,
-                        lineHeight = 14.sp,
-                    )
+                    ExposureParam.ISO -> {
+                        HorizontalCameraRuler(
+                            options = isoOpts,
+                            selectedIndex = findNearestDialIndex(isoOpts, isoInput),
+                            onPreviewIndex = { idx ->
+                                isoInput = isoOpts[idx].value
+                            },
+                            onCommitIndex = { idx ->
+                                isoInput = isoOpts[idx].value
+                                savePrefs()
+                                if (connected) applyIso()
+                            },
+                        )
+                    }
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // 3. B 门实时曝光进度条 或 极简存储/提示行（对齐图 1 面板 01 与 03）
+            if (bulbExposing) {
+                ExposureProgressBar(modifier = Modifier.fillMaxWidth())
+            } else {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("ISO", color = c.textMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    Text(
-                        text = isoInput,
-                        color = c.textPrimary,
-                        style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
-                    )
-                }
-                Box(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(end = 24.dp),
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                saveToPhone = !saveToPhone
+                                savePrefs()
+                            }
+                            .padding(horizontal = 2.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        isoPresets.forEach { iso ->
-                            QuickChip(label = "$iso", selected = isoInput == iso.toString()) {
-                                isoInput = iso.toString()
-                                savePrefs()
-                                if (connected) applyIso()
-                            }
-                        }
-                        QuickChip(label = "自定义…", selected = isoPresets.none { it.toString() == isoInput }) {
-                            keypadReq = KeypadReq("ISO 感光度", isoInput, allowDecimal = false) { v ->
-                                isoInput = v
-                                savePrefs()
-                                if (connected) applyIso()
-                            }
-                        }
+                        Icon(
+                            imageVector = if (saveToPhone) Icons.Rounded.Smartphone else Icons.Rounded.SdStorage,
+                            contentDescription = null,
+                            tint = c.textSecondary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = if (saveToPhone) "下载到手机" else "保存到相机",
+                            color = c.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = c.textMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
                     }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .width(24.dp)
-                            .height(32.dp)
-                            .background(Brush.horizontalGradient(listOf(Color.Transparent, c.surface)))
+
+                    Text(
+                        text = if (isBulbTarget) "机身需设为 M 档" else "再点选中数字可自定义",
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
+        }
+    }
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("存储位置", color = c.textMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                BeichenSegmentedControl(
-                    items = listOf("相机 SD 卡", "下载到手机"),
-                    selectedIndex = if (saveToPhone) 1 else 0,
-                    onSelect = {
-                        saveToPhone = it == 1
-                        savePrefs()
-                    },
-                    height = 34.dp,
+    @Composable
+    private fun ExposureCategoryColumn(
+        label: String,
+        valueMain: String,
+        valueUnit: String,
+        selected: Boolean,
+        showChevron: Boolean,
+        modifier: Modifier = Modifier,
+        onClick: () -> Unit,
+    ) {
+        val c = Beichen.colors
+        val valueColor = if (selected) c.accent else c.textPrimary
+        Column(
+            modifier = modifier
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onClick)
+                .padding(vertical = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = label,
+                color = if (selected) c.textSecondary else c.textMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = valueMain,
+                    color = valueColor,
+                    style = TextStyle(
+                        fontSize = 25.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                if (valueUnit.isNotEmpty()) {
+                    Text(
+                        text = valueUnit,
+                        color = valueColor.copy(alpha = 0.85f),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(bottom = 3.dp),
+                    )
+                }
+                if (showChevron) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "编辑",
+                        tint = if (selected) c.accent.copy(alpha = 0.85f) else c.textMuted,
+                        modifier = Modifier
+                            .padding(bottom = 4.dp)
+                            .size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun ExposureProgressBar(modifier: Modifier = Modifier) {
+        val c = Beichen.colors
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "正在曝光",
+                    color = c.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = bulbProgressText.ifBlank { "B 门计时中…" },
+                    color = c.textSecondary,
+                    style = TextStyle(fontSize = 11.5.sp, fontFeatureSettings = "tnum"),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.surfaceHighest),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(bulbProgressFraction.coerceIn(0.04f, 1f))
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.accent),
+                )
+            }
+        }
+    }
+
+    /** 竖屏底部极简快门坞（对齐图 1 底部：细分割线 + 单张/连拍切换 + 经典圆形快门） */
+    @Composable
+    private fun DslrShutterDock(shutterSize: androidx.compose.ui.unit.Dp) {
+        val c = Beichen.colors
+        val parsedSec = shutterInput.trim().toDoubleOrNull()
+        val willUseBulb = parsedSec != null && PtpCameraLink.needsBulbMode(parsedSec, shutterMaxSec)
+        val canStop = burstRunning || bulbExposing || singleCapturing
+        val (sNum, sUnit) = formatShutterMainParts()
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.8.dp)
+                    .background(c.borderSubtle)
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = !canStop) {
+                            burstEnabled = !burstEnabled
+                            toast(if (burstEnabled) "已切换为连续间隔拍摄" else "已切换为单张拍摄")
+                        }
+                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Layers,
+                        contentDescription = null,
+                        tint = if (canStop) c.accent else c.textSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = when {
+                                    burstRunning && bulbExposing -> "连拍 · 曝光中"
+                                    burstRunning -> "连拍运行中"
+                                    bulbExposing -> "曝光中"
+                                    singleCapturing -> "写卡中"
+                                    burstEnabled -> "连续拍摄"
+                                    else -> "单张拍摄"
+                                },
+                                color = if (canStop) c.accent else c.textPrimary,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (!canStop) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = c.textMuted,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(1.dp))
+                        Text(
+                            text = if (bulbExposing && bulbProgressText.isNotBlank()) {
+                                bulbProgressText
+                            } else {
+                                val sLabel = if (sUnit.isNotEmpty()) "$sNum $sUnit" else sNum
+                                val bTag = if (willUseBulb) " · B门" else ""
+                                "$sLabel / ISO $isoInput$bTag"
+                            },
+                            color = c.textMuted,
+                            style = TextStyle(fontSize = 11.5.sp, fontFeatureSettings = "tnum"),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                ProShutterButton(size = shutterSize)
+            }
+        }
+    }
+
+    /** 专业圆形快门键（横竖屏共用：细外环 + 主题色实心圆；曝光/连拍中显示暗底主题色停止方块） */
+    @Composable
+    private fun ProShutterButton(size: androidx.compose.ui.unit.Dp) {
+        val c = Beichen.colors
+        val canStop = burstRunning || bulbExposing || singleCapturing
+        Surface(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .clickable { guard { onCaptureClick() } },
+            shape = CircleShape,
+            color = Color.Transparent,
+            border = BorderStroke(
+                1.8.dp,
+                if (canStop) c.accent else c.accent.copy(alpha = 0.85f),
+            ),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(5.dp)
+                    .clip(CircleShape)
+                    .background(if (canStop) c.surfaceInput else c.accentFill),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (canStop) {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(c.accent)
+                    )
+                }
             }
         }
     }
@@ -2147,7 +2904,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         lifecycleScope.launch(Dispatchers.Main) {
                             if (captureInFlight) {
                                 bulbExposing = true
-                                bulbProgressText = "$elStr / $totStr（点右侧按钮可提前结束）"
+                                bulbProgressFraction = if (total > 0.0) (elapsed / total).toFloat().coerceIn(0f, 1f) else 0f
+                                bulbProgressText = "已用 $elStr / $totStr"
                                 statusText = "B门 $elStr / $totStr"
                             }
                         }
@@ -2168,6 +2926,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             captureCancelRequested = false
             bulbExposing = false
             bulbProgressText = ""
+            bulbProgressFraction = 0f
             if (connected && !burstRunning) statusText = "已连接"
         }
         if (r.ok) {

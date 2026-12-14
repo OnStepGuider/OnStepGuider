@@ -128,8 +128,8 @@ fun BeichenLandscapeTabBar(
         Surface(
             modifier = modifier.height(34.dp),
             shape = RoundedCornerShape(999.dp),
-            color = if (glass) c.surfaceGlass else c.surfaceInput,
-            border = BorderStroke(0.8.dp, c.borderSubtle),
+            color = if (glass) c.surface.copy(alpha = 0.56f) else c.surfaceInput,
+            border = BorderStroke(0.8.dp, if (glass) c.border else c.borderSubtle),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 3.dp, vertical = 3.dp),
@@ -219,8 +219,8 @@ fun BeichenPortraitDock(
                     )
                 },
             shape = RoundedCornerShape(18.dp),
-            color = if (glass) c.surfaceGlass else c.surface,
-            border = BorderStroke(0.8.dp, c.borderSubtle),
+            color = if (glass) c.surface.copy(alpha = 0.56f) else c.surface,
+            border = BorderStroke(0.8.dp, if (glass) c.border else c.borderSubtle),
         ) {
             Row(
                 modifier = Modifier

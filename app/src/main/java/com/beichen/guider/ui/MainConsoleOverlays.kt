@@ -312,8 +312,8 @@ fun MainAlgoSummaryChip(
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onOpenAlgo),
             shape = RoundedCornerShape(12.dp),
-            color = c.surface,
-            border = BorderStroke(0.8.dp, c.borderSubtle),
+            color = c.surface.copy(alpha = 0.52f),
+            border = BorderStroke(0.8.dp, c.border),
         ) {
             Row(
                 modifier = Modifier

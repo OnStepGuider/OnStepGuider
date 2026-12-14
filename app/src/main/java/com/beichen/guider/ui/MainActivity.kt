@@ -175,6 +175,107 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var safeInsetBottom = 0
     private var safeInsetLeft = 0
     private var safeInsetRight = 0
+    private var guiderHudLevel: GuiderHudLevel = GuiderHudLevel.FULL
+
+    private fun setGuiderHudLevel(next: GuiderHudLevel, animate: Boolean = true) {
+        if (next == guiderHudLevel) return
+        if (animate) {
+            runCatching {
+                val tr = android.transition.AutoTransition().apply {
+                    duration = 210L
+                    interpolator = FastOutSlowInInterpolator()
+                }
+                android.transition.TransitionManager.beginDelayedTransition(b.mainBody, tr)
+            }
+        }
+        guiderHudLevel = next
+        applyOrientationLayout()
+    }
+
+    /** 绑定导星悬浮 HUD 的三态二级收放手势（竖屏上下滑 / 横屏左右划 / 点击把手循环） */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun setupGuiderHudGestures() {
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+
+        fun attachDrag(view: View, allowTapCycle: Boolean) {
+            var downRawX = 0f
+            var downRawY = 0f
+            var dragging = false
+            view.setOnTouchListener { _, ev ->
+                val portrait = isPortraitMode()
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        dragging = false
+                        b.rightCol.animate().cancel()
+                        true
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - downRawX
+                        val dy = ev.rawY - downRawY
+                        val primary = if (portrait) dy else dx
+                        val cross = if (portrait) dx else dy
+                        if (!dragging && abs(primary) > slop && abs(primary) >= abs(cross) * 0.85f) {
+                            dragging = true
+                        }
+                        if (dragging) {
+                            if (portrait) {
+                                b.rightCol.translationY = dy.coerceIn(-dp(56).toFloat(), dp(150).toFloat())
+                            } else {
+                                b.rightCol.translationX = dx.coerceIn(-dp(56).toFloat(), dp(170).toFloat())
+                            }
+                        }
+                        true
+                    }
+                    android.view.MotionEvent.ACTION_UP,
+                    android.view.MotionEvent.ACTION_CANCEL -> {
+                        val dx = ev.rawX - downRawX
+                        val dy = ev.rawY - downRawY
+                        val collapseDelta = if (portrait) dy else dx
+                        b.rightCol.animate()
+                            .translationX(0f)
+                            .translationY(0f)
+                            .setDuration(170L)
+                            .setInterpolator(FastOutSlowInInterpolator())
+                            .start()
+                        if (dragging) {
+                            val next = resolveNextHudLevel(
+                                current = guiderHudLevel,
+                                collapseDeltaPx = collapseDelta,
+                                stepThresholdPx = dp(42).toFloat(),
+                                bigThresholdPx = dp(135).toFloat(),
+                            )
+                            setGuiderHudLevel(next, animate = true)
+                        } else if (allowTapCycle && ev.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                            setGuiderHudLevel(cycleHudLevelOnTap(guiderHudLevel), animate = true)
+                        }
+                        dragging = false
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+
+        attachDrag(b.hudHandlePortrait, allowTapCycle = true)
+        attachDrag(b.hudHandleLand, allowTapCycle = true)
+        attachDrag(b.graphPanel, allowTapCycle = false)
+    }
+
+    private fun refreshHudHandleText() {
+        val rmsShort = b.tvRms.text?.toString()?.ifBlank { "RMS —" } ?: "RMS —"
+        b.tvHudHintP.text = when (guiderHudLevel) {
+            GuiderHudLevel.COLLAPSED -> "▴ $rmsShort"
+            GuiderHudLevel.HALF -> "仅 RMS · ⇅"
+            GuiderHudLevel.FULL -> "▾ 收起"
+        }
+        b.tvHudHintL.text = when (guiderHudLevel) {
+            GuiderHudLevel.COLLAPSED -> "◂"
+            GuiderHudLevel.HALF -> "◂▸"
+            GuiderHudLevel.FULL -> "▸"
+        }
+    }
 
     /**
      * 横竖屏自适应窗口与安全边距（兼容小屏 16:9、主流 20:9/21:9、三键导航栏、挖孔屏及平板）。
@@ -243,11 +344,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             b.portraitDock.layoutParams = this
         }
 
-        // 赤道仪 / 单反页内容避让悬浮顶栏与底栏；导星与星图保持 0 padding 铺满四周
+        // 赤道仪页内容避让悬浮顶栏与底栏；导星、单反与星图保持 0 padding 真正铺满四周
         val contentTopPad = topSafe + topBarH + dp(8)
         val contentBotPad = if (portrait) botSafe + dockH + dp(8) else botSafe
         b.pageMountHost.setPadding(safeH, contentTopPad, safeH, contentBotPad)
-        b.pageDslrHost.setPadding(safeH, contentTopPad, safeH, contentBotPad)
+        b.pageDslrHost.setPadding(0, 0, 0, 0)
         b.pageSkyHost.setPadding(0, 0, 0, 0)
         b.mainBody.setPadding(0, 0, 0, 0)
 
@@ -281,24 +382,62 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             dpH >= 840f -> dp(126)
             else -> dp(112)
         }
-        val landHudW = (dm.widthPixels * 0.37f).toInt().coerceIn(dp(268), dp(356))
+        val landHudFullW = (dm.widthPixels * 0.37f).toInt().coerceIn(dp(268), dp(356))
+        val landHudHalfW = (dm.widthPixels * 0.27f).toInt().coerceIn(dp(210), dp(260))
+
+        // 三态二级收放可见性（全收起 / 半展仅 RMS / 全展）
+        val showContent = guiderHudLevel != GuiderHudLevel.COLLAPSED
+        val showOnlyRms = guiderHudLevel == GuiderHudLevel.HALF
+        b.hudHandlePortrait.visibility = if (portrait) View.VISIBLE else View.GONE
+        b.hudHandleLand.visibility = if (!portrait) View.VISIBLE else View.GONE
+        b.hudContent.visibility = if (showContent) View.VISIBLE else View.GONE
+        if (showContent) {
+            b.graphPanel.visibility = if (showOnlyRms || prefs.showGraph) View.VISIBLE else View.GONE
+            b.algoStrip.visibility = if (showOnlyRms) View.GONE else View.VISIBLE
+            b.bottomSection.visibility = if (showOnlyRms) View.GONE else View.VISIBLE
+        }
+        refreshHudHandleText()
 
         // 悬浮遥测控制区（竖屏浮于底部 Dock 上方；横屏浮于右侧）
+        b.rightCol.orientation = if (portrait) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        b.rightCol.gravity = if (portrait) android.view.Gravity.CENTER_HORIZONTAL else android.view.Gravity.CENTER_VERTICAL
         val rightLp = b.rightCol.layoutParams as android.widget.FrameLayout.LayoutParams
         val hudSideH = if (portrait) dp(12) else safeH
         val portraitHudBottom = botSafe + dockH + dp(8)
+        val activeLandContentW = when (guiderHudLevel) {
+            GuiderHudLevel.COLLAPSED -> 0
+            GuiderHudLevel.HALF -> landHudHalfW
+            GuiderHudLevel.FULL -> landHudFullW
+        }
+        val activeLandTotalW = dp(30) + activeLandContentW
+
         if (portrait) {
-            rightLp.gravity = android.view.Gravity.BOTTOM
-            rightLp.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            rightLp.gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
+            rightLp.width = if (showContent) android.view.ViewGroup.LayoutParams.MATCH_PARENT else android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             rightLp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             rightLp.setMargins(hudSideH, 0, hudSideH, portraitHudBottom)
         } else {
-            rightLp.gravity = android.view.Gravity.END or android.view.Gravity.TOP
-            rightLp.width = landHudW
-            rightLp.height = android.view.ViewGroup.LayoutParams.MATCH_PARENT
-            rightLp.setMargins(0, contentTopPad, safeH, botSafe)
+            rightLp.gravity = if (showContent) {
+                android.view.Gravity.END or android.view.Gravity.TOP
+            } else {
+                android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL
+            }
+            rightLp.width = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+            rightLp.height = if (showContent) android.view.ViewGroup.LayoutParams.MATCH_PARENT else android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+            rightLp.setMargins(0, if (showContent) contentTopPad else 0, safeH, if (showContent) botSafe else 0)
         }
         b.rightCol.layoutParams = rightLp
+
+        (b.hudContent.layoutParams as LinearLayout.LayoutParams).apply {
+            if (portrait) {
+                width = LinearLayout.LayoutParams.MATCH_PARENT
+                height = LinearLayout.LayoutParams.WRAP_CONTENT
+            } else {
+                width = activeLandContentW
+                height = if (showOnlyRms) dp(148) else LinearLayout.LayoutParams.MATCH_PARENT
+            }
+            b.hudContent.layoutParams = this
+        }
 
         // 误差曲线面板高度（竖屏固定精简高度让上方夜空通透；横屏自适应占满余高）
         (b.graphPanel.layoutParams as LinearLayout.LayoutParams).apply {
@@ -364,9 +503,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         barLp.topMargin = if (portrait) 0 else dp(4)
         b.toolbarRow.layoutParams = barLp
 
-        // 精确定位相机画面上的悬浮芯片（绝不与顶栏或悬浮 HUD 重叠）
-        val estPortraitHudH = (if (b.graphPanel.visibility == View.VISIBLE) graphHPortrait else 0) +
-            dp(38) + sq + guideBtnH + dp(24)
+        // 精确定位相机画面上的悬浮芯片（随二级收放高度/宽度实时跟手贴合，绝不留空档或重叠）
+        val estPortraitHudH = when (guiderHudLevel) {
+            GuiderHudLevel.COLLAPSED -> dp(32)
+            GuiderHudLevel.HALF -> dp(32) + graphHPortrait
+            GuiderHudLevel.FULL -> dp(32) +
+                (if (b.graphPanel.visibility == View.VISIBLE) graphHPortrait else 0) +
+                dp(38) + sq + guideBtnH + dp(24)
+        }
         val portraitChipsBottom = portraitHudBottom + estPortraitHudH + dp(8)
         val chipSide = if (portrait) dp(12) else safeH
         val chipTop = contentTopPad
@@ -386,7 +530,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         chipResetView?.let { v ->
             (v.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
                 lp.topMargin = chipTop
-                lp.rightMargin = if (portrait) chipSide else landHudW + safeH + dp(10)
+                lp.rightMargin = if (portrait) chipSide else activeLandTotalW + safeH + dp(10)
                 v.layoutParams = lp
             }
         }
@@ -397,7 +541,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 v.layoutParams = lp
             }
         }
-        val dpadRight = if (portrait) chipSide else landHudW + safeH + dp(10)
+        val dpadRight = if (portrait) chipSide else activeLandTotalW + safeH + dp(10)
         val dpadBottom = if (portrait) portraitChipsBottom else botSafe + dp(4)
         (b.btnDpadToggle.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
             lp.rightMargin = dpadRight
@@ -420,7 +564,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 lp.gravity = android.view.Gravity.CENTER
                 lp.topMargin = 0
                 lp.rightMargin = 0
-                b.tvCameraHint.translationX = -(landHudW + safeH) / 2f
+                b.tvCameraHint.translationX = -(activeLandTotalW + safeH) / 2f
             }
             b.tvCameraHint.layoutParams = lp
         }
@@ -529,6 +673,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     // 校准中把 PHD2 那行状态直接顶到误差栏上（「西校准 第 6 步 · 15.1/25px」）
                     if (engine.state == GuideState.CALIBRATING) {
                         b.tvRms.text = engine.calibStatus.ifEmpty { msg }
+                    refreshHudHandleText()
                     }
                 }
             },
@@ -653,6 +798,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.overlay.onStarTap = { x, y -> engine.selectStarAt(x, y) }
         b.overlay.onTransformChanged = { applyViewTransform() }
         b.tvStarLine.setOnClickListener { showStarMonitor() }
+        setupGuiderHudGestures()
         applyNativeTheme(BeichenThemeState.currentPalette())
         if (showFirstLaunchTribute) {
             prefs.tributeSplashShown = true
@@ -2316,22 +2462,28 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.previewBox.setBackgroundColor(0xFF050608.toInt())
         b.liveFrame.setBackgroundColor(android.graphics.Color.TRANSPARENT)
 
-        // 悬浮于全屏导星画面之上的磨砂曜石遥测面板
-        val hudGlass = p.surface.copy(alpha = 0.80f).toAndroidInt()
+        // 悬浮于全屏导星画面之上的半透明曜石遥测面板（~50% 通透质感）
+        val hudGlass = p.surface.copy(alpha = 0.50f).toAndroidInt()
         val hudBorder = p.border.toAndroidInt()
         b.graphPanel.background = roundedBox(hudGlass, hudBorder, 16f)
         b.starPanel.background = roundedBox(hudGlass, hudBorder, 14f)
         b.scatterPanel.background = roundedBox(hudGlass, hudBorder, 14f)
         b.tvLogPortrait.background = roundedBox(hudGlass, hudBorder, 14f)
 
-        val pillGlass = p.surfaceGlass.toAndroidInt()
-        b.tvLinkStatus.background = roundedBox(pillGlass, borderSubtle, 999f)
-        b.tvStarLine.background = roundedBox(pillGlass, borderSubtle, 999f)
-        b.btnDpadToggle.background = roundedBox(pillGlass, borderSubtle, 999f)
+        val pillGlass = p.surface.copy(alpha = 0.56f).toAndroidInt()
+        b.tvLinkStatus.background = roundedBox(pillGlass, hudBorder, 999f)
+        b.tvStarLine.background = roundedBox(pillGlass, hudBorder, 999f)
+        b.btnDpadToggle.background = roundedBox(pillGlass, hudBorder, 999f)
+        b.hudHandlePortrait.background = roundedBox(pillGlass, hudBorder, 999f)
+        b.hudHandleLand.background = roundedBox(pillGlass, hudBorder, 999f)
+        b.hudHandlePillP.background = roundedBox(p.textSecondary.copy(alpha = 0.7f).toAndroidInt(), 0, 999f, 0f)
+        b.hudHandlePillL.background = roundedBox(p.textSecondary.copy(alpha = 0.7f).toAndroidInt(), 0, 999f, 0f)
+        b.tvHudHintP.setTextColor(textSec)
+        b.tvHudHintL.setTextColor(textSec)
         b.tvCameraHint.background = roundedBox(hudGlass, hudBorder, 12f)
-        b.tvState.background = roundedBox(surfaceElev, borderSubtle, 10f)
+        b.tvState.background = roundedBox(p.surfaceElevated.copy(alpha = 0.65f).toAndroidInt(), borderSubtle, 10f)
         listOfNotNull(chipCamBadge, chipAutoStar, chipExpo, chipGain, chipUvcRes, chipResetView).forEach { chipView ->
-            chipView.background = roundedBox(pillGlass, borderSubtle, 10f)
+            chipView.background = roundedBox(pillGlass, hudBorder, 10f)
             chipView.setTextColor(textPri)
         }
 
@@ -2348,22 +2500,22 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         b.btnPadStop.background = stopBg
 
-        // 悬浮方向键圆钮背景
+        // 悬浮方向键圆钮背景（与半透明导星 HUD 一致的通透质感）
         fun makeDpadBg(): StateListDrawable = StateListDrawable().apply {
             addState(
                 intArrayOf(android.R.attr.state_pressed),
                 GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor((surfaceHigh and 0x00FFFFFF) or 0xE6000000.toInt())
-                    setStroke(dp(0.8f), p.border.toAndroidInt())
+                    setColor((surfaceHigh and 0x00FFFFFF) or 0xCC000000.toInt())
+                    setStroke(dp(0.8f), hudBorder)
                 },
             )
             addState(
                 intArrayOf(),
                 GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor((surface and 0x00FFFFFF) or 0xCC000000.toInt())
-                    setStroke(dp(0.8f), borderSubtle)
+                    setColor((surface and 0x00FFFFFF) or 0x8F000000.toInt())
+                    setStroke(dp(0.8f), hudBorder)
                 },
             )
         }
@@ -2415,11 +2567,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             )
             v.iconTint = ColorStateList(states, intArrayOf(pressedText, dim(normalText), normalText))
         }
-        val surface2 = p.surfaceElevated.toAndroidInt()
-        val surface3 = p.surfaceHighest.toAndroidInt()
+        val surface2 = p.surfaceElevated.copy(alpha = 0.62f).toAndroidInt()
+        val surface3 = p.surfaceHighest.copy(alpha = 0.78f).toAndroidInt()
         val accent = p.accent.toAndroidInt()
-        val accentFill = p.accentFill.toAndroidInt()
-        val accentPressed = p.accentFill.copy(alpha = 0.82f).toAndroidInt()
+        val accentFill = p.accentFill.copy(alpha = 0.88f).toAndroidInt()
+        val accentPressed = p.accentFill.copy(alpha = 0.72f).toAndroidInt()
         val onAccent = p.onAccent.toAndroidInt()
         val textPri = p.textPrimary.toAndroidInt()
         val textSec = p.textSecondary.toAndroidInt()
@@ -2794,6 +2946,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val raArc = -s.raCorrPx * prefs.pixelScale
         val decArc = -s.decCorrPx * prefs.pixelScale
         b.tvRms.text = "RMS %.2f″".format(s.rmsArcsec)
+        refreshHudHandleText()
         b.tvErr.text = "RA %+.2f″  DEC %+.2f″".format(raArc, decArc)
         server.notifyGuideStep(s)
     }
@@ -2991,6 +3144,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 b.tvState.text = "校准中"
                 b.tvState.setTextColor(p.accent.toAndroidInt())
                 b.tvRms.text = engine.calibStatus.ifEmpty { "校准：准备…" }
+                refreshHudHandleText()
             }
             GuideState.GUIDING -> {
                 b.btnGuide.text = "停止导星"
@@ -3078,6 +3232,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun updateGuideInfo() {
         b.tvRms.text = "RMS —"
+        refreshHudHandleText()
         b.tvErr.text = "%.2f″/px · %s".format(
             prefs.pixelScale,
             prefs.pulseRateText().substringBefore("（"),
@@ -3225,7 +3380,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             val w = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
             BeichenLandscapeTabBar(
                 active = activeTab,
-                glass = activeTab == BeichenTab.GUIDER,
+                glass = activeTab == BeichenTab.GUIDER || activeTab == BeichenTab.DSLR,
                 compact = w < 760,
                 onSelect = { tab -> selectTab(tab) },
             )
@@ -3233,7 +3388,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.portraitDock.setContent {
             BeichenPortraitDock(
                 active = activeTab,
-                glass = activeTab == BeichenTab.GUIDER,
+                glass = activeTab == BeichenTab.GUIDER || activeTab == BeichenTab.DSLR,
                 onSelect = { tab -> selectTab(tab) },
                 onMore = { showTools() },
             )

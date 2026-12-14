@@ -189,7 +189,7 @@
                 </LinearLayout>
             </FrameLayout>
 
-            <!-- 悬浮磨砂遥测与控制 HUD（竖屏居底 / 横屏居右） -->
+            <!-- 悬浮半透明遥测与控制 HUD（支持竖屏下拉上滑 / 横屏左右划三态二级收放：全收 / 半展仅RMS / 全展） -->
             <LinearLayout
                 android:id="@+id/rightCol"
                 android:layout_width="match_parent"
@@ -198,7 +198,75 @@
                 android:layout_marginStart="12dp"
                 android:layout_marginEnd="12dp"
                 android:layout_marginBottom="78dp"
+                android:gravity="center_horizontal"
                 android:orientation="vertical">
+
+                <!-- 竖屏顶部拖拉把手条（下拉收起 / 上滑展开 / 点击循环） -->
+                <LinearLayout
+                    android:id="@+id/hudHandlePortrait"
+                    android:layout_width="wrap_content"
+                    android:layout_height="26dp"
+                    android:layout_marginBottom="4dp"
+                    android:background="@drawable/bg_pill"
+                    android:gravity="center"
+                    android:minWidth="104dp"
+                    android:orientation="horizontal"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp">
+
+                    <View
+                        android:id="@+id/hudHandlePillP"
+                        android:layout_width="28dp"
+                        android:layout_height="3.5dp"
+                        android:background="@color/text_secondary" />
+
+                    <TextView
+                        android:id="@+id/tvHudHintP"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:fontFeatureSettings="tnum"
+                        android:maxLines="1"
+                        android:text="▾ 收起"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <!-- 横屏左侧竖向拖拉把手条（右划收起 / 左划展开 / 点击循环） -->
+                <LinearLayout
+                    android:id="@+id/hudHandleLand"
+                    android:layout_width="24dp"
+                    android:layout_height="96dp"
+                    android:layout_gravity="center_vertical"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_pill"
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <View
+                        android:id="@+id/hudHandlePillL"
+                        android:layout_width="3.5dp"
+                        android:layout_height="32dp"
+                        android:background="@color/text_secondary" />
+
+                    <TextView
+                        android:id="@+id/tvHudHintL"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="▸"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/hudContent"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
 
                 <LinearLayout
                     android:id="@+id/graphPanel"
@@ -388,6 +456,7 @@
                                 app:cornerRadius="14dp" />
                         </LinearLayout>
                     </LinearLayout>
+                </LinearLayout>
                 </LinearLayout>
             </LinearLayout>
         </FrameLayout>

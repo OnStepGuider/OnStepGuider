@@ -102,6 +102,7 @@ fun HorizontalCameraRuler(
     modifier: Modifier = Modifier,
     height: Dp = 68.dp,
     stepSpacing: Dp = 54.dp,
+    translucent: Boolean = false,
 ) {
     if (options.isEmpty()) return
     val c = Beichen.colors
@@ -136,13 +137,14 @@ fun HorizontalCameraRuler(
         }
     }
 
+    val trackBg = if (translucent) c.surfaceElevated.copy(alpha = 0.44f) else c.surfaceElevated
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .height(height),
         shape = RoundedCornerShape(14.dp),
-        color = c.surfaceElevated,
-        border = BorderStroke(0.8.dp, c.borderSubtle),
+        color = trackBg,
+        border = BorderStroke(0.8.dp, if (translucent) c.border else c.borderSubtle),
     ) {
         Box(
             modifier = Modifier
@@ -286,25 +288,27 @@ fun HorizontalCameraRuler(
                 )
 
                 // 左右边缘平滑渐隐遮罩
-                val fadeW = 28.dp.toPx()
-                drawRect(
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(surfaceBg, Color.Transparent),
-                        startX = 0f,
-                        endX = fadeW,
-                    ),
-                    topLeft = Offset.Zero,
-                    size = Size(fadeW, h),
-                )
-                drawRect(
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(Color.Transparent, surfaceBg),
-                        startX = w - fadeW,
-                        endX = w,
-                    ),
-                    topLeft = Offset(w - fadeW, 0f),
-                    size = Size(fadeW, h),
-                )
+                if (!translucent) {
+                    val fadeW = 28.dp.toPx()
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(surfaceBg, Color.Transparent),
+                            startX = 0f,
+                            endX = fadeW,
+                        ),
+                        topLeft = Offset.Zero,
+                        size = Size(fadeW, h),
+                    )
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, surfaceBg),
+                            startX = w - fadeW,
+                            endX = w,
+                        ),
+                        topLeft = Offset(w - fadeW, 0f),
+                        size = Size(fadeW, h),
+                    )
+                }
             }
         }
     }
@@ -324,6 +328,7 @@ fun VerticalCameraRuler(
     modifier: Modifier = Modifier,
     width: Dp = 76.dp,
     stepSpacing: Dp = 44.dp,
+    translucent: Boolean = false,
 ) {
     if (options.isEmpty()) return
     val c = Beichen.colors
@@ -358,13 +363,14 @@ fun VerticalCameraRuler(
         }
     }
 
+    val vTrackBg = if (translucent) c.surface.copy(alpha = 0.44f) else c.surface.copy(alpha = 0.92f)
     Surface(
         modifier = modifier
             .width(width)
             .fillMaxHeight(),
         shape = RoundedCornerShape(14.dp),
-        color = c.surface.copy(alpha = 0.92f),
-        border = BorderStroke(0.8.dp, c.borderSubtle),
+        color = vTrackBg,
+        border = BorderStroke(0.8.dp, if (translucent) c.border else c.borderSubtle),
     ) {
         Box(
             modifier = Modifier
@@ -504,25 +510,27 @@ fun VerticalCameraRuler(
                     cornerRadius = CornerRadius(needleH / 2f, needleH / 2f),
                 )
 
-                val fadeH = 24.dp.toPx()
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(surfaceBg, Color.Transparent),
-                        startY = 0f,
-                        endY = fadeH,
-                    ),
-                    topLeft = Offset.Zero,
-                    size = Size(w, fadeH),
-                )
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, surfaceBg),
-                        startY = h - fadeH,
-                        endY = h,
-                    ),
-                    topLeft = Offset(0f, h - fadeH),
-                    size = Size(w, fadeH),
-                )
+                if (!translucent) {
+                    val fadeH = 24.dp.toPx()
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(surfaceBg, Color.Transparent),
+                            startY = 0f,
+                            endY = fadeH,
+                        ),
+                        topLeft = Offset.Zero,
+                        size = Size(w, fadeH),
+                    )
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, surfaceBg),
+                            startY = h - fadeH,
+                            endY = h,
+                        ),
+                        topLeft = Offset(0f, h - fadeH),
+                        size = Size(w, fadeH),
+                    )
+                }
             }
         }
     }

@@ -110,6 +110,25 @@
             android:launchMode="singleTop"
             android:screenOrientation="user"
             android:windowSoftInputMode="adjustResize|stateHidden" />
+
+        <!-- 三点极轴对准（对标 N.I.N.A. TPPA）：三点测量 → 拟合极轴误差 → 手动调整 -->
+        <activity
+            android:name=".ui.PolarAlignActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"
+            android:exported="false"
+            android:label="三点极轴对准"
+            android:launchMode="singleTop"
+            android:screenOrientation="user"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
+
+        <!-- 赤道仪限位全局锁定：不可返回、长按 5 秒确认 -->
+        <activity
+            android:name=".ui.LimitLockoutActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"
+            android:exported="false"
+            android:label="限位告警"
+            android:launchMode="singleTask"
+            android:screenOrientation="user" />
     </application>
 
 </manifest>

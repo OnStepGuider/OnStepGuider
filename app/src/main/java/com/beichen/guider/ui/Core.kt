@@ -11,6 +11,10 @@ object Core {
     val client = OnStepClient()
     var engine: GuideEngine? = null
 
+    /** 天文相机控制器（MainActivity 创建时登记），三点对准页据此下发真实硬件曝光 */
+    @Volatile
+    var astroCam: com.beichen.guider.camera.astro.AstroCameraController? = null
+
     @Volatile
     var activeLinkName: String = ""
 

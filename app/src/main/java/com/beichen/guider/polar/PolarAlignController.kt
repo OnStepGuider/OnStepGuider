@@ -1,0 +1,393 @@
+package com.beichen.guider.polar
+
+import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.onstep.OnStepClient
+import com.beichen.guider.onstep.MountCmd
+import com.beichen.guider.onstep.OnStepCmd
+import com.beichen.guider.sky.SkyMath
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+/**
+ * 三点极轴对准流程控制器。
+ *
+ * 流程（对标 N.I.N.A. TPPA）：
+ *  1. 读站点经纬度 → 关跟踪（避免转动污染解析）→ 开恒星时跟踪 → Goto 起点；
+ *  2. **Goto 前先等相机当前曝光拍完**（避免拖影）；Goto 后轮询 :D 等到位 + 位置稳定，再解析第 1 点；
+ *     沿 RA 轴转 [pointSpacingDeg]（默认 15°）Goto 第 2 点并解析；再来一次得第 3 点；
+ *  3. 三点喂给 [PolarAlignSolver] 拟合极轴误差；
+ *  4. 修正阶段：持续解析当前视场（赤道仪跟踪中），每帧刷新高度/方位误差，用户拧螺丝直到达标。
+ *
+ * 演示模式（client.demoMode = true 且注入 DemoPlateSolver）：不接硬件也能完整跑通。
+ */
+class PolarAlignController(
+    private val client: OnStepClient,
+    private val plateSolver: PlateSolver,
+    private val scope: CoroutineScope,
+    private val onState: (State) -> Unit,
+    private val onLog: (String) -> Unit,
+    /** 限位被触发时的全局告警回调（让 MainActivity 弹出全屏锁定窗） */
+    private val onLimitTriggered: (String) -> Unit = {},
+) {
+    enum class Phase { IDLE, MEASURING, RESULT, CORRECTING, ERROR }
+
+    data class State(
+        val phase: Phase = Phase.IDLE,
+        val step: Int = 0,
+        val totalSteps: Int = 3,
+        val message: String = "",
+        val result: PolarAlignSolver.Result? = null,
+        val liveError: PolarAlignSolver.Result? = null,
+        val measuredPoints: List<PolarAlignSolver.SkyPoint> = emptyList(),
+    )
+
+    var latitudeDeg: Double = 30.0
+    var longitudeDeg: Double = 118.7
+    var focalMm: Double = 400.0
+    var pixelUm: Double = 3.75
+    var bin: Int = 1
+    var pointSpacingDeg: Double = 15.0
+    /** 单次曝光毫秒：Goto 前用来判断「相机是否还在曝光」，0 = 不等待 */
+    var exposureMs: Int = 1000
+    /** Goto 到位后的稳定等待（毫秒），在曝光完成后再叠加 */
+    var settleMs: Long = 400
+    /** Goto 最长等待时间，超时按已到位处理（防止个别固件 :D 不响应把流程卡死） */
+    var gotoTimeoutMs: Long = 45_000
+    /** 进入测量时自动关闭跟踪（避免跟踪中的转动污染解析）；NINA TPPA 也是停跟踪拍三点 */
+    var trackOffOnStart: Boolean = true
+
+    private var job: Job? = null
+    private val points = ArrayList<PolarAlignSolver.SkyPoint>()
+    private var startRaDeg = 0.0
+    private var startDecDeg = 0.0
+
+    fun start(raDeg: Double, decDeg: Double) {
+        stop()
+        if (!client.isReady()) {
+            emit(State(Phase.ERROR, message = "赤道仪未连接，请先到「连接」页连上（或开启演示模式）"))
+            return
+        }
+        startRaDeg = raDeg
+        startDecDeg = decDeg
+        points.clear()
+        job = scope.launch(Dispatchers.Default) {
+            try {
+                // 从赤道仪读取站点经纬度（:Gt/:Gg），读不到就用默认值
+                client.safeCmd(MountCmd.GET_LAT)?.let { parseDdMm(it) }?.let { if (abs(it) <= 90) latitudeDeg = it }
+                client.safeCmd(MountCmd.GET_LON)?.let { parseDdMm(it) }?.let { if (abs(it) <= 180) longitudeDeg = it }
+                if (plateSolver is DemoPlateSolver) {
+                    (plateSolver as DemoPlateSolver).latitudeDeg = latitudeDeg
+                    (plateSolver as DemoPlateSolver).lstHours = SkyMath.localSiderealHours(System.currentTimeMillis(), longitudeDeg)
+                }
+
+                // 测量三点期间关闭跟踪：赤道仪保持静止，解析的指向才对应名义天区
+                if (trackOffOnStart) {
+                    emit(State(Phase.MEASURING, 0, message = "关闭赤道仪跟踪…"))
+                    val off = client.safeCmd(MountCmd.TRACK_DISABLE)
+                    withContext(Dispatchers.Main) {
+                        onLog("已发送关闭跟踪 :Td（应答 ${off ?: "无"}）；三点期间赤道仪保持静止")
+                    }
+                } else {
+                    emit(State(Phase.MEASURING, 0, message = "开启恒星时跟踪…"))
+                    client.cmd(MountCmd.TRACK_ENABLE)
+                    client.cmd(MountCmd.RATE_SIDEREAL)
+                }
+                delay(200)
+
+                for (i in 0 until 3) {
+                    val targetRa = (startRaDeg + i * pointSpacingDeg + 360.0) % 360.0
+                    val targetDec = startDecDeg
+                    withContext(Dispatchers.Main) { onLog("第 ${i + 1}/3 点：Goto RA %.2f° Dec %.2f°".format(targetRa, targetDec)) }
+                    emit(State(Phase.MEASURING, i, message = "等待相机曝光结束…（第 ${i + 1} 点）"))
+                    val exposed = awaitExposureDone()
+                    if (!exposed) {
+                        emit(State(Phase.ERROR, i, message = "相机长时间无新帧，无法确认曝光结束：请先在导星页让相机正常出帧"))
+                        return@launch
+                    }
+                    emit(State(Phase.MEASURING, i, message = "正在 Goto 第 ${i + 1} 点…"))
+                    val gotoOk = goto(targetRa, targetDec)
+                    if (!gotoOk) return@launch   // goto 内部已 emit ERROR / 触发限位告警
+
+                    emit(State(Phase.MEASURING, i, message = "第 ${i + 1} 点：等待赤道仪到位并稳定…"))
+                    val settled = awaitSettled()
+                    withContext(Dispatchers.Main) {
+                        onLog(if (settled) "赤道仪已到位并稳定，开始解析第 ${i + 1} 点" else "等待到位超时，按当前位置解析第 ${i + 1} 点")
+                    }
+
+                    val p = solveFrame(targetRa, targetDec)
+                    if (p == null) {
+                        val why = (plateSolver as? CatalogPlateSolver)?.lastNote?.let { "（$it）" } ?: ""
+                        emit(State(Phase.ERROR, i, message = "第 ${i + 1} 点解析失败：请检查对焦/曝光，或换更亮的天区$why"))
+                        return@launch
+                    }
+                    points.add(p)
+                    emit(State(Phase.MEASURING, i + 1, message = "第 ${i + 1} 点解析成功"))
+                    withContext(Dispatchers.Main) { onLog("解析成功：RA %.3f° Dec %.3f°".format(p.raDeg, p.decDeg)) }
+                    delay(150)
+                }
+
+                val lst = SkyMath.localSiderealHours(System.currentTimeMillis(), longitudeDeg)
+                val result = PolarAlignSolver.solve(points, latitudeDeg, lst)
+                if (result == null) {
+                    emit(State(Phase.ERROR, 3, message = "三点拟合失败：测量点太接近或共线，请增大 RA 间隔"))
+                    return@launch
+                }
+                // 解析完成后恢复恒星时跟踪（修正阶段要跟踪着拧螺丝）
+                client.cmd(MountCmd.RATE_SIDEREAL)
+                client.cmd(MountCmd.TRACK_ENABLE)
+                emit(State(Phase.RESULT, 3, message = "三点测量完成", result = result, measuredPoints = points.toList()))
+                withContext(Dispatchers.Main) {
+                    onLog("拟合完成：总误差 %.1f′，高度 %.1f′，方位 %.1f′（已恢复跟踪）".format(
+                        result.totalErrorArcmin, result.altitudeErrorArcmin, result.azimuthErrorArcmin))
+                }
+            } catch (e: Exception) {
+                emit(State(Phase.ERROR, message = "出错：${e.message}"))
+            }
+        }
+    }
+
+    /**
+     * 结束极轴对齐工作：中止正在进行的测量/实时刷新，恢复恒星时跟踪。
+     * 无论当前处于哪个阶段都可调用（包括尚未开始测量）。
+     * @param onDone 回到主线程回调，UI 用它提示用户并返回主页面
+     */
+    fun finishAndRestoreTracking(onDone: (String) -> Unit = {}) {
+        stop()
+        job = scope.launch(Dispatchers.Default) {
+            val rate = client.safeCmd(MountCmd.RATE_SIDEREAL)
+            val track = client.safeCmd(MountCmd.TRACK_ENABLE)
+            val trackingNow = client.safeCmd(OnStepCmd.STATUS)?.let { OnStepCmd.parseStatus(it).tracking }
+            val msg = if (trackingNow == true) {
+                "已恢复恒星时跟踪（:Te 应答 ${track ?: "无"}）"
+            } else {
+                "已下发 :TQ/$rate 与 :Te/$track，未能确认跟踪状态，请检查赤道仪"
+            }
+            withContext(Dispatchers.Main) {
+                onLog(msg)
+                emit(State(Phase.IDLE, message = msg))
+                onDone(msg)
+            }
+        }
+    }
+
+    /**
+     * 自由选天区：输入方位角/高度角，换算成 RA/Dec 后 Goto。
+     * 赤道仪（GEM）只认赤道坐标，所以统一走 :Sr/:Sd/:MS。
+     * @return 成功 true；失败会 emit ERROR 并可能触发限位告警
+     */
+    fun gotoAltAz(azDeg: Double, altDeg: Double) {
+        if (!client.isReady()) {
+            emit(State(Phase.ERROR, message = "赤道仪未连接，无法 Goto"))
+            return
+        }
+        stop()
+        job = scope.launch(Dispatchers.Default) {
+            try {
+                client.safeCmd(MountCmd.GET_LAT)?.let { parseDdMm(it) }?.let { if (abs(it) <= 90) latitudeDeg = it }
+                client.safeCmd(MountCmd.GET_LON)?.let { parseDdMm(it) }?.let { if (abs(it) <= 180) longitudeDeg = it }
+                val lst = SkyMath.localSiderealHours(System.currentTimeMillis(), longitudeDeg)
+                val (ra, dec) = SkyMath.raDecFromAltAz(altDeg, azDeg, lst, latitudeDeg)
+                withContext(Dispatchers.Main) {
+                    onLog("自由选天区：Az %.1f° Alt %.1f° → RA %.2f° Dec %.2f°（LST %.2f h）".format(azDeg, altDeg, ra, dec, lst))
+                }
+                emit(State(Phase.MEASURING, 0, message = "等待相机曝光结束…"))
+                if (!awaitExposureDone()) {
+                    emit(State(Phase.ERROR, message = "相机长时间无新帧，无法确认曝光结束"))
+                    return@launch
+                }
+                if (!goto(ra, dec)) return@launch
+                val settled = awaitSettled()
+                emit(State(
+                    Phase.RESULT, 3,
+                    message = if (settled) "已 Goto 到 Az %.1f° Alt %.1f° 并到位".format(azDeg, altDeg)
+                              else "已发出 Goto，到位确认超时（Az %.1f° Alt %.1f°）".format(azDeg, altDeg),
+                ))
+                withContext(Dispatchers.Main) { onLog("自由选天区 Goto 完成（settled=$settled）") }
+            } catch (e: Exception) {
+                emit(State(Phase.ERROR, message = "自由选天区出错：${e.message}"))
+            }
+        }
+    }
+
+    fun startCorrection() {
+        stop()
+        job = scope.launch(Dispatchers.Default) {
+            // 修正阶段需要赤道仪跟踪着绕极轴走，星点才会画出极轴圆
+            client.cmd(MountCmd.RATE_SIDEREAL)
+            client.cmd(MountCmd.TRACK_ENABLE)
+            while (isActive) {
+                // 三个名义天区固定不动，按当前极轴状态重新解析三点并拟合。
+                val fresh = ArrayList<PolarAlignSolver.SkyPoint>(3)
+                var ok = true
+                for (i in 0 until 3) {
+                    val ra = (startRaDeg + i * pointSpacingDeg + 360.0) % 360.0
+                    val dec = startDecDeg
+                    val p = solveFrame(ra, dec)
+                    if (p == null) { ok = false; break }
+                    fresh.add(p)
+                }
+                if (ok) {
+                    val lst = SkyMath.localSiderealHours(System.currentTimeMillis(), longitudeDeg)
+                    val live = PolarAlignSolver.solve(fresh, latitudeDeg, lst)
+                    emit(State(Phase.CORRECTING, 3, message = "持续解析中…", result = live, liveError = live))
+                } else {
+                    emit(State(Phase.CORRECTING, 3, message = "解析失败，稍后重试"))
+                }
+                delay(1200)
+            }
+        }
+    }
+
+    fun demoSetError(altArcmin: Double, azArcmin: Double) {
+        if (plateSolver is DemoPlateSolver) {
+            (plateSolver as DemoPlateSolver).altErrorArcmin = altArcmin
+            (plateSolver as DemoPlateSolver).azErrorArcmin = azArcmin
+        }
+    }
+
+    /**
+     * 等待相机把当前这一帧曝光拍完：记录当前帧序号，等到出现「更新的帧」（seq 增加），
+     * 说明上一帧已读出、曝光周期翻转，此时再发 GOTO 不会踩在曝光中途。
+     * 相机没在出帧（无 FrameHub.latest）时，等待一个曝光周期的超时后返回 false。
+     */
+    private suspend fun awaitExposureDone(): Boolean {
+        if (exposureMs <= 0) return true
+        val startSeq = FrameHub.latest?.seq
+        if (startSeq == null) {
+            // 演示模式 / 相机未启动：FrameHub 无帧。演示模式直接放行（合成帧不需要等）。
+            if (client.demoMode) return true
+            withContext(Dispatchers.Main) { onLog("FrameHub 暂无帧，等待相机出帧（最多 ${exposureMs}ms）…") }
+            val deadline = System.currentTimeMillis() + exposureMs.toLong()
+            while (System.currentTimeMillis() < deadline && currentCoroutineContext().isActive) {
+                if (FrameHub.latest != null) return true
+                delay(100)
+            }
+            return false
+        }
+        val timeout = exposureMs.toLong() + 6000L
+        val deadline = System.currentTimeMillis() + timeout
+        withContext(Dispatchers.Main) {
+            onLog("等待当前曝光结束（曝光 ${exposureMs}ms，当前帧 seq=$startSeq）…")
+        }
+        while (System.currentTimeMillis() < deadline && currentCoroutineContext().isActive) {
+            val cur = FrameHub.latest
+            if (cur != null && cur.seq > startSeq) {
+                withContext(Dispatchers.Main) { onLog("上一帧曝光已完成（新帧 seq=${cur.seq}），可以 Goto") }
+                return true
+            }
+            delay(80)
+        }
+        // 超时：可能是长曝光还没到，按「已等够一个曝光周期」放行，避免流程死锁
+        withContext(Dispatchers.Main) { onLog("等待曝光超时（${timeout}ms），按已结束处理") }
+        return true
+    }
+
+    /** 发 Goto 命令，检查返回码（限位码触发全局告警）；返回 false 表示流程应中止 */
+    private suspend fun goto(raDeg: Double, decDeg: Double): Boolean {
+        val sr = client.safeCmd(MountCmd.setTargetRa(raDeg / 15.0))
+        val sd = client.safeCmd(MountCmd.setTargetDec(decDeg))
+        val ms = client.safeCmd(MountCmd.GOTO)
+        val res = MountCmd.gotoResult(ms ?: "")
+        if (res != null && res.isLimit) {
+            val reason = when (res) {
+                MountCmd.GotoResult.BELOW_HORIZON -> "低于地平限位"
+                MountCmd.GotoResult.OVERHEAD -> "超过天顶限位"
+                MountCmd.GotoResult.LIMIT_ERROR -> "超出限位"
+                else -> "限位触发"
+            }
+            withContext(Dispatchers.Main) {
+                onLog("Goto 被拒绝：$reason（:MS 返回 ${ms}）")
+                onLimitTriggered("$reason：Goto 目标 RA %.2f° Dec %.2f°".format(raDeg, decDeg))
+            }
+            emit(State(Phase.ERROR, message = "Goto 被赤道仪拒绝：$reason，请检查限位设置"))
+            return false
+        }
+        if (res == MountCmd.GotoResult.HARDWARE_FAULT) {
+            emit(State(Phase.ERROR, message = "赤道仪报硬件故障（:MS 返回 ${ms}），请立即检查"))
+            return false
+        }
+        withContext(Dispatchers.Main) {
+            onLog("Goto 已发出：:Sr=$sr :Sd=$sd :MS=$ms")
+        }
+        return true
+    }
+
+    /**
+     * 等到位：轮询 :D（IS_MOVING），返回 0（或 N/n 表示未回转）即停止；再确认 :GR/:GD 连续两次一致。
+     * 超时按已到位处理，避免个别固件 :D 无响应卡死。
+     */
+    private suspend fun awaitSettled(): Boolean {
+        if (client.demoMode) return true  // 模拟赤道仪瞬间到位
+        var lastRa: String? = null
+        var lastDec: String? = null
+        var stableCount = 0
+        val deadline = System.currentTimeMillis() + gotoTimeoutMs
+        while (System.currentTimeMillis() < deadline && currentCoroutineContext().isActive) {
+            val d = client.safeCmd(MountCmd.IS_MOVING, timeoutMs = 1200)?.trim()?.trimEnd('#')
+            val moving = d != null && d != "0" && d != "N" && d != "n" && d.isNotEmpty()
+            val ra = client.safeCmd(MountCmd.GET_RA, timeoutMs = 1200)?.trim()
+            val dec = client.safeCmd(MountCmd.GET_DEC, timeoutMs = 1200)?.trim()
+            if (!moving && ra != null && dec != null) {
+                if (ra == lastRa && dec == lastDec) stableCount++ else stableCount = 0
+                lastRa = ra; lastDec = dec
+                if (stableCount >= 2) {
+                    withContext(Dispatchers.Main) { onLog("Goto 到位：:D=$d RA=$ra Dec=$dec（连续稳定）") }
+                    delay(settleMs)
+                    return true
+                }
+            } else {
+                stableCount = 0
+            }
+            delay(250)
+        }
+        return false
+    }
+
+    private suspend fun solveFrame(approxRa: Double, approxDec: Double): PolarAlignSolver.SkyPoint? {
+        val frame = FrameHub.latest
+        val luma = frame?.data ?: ByteArray(640 * 480)
+        val result = withContext(Dispatchers.IO) {
+            plateSolver.solve(
+                luma = luma,
+                width = frame?.width ?: 640,
+                height = frame?.height ?: 480,
+                focalMm = focalMm,
+                pixelUm = pixelUm,
+                bin = bin,
+                approxRaDeg = approxRa,
+                approxDecDeg = approxDec,
+            )
+        }
+        return result?.center
+    }
+
+    /** 解析 OnStep 经纬度回包：±DD*MM[.m] → 度 */
+    private fun parseDdMm(text: String): Double? {
+        val t = text.trim()
+        if (t.isEmpty()) return null
+        val neg = t.startsWith("-")
+        val body = t.removePrefix("+").removePrefix("-")
+        val parts = body.split("*")
+        if (parts.isEmpty()) return null
+        val deg = parts[0].toDoubleOrNull() ?: return null
+        val min = parts.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+        val v = deg + min / 60.0
+        return if (neg) -v else v
+    }
+
+    fun stop() {
+        job?.cancel()
+        job = null
+    }
+
+    private fun emit(s: State) {
+        scope.launch(Dispatchers.Main) { onState(s) }
+    }
+}

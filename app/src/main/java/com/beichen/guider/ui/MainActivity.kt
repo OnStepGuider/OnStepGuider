@@ -363,7 +363,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         setContentView(b.root)
         b.previewBox.clipToOutline = true
         prefs = Prefs(this)
+        // 限位全局告警：初始化并启动后台 :GU 轮询（限位错误码 1/2/6 会拉起全屏锁定页）
+        com.beichen.guider.ui.LimitAlarm.init(this)
+        com.beichen.guider.ui.LimitAlarm.startPolling(Core.client, lifecycleScope)
         astroCam = AstroCameraController(applicationContext).apply {
+            Core.astroCam = this
             onStateChanged = { opened, caps, msg ->
                 runOnUiThread {
                     if (msg != null) appendLog("天文相机：$msg")
@@ -1907,6 +1911,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         cam = null
         astroCam?.close()
         astroCam = null
+        Core.astroCam = null
         engine.stop()
         server.stop()
         Core.client.onLog = null
@@ -3076,6 +3081,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             onStarMonitor = { showStarMonitor() },
             onCalibData = { showCalibrationData() },
             onAssistant = { showAssistantChoice() },
+            onPolarAlign = { startActivity(Intent(this@MainActivity, PolarAlignActivity::class.java)) },
             onDeviceProfiles = { showDeviceProfiles() },
             onRecalibrate = {
                 if (!Core.client.isReady()) {

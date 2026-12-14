@@ -37,6 +37,7 @@ private fun previewCallbacks() = MainOverlayCallbacks(
     onStarMonitor = {},
     onCalibData = {},
     onAssistant = {},
+    onPolarAlign = {},
     onDeviceProfiles = {},
     onRecalibrate = {},
     onClearCalibration = {},

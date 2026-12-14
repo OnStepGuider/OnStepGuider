@@ -103,6 +103,39 @@ object MountCmd {
     const val SYNC = ":CM"
     const val IS_MOVING = ":D"
 
+    // 地平坐标 GOTO（AltAz mount）：:Sa[sDD*MM]# 设高度、:Sz[DDD*MM]# 设方位、:MA# 开始 Goto
+    //   → Goto.command.cpp；仅地平式/ALTALT 赤道仪支持，GEM 用 :Sr/:Sd/:MS
+    fun setTargetAlt(deg: Double) = ":Sa" + dmsString(deg, degDigits = 2)
+    fun setTargetAz(deg: Double) = ":Sz" + dmsString(deg, degDigits = 3)
+    const val GOTO_ALTAZ = ":MA"
+
+    /**
+     * 解析 :MS# / :MA# 的返回码（OnStep Goto.command.cpp）。
+     * 返回 null 表示无法识别（不同固件回包可能是 "1#"/"0"/空）。
+     * 1=低于地平限位 2=超过天顶限位 6=超出限位 → 都应触发限位告警。
+     */
+    fun gotoResult(raw: String): GotoResult? {
+        val code = raw.trim().trimEnd('#').toIntOrNull() ?: return null
+        return when (code) {
+            0 -> GotoResult.STARTED
+            1 -> GotoResult.BELOW_HORIZON
+            2 -> GotoResult.OVERHEAD
+            3 -> GotoResult.STANDBY
+            4 -> GotoResult.PARKED
+            5 -> GotoResult.GOTO_IN_PROGRESS
+            6 -> GotoResult.LIMIT_ERROR
+            7 -> GotoResult.HARDWARE_FAULT
+            8 -> GotoResult.ALREADY_MOVING
+            else -> GotoResult.UNKNOWN
+        }
+    }
+
+    enum class GotoResult(val isLimit: Boolean) {
+        STARTED(false), BELOW_HORIZON(true), OVERHEAD(true), LIMIT_ERROR(true),
+        STANDBY(false), PARKED(false), GOTO_IN_PROGRESS(false),
+        HARDWARE_FAULT(false), ALREADY_MOVING(false), UNKNOWN(false),
+    }
+
     // Goto 速度档位 :SX93,[n]#（1=200% 2=150% 3=100% 4=75% 5=50%）→ Goto.command.cpp:505-522
     fun setGotoSpeedPreset(n: Int) = ":SX93,$n"
 

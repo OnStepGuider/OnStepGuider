@@ -114,11 +114,21 @@ object OnStepCmd {
     fun parseStatus(raw: String): Status {
         val s = raw.trim()
         val letters = s.filter { it.isLetter() }
-        // 末尾固定三位数字：脉冲导星档、导星档、错误码（Status.command.cpp:86-89）
-        val tail = s.takeLast(3).filter { it.isDigit() }
-        val pulse = tail.getOrNull(0)?.digitToInt()
-        val guide = tail.getOrNull(1)?.digitToInt()
-        val err = tail.getOrNull(2)?.digitToInt()
+        // Status.command.cpp:86-90 末尾依次追加：脉冲导星档、导星档、通用错误码。
+        // 固件写的是 '0' + errorCode，因此错误码 10..15 会变成 ':' ';' '<' '=' '>' '?'，
+        // 不能简单用 digitToInt()（会抛 NumberFormatException）。
+        val tail = s.takeLast(3)
+        fun code(c: Char?): Int? {
+            if (c == null) return null
+            return when (c) {
+                in '0'..'9' -> c - '0'
+                in ':'..'?' -> c - ':' + 10
+                else -> null
+            }
+        }
+        val pulse = code(tail.getOrNull(0))
+        val guide = code(tail.getOrNull(1))
+        val err = code(tail.getOrNull(2))
         val rate = when {
             s.contains('(') -> TrackingRate.LUNAR
             letters.contains('O') -> TrackingRate.SOLAR

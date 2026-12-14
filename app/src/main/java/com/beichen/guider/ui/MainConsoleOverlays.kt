@@ -187,6 +187,7 @@ data class MainOverlayCallbacks(
     val onStarMonitor: () -> Unit,
     val onCalibData: () -> Unit,
     val onAssistant: () -> Unit,
+    val onPolarAlign: () -> Unit,
     val onDeviceProfiles: () -> Unit,
     val onRecalibrate: () -> Unit,
     val onClearCalibration: () -> Unit,
@@ -888,20 +889,20 @@ private fun MainToolsSheetBody(
         )
         ToolGridRow(
             ToolItem("导星助手", "漂移与空程", Icons.Rounded.AutoGraph) { state.toolsOpen = false; cb.onAssistant() },
-            ToolItem("重新校准", "强制重跑校准", Icons.Rounded.Refresh) { state.toolsOpen = false; cb.onRecalibrate() },
+            ToolItem("三点极轴", "极轴误差与调整", Icons.Rounded.Explore) { state.toolsOpen = false; cb.onPolarAlign() },
         )
         ToolGridRow(
+            ToolItem("重新校准", "强制重跑校准", Icons.Rounded.Refresh) { state.toolsOpen = false; cb.onRecalibrate() },
             ToolItem("清除星点", "重新锁星", Icons.Rounded.DeleteSweep) { state.toolsOpen = false; cb.onClearStars() },
-            ToolItem("恢复恒星时", "发送 :TQ#", Icons.Rounded.PlayArrow) { state.toolsOpen = false; cb.onResumeSidereal() },
         )
 
         SectionHeader(title = "赤道仪控制")
-        ToolTile(
+        ToolGridRow(
+            ToolItem("恢复恒星时", "发送 :TQ#", Icons.Rounded.PlayArrow) { state.toolsOpen = false; cb.onResumeSidereal() },
             ToolItem("停止恒星时跟踪", "关闭电机跟踪 (:Td#)", Icons.Rounded.StopCircle, danger = true) {
                 state.toolsOpen = false
                 state.stopTrackConfirm = true
             },
-            modifier = Modifier.fillMaxWidth(),
         )
     }
 }

@@ -17,3 +17,6 @@
 /app_*.png
 /pa_*.png
 
+
+# 图标生成中间原图（不入库）
+/generated-images/

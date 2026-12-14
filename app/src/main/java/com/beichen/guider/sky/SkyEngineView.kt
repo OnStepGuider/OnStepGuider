@@ -310,6 +310,29 @@ class SkyEngineView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTexture
     }
 
     fun pick(x: Float, y: Float): SkyObj? {
+        // 望远镜指向准星（红色十字圆环）也可点选：命中时生成一个代表当前赤道仪指向的
+        // 伪目标，复用现有目标信息卡显示 RA/Dec/Alt/Az。名称用图集里已有的「望远镜」
+        // 以保证选中标签能正常绘制；星等在 ±30 之外让信息卡显示「—」而非错误星等。
+        if (mountRa.isFinite() && mountDec.isFinite() && vw > 0 && vh > 0) {
+            val scale = SkyMath.planeScale(vw, vh, fovDeg)
+            val rp = screen(
+                mountRa, mountDec, vw, vh, scale,
+                activeCameraBasis(), lstHours, latDeg, allowBelow = true,
+            )
+            if (rp != null) {
+                val rr = dp(22).toFloat()
+                if ((rp.first - x) * (rp.first - x) + (rp.second - y) * (rp.second - y) <= rr * rr) {
+                    return SkyObj(
+                        name = "望远镜",
+                        sub = "赤道仪当前指向",
+                        ra = mountRa,
+                        dec = mountDec,
+                        mag = 99.0,
+                        isStar = false,
+                    )
+                }
+            }
+        }
         val r = dp(30).toFloat()
         val r2 = r * r
         var best: Hit? = null
@@ -1402,7 +1425,14 @@ class SkyEngineView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTexture
         flushQuads(frameW, frameH, texLabel)
     }
 
-    /** 赤道仪已连接时，在天球上绘制当前望远镜指向准星 */
+    /**
+     * 赤道仪已连接时，在天球上绘制当前望远镜指向准星。
+     *
+     * 样式参考用户提供的准星图：
+     *  - 红色：外圆 + 四向长十字臂 + 中心横向椭圆（机械/指向轮廓）
+     *  - 蓝色：3×3 采样节点网格（外框 + 中线 + 8 个小圆点）
+     * 分两批 flush，红色作为主体、蓝色节点覆盖其上。
+     */
     private fun drawMountReticle(
         frameW: Int,
         frameH: Int,
@@ -1415,14 +1445,35 @@ class SkyEngineView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTexture
         val mDec = mountDec
         if (!mRa.isFinite() || !mDec.isFinite()) return
         val p = screen(mRa, mDec, frameW, frameH, scale, basis, lst, lat, allowBelow = true) ?: return
-        val rOuter = dp(13).toFloat()
-        val rInner = dp(5).toFloat()
-        addCircle(p.first, p.second, rOuter, steps = 36)
-        addLine(p.first - rOuter - dp(5), p.second, p.first - rInner, p.second)
-        addLine(p.first + rInner, p.second, p.first + rOuter + dp(5), p.second)
-        addLine(p.first, p.second - rOuter - dp(5), p.first, p.second - rInner)
-        addLine(p.first, p.second + rInner, p.first, p.second + rOuter + dp(5))
-        flushLines(frameW, frameH, 0xEE5CE1E6.toInt())
+        val cx = p.first
+        val cy = p.second
+        val rOuter = dp(14).toFloat()
+        val arm = dp(9).toFloat()
+
+        // --- 红色主体：外圆、十字长臂、中心椭圆 ---
+        addCircle(cx, cy, rOuter, steps = 48)
+        addLine(cx - rOuter - arm, cy, cx + rOuter + arm, cy)
+        addLine(cx, cy - rOuter - arm, cx, cy + rOuter + arm)
+        addEllipse(cx, cy, rOuter * 0.52f, rOuter * 0.31f, angleDeg = 0.0, steps = 40)
+        flushLines(frameW, frameH, 0xFFFF4136.toInt())
+
+        // --- 蓝色采样网格：外框 + 中线 + 8 个节点圆点 ---
+        val hx = rOuter * 0.46f
+        val hy = rOuter * 0.34f
+        addLine(cx - hx, cy - hy, cx + hx, cy - hy)
+        addLine(cx + hx, cy - hy, cx + hx, cy + hy)
+        addLine(cx + hx, cy + hy, cx - hx, cy + hy)
+        addLine(cx - hx, cy + hy, cx - hx, cy - hy)
+        addLine(cx - hx, cy, cx + hx, cy)
+        addLine(cx, cy - hy, cx, cy + hy)
+        val nodeR = (dp(2) * 0.85f)
+        for (sx in -1..1) {
+            for (sy in -1..1) {
+                if (sx == 0 && sy == 0) continue
+                addCircle(cx + sx * hx, cy + sy * hy, nodeR, steps = 10)
+            }
+        }
+        flushLines(frameW, frameH, 0xFF64C8FA.toInt())
     }
 
     private fun drawSelection(

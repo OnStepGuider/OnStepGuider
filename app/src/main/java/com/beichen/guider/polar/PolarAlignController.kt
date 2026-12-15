@@ -46,6 +46,14 @@ class PolarAlignController(
         val result: PolarAlignSolver.Result? = null,
         val liveError: PolarAlignSolver.Result? = null,
         val measuredPoints: List<PolarAlignSolver.SkyPoint> = emptyList(),
+        /** 靛空台移植：误差瞄准镜（1-2-5-10 阶梯） */
+        val reticle: NinaCorrection.Reticle? = null,
+        /** 修正视场靠近正东/正西（方位螺丝几乎不动，残差不可靠） */
+        val nearEastWest: Boolean = false,
+        /** 连续两次 ≤ 容差，自动完成 */
+        val autoCompleted: Boolean = false,
+        /** 连续估计不稳定（病态/无解） */
+        val unstable: Boolean = false,
     )
 
     var latitudeDeg: Double = 30.0
@@ -63,8 +71,26 @@ class PolarAlignController(
     /** 进入测量时自动关闭跟踪（避免跟踪中的转动污染解析）；NINA TPPA 也是停跟踪拍三点 */
     var trackOffOnStart: Boolean = true
 
+    // ---- 靛空台 / NINA TPPA 移植参数 ----
+    /** 真极(true)/折射极(false)：true 以几何天极为参考，false 以折射抬升后的天极为参考 */
+    var correctForRefraction: Boolean = true
+    /** 大气折射参数（气压/温度/湿度/波长），默认标准大气 */
+    var refractionParams: NinaAstro.RefractionParams = NinaAstro.RefractionParams.STANDARD
+    /** 修正阶段容差（角分）；>0 时连续两次误差 ≤ 容差自动完成，0 = 手动一直刷新 */
+    var toleranceArcMin: Double = 1.0
+
+    /** 最近一次三点测定（供连续修正阶段作为前向模型种子） */
+    private var ninaDetermination: NinaPolarMath.Determination? = null
+    /** 连续误差估计的种子（跨帧沿用上一次结果） */
+    private var seedAzDeg: Double = 0.0
+    private var seedAltDeg: Double = 0.0
+    /** 瞄准镜刻度跨帧保持，误差变小时不跳变 */
+    private var reticleStepArcMin: Double = 0.0
+
     private var job: Job? = null
     private val points = ArrayList<PolarAlignSolver.SkyPoint>()
+    /** 带观测时刻的解析点（靛空台算法需要 J2000 + 历元做视位置归算） */
+    private val timedPoints = ArrayList<NinaPolarMath.SolvePoint>()
     private var startRaDeg = 0.0
     private var startDecDeg = 0.0
 
@@ -77,6 +103,9 @@ class PolarAlignController(
         startRaDeg = raDeg
         startDecDeg = decDeg
         points.clear()
+        timedPoints.clear()
+        val site = NinaAstro.Site(latitudeDeg, longitudeDeg, 0.0)
+        val measureEpoch = System.currentTimeMillis()
         job = scope.launch(Dispatchers.Default) {
             try {
                 // 从赤道仪读取站点经纬度（:Gt/:Gg），读不到就用默认值
@@ -87,8 +116,14 @@ class PolarAlignController(
                     if (abs(eastDeg) <= 180) longitudeDeg = eastDeg
                 }
                 if (plateSolver is DemoPlateSolver) {
-                    (plateSolver as DemoPlateSolver).latitudeDeg = latitudeDeg
-                    (plateSolver as DemoPlateSolver).lstHours = SkyMath.localSiderealHours(System.currentTimeMillis(), longitudeDeg)
+                    (plateSolver as DemoPlateSolver).apply {
+                        this.latitudeDeg = this@PolarAlignController.latitudeDeg
+                        this.longitudeDeg = this@PolarAlignController.longitudeDeg
+                        this.startRaDeg = raDeg
+                        this.startDecDeg = decDeg
+                        this.epochMillis = measureEpoch
+                        this.mode = DemoPlateSolver.Mode.MEASURE
+                    }
                 }
 
                 // 测量三点期间关闭跟踪：赤道仪保持静止，解析的指向才对应名义天区
@@ -132,21 +167,56 @@ class PolarAlignController(
                         return@launch
                     }
                     points.add(p)
+                    // 真实模式：三点间隔数分钟，地球自转改变地平指向，每点必须用【自己的观测历元】。
+                    // 若统一用 measureEpoch，等于假设三点同一瞬间拍摄，会引入约 0.8′ 的系统偏差。
+                    // 演示模式：合成模型按固定历元生成，必须继续用 measureEpoch 才能精确回收注入误差。
+                    val pointEpoch = if (plateSolver is DemoPlateSolver) measureEpoch else System.currentTimeMillis()
+                    timedPoints.add(NinaPolarMath.SolvePoint(p.raDeg, p.decDeg, pointEpoch))
                     emit(State(Phase.MEASURING, i + 1, message = "第 ${i + 1} 点解析成功"))
                     withContext(Dispatchers.Main) { onLog("解析成功：RA %.3f° Dec %.3f°".format(p.raDeg, p.decDeg)) }
                     delay(150)
                 }
 
-                val lst = SkyMath.localSiderealHours(System.currentTimeMillis(), longitudeDeg)
-                val result = PolarAlignSolver.solve(points, latitudeDeg, lst)
-                if (result == null) {
+                // 靛空台 / NINA TPPA 求解（视位置归算 + 折射极/真极 + 退化告警）
+                // 演示模式：合成走纯几何，determine 也必须用 GEOMETRIC，否则低空时
+                // 「加折射→旋转→去折射」链不可逆，误差被放大到几千角分。
+                // 真实模式：仍用真实折射参数（NINA TPPA 的物理设计）。
+                val localSite = NinaAstro.Site(latitudeDeg, longitudeDeg, 0.0)
+                val effectiveRefraction = if (plateSolver is DemoPlateSolver)
+                    NinaAstro.RefractionParams.GEOMETRIC else refractionParams
+                val determination = NinaPolarMath.determine(
+                    timedPoints, localSite, effectiveRefraction, correctForRefraction, timedPoints.last(),
+                )
+                if (determination == null) {
                     emit(State(Phase.ERROR, 3, message = "三点拟合失败：测量点太接近或共线，请增大 RA 间隔"))
                     return@launch
                 }
+                ninaDetermination = determination
+                // 连续修正的种子 = 初始误差
+                seedAzDeg = determination.initial.azimuthErrorDeg
+                seedAltDeg = determination.initial.altitudeErrorDeg
+                reticleStepArcMin = NinaCorrection.Reticle.from(determination.initial, latitudeDeg).stepArcMin
+                val result = toLegacyResult(determination.initial)
+
+                // 退化告警：赤纬跨度、初始误差过大
+                val warn = when {
+                    determination.initialErrorHuge -> "初始误差 >10°，拟合可能不可靠：请先把极轴粗调接近天极，再重测"
+                    determination.initialErrorLarge -> "初始误差 >2°：建议先粗调极轴，精度会更好"
+                    determination.declinationSpreadLarge -> "三点赤纬跨度 >2″：确认沿赤经轴取点、赤纬锁定"
+                    else -> null
+                }
+                if (warn != null) withContext(Dispatchers.Main) { onLog("⚠ $warn") }
+
                 // 解析完成后恢复恒星时跟踪（修正阶段要跟踪着拧螺丝）
                 client.cmd(MountCmd.RATE_SIDEREAL)
                 client.cmd(MountCmd.TRACK_ENABLE)
-                emit(State(Phase.RESULT, 3, message = "三点测量完成", result = result, measuredPoints = points.toList()))
+                emit(State(
+                    Phase.RESULT, 3,
+                    message = warn ?: "三点测量完成",
+                    result = result, measuredPoints = points.toList(),
+                    reticle = NinaCorrection.Reticle.from(determination.initial, latitudeDeg, reticleStepArcMin),
+                    nearEastWest = false,
+                ))
                 withContext(Dispatchers.Main) {
                     onLog("拟合完成：总误差 %.1f′，高度 %.1f′，方位 %.1f′（已恢复跟踪）".format(
                         result.totalErrorArcmin, result.altitudeErrorArcmin, result.azimuthErrorArcmin))
@@ -241,40 +311,106 @@ class PolarAlignController(
         }
     }
 
+    /**
+     * 修正阶段 —— 靛空台/NINA TPPA 连续误差估计：
+     * 赤道仪跟踪着参考视场，用户拧高度/方位螺丝，每来一帧解析就用阻尼 Gauss-Newton 反解
+     * 「当前还剩多少方位/高度误差」，种子沿用上一帧。连续两次 ≤ 容差自动完成。
+     * 参考视场靠近正东/正西时方位螺丝几乎不动，给出告警。
+     */
     fun startCorrection() {
+        val det = ninaDetermination
+        if (det == null) {
+            emit(State(Phase.ERROR, message = "请先完成三点测量，再进入调整模式"))
+            return
+        }
         stop()
+        // 演示模式：让解析器按「参考视场 + 当前注入误差」合成当前帧
+        if (plateSolver is DemoPlateSolver) {
+            (plateSolver as DemoPlateSolver).apply {
+                this.mode = DemoPlateSolver.Mode.CORRECT
+                this.referenceFrame = det.referenceFrame
+                this.initialAzErrDeg = det.initial.azimuthErrorDeg
+                this.initialAltErrDeg = det.initial.altitudeErrorDeg
+            }
+        }
+        val gate = NinaCorrection.ToleranceGate(toleranceArcMin)
         job = scope.launch(Dispatchers.Default) {
             try {
-            // 修正阶段需要赤道仪跟踪着绕极轴走，星点才会画出极轴圆
-            // 用 safeCmd：cmd 在链路断开时会抛 IOException，未捕获会直接崩进程。
-            client.safeCmd(MountCmd.RATE_SIDEREAL)
-            client.safeCmd(MountCmd.TRACK_ENABLE)
-            while (isActive) {
-                // 三个名义天区固定不动，按当前极轴状态重新解析三点并拟合。
-                val fresh = ArrayList<PolarAlignSolver.SkyPoint>(3)
-                var ok = true
-                for (i in 0 until 3) {
-                    val ra = (startRaDeg + i * pointSpacingDeg + 360.0) % 360.0
-                    val dec = startDecDeg
-                    val p = solveFrame(ra, dec)
-                    if (p == null) { ok = false; break }
-                    fresh.add(p)
+                // 用 safeCmd：cmd 在链路断开时会抛 IOException，未捕获会直接崩进程。
+                client.safeCmd(MountCmd.RATE_SIDEREAL)
+                client.safeCmd(MountCmd.TRACK_ENABLE)
+                val localSite = NinaAstro.Site(latitudeDeg, longitudeDeg, 0.0)
+                val refRa = det.referenceFrame.raDeg
+                val refDec = det.referenceFrame.decDeg
+                var stableStep = if (reticleStepArcMin > 0) reticleStepArcMin
+                                 else NinaCorrection.Reticle.from(det.initial, latitudeDeg).stepArcMin
+                while (isActive) {
+                    val p = solveFrame(refRa, refDec)
+                    if (p == null) {
+                        emit(State(Phase.CORRECTING, 3, message = "解析失败，稍后重试", unstable = true))
+                        delay(1200)
+                        continue
+                    }
+                    // 演示模式下解析器按固定历元合成，frame 必须用同一历元；真实模式用当前时刻
+                    val frameEpoch = if (plateSolver is DemoPlateSolver) (plateSolver as DemoPlateSolver).epochMillis
+                                     else System.currentTimeMillis()
+                    val frame = NinaPolarMath.SolvePoint(p.raDeg, p.decDeg, frameEpoch)
+                    val est = NinaContinuousEstimator.estimate(det, frame, seedAzDeg, seedAltDeg, localSite)
+                    if (!est.success) {
+                        gate.reset()
+                        emit(State(Phase.CORRECTING, 3, message = "估计不稳定（视场接近正东/正西或收敛病态），稍后重试", unstable = true))
+                        delay(1200)
+                        continue
+                    }
+                    seedAzDeg = est.azimuthErrorDeg
+                    seedAltDeg = est.altitudeErrorDeg
+                    val residual = det.resultForResidual(seedAzDeg, seedAltDeg)
+                    val fieldInfo = det.correctionFieldInfo(frame, localSite)
+                    val reticle = NinaCorrection.Reticle.from(residual, latitudeDeg, stableStep)
+                    stableStep = reticle.stepArcMin
+                    reticleStepArcMin = stableStep
+                    val live = toLegacyResult(residual)
+                    val done = gate.accept(residual.totalErrorArcMin)
+                    val msg = when {
+                        done -> "✓ 已达标（连续两次 ≤ ${toleranceArcMin}′），极轴调整完成"
+                        fieldInfo.nearEastWest -> "⚠ 视场距正东/正西仅 %.1f°，方位螺丝几乎不动，请换天区".format(fieldInfo.distanceToEastWestDeg)
+                        else -> "实时误差刷新中（残余 %.2f′）".format(residual.totalErrorArcMin)
+                    }
+                    emit(State(
+                        Phase.CORRECTING, 3, message = msg,
+                        result = live, liveError = live,
+                        reticle = reticle, nearEastWest = fieldInfo.nearEastWest, autoCompleted = done,
+                    ))
+                    if (done) break
+                    delay(1200)
                 }
-                if (ok) {
-                    val lst = SkyMath.localSiderealHours(System.currentTimeMillis(), longitudeDeg)
-                    val live = PolarAlignSolver.solve(fresh, latitudeDeg, lst)
-                    emit(State(Phase.CORRECTING, 3, message = "持续解析中…", result = live, liveError = live))
-                } else {
-                    emit(State(Phase.CORRECTING, 3, message = "解析失败，稍后重试"))
-                }
-                delay(1200)
-            }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 emit(State(Phase.ERROR, message = "调整模式出错：${e.javaClass.simpleName}: ${e.message}"))
             }
         }
+    }
+
+    /** 把靛空台/NINA 误差结果转换成 UI 既有的 PolarAlignSolver.Result 形态 */
+    private fun toLegacyResult(r: NinaPolarMath.AlignmentResult): PolarAlignSolver.Result {
+        // 拟合出的极轴：由「天极 + (高度误差, 方位误差)」得到观测地平位置，再转回赤道坐标
+        val northern = latitudeDeg >= 0
+        val poleAlt = kotlin.math.abs(latitudeDeg)
+        val axisAlt = if (northern) poleAlt + r.altitudeErrorDeg else poleAlt - r.altitudeErrorDeg
+        val axisAz = if (northern) r.azimuthErrorDeg else r.azimuthErrorDeg - 180.0
+        val site = NinaAstro.Site(latitudeDeg, longitudeDeg, 0.0)
+        val eq = NinaAstro.topocentricToJ2000(
+            axisAlt, NinaAstro.normDeg(axisAz), System.currentTimeMillis(), site, null,
+        )
+        val quality = (1.0 - (r.totalErrorDeg / 10.0).coerceIn(0.0, 1.0)).coerceIn(0.0, 1.0)
+        return PolarAlignSolver.Result(
+            poleRaDeg = eq.raDeg, poleDecDeg = eq.decDeg,
+            totalErrorArcmin = r.totalErrorArcMin,
+            altitudeErrorArcmin = r.altitudeErrorArcMin,
+            azimuthErrorArcmin = r.azimuthErrorArcMin,
+            quality = quality,
+        )
     }
 
     fun demoSetError(altArcmin: Double, azArcmin: Double) {

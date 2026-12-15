@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -54,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -213,6 +215,8 @@ private fun PolarAlignScreen(
     var decText by remember { mutableStateOf("+55.0") }
     var spacingText by remember { mutableStateOf("15") }
     var exposureText by remember { mutableStateOf((controller.exposureMs / 1000.0).toString()) }
+    var toleranceText by remember { mutableStateOf(controller.toleranceArcMin.toString()) }
+    var refractedPole by remember { mutableStateOf(!controller.correctForRefraction) }
     var azText by remember { mutableStateOf("180.0") }
     var altText by remember { mutableStateOf("45.0") }
     var showHelp by remember { mutableStateOf(true) }
@@ -319,6 +323,24 @@ private fun PolarAlignScreen(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             NumberField("曝光（秒）", exposureText, Modifier.weight(1f)) { exposureText = it }
+            NumberField("容差（′，0=手动）", toleranceText, Modifier.weight(1f)) { toleranceText = it }
+        }
+        // 靛空台/NINA：真极 vs 折射极。东八区中纬低高度角差异可达 ~1′。
+        controller.correctForRefraction = !refractedPole
+        controller.toleranceArcMin = toleranceText.toDoubleOrNull()?.coerceIn(0.0, 30.0) ?: 1.0
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("天极参考：", fontSize = 12.sp, color = c.textSecondary)
+            BeichenButton(
+                text = if (refractedPole) "折射极" else "✓ 真极",
+                onClick = { refractedPole = !refractedPole },
+                variant = if (refractedPole) BeichenButtonVariant.Tonal else BeichenButtonVariant.Primary,
+                modifier = Modifier.height(34.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (refractedPole) "含大气折射抬升，低高度更贴合实际指向" else "几何天极（NINA 默认）",
+                fontSize = 11.sp, color = c.textMuted, modifier = Modifier.weight(1f),
+            )
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -391,12 +413,19 @@ private fun PolarAlignScreen(
             )
         }
 
-        state.result?.let { result -> ResultCard(result, state.phase, state.liveError) }
+        state.result?.let { result -> ResultCard(
+            result, state.phase, state.liveError,
+            state.reticle, state.nearEastWest, state.autoCompleted, state.unstable,
+        ) }
 
         if (state.phase == PolarAlignController.Phase.RESULT ||
             state.phase == PolarAlignController.Phase.CORRECTING) {
             BeichenButton(
-                text = if (state.phase == PolarAlignController.Phase.CORRECTING) "刷新中…（实时误差）" else "进入调整模式（实时刷新）",
+                text = when {
+                    state.autoCompleted -> "✓ 已完成（点击可继续微调）"
+                    state.phase == PolarAlignController.Phase.CORRECTING -> "刷新中…（实时误差）"
+                    else -> "进入调整模式（实时刷新）"
+                },
                 onClick = { controller.startCorrection() },
                 icon = Icons.Rounded.Refresh,
                 variant = BeichenButtonVariant.Tonal,
@@ -819,6 +848,10 @@ private fun ResultCard(
     result: PolarAlignSolver.Result,
     phase: PolarAlignController.Phase,
     live: PolarAlignSolver.Result?,
+    reticle: com.beichen.guider.polar.NinaCorrection.Reticle? = null,
+    nearEastWest: Boolean = false,
+    autoCompleted: Boolean = false,
+    unstable: Boolean = false,
 ) {
     val c = Beichen.colors
     val shown = live ?: result
@@ -837,6 +870,13 @@ private fun ResultCard(
             MetricBox("方位", "%+.1f′".format(shown.azimuthErrorArcmin), Modifier.weight(1f))
         }
         Spacer(Modifier.height(10.dp))
+        // 靛空台误差瞄准镜：1-2-5-10 阶梯刻度，把当前误差点画在「东/上」坐标里，移向圆心即校准
+        if (reticle != null) {
+            Text("误差瞄准镜（把点移向圆心 · 正东向右/正上向上）", fontSize = 12.sp, color = c.textSecondary)
+            Spacer(Modifier.height(6.dp))
+            ReticleView(reticle, Modifier.fillMaxWidth().height(150.dp))
+            Spacer(Modifier.height(8.dp))
+        }
         Text(shown.advice(), fontSize = 13.sp, lineHeight = 20.sp, color = c.textPrimary)
         Spacer(Modifier.height(8.dp))
         Text(
@@ -844,6 +884,46 @@ private fun ResultCard(
                 shown.quality * 100, shown.poleRaDeg, shown.poleDecDeg),
             fontSize = 12.sp, color = c.textMuted,
         )
+        if (autoCompleted) {
+            Spacer(Modifier.height(8.dp))
+            Text("✓ 连续两次 ≤ 容差，已达标", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.ok)
+        }
+        if (nearEastWest) {
+            Spacer(Modifier.height(6.dp))
+            Text("⚠ 视场靠近正东/正西：方位螺丝几乎不动，残差不可靠，建议换天区重测", fontSize = 12.sp, color = c.warn)
+        }
+        if (unstable && phase == PolarAlignController.Phase.CORRECTING) {
+            Spacer(Modifier.height(6.dp))
+            Text("… 估计暂不稳定，等待下一帧", fontSize = 12.sp, color = c.textMuted)
+        }
+    }
+}
+
+/** 误差瞄准镜：同心刻度环 + 方位/高度十字 + 当前误差点。坐标：东=右，上=上。 */
+@Composable
+private fun ReticleView(reticle: com.beichen.guider.polar.NinaCorrection.Reticle, modifier: Modifier) {
+    val c = Beichen.colors
+    Canvas(modifier = modifier.clip(RoundedCornerShape(10.dp)).background(c.surfaceElevated)) {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val maxR = minOf(size.width, size.height) * 0.42f
+        // 三道刻度环（1×/2×/3× step）
+        for (i in 1..3) {
+            drawCircle(
+                color = if (i == 3) c.borderAccent else c.borderSubtle,
+                radius = maxR * i / 3f,
+                center = androidx.compose.ui.geometry.Offset(cx, cy),
+                style = Stroke(width = 1.5f),
+            )
+        }
+        // 十字：东/西、上/下
+        drawLine(c.borderSubtle, androidx.compose.ui.geometry.Offset(cx - maxR, cy), androidx.compose.ui.geometry.Offset(cx + maxR, cy), 1f)
+        drawLine(c.borderSubtle, androidx.compose.ui.geometry.Offset(cx, cy - maxR), androidx.compose.ui.geometry.Offset(cx, cy + maxR), 1f)
+        drawCircle(c.textMuted, radius = 2.5f, center = androidx.compose.ui.geometry.Offset(cx, cy))
+        // 误差点：东向 → 右，上向 → 上（Compose y 向下，故取负）
+        val px = (reticle.eastArcMin / reticle.radiusArcMin).coerceIn(-1.1, 1.1).toFloat() * maxR
+        val py = -(reticle.upArcMin / reticle.radiusArcMin).coerceIn(-1.1, 1.1).toFloat() * maxR
+        drawCircle(c.accent, radius = 7f, center = androidx.compose.ui.geometry.Offset(cx + px, cy + py))
     }
 }
 

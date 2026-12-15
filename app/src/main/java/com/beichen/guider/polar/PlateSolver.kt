@@ -7,25 +7,10 @@ import kotlin.random.Random
  * 输出这帧真实指向的视场中心赤道坐标。
  *
  * [DemoPlateSolver] 是演示模式（无相机时合成视场中心）；[CatalogPlateSolver] 是真实
- * 星表匹配实现（内置亮星表 + 三角形恒星识别）。二者可互换注入，三点对准流程与
- * 求解算法完全不用改。
+ * 星表匹配实现。二者可互换注入，三点对准流程与求解算法完全不用改。
  */
 interface PlateSolver {
-    /** 解析器显示名（UI 上标注当前用的是演示还是真实解析） */
     val displayName: String
-
-    /**
-     * 解析一帧。
-     * @param luma 8 位灰度帧（width*height 字节）
-     * @param width 帧宽
-     * @param height 帧高
-     * @param focalMm 焦距（毫米）
-     * @param pixelUm 像元（微米）
-     * @param bin binning
-     * @param approxRaDeg 大致 RA（度）：解析的搜索中心，真实解析器据此缩小匹配范围
-     * @param approxDecDeg 大致 Dec（度）
-     * @return 解析结果；失败返回 null
-     */
     fun solve(
         luma: ByteArray,
         width: Int,
@@ -40,37 +25,38 @@ interface PlateSolver {
 
 data class SolveResult(
     val center: PolarAlignSolver.SkyPoint,
-    /** 置信度 0..1（真实解析器由匹配星数/残差给出） */
     val confidence: Double,
-    /** 解析耗时毫秒 */
     val elapsedMs: Long,
-    /** 说明（演示模式标注「合成」，真实模式给出匹配星数等） */
     val note: String,
 )
 
 /**
- * 演示模式解析器：不真的看图像，而是按控制器「命令赤道仪指向的坐标」+ 注入的极轴误差
- * 合成出一个带误差的视场中心。合成用的是与求解器完全一致的球面旋转，
- * 所以拟合出来的误差会精确回到注入的 [altErrorArcmin]/[azErrorArcmin]，
- * 三点对准的全流程（Goto → 解析 → 拟合 → 调整方向 → 复测）在模拟器里也能验证。
+ * 演示模式解析器 —— 已改用靛空台/NINA 的旋钮运动学模型（与真实求解器同一套前向模型）。
  *
- * 模型：望远镜坐标架绕「误差轴」倾斜，倾斜量由高度/方位误差决定；名义指向 (ra,dec)
- * 经同样的倾斜后即为真实视场中心。倾斜轴/角由 [PolarAlignSolver.poleTiltAxis] 给出。
+ * 模型：望远镜极轴带 (高度, 方位) 误差 → 极轴向量倾斜；视场绕倾斜极轴旋转即画出极轴圆。
+ * - 测量模式：第 i 点 = 起始视场绕倾斜极轴转 i·间隔；
+ * - 修正模式：视场 = 参考视场经「初始误差 → 当前误差」的旋钮变换（topoForResidual）。
+ * 用户通过「模拟拧螺丝」改变 alt/azErrorArcmin，求解器能精确回收到这两个值。
  */
 class DemoPlateSolver(
     var altErrorArcmin: Double = 12.0,
     var azErrorArcmin: Double = 8.0,
 ) : PlateSolver {
-    override val displayName = "演示合成（无真实相机）"
+    override val displayName = "演示合成（靛空台模型）"
 
-    /** 由控制器在每次 solve 前更新：站点纬度 / 恒星时 */
-    @Volatile
-    var latitudeDeg: Double = 30.0
-    @Volatile
-    var lstHours: Double = 0.0
+    enum class Mode { MEASURE, CORRECT }
 
-    @Volatile
-    var failOnce = false
+    @Volatile var latitudeDeg: Double = 30.0
+    @Volatile var longitudeDeg: Double = 118.7
+    @Volatile var startRaDeg: Double = 0.0
+    @Volatile var startDecDeg: Double = 55.0
+    @Volatile var mode: Mode = Mode.MEASURE
+    @Volatile var referenceFrame: NinaPolarMath.SolvePoint? = null
+    @Volatile var initialAzErrDeg: Double = 0.0
+    @Volatile var initialAltErrDeg: Double = 0.0
+    /** 固定观测历元：三点必须在同一时刻基准下合成，否则历元差经平面法线拟合被放大 */
+    @Volatile var epochMillis: Long = System.currentTimeMillis()
+    @Volatile var failOnce = false
 
     override fun solve(
         luma: ByteArray,
@@ -86,26 +72,56 @@ class DemoPlateSolver(
             failOnce = false
             return null
         }
-        val nominal = PolarAlignSolver.SkyPoint(approxRaDeg, approxDecDeg)
-        val tiltedPole = PolarAlignSolver.misalignedPole(latitudeDeg, lstHours, altErrorArcmin, azErrorArcmin)
-        val axis = PolarAlignSolver.poleTiltAxis(latitudeDeg, tiltedPole)
-        val angle = PolarAlignSolver.poleTiltAngle(latitudeDeg, tiltedPole)
-        // 名义点绕同一误差轴旋转同样角度 = 真实视场中心
-        val center = PolarAlignSolver.rotateAboutAxis(nominal, axis, angle)
-        // 微小解析噪声
-        val rnd = Random(kotlin.math.round(approxRaDeg * 100 + angle * 7).toInt())
-        val jitterRa = rnd.nextDouble(-0.008, 0.008)
-        val jitterDec = rnd.nextDouble(-0.008, 0.008)
+        val epoch = epochMillis
+        val site = NinaAstro.Site(latitudeDeg, longitudeDeg, 0.0)
+        // 演示合成走纯几何：低空时「加折射→绕极轴旋转→去折射」不可逆，会把误差放大几千角分。
+        // 与控制器 determine 在演示模式下使用 GEOMETRIC 保持一致。
+        val refr = NinaAstro.RefractionParams.GEOMETRIC
+        val topo = when (mode) {
+            Mode.MEASURE -> {
+                // 第 i 点：起始视场绕倾斜极轴旋转 (该点 RA − 起始 RA)
+                val rotation = approxRaDeg - startRaDeg
+                val axis = axisFromError(altErrorArcmin / 60.0, azErrorArcmin / 60.0)
+                val field = NinaAstro.j2000ToTopocentric(startRaDeg, startDecDeg, epoch, site, refr)
+                NinaPolarMath.VecNWZ.rotate(NinaPolarMath.VecNWZ.fromTopo(field), axis, rotation).toTopo()
+            }
+            Mode.CORRECT -> {
+                val ref = referenceFrame
+                if (ref == null) {
+                    NinaAstro.j2000ToTopocentric(approxRaDeg, approxDecDeg, epoch, site, refr)
+                } else {
+                    NinaContinuousEstimator.topoForResidual(
+                        ref, initialAzErrDeg, initialAltErrDeg,
+                        azErrorArcmin / 60.0, altErrorArcmin / 60.0,
+                        epoch, site, refr,
+                    )
+                }
+            }
+        }
+        val eq = NinaAstro.topocentricToJ2000(topo.altitudeDeg, topo.azimuthDeg, epoch, site, refr)
+        // 微小解析噪声（种子稳定，便于演示复现）
+        val rnd = Random(kotlin.math.round(approxRaDeg * 100 + topo.altitudeDeg * 7).toInt())
+        val jitterRa = rnd.nextDouble(-0.0005, 0.0005)
+        val jitterDec = rnd.nextDouble(-0.0005, 0.0005)
         val noisy = PolarAlignSolver.SkyPoint(
-            raDeg = (center.raDeg + jitterRa + 360.0) % 360.0,
-            decDeg = (center.decDeg + jitterDec).coerceIn(-89.9, 89.9),
+            raDeg = (eq.raDeg + jitterRa + 360.0) % 360.0,
+            decDeg = (eq.decDeg + jitterDec).coerceIn(-89.9, 89.9),
         )
         return SolveResult(
             center = noisy,
             confidence = 0.98,
             elapsedMs = 120,
-            note = "合成视场中心（演示）",
+            note = "靛空台模型合成视场中心（演示）",
         )
+    }
+
+    /** 由当前注入误差构造倾斜极轴向量（N/W/Z） */
+    private fun axisFromError(altErrDeg: Double, azErrDeg: Double): NinaPolarMath.VecNWZ {
+        val northern = latitudeDeg >= 0.0
+        val poleAlt = kotlin.math.abs(latitudeDeg)
+        val axisAz = if (northern) NinaAstro.normDeg(azErrDeg) else NinaAstro.normDeg(azErrDeg - 180.0)
+        val axisAlt = if (northern) poleAlt + altErrDeg else poleAlt - altErrDeg
+        return NinaPolarMath.VecNWZ.fromTopo(NinaAstro.Topo(axisAlt, axisAz)).unit()
     }
 }
 

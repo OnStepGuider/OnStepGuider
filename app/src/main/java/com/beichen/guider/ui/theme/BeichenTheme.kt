@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.location.LocationManager
 import android.os.Build
 import android.view.WindowManager
 import androidx.compose.animation.animateColorAsState
@@ -35,38 +36,118 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.beichen.guider.util.Prefs
 import java.util.Calendar
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.PI
+import kotlin.math.acos
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.tan
 import kotlinx.coroutines.delay
 
 /**
- * 地平线上（OnStepGuider）外观主题预设：
- * - AUTO：按本地时间自动切换三套极简暗色主题（17-21 日落后 / 21-03 月背 / 03-17 过境）
- * - EMBER / LUNAR / TRANSIT / AURORA：固定主题
- * - CUSTOM：用户自定义主题色（自动推导协调底色、淡高亮与高对比前景字色）
+ * 地平线上（OnStepGuider）主题切换模式：
+ * - LOCKED(0)：锁定一种配色，不随时间变化
+ * - DAY_NIGHT(1)：随日出日落两时段自动切换（默认），白天/夜晚主题色均可自由指定
+ * - THREE_PERIOD(2)：白天 / 日落 / 夜晚三时段自动切换，三种状态主题色均可任意选择
  */
-enum class HorizonThemePreset(
+enum class HorizonThemeScheduleMode(
     val prefCode: Int,
     val label: String,
     val shortLabel: String,
     val subtitle: String,
-    val previewAccentArgb: Int,
 ) {
-    AUTO(0, "随时间自动", "自动", "傍晚日落 · 深夜月背 · 拂晓过境", 0xFFFF814B.toInt()),
-    EMBER(1, "日落后", "日落", "17:00–21:00 · 暖曜石与珊瑚橙", 0xFFFF814B.toInt()),
-    LUNAR(2, "月背", "月背", "21:00–03:00 · 暗月紫与星雾靛", 0xFFB9ACFF.toInt()),
-    TRANSIT(3, "过境", "过境", "03:00–17:00 · 墨绿曜石与荧光青柠", 0xFFDCF56A.toInt()),
-    AURORA(4, "极光青", "极光", "经典深空青绿", 0xFF45D6C0.toInt()),
-    CUSTOM(5, "自定义", "自定", "自由指定专属主题色", 0xFFFF814B.toInt());
+    LOCKED(0, "锁定配色", "锁定", "固定单一主题色，不随时间变化"),
+    DAY_NIGHT(1, "日出日落", "日出日落", "随日出日落自动切换白天 / 夜晚配色"),
+    THREE_PERIOD(2, "三时段", "三时段", "白天 / 日落 / 夜晚三时段自动切换配色");
 
     companion object {
-        fun fromPrefCode(code: Int): HorizonThemePreset =
-            entries.firstOrNull { it.prefCode == code } ?: AUTO
+        fun fromPrefCode(code: Int): HorizonThemeScheduleMode =
+            entries.firstOrNull { it.prefCode == code } ?: DAY_NIGHT
     }
 }
 
+/** 各模式下可独立配置颜色的时段槽位 */
+enum class ThemeSlot(val label: String) {
+    LOCKED_SINGLE("锁定配色"),
+    TWO_DAY("白天"),
+    TWO_NIGHT("夜晚"),
+    THREE_DAY("白天"),
+    THREE_SUNSET("日落"),
+    THREE_NIGHT("夜晚"),
+}
+
+/** 当地日出/日落时间窗口（以当日 00:00 起的分钟数表示） */
+data class SolarWindow(
+    val sunriseMin: Int = 6 * 60,
+    val sunsetMin: Int = 18 * 60,
+    val fromLocation: Boolean = false,
+) {
+    /** 三时段模式下的「日落」起始分钟（日落前 60 分钟） */
+    val sunsetStartMin: Int
+        get() = (sunsetMin - 60).coerceAtLeast(sunriseMin + 60)
+
+    /** 三时段模式下的「日落」结束分钟（日落后 120 分钟，涵盖黄金时段与天文昏影） */
+    val sunsetEndMin: Int
+        get() = (sunsetMin + 120).coerceAtMost(23 * 60 + 30)
+}
+
 /**
- * 精选天文自定义主题色卡（全部在深曜石暗底上具备优秀可读性与层次）。
+ * 基于 NOAA 简化太阳赤纬与时差方程计算当日当地日出与日落时刻（分钟）。
+ * 极昼/极夜或异常坐标时自动回退至 06:00 / 18:00。
  */
+fun computeSolarWindow(
+    dayOfYear: Int,
+    latDeg: Double,
+    lonDeg: Double,
+    utcOffsetMinutes: Int,
+): SolarWindow {
+    if (!latDeg.isFinite() || !lonDeg.isFinite() || latDeg !in -89.0..89.0 || lonDeg !in -180.0..180.0) {
+        return SolarWindow()
+    }
+    val d = dayOfYear.coerceIn(1, 366)
+    val g = 2.0 * PI / 365.0 * (d - 1)
+    val eqTime = 229.18 * (
+        0.000075 +
+            0.001868 * cos(g) -
+            0.032077 * sin(g) -
+            0.014615 * cos(2.0 * g) -
+            0.040849 * sin(2.0 * g)
+        )
+    val decl = 0.006918 -
+        0.399912 * cos(g) +
+        0.070257 * sin(g) -
+        0.006758 * cos(2.0 * g) +
+        0.000907 * sin(2.0 * g) -
+        0.002697 * cos(3.0 * g) +
+        0.00148 * sin(3.0 * g)
+    val latRad = Math.toRadians(latDeg)
+    val zenithRad = Math.toRadians(90.833)
+    val cosHa = (cos(zenithRad) / (cos(latRad) * cos(decl))) - tan(latRad) * tan(decl)
+    if (!cosHa.isFinite() || cosHa < -0.999 || cosHa > 0.999) {
+        return SolarWindow()
+    }
+    val haDeg = Math.toDegrees(acos(cosHa))
+    val solarNoonMin = 720.0 - 4.0 * lonDeg - eqTime + utcOffsetMinutes
+    val sunrise = (solarNoonMin - 4.0 * haDeg).roundToInt().coerceIn(3 * 60, 11 * 60)
+    val sunset = (solarNoonMin + 4.0 * haDeg).roundToInt().coerceIn(14 * 60, 23 * 60)
+    if (sunset - sunrise < 180) return SolarWindow()
+    return SolarWindow(sunriseMin = sunrise, sunsetMin = sunset, fromLocation = true)
+}
+
+fun formatMinuteOfDay(minuteOfDay: Int): String {
+    val m = ((minuteOfDay % 1440) + 1440) % 1440
+    return "%02d:%02d".format(m / 60, m % 60)
+}
+
+/** 精选天文主题色卡（含 4 套手调曜石招牌配色 + 6 套高对比深空色） */
 data class CustomAccentSwatch(val name: String, val argb: Int)
+
+const val DEFAULT_LOCKED_ARGB: Int = 0xFFFF814B.toInt()
+const val DEFAULT_TWO_DAY_ARGB: Int = 0xFFFF814B.toInt()
+const val DEFAULT_TWO_NIGHT_ARGB: Int = 0xFFB9ACFF.toInt()
+const val DEFAULT_THREE_DAY_ARGB: Int = 0xFFDCF56A.toInt()
+const val DEFAULT_THREE_SUNSET_ARGB: Int = 0xFFFF814B.toInt()
+const val DEFAULT_THREE_NIGHT_ARGB: Int = 0xFFB9ACFF.toInt()
 
 val HorizonCustomSwatches: List<CustomAccentSwatch> = listOf(
     CustomAccentSwatch("日落橙", 0xFFFF814B.toInt()),
@@ -80,6 +161,12 @@ val HorizonCustomSwatches: List<CustomAccentSwatch> = listOf(
     CustomAccentSwatch("翡翠星团", 0xFF5CE09B.toInt()),
     CustomAccentSwatch("月光银", 0xFFD9DEE8.toInt()),
 )
+
+fun swatchNameForArgb(argb: Int): String {
+    val rgb = argb and 0x00FFFFFF
+    return HorizonCustomSwatches.firstOrNull { (it.argb and 0x00FFFFFF) == rgb }?.name
+        ?: formatHexColor(argb)
+}
 
 /**
  * 统一色彩令牌（支持三套随时间渐变曜石主题、自定义主题色与天文「夜间红光」护眼覆盖）。
@@ -285,19 +372,30 @@ val NightRedPalette = BeichenColors(
     decColor = Color(0xFFCC824B),
 )
 
-/**
- * 按当地小时数（0..23）解析随时间自适应的主题预设：
- * - 17:00–20:59：日落后 EMBER (#FF814B)
- * - 21:00–02:59：月背 LUNAR (#B9ACFF)
- * - 03:00–16:59：过境 TRANSIT (#DCF56A)
- */
-fun resolveTimePreset(hourOfDay: Int): HorizonThemePreset {
-    val h = ((hourOfDay % 24) + 24) % 24
+/** 日出日落两时段模式：解析当前分钟对应的槽位（白天 / 夜晚） */
+fun resolveTwoPeriodSlot(minuteOfDay: Int, solar: SolarWindow = SolarWindow()): ThemeSlot {
+    val m = ((minuteOfDay % 1440) + 1440) % 1440
+    return if (m in solar.sunriseMin until solar.sunsetMin) ThemeSlot.TWO_DAY else ThemeSlot.TWO_NIGHT
+}
+
+/** 白天 / 日落 / 夜晚三时段模式：解析当前分钟对应的槽位 */
+fun resolveThreePeriodSlot(minuteOfDay: Int, solar: SolarWindow = SolarWindow()): ThemeSlot {
+    val m = ((minuteOfDay % 1440) + 1440) % 1440
     return when {
-        h in 17..20 -> HorizonThemePreset.EMBER
-        h >= 21 || h < 3 -> HorizonThemePreset.LUNAR
-        else -> HorizonThemePreset.TRANSIT
+        m in solar.sunriseMin until solar.sunsetStartMin -> ThemeSlot.THREE_DAY
+        m in solar.sunsetStartMin until solar.sunsetEndMin -> ThemeSlot.THREE_SUNSET
+        else -> ThemeSlot.THREE_NIGHT
     }
+}
+
+fun resolveActiveSlot(
+    mode: HorizonThemeScheduleMode,
+    minuteOfDay: Int,
+    solar: SolarWindow = SolarWindow(),
+): ThemeSlot = when (mode) {
+    HorizonThemeScheduleMode.LOCKED -> ThemeSlot.LOCKED_SINGLE
+    HorizonThemeScheduleMode.DAY_NIGHT -> resolveTwoPeriodSlot(minuteOfDay, solar)
+    HorizonThemeScheduleMode.THREE_PERIOD -> resolveThreePeriodSlot(minuteOfDay, solar)
 }
 
 /**
@@ -311,6 +409,19 @@ fun parseHexColor(raw: String): Int? {
 }
 
 fun formatHexColor(argb: Int): String = "#%06X".format(argb and 0x00FFFFFF)
+
+/**
+ * 根据强调色获取完整曜石色板：
+ * - 命中四套手调招牌色（日落橙 / 月背紫 / 过境青柠 / 极光青）时直接返回对应手调色板；
+ * - 其余任意色值自动派生高对比曜石暗色主题。
+ */
+fun paletteForAccentArgb(accentArgb: Int): BeichenColors = when (accentArgb and 0x00FFFFFF) {
+    0xFF814B -> EmberPalette
+    0xB9ACFF -> LunarPalette
+    0xDCF56A -> TransitPalette
+    0x45D6C0 -> AuroraPalette
+    else -> buildCustomPalette(accentArgb)
+}
 
 /**
  * 根据用户自定义强调色自动派生一整套曜石暗色主题：
@@ -372,77 +483,160 @@ fun buildCustomPalette(accentArgb: Int): BeichenColors {
 
 fun resolvePalette(
     nightRed: Boolean,
-    preset: HorizonThemePreset,
-    customAccentArgb: Int,
-    hourOfDay: Int,
+    mode: HorizonThemeScheduleMode,
+    lockedArgb: Int,
+    twoDayArgb: Int,
+    twoNightArgb: Int,
+    threeDayArgb: Int,
+    threeSunsetArgb: Int,
+    threeNightArgb: Int,
+    minuteOfDay: Int,
+    solar: SolarWindow = SolarWindow(),
 ): BeichenColors {
     if (nightRed) return NightRedPalette
-    val effective = if (preset == HorizonThemePreset.AUTO) resolveTimePreset(hourOfDay) else preset
-    return when (effective) {
-        HorizonThemePreset.EMBER -> EmberPalette
-        HorizonThemePreset.LUNAR -> LunarPalette
-        HorizonThemePreset.TRANSIT -> TransitPalette
-        HorizonThemePreset.AURORA -> AuroraPalette
-        HorizonThemePreset.CUSTOM -> buildCustomPalette(customAccentArgb)
-        HorizonThemePreset.AUTO -> EmberPalette
+    val activeAccent = when (resolveActiveSlot(mode, minuteOfDay, solar)) {
+        ThemeSlot.LOCKED_SINGLE -> lockedArgb
+        ThemeSlot.TWO_DAY -> twoDayArgb
+        ThemeSlot.TWO_NIGHT -> twoNightArgb
+        ThemeSlot.THREE_DAY -> threeDayArgb
+        ThemeSlot.THREE_SUNSET -> threeSunsetArgb
+        ThemeSlot.THREE_NIGHT -> threeNightArgb
     }
+    return paletteForAccentArgb(activeAccent)
 }
 
 val LocalBeichenColors = staticCompositionLocalOf { EmberPalette }
 
 /**
  * 进程级主题状态：
- * - 统一管理「夜间红光模式」「随时间自适应主题」「用户自定义主题色」；
+ * - 支持三种切换模式：锁定配色 / 日出日落两时段（默认）/ 白天·日落·夜晚三时段；
+ * - 每个时段的主题色均可自由指定，并支持最高优先级的「夜间红光护眼模式」覆盖；
  * - 任意页面切换时，全部 Compose 页面与原生 MainActivity 视图即时同步并落盘。
  */
 object BeichenThemeState {
     var nightRed by mutableStateOf(false)
         private set
-    var themePreset by mutableStateOf(HorizonThemePreset.AUTO)
+    var scheduleMode by mutableStateOf(HorizonThemeScheduleMode.DAY_NIGHT)
         private set
-    var customAccentArgb by mutableIntStateOf(0xFFFF814B.toInt())
+    var lockedAccentArgb by mutableIntStateOf(DEFAULT_LOCKED_ARGB)
         private set
-    var currentHour by mutableIntStateOf(Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
+    var twoDayAccentArgb by mutableIntStateOf(DEFAULT_TWO_DAY_ARGB)
+        private set
+    var twoNightAccentArgb by mutableIntStateOf(DEFAULT_TWO_NIGHT_ARGB)
+        private set
+    var threeDayAccentArgb by mutableIntStateOf(DEFAULT_THREE_DAY_ARGB)
+        private set
+    var threeSunsetAccentArgb by mutableIntStateOf(DEFAULT_THREE_SUNSET_ARGB)
+        private set
+    var threeNightAccentArgb by mutableIntStateOf(DEFAULT_THREE_NIGHT_ARGB)
+        private set
+    var currentMinuteOfDay by mutableIntStateOf(nowMinuteOfDay())
+        private set
+    var solarWindow by mutableStateOf(SolarWindow())
         private set
 
     private var loaded = false
+    private var lastSolarDay = -1
     private val listeners = CopyOnWriteArrayList<(BeichenColors) -> Unit>()
 
+    private fun nowMinuteOfDay(cal: Calendar = Calendar.getInstance()): Int =
+        cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+
+    @Suppress("MissingPermission")
+    private fun queryPassiveSolarWindow(ctx: Context, cal: Calendar): SolarWindow {
+        val loc = runCatching {
+            val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return@runCatching null
+            listOf(
+                LocationManager.PASSIVE_PROVIDER,
+                LocationManager.NETWORK_PROVIDER,
+                LocationManager.GPS_PROVIDER,
+            ).firstNotNullOfOrNull { provider ->
+                runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
+            }
+        }.getOrNull() ?: return SolarWindow()
+
+        val utcOffsetMin = (cal.get(Calendar.ZONE_OFFSET) + cal.get(Calendar.DST_OFFSET)) / 60_000
+        return computeSolarWindow(
+            dayOfYear = cal.get(Calendar.DAY_OF_YEAR),
+            latDeg = loc.latitude,
+            lonDeg = loc.longitude,
+            utcOffsetMinutes = utcOffsetMin,
+        )
+    }
+
     fun init(ctx: Context) {
+        val appCtx = ctx.applicationContext
         if (!loaded) {
-            val p = Prefs(ctx)
+            val p = Prefs(appCtx)
             nightRed = p.nightRedMode
-            themePreset = HorizonThemePreset.fromPrefCode(p.themeMode)
-            customAccentArgb = p.customThemeColor
-            currentHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            scheduleMode = HorizonThemeScheduleMode.fromPrefCode(p.themeScheduleMode)
+            lockedAccentArgb = p.themeLockedColor
+            twoDayAccentArgb = p.themeTwoDayColor
+            twoNightAccentArgb = p.themeTwoNightColor
+            threeDayAccentArgb = p.themeThreeDayColor
+            threeSunsetAccentArgb = p.themeThreeSunsetColor
+            threeNightAccentArgb = p.themeThreeNightColor
+            val cal = Calendar.getInstance()
+            currentMinuteOfDay = nowMinuteOfDay(cal)
+            solarWindow = queryPassiveSolarWindow(appCtx, cal)
+            lastSolarDay = cal.get(Calendar.DAY_OF_YEAR)
             loaded = true
         } else {
-            refreshClock()
+            refreshClock(appCtx)
         }
     }
 
-    fun currentPalette(): BeichenColors =
-        resolvePalette(nightRed, themePreset, customAccentArgb, currentHour)
+    fun activeSlot(): ThemeSlot = resolveActiveSlot(scheduleMode, currentMinuteOfDay, solarWindow)
 
-    fun effectivePreset(): HorizonThemePreset =
-        if (themePreset == HorizonThemePreset.AUTO) resolveTimePreset(currentHour) else themePreset
-
-    fun statusDescription(): String = when {
-        nightRed -> "夜间红光保护中"
-        themePreset == HorizonThemePreset.AUTO -> {
-            val cur = resolveTimePreset(currentHour)
-            "随时间自动 · 当前「${cur.label}」"
-        }
-        themePreset == HorizonThemePreset.CUSTOM ->
-            "自定义主题色 · ${formatHexColor(customAccentArgb)}"
-        else -> "${themePreset.label} · ${themePreset.subtitle}"
+    fun colorForSlot(slot: ThemeSlot): Int = when (slot) {
+        ThemeSlot.LOCKED_SINGLE -> lockedAccentArgb
+        ThemeSlot.TWO_DAY -> twoDayAccentArgb
+        ThemeSlot.TWO_NIGHT -> twoNightAccentArgb
+        ThemeSlot.THREE_DAY -> threeDayAccentArgb
+        ThemeSlot.THREE_SUNSET -> threeSunsetAccentArgb
+        ThemeSlot.THREE_NIGHT -> threeNightAccentArgb
     }
 
-    fun refreshClock() {
-        val nowHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        if (nowHour != currentHour) {
-            val before = currentPalette()
-            currentHour = nowHour
+    fun currentPalette(): BeichenColors = resolvePalette(
+        nightRed = nightRed,
+        mode = scheduleMode,
+        lockedArgb = lockedAccentArgb,
+        twoDayArgb = twoDayAccentArgb,
+        twoNightArgb = twoNightAccentArgb,
+        threeDayArgb = threeDayAccentArgb,
+        threeSunsetArgb = threeSunsetAccentArgb,
+        threeNightArgb = threeNightAccentArgb,
+        minuteOfDay = currentMinuteOfDay,
+        solar = solarWindow,
+    )
+
+    fun statusDescription(): String {
+        if (nightRed) return "夜间红光保护中"
+        val slot = activeSlot()
+        val colorName = swatchNameForArgb(colorForSlot(slot))
+        return when (scheduleMode) {
+            HorizonThemeScheduleMode.LOCKED -> "锁定配色 · $colorName"
+            HorizonThemeScheduleMode.DAY_NIGHT -> "日出日落 · 当前「${slot.label}」($colorName)"
+            HorizonThemeScheduleMode.THREE_PERIOD -> "三时段 · 当前「${slot.label}」($colorName)"
+        }
+    }
+
+    fun refreshClock(ctx: Context? = null) {
+        val cal = Calendar.getInstance()
+        val nowMin = nowMinuteOfDay(cal)
+        val day = cal.get(Calendar.DAY_OF_YEAR)
+        val before = currentPalette()
+        var changed = false
+        if (nowMin != currentMinuteOfDay) {
+            currentMinuteOfDay = nowMin
+            changed = true
+        }
+        if (ctx != null && day != lastSolarDay) {
+            solarWindow = queryPassiveSolarWindow(ctx.applicationContext, cal)
+            lastSolarDay = day
+            changed = true
+        }
+        if (changed) {
             val after = currentPalette()
             if (before != after) notifyListeners(after)
         }
@@ -459,23 +653,83 @@ object BeichenThemeState {
         notifyListeners(currentPalette())
     }
 
-    fun setThemePreset(ctx: Context, preset: HorizonThemePreset) {
-        themePreset = preset
+    fun setScheduleMode(ctx: Context, mode: HorizonThemeScheduleMode) {
+        scheduleMode = mode
         loaded = true
-        Prefs(ctx).themeMode = preset.prefCode
-        refreshClock()
+        Prefs(ctx).themeScheduleMode = mode.prefCode
+        refreshClock(ctx)
         notifyListeners(currentPalette())
     }
 
-    fun setCustomAccent(ctx: Context, argb: Int) {
+    fun setSlotColor(ctx: Context, slot: ThemeSlot, argb: Int) {
         val opaque = argb or (0xFF shl 24)
-        customAccentArgb = opaque
-        themePreset = HorizonThemePreset.CUSTOM
-        loaded = true
-        Prefs(ctx).apply {
-            customThemeColor = opaque
-            themeMode = HorizonThemePreset.CUSTOM.prefCode
+        val p = Prefs(ctx)
+        when (slot) {
+            ThemeSlot.LOCKED_SINGLE -> {
+                lockedAccentArgb = opaque
+                p.themeLockedColor = opaque
+            }
+            ThemeSlot.TWO_DAY -> {
+                twoDayAccentArgb = opaque
+                p.themeTwoDayColor = opaque
+            }
+            ThemeSlot.TWO_NIGHT -> {
+                twoNightAccentArgb = opaque
+                p.themeTwoNightColor = opaque
+            }
+            ThemeSlot.THREE_DAY -> {
+                threeDayAccentArgb = opaque
+                p.themeThreeDayColor = opaque
+            }
+            ThemeSlot.THREE_SUNSET -> {
+                threeSunsetAccentArgb = opaque
+                p.themeThreeSunsetColor = opaque
+            }
+            ThemeSlot.THREE_NIGHT -> {
+                threeNightAccentArgb = opaque
+                p.themeThreeNightColor = opaque
+            }
         }
+        loaded = true
+        notifyListeners(currentPalette())
+    }
+
+    fun swapTwoPeriodColors(ctx: Context) {
+        val oldDay = twoDayAccentArgb
+        val oldNight = twoNightAccentArgb
+        twoDayAccentArgb = oldNight
+        twoNightAccentArgb = oldDay
+        Prefs(ctx).apply {
+            themeTwoDayColor = oldNight
+            themeTwoNightColor = oldDay
+        }
+        loaded = true
+        notifyListeners(currentPalette())
+    }
+
+    fun resetModeDefaults(ctx: Context, mode: HorizonThemeScheduleMode) {
+        val p = Prefs(ctx)
+        when (mode) {
+            HorizonThemeScheduleMode.LOCKED -> {
+                lockedAccentArgb = DEFAULT_LOCKED_ARGB
+                p.themeLockedColor = DEFAULT_LOCKED_ARGB
+            }
+            HorizonThemeScheduleMode.DAY_NIGHT -> {
+                twoDayAccentArgb = DEFAULT_TWO_DAY_ARGB
+                twoNightAccentArgb = DEFAULT_TWO_NIGHT_ARGB
+                p.themeTwoDayColor = DEFAULT_TWO_DAY_ARGB
+                p.themeTwoNightColor = DEFAULT_TWO_NIGHT_ARGB
+            }
+            HorizonThemeScheduleMode.THREE_PERIOD -> {
+                threeDayAccentArgb = DEFAULT_THREE_DAY_ARGB
+                threeSunsetAccentArgb = DEFAULT_THREE_SUNSET_ARGB
+                threeNightAccentArgb = DEFAULT_THREE_NIGHT_ARGB
+                p.themeThreeDayColor = DEFAULT_THREE_DAY_ARGB
+                p.themeThreeSunsetColor = DEFAULT_THREE_SUNSET_ARGB
+                p.themeThreeNightColor = DEFAULT_THREE_NIGHT_ARGB
+            }
+        }
+        loaded = true
         notifyListeners(currentPalette())
     }
 
@@ -545,15 +799,22 @@ fun BeichenTheme(
     manageWindow: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    val preset = BeichenThemeState.themePreset
-    val customArgb = BeichenThemeState.customAccentArgb
-    val hour = BeichenThemeState.currentHour
+    val ctx = LocalContext.current
+    val mode = BeichenThemeState.scheduleMode
+    val lockedArgb = BeichenThemeState.lockedAccentArgb
+    val twoDayArgb = BeichenThemeState.twoDayAccentArgb
+    val twoNightArgb = BeichenThemeState.twoNightAccentArgb
+    val threeDayArgb = BeichenThemeState.threeDayAccentArgb
+    val threeSunsetArgb = BeichenThemeState.threeSunsetAccentArgb
+    val threeNightArgb = BeichenThemeState.threeNightAccentArgb
+    val minuteOfDay = BeichenThemeState.currentMinuteOfDay
+    val solar = BeichenThemeState.solarWindow
 
-    // 随时间自动模式下，每 60 秒静默核对整点边界（17:00 / 21:00 / 03:00）平滑过渡
-    LaunchedEffect(preset) {
-        if (preset == HorizonThemePreset.AUTO) {
+    // 日出日落 / 三时段自动模式下，每 60 秒静默核对时间边界并平滑过渡配色
+    LaunchedEffect(mode) {
+        if (mode != HorizonThemeScheduleMode.LOCKED) {
             while (true) {
-                BeichenThemeState.refreshClock()
+                BeichenThemeState.refreshClock(ctx)
                 delay(60_000L)
             }
         }
@@ -561,9 +822,15 @@ fun BeichenTheme(
 
     val target = resolvePalette(
         nightRed = nightRed,
-        preset = preset,
-        customAccentArgb = customArgb,
-        hourOfDay = hour,
+        mode = mode,
+        lockedArgb = lockedArgb,
+        twoDayArgb = twoDayArgb,
+        twoNightArgb = twoNightArgb,
+        threeDayArgb = threeDayArgb,
+        threeSunsetArgb = threeSunsetArgb,
+        threeNightArgb = threeNightArgb,
+        minuteOfDay = minuteOfDay,
+        solar = solar,
     )
     val animSpec = tween<Color>(durationMillis = 260)
 
@@ -634,7 +901,6 @@ fun BeichenTheme(
         onError = palette.bgDeep,
     )
 
-    val ctx = LocalContext.current
     val cfg = LocalConfiguration.current
     LaunchedEffect(nightRed, cfg.orientation, immersive, manageWindow) {
         if (manageWindow) {

@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WbSunny
@@ -111,10 +112,12 @@ import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
 import com.beichen.guider.ui.theme.HorizonCustomSwatches
-import com.beichen.guider.ui.theme.HorizonThemePreset
+import com.beichen.guider.ui.theme.HorizonThemeScheduleMode
+import com.beichen.guider.ui.theme.ThemeSlot
 import com.beichen.guider.ui.theme.formatHexColor
+import com.beichen.guider.ui.theme.formatMinuteOfDay
 import com.beichen.guider.ui.theme.parseHexColor
-import com.beichen.guider.ui.theme.resolveTimePreset
+import com.beichen.guider.ui.theme.swatchNameForArgb
 
 /**
  * 主控台 Compose 状态桥：连接 MainActivity 的原生硬件引擎与现代 Compose 抽屉/弹窗层。
@@ -2158,8 +2161,8 @@ private fun CameraSourceSheetBody(
 }
 
 /**
- * 工具中心快捷外观卡片：一键在「随时间自动 / 日落 / 月背 / 过境 / 极光 / 自定」之间切换，
- * 并可直达完整自定义主题色板。
+ * 工具中心快捷外观卡片：一键在「锁定配色 / 日出日落 / 三时段」三种切换模式之间切换，
+ * 并可直达完整时段配色与自定义色板。
  */
 @Composable
 private fun HorizonThemeQuickCard(
@@ -2167,8 +2170,7 @@ private fun HorizonThemeQuickCard(
 ) {
     val c = Beichen.colors
     val ctx = LocalContext.current
-    val curPreset = BeichenThemeState.themePreset
-    val curAuto = resolveTimePreset(BeichenThemeState.currentHour)
+    val curMode = BeichenThemeState.scheduleMode
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -2206,7 +2208,7 @@ private fun HorizonThemeQuickCard(
                     )
                 }
                 Text(
-                    text = "自定义 ›",
+                    text = "配色 ›",
                     color = c.accent,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -2219,35 +2221,33 @@ private fun HorizonThemeQuickCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                val quickPresets = listOf(
-                    HorizonThemePreset.AUTO,
-                    HorizonThemePreset.EMBER,
-                    HorizonThemePreset.LUNAR,
-                    HorizonThemePreset.TRANSIT,
-                    HorizonThemePreset.CUSTOM,
+                val modes = listOf(
+                    HorizonThemeScheduleMode.LOCKED,
+                    HorizonThemeScheduleMode.DAY_NIGHT,
+                    HorizonThemeScheduleMode.THREE_PERIOD,
                 )
-                quickPresets.forEach { preset ->
-                    val selected = curPreset == preset
-                    val dotColor = when (preset) {
-                        HorizonThemePreset.AUTO -> Color(curAuto.previewAccentArgb)
-                        HorizonThemePreset.CUSTOM -> Color(BeichenThemeState.customAccentArgb)
-                        else -> Color(preset.previewAccentArgb)
+                modes.forEach { mode ->
+                    val selected = curMode == mode
+                    val previewDots = when (mode) {
+                        HorizonThemeScheduleMode.LOCKED -> listOf(BeichenThemeState.lockedAccentArgb)
+                        HorizonThemeScheduleMode.DAY_NIGHT -> listOf(
+                            BeichenThemeState.twoDayAccentArgb,
+                            BeichenThemeState.twoNightAccentArgb,
+                        )
+                        HorizonThemeScheduleMode.THREE_PERIOD -> listOf(
+                            BeichenThemeState.threeDayAccentArgb,
+                            BeichenThemeState.threeSunsetAccentArgb,
+                            BeichenThemeState.threeNightAccentArgb,
+                        )
                     }
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(30.dp)
+                            .height(32.dp)
                             .clip(RoundedCornerShape(9.dp))
-                            .clickable {
-                                if (preset == HorizonThemePreset.CUSTOM) {
-                                    BeichenThemeState.setThemePreset(ctx, HorizonThemePreset.CUSTOM)
-                                    onOpenFullTheme()
-                                } else {
-                                    BeichenThemeState.setThemePreset(ctx, preset)
-                                }
-                            },
+                            .clickable { BeichenThemeState.setScheduleMode(ctx, mode) },
                         shape = RoundedCornerShape(9.dp),
                         color = if (selected) c.accentSoft else c.surfaceInput,
                         border = BorderStroke(
@@ -2256,20 +2256,26 @@ private fun HorizonThemeQuickCard(
                         ),
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(dotColor)
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                previewDots.forEach { argb ->
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(argb))
+                                    )
+                                }
+                            }
                             Text(
-                                text = preset.shortLabel,
+                                text = mode.shortLabel,
                                 color = if (selected) c.accent else c.textSecondary,
-                                fontSize = 10.sp,
+                                fontSize = 10.5.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
                             )
@@ -2282,17 +2288,39 @@ private fun HorizonThemeQuickCard(
 }
 
 /**
- * 完整外观主题设置卡（支持随时间自动切换 + 预设选择 + 10 色精选色板 + 自定义 #RRGGBB 输入）。
+ * 完整外观主题设置卡：
+ * 1) 顶部三模式切换：锁定配色 / 日出日落（默认）/ 三时段（白天·日落·夜晚）
+ * 2) 中部时段槽位选择器：点击任意时段（含「⇄ 互换」快捷操作）即可独立定制该时段的主题色
+ * 3) 底部 10 色天文色板 + 自定义 #RRGGBB 输入，实时作用于当前选中的时段
  */
 @Composable
 private fun HorizonThemeSettingsCard() {
     val c = Beichen.colors
     val ctx = LocalContext.current
-    val curPreset = BeichenThemeState.themePreset
-    val curCustom = BeichenThemeState.customAccentArgb
-    val curAuto = resolveTimePreset(BeichenThemeState.currentHour)
-    var hexInput by remember(curCustom) { mutableStateOf(formatHexColor(curCustom)) }
+    val curMode = BeichenThemeState.scheduleMode
+    val activeSlot = BeichenThemeState.activeSlot()
+    val solar = BeichenThemeState.solarWindow
+
+    var editingSlot by remember(curMode) {
+        mutableStateOf(
+            when (curMode) {
+                HorizonThemeScheduleMode.LOCKED -> ThemeSlot.LOCKED_SINGLE
+                HorizonThemeScheduleMode.DAY_NIGHT -> activeSlot
+                HorizonThemeScheduleMode.THREE_PERIOD -> activeSlot
+            }
+        )
+    }
+
+    val editingColorArgb = BeichenThemeState.colorForSlot(editingSlot)
+    var hexInput by remember(editingSlot, editingColorArgb) {
+        mutableStateOf(formatHexColor(editingColorArgb))
+    }
     val parsedHex = remember(hexInput) { parseHexColor(hexInput) }
+
+    val sunriseStr = formatMinuteOfDay(solar.sunriseMin)
+    val sunsetStr = formatMinuteOfDay(solar.sunsetMin)
+    val sunsetStartStr = formatMinuteOfDay(solar.sunsetStartMin)
+    val sunsetEndStr = formatMinuteOfDay(solar.sunsetEndMin)
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -2304,137 +2332,217 @@ private fun HorizonThemeSettingsCard() {
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 第一行：3 个主预设（随时间自动 / 日落后 / 月背）
-            val row1 = listOf(HorizonThemePreset.AUTO, HorizonThemePreset.EMBER, HorizonThemePreset.LUNAR)
-            val row2 = listOf(HorizonThemePreset.TRANSIT, HorizonThemePreset.AURORA, HorizonThemePreset.CUSTOM)
-
-            listOf(row1, row2).forEach { rowPresets ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    rowPresets.forEach { preset ->
-                        val selected = curPreset == preset
-                        val dot = when (preset) {
-                            HorizonThemePreset.AUTO -> Color(curAuto.previewAccentArgb)
-                            HorizonThemePreset.CUSTOM -> Color(curCustom)
-                            else -> Color(preset.previewAccentArgb)
-                        }
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { BeichenThemeState.setThemePreset(ctx, preset) },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) c.accentSoft else c.surfaceInput,
-                            border = BorderStroke(
-                                width = if (selected) 1.dp else 0.8.dp,
-                                color = if (selected) c.borderAccent else c.borderSubtle,
-                            ),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(dot)
-                                )
-                                Text(
-                                    text = preset.label,
-                                    color = if (selected) c.accent else c.textPrimary,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 随时间自动说明条：清晰标明三个时段与当前生效色
-            if (curPreset == HorizonThemePreset.AUTO) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = c.surfaceInput,
-                    border = BorderStroke(0.8.dp, c.borderSubtle),
-                ) {
-                    Row(
+            // 1. 三种切换模式选择
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val modes = listOf(
+                    Triple(HorizonThemeScheduleMode.LOCKED, Icons.Rounded.Lock, "锁定配色"),
+                    Triple(HorizonThemeScheduleMode.DAY_NIGHT, Icons.Rounded.WbTwilight, "日出日落"),
+                    Triple(HorizonThemeScheduleMode.THREE_PERIOD, Icons.Rounded.Schedule, "三时段"),
+                )
+                modes.forEach { (mode, icon, label) ->
+                    val selected = curMode == mode
+                    Surface(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            .weight(1f)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { BeichenThemeState.setScheduleMode(ctx, mode) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) c.accentSoft else c.surfaceInput,
+                        border = BorderStroke(
+                            width = if (selected) 1.dp else 0.8.dp,
+                            color = if (selected) c.borderAccent else c.borderSubtle,
+                        ),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Schedule,
-                            contentDescription = null,
-                            tint = c.accent,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        val slots = listOf(
-                            Triple(HorizonThemePreset.EMBER, "17-21", "日落"),
-                            Triple(HorizonThemePreset.LUNAR, "21-03", "月背"),
-                            Triple(HorizonThemePreset.TRANSIT, "03-17", "过境"),
-                        )
-                        slots.forEach { (slotPreset, range, name) ->
-                            val active = curAuto == slotPreset
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(if (active) c.accentSoft else Color.Transparent)
-                                    .padding(horizontal = 4.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(slotPreset.previewAccentArgb))
-                                )
-                                Text(
-                                    text = "$name $range",
-                                    color = if (active) c.accent else c.textMuted,
-                                    style = TextStyle(
-                                        fontSize = 9.5.sp,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                    maxLines = 1,
-                                )
-                            }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = if (selected) c.accent else c.textMuted,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = label,
+                                color = if (selected) c.accent else c.textPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }
             }
 
-            // 自定义主题色卡 + Hex 输入（常驻展示：点任意色块即可切换自定义色）
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // 模式说明与太阳时刻来源提示
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
                 Text(
-                    text = "自定义主题色（点选色块或输入 #RRGGBB）",
+                    text = when (curMode) {
+                        HorizonThemeScheduleMode.LOCKED -> "固定单一主题色，不随时间切换"
+                        HorizonThemeScheduleMode.DAY_NIGHT -> {
+                            val src = if (solar.fromLocation) "当地太阳时刻" else "标准日出日落"
+                            "$src · 日出 $sunriseStr / 日落 $sunsetStr"
+                        }
+                        HorizonThemeScheduleMode.THREE_PERIOD -> {
+                            val src = if (solar.fromLocation) "当地太阳时刻" else "标准三时段"
+                            "$src · 白天 / 日落 / 夜晚"
+                        }
+                    },
                     color = c.textMuted,
                     fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                if (curMode == HorizonThemeScheduleMode.DAY_NIGHT) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(c.surfaceInput)
+                            .clickable { BeichenThemeState.swapTwoPeriodColors(ctx) }
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SwapHoriz,
+                            contentDescription = "互换昼夜配色",
+                            tint = c.accent,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "互换",
+                            color = c.accent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+
+            // 2. 时段槽位卡片（点击某时段即选中该时段进行自由配色）
+            when (curMode) {
+                HorizonThemeScheduleMode.LOCKED -> {
+                    ThemePeriodSlotCard(
+                        title = "锁定主题色",
+                        timeRange = "全天固定",
+                        icon = Icons.Rounded.Lock,
+                        colorArgb = BeichenThemeState.lockedAccentArgb,
+                        isEditing = true,
+                        isLiveNow = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { editingSlot = ThemeSlot.LOCKED_SINGLE },
+                    )
+                }
+                HorizonThemeScheduleMode.DAY_NIGHT -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ThemePeriodSlotCard(
+                            title = "白天",
+                            timeRange = "$sunriseStr–$sunsetStr",
+                            icon = Icons.Rounded.WbSunny,
+                            colorArgb = BeichenThemeState.twoDayAccentArgb,
+                            isEditing = editingSlot == ThemeSlot.TWO_DAY,
+                            isLiveNow = activeSlot == ThemeSlot.TWO_DAY,
+                            modifier = Modifier.weight(1f),
+                            onClick = { editingSlot = ThemeSlot.TWO_DAY },
+                        )
+                        ThemePeriodSlotCard(
+                            title = "夜晚",
+                            timeRange = "$sunsetStr–$sunriseStr",
+                            icon = Icons.Rounded.NightlightRound,
+                            colorArgb = BeichenThemeState.twoNightAccentArgb,
+                            isEditing = editingSlot == ThemeSlot.TWO_NIGHT,
+                            isLiveNow = activeSlot == ThemeSlot.TWO_NIGHT,
+                            modifier = Modifier.weight(1f),
+                            onClick = { editingSlot = ThemeSlot.TWO_NIGHT },
+                        )
+                    }
+                }
+                HorizonThemeScheduleMode.THREE_PERIOD -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ThemePeriodSlotCard(
+                            title = "白天",
+                            timeRange = "$sunriseStr–$sunsetStartStr",
+                            icon = Icons.Rounded.WbSunny,
+                            colorArgb = BeichenThemeState.threeDayAccentArgb,
+                            isEditing = editingSlot == ThemeSlot.THREE_DAY,
+                            isLiveNow = activeSlot == ThemeSlot.THREE_DAY,
+                            modifier = Modifier.weight(1f),
+                            onClick = { editingSlot = ThemeSlot.THREE_DAY },
+                        )
+                        ThemePeriodSlotCard(
+                            title = "日落",
+                            timeRange = "$sunsetStartStr–$sunsetEndStr",
+                            icon = Icons.Rounded.WbTwilight,
+                            colorArgb = BeichenThemeState.threeSunsetAccentArgb,
+                            isEditing = editingSlot == ThemeSlot.THREE_SUNSET,
+                            isLiveNow = activeSlot == ThemeSlot.THREE_SUNSET,
+                            modifier = Modifier.weight(1f),
+                            onClick = { editingSlot = ThemeSlot.THREE_SUNSET },
+                        )
+                        ThemePeriodSlotCard(
+                            title = "夜晚",
+                            timeRange = "$sunsetEndStr–$sunriseStr",
+                            icon = Icons.Rounded.NightlightRound,
+                            colorArgb = BeichenThemeState.threeNightAccentArgb,
+                            isEditing = editingSlot == ThemeSlot.THREE_NIGHT,
+                            isLiveNow = activeSlot == ThemeSlot.THREE_NIGHT,
+                            modifier = Modifier.weight(1f),
+                            onClick = { editingSlot = ThemeSlot.THREE_NIGHT },
+                        )
+                    }
+                }
+            }
+
+            // 3. 通用 10 色天文色板 + #RRGGBB 输入（作用于当前选中的时段槽位）
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "为「${editingSlot.label}」选择主题色",
+                        color = c.textSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "恢复默认",
+                        color = c.textMuted,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { BeichenThemeState.resetModeDefaults(ctx, curMode) }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
                 HorizonCustomSwatches.chunked(5).forEach { rowSwatches ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         rowSwatches.forEach { swatch ->
-                            val isSelected = curPreset == HorizonThemePreset.CUSTOM &&
-                                (curCustom and 0x00FFFFFF) == (swatch.argb and 0x00FFFFFF)
+                            val isSelected =
+                                (editingColorArgb and 0x00FFFFFF) == (swatch.argb and 0x00FFFFFF)
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
@@ -2443,7 +2551,7 @@ private fun HorizonThemeSettingsCard() {
                                     .background(if (isSelected) c.surfaceHighest else c.surfaceInput)
                                     .clickable {
                                         hexInput = formatHexColor(swatch.argb)
-                                        BeichenThemeState.setCustomAccent(ctx, swatch.argb)
+                                        BeichenThemeState.setSlotColor(ctx, editingSlot, swatch.argb)
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -2477,12 +2585,14 @@ private fun HorizonThemeSettingsCard() {
                         modifier = Modifier
                             .size(34.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(Color(parsedHex ?: curCustom))
+                            .background(Color(parsedHex ?: editingColorArgb))
                     )
                     BeichenTextField(
                         value = hexInput,
                         onValueChange = { raw ->
-                            val cleaned = raw.uppercase().filter { it == '#' || it in '0'..'9' || it in 'A'..'F' }.take(7)
+                            val cleaned = raw.uppercase()
+                                .filter { it == '#' || it in '0'..'9' || it in 'A'..'F' }
+                                .take(7)
                             hexInput = cleaned
                         },
                         placeholder = "#FF814B",
@@ -2495,11 +2605,109 @@ private fun HorizonThemeSettingsCard() {
                         enabled = parsedHex != null,
                         height = 38.dp,
                         onClick = {
-                            parsedHex?.let { BeichenThemeState.setCustomAccent(ctx, it) }
+                            parsedHex?.let {
+                                BeichenThemeState.setSlotColor(ctx, editingSlot, it)
+                            }
                         },
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ThemePeriodSlotCard(
+    title: String,
+    timeRange: String,
+    icon: ImageVector,
+    colorArgb: Int,
+    isEditing: Boolean,
+    isLiveNow: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val c = Beichen.colors
+    val slotColor = Color(colorArgb)
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(11.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(11.dp),
+        color = if (isEditing) c.surfaceHighest else c.surfaceInput,
+        border = BorderStroke(
+            width = if (isEditing) 1.2.dp else 0.8.dp,
+            color = if (isEditing) slotColor.copy(alpha = 0.85f) else c.borderSubtle,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = slotColor,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = title,
+                        color = c.textPrimary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+                if (isLiveNow) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(slotColor.copy(alpha = 0.18f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = "当前",
+                            color = slotColor,
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(slotColor)
+                )
+                Text(
+                    text = swatchNameForArgb(colorArgb),
+                    color = if (isEditing) c.textPrimary else c.textSecondary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = timeRange,
+                color = c.textMuted,
+                style = TextStyle(fontSize = 9.sp, fontFeatureSettings = "tnum"),
+                maxLines = 1,
+            )
         }
     }
 }

@@ -473,22 +473,44 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putBoolean("night_red_mode", v).apply()
 
     /**
-     * 外观主题模式：
-     * 0 = 随时间自动（17-21 日落后 / 21-03 月背 / 03-17 过境）
-     * 1 = 日落后 Ember (#FF814B)
-     * 2 = 月背 Lunar (#B9ACFF)
-     * 3 = 过境 Transit (#DCF56A)
-     * 4 = 极光青 Aurora (#45D6C0)
-     * 5 = 自定义主题色 Custom
+     * 外观主题切换模式：
+     * 0 = 锁定一种配色（LOCKED）
+     * 1 = 随日出日落两时段切换（DAY_NIGHT，默认）
+     * 2 = 白天 / 日落 / 夜晚三时段切换（THREE_PERIOD）
      */
-    var themeMode: Int
-        get() = sp.getInt("theme_mode", 0).coerceIn(0, 5)
-        set(v) = sp.edit().putInt("theme_mode", v.coerceIn(0, 5)).apply()
+    var themeScheduleMode: Int
+        get() = sp.getInt("theme_schedule_mode", 1).coerceIn(0, 2)
+        set(v) = sp.edit().putInt("theme_schedule_mode", v.coerceIn(0, 2)).apply()
 
-    /** 用户自定义主题强调色（ARGB，默认珊瑚日落橙 #FFFF814B） */
-    var customThemeColor: Int
-        get() = sp.getInt("custom_theme_color", 0xFFFF814B.toInt())
-        set(v) = sp.edit().putInt("custom_theme_color", v or (0xFF shl 24)).apply()
+    /** 锁定模式主题强调色（默认日落橙 #FFFF814B） */
+    var themeLockedColor: Int
+        get() = sp.getInt("theme_locked_color", sp.getInt("custom_theme_color", 0xFFFF814B.toInt()))
+        set(v) = sp.edit().putInt("theme_locked_color", v or (0xFF shl 24)).apply()
+
+    /** 日出日落模式 - 白天主题色（默认日落橙 #FFFF814B） */
+    var themeTwoDayColor: Int
+        get() = sp.getInt("theme_two_day_color", 0xFFFF814B.toInt())
+        set(v) = sp.edit().putInt("theme_two_day_color", v or (0xFF shl 24)).apply()
+
+    /** 日出日落模式 - 夜晚主题色（默认月背紫 #FFB9ACFF） */
+    var themeTwoNightColor: Int
+        get() = sp.getInt("theme_two_night_color", 0xFFB9ACFF.toInt())
+        set(v) = sp.edit().putInt("theme_two_night_color", v or (0xFF shl 24)).apply()
+
+    /** 三时段模式 - 白天主题色（默认过境青柠 #FFDCF56A） */
+    var themeThreeDayColor: Int
+        get() = sp.getInt("theme_three_day_color", 0xFFDCF56A.toInt())
+        set(v) = sp.edit().putInt("theme_three_day_color", v or (0xFF shl 24)).apply()
+
+    /** 三时段模式 - 日落主题色（默认日落橙 #FFFF814B） */
+    var themeThreeSunsetColor: Int
+        get() = sp.getInt("theme_three_sunset_color", 0xFFFF814B.toInt())
+        set(v) = sp.edit().putInt("theme_three_sunset_color", v or (0xFF shl 24)).apply()
+
+    /** 三时段模式 - 夜晚主题色（默认月背紫 #FFB9ACFF） */
+    var themeThreeNightColor: Int
+        get() = sp.getInt("theme_three_night_color", 0xFFB9ACFF.toInt())
+        set(v) = sp.edit().putInt("theme_three_night_color", v or (0xFF shl 24)).apply()
 
     /** 屏幕方向模式：0=跟随系统 / 1=锁定竖屏 / 2=锁定横屏 */
     var orientationMode: Int

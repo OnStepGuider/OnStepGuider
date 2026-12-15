@@ -4,6 +4,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,33 +12,77 @@ import org.junit.Test
 class BeichenThemeTest {
 
     @Test
-    fun resolveTimePreset_coversAll24HoursCorrectly() {
-        for (h in 17..20) {
-            assertEquals("hour=$h should be EMBER", HorizonThemePreset.EMBER, resolveTimePreset(h))
-        }
-        for (h in listOf(21, 22, 23, 0, 1, 2)) {
-            assertEquals("hour=$h should be LUNAR", HorizonThemePreset.LUNAR, resolveTimePreset(h))
-        }
-        for (h in 3..16) {
-            assertEquals("hour=$h should be TRANSIT", HorizonThemePreset.TRANSIT, resolveTimePreset(h))
-        }
-        assertEquals(HorizonThemePreset.LUNAR, resolveTimePreset(-1))
-        assertEquals(HorizonThemePreset.LUNAR, resolveTimePreset(24))
+    fun scheduleMode_defaultsToDayNight() {
+        assertEquals(HorizonThemeScheduleMode.LOCKED, HorizonThemeScheduleMode.fromPrefCode(0))
+        assertEquals(HorizonThemeScheduleMode.DAY_NIGHT, HorizonThemeScheduleMode.fromPrefCode(1))
+        assertEquals(HorizonThemeScheduleMode.THREE_PERIOD, HorizonThemeScheduleMode.fromPrefCode(2))
+        assertEquals(HorizonThemeScheduleMode.DAY_NIGHT, HorizonThemeScheduleMode.fromPrefCode(99))
     }
 
     @Test
-    fun mockupPalettes_matchExactReferenceHexTokens() {
+    fun computeSolarWindow_accurateForBeijingAndGracefulFallback() {
+        // Beijing (39.9N, 116.4E, UTC+8) near vernal equinox (~Mar 21, day 80)
+        val eq = computeSolarWindow(dayOfYear = 80, latDeg = 39.9, lonDeg = 116.4, utcOffsetMinutes = 480)
+        assertTrue(eq.fromLocation)
+        assertTrue("Equinox sunrise around 06:18, got ${eq.sunriseMin}", eq.sunriseMin in 360..400)
+        assertTrue("Equinox sunset around 18:26, got ${eq.sunsetMin}", eq.sunsetMin in 1085..1125)
+
+        // Beijing summer solstice (~Jun 21, day 172): earlier sunrise, later sunset
+        val summer = computeSolarWindow(dayOfYear = 172, latDeg = 39.9, lonDeg = 116.4, utcOffsetMinutes = 480)
+        assertTrue("Summer sunrise < equinox", summer.sunriseMin < eq.sunriseMin - 60)
+        assertTrue("Summer sunset > equinox", summer.sunsetMin > eq.sunsetMin + 60)
+
+        // Polar / invalid coordinates fall back cleanly to 06:00 / 18:00
+        val polar = computeSolarWindow(dayOfYear = 172, latDeg = 85.0, lonDeg = 0.0, utcOffsetMinutes = 0)
+        assertFalse(polar.fromLocation)
+        assertEquals(360, polar.sunriseMin)
+        assertEquals(1080, polar.sunsetMin)
+    }
+
+    @Test
+    fun resolveTwoPeriodSlot_switchesAtSunriseAndSunset() {
+        val solar = SolarWindow(sunriseMin = 360, sunsetMin = 1080)
+        assertEquals(ThemeSlot.TWO_NIGHT, resolveTwoPeriodSlot(0, solar))
+        assertEquals(ThemeSlot.TWO_NIGHT, resolveTwoPeriodSlot(359, solar))
+        assertEquals(ThemeSlot.TWO_DAY, resolveTwoPeriodSlot(360, solar))
+        assertEquals(ThemeSlot.TWO_DAY, resolveTwoPeriodSlot(720, solar))
+        assertEquals(ThemeSlot.TWO_DAY, resolveTwoPeriodSlot(1079, solar))
+        assertEquals(ThemeSlot.TWO_NIGHT, resolveTwoPeriodSlot(1080, solar))
+        assertEquals(ThemeSlot.TWO_NIGHT, resolveTwoPeriodSlot(1439, solar))
+        assertEquals(ThemeSlot.TWO_NIGHT, resolveTwoPeriodSlot(-1, solar))
+    }
+
+    @Test
+    fun resolveThreePeriodSlot_coversDaySunsetAndNight() {
+        // Default 06:00 sunrise, 18:00 sunset -> Day 06:00..16:59, Sunset 17:00..19:59, Night 20:00..05:59
+        val solar = SolarWindow(sunriseMin = 360, sunsetMin = 1080)
+        assertEquals(ThemeSlot.THREE_NIGHT, resolveThreePeriodSlot(5 * 60 + 59, solar))
+        assertEquals(ThemeSlot.THREE_DAY, resolveThreePeriodSlot(6 * 60, solar))
+        assertEquals(ThemeSlot.THREE_DAY, resolveThreePeriodSlot(16 * 60 + 59, solar))
+        assertEquals(ThemeSlot.THREE_SUNSET, resolveThreePeriodSlot(17 * 60, solar))
+        assertEquals(ThemeSlot.THREE_SUNSET, resolveThreePeriodSlot(19 * 60 + 59, solar))
+        assertEquals(ThemeSlot.THREE_NIGHT, resolveThreePeriodSlot(20 * 60, solar))
+        assertEquals(ThemeSlot.THREE_NIGHT, resolveThreePeriodSlot(23 * 60 + 59, solar))
+    }
+
+    @Test
+    fun mockupPalettes_matchExactReferenceHexTokensAndLookup() {
         assertEquals(0xFF131415.toInt(), EmberPalette.bgCanvas.toArgb())
         assertEquals(0xFFF7F2E9.toInt(), EmberPalette.textPrimary.toArgb())
         assertEquals(0xFFFF814B.toInt(), EmberPalette.accent.toArgb())
+        assertEquals(EmberPalette, paletteForAccentArgb(0xFFFF814B.toInt()))
 
         assertEquals(0xFF14131B.toInt(), LunarPalette.bgCanvas.toArgb())
         assertEquals(0xFFF1EFF9.toInt(), LunarPalette.textPrimary.toArgb())
         assertEquals(0xFFB9ACFF.toInt(), LunarPalette.accent.toArgb())
+        assertEquals(LunarPalette, paletteForAccentArgb(0xFFB9ACFF.toInt()))
 
         assertEquals(0xFF10130F.toInt(), TransitPalette.bgCanvas.toArgb())
         assertEquals(0xFFF1F4E9.toInt(), TransitPalette.textPrimary.toArgb())
         assertEquals(0xFFDCF56A.toInt(), TransitPalette.accent.toArgb())
+        assertEquals(TransitPalette, paletteForAccentArgb(0xFFDCF56A.toInt()))
+
+        assertEquals(AuroraPalette, paletteForAccentArgb(0xFF45D6C0.toInt()))
     }
 
     @Test
@@ -53,7 +98,7 @@ class BeichenThemeTest {
     }
 
     @Test
-    fun parseAndFormatHexColor_handlesValidAndInvalidInputs() {
+    fun parseAndFormatHelpers_workProperly() {
         assertEquals(0xFFFF814B.toInt(), parseHexColor("#FF814B"))
         assertEquals(0xFFB9ACFF.toInt(), parseHexColor("b9acff"))
         assertEquals(0xFFDCF56A.toInt(), parseHexColor(" #dcf56a "))
@@ -62,31 +107,58 @@ class BeichenThemeTest {
         assertNull(parseHexColor(""))
         assertEquals("#FF814B", formatHexColor(0xFFFF814B.toInt()))
         assertEquals("#DCF56A", formatHexColor(0xFFDCF56A.toInt()))
+        assertEquals("06:05", formatMinuteOfDay(6 * 60 + 5))
+        assertEquals("18:30", formatMinuteOfDay(18 * 60 + 30))
     }
 
     @Test
-    fun resolvePalette_nightRedAlwaysWinsAndAutoTracksHour() {
-        val red = resolvePalette(
-            nightRed = true,
-            preset = HorizonThemePreset.TRANSIT,
-            customAccentArgb = 0xFFDCF56A.toInt(),
-            hourOfDay = 12,
-        )
-        assertEquals(NightRedPalette, red)
+    fun resolvePalette_supportsAllThreeModesAndNightRedOverride() {
+        val solar = SolarWindow(sunriseMin = 360, sunsetMin = 1080)
+        val lockedCol = 0xFF66B8FF.toInt()
+        val twoDayCol = 0xFF45D6C0.toInt()
+        val twoNightCol = 0xFFFF7EB6.toInt()
+        val threeDayCol = 0xFFDCF56A.toInt()
+        val threeSunsetCol = 0xFFFF814B.toInt()
+        val threeNightCol = 0xFFB9ACFF.toInt()
 
+        // Night red always wins
+        assertEquals(
+            NightRedPalette,
+            resolvePalette(true, HorizonThemeScheduleMode.LOCKED, lockedCol, twoDayCol, twoNightCol, threeDayCol, threeSunsetCol, threeNightCol, 12 * 60, solar),
+        )
+
+        // LOCKED ignores time of day
+        assertEquals(
+            Color(lockedCol),
+            resolvePalette(false, HorizonThemeScheduleMode.LOCKED, lockedCol, twoDayCol, twoNightCol, threeDayCol, threeSunsetCol, threeNightCol, 12 * 60, solar).accent,
+        )
+        assertEquals(
+            Color(lockedCol),
+            resolvePalette(false, HorizonThemeScheduleMode.LOCKED, lockedCol, twoDayCol, twoNightCol, threeDayCol, threeSunsetCol, threeNightCol, 23 * 60, solar).accent,
+        )
+
+        // DAY_NIGHT switches freely between custom day & night colors
+        assertEquals(
+            AuroraPalette,
+            resolvePalette(false, HorizonThemeScheduleMode.DAY_NIGHT, lockedCol, twoDayCol, twoNightCol, threeDayCol, threeSunsetCol, threeNightCol, 10 * 60, solar),
+        )
+        assertEquals(
+            Color(twoNightCol),
+            resolvePalette(false, HorizonThemeScheduleMode.DAY_NIGHT, lockedCol, twoDayCol, twoNightCol, threeDayCol, threeSunsetCol, threeNightCol, 21 * 60, solar).accent,
+        )
+
+        // THREE_PERIOD switches between Day / Sunset / Night
+        assertEquals(
+            TransitPalette,
+            resolvePalette(false, HorizonThemeScheduleMode.THREE_PERIOD, lockedCol, twoDayCol, twoNightCol, threeDayCol, threeSunsetCol, threeNightCol, 12 * 60, solar),
+        )
         assertEquals(
             EmberPalette,
-            resolvePalette(false, HorizonThemePreset.AUTO, 0xFF00FF00.toInt(), 18),
+            resolvePalette(false, HorizonThemeScheduleMode.THREE_PERIOD, lockedCol, twoDayCol, twoNightCol, threeDayCol, threeSunsetCol, threeNightCol, 18 * 60, solar),
         )
         assertEquals(
             LunarPalette,
-            resolvePalette(false, HorizonThemePreset.AUTO, 0xFF00FF00.toInt(), 23),
+            resolvePalette(false, HorizonThemeScheduleMode.THREE_PERIOD, lockedCol, twoDayCol, twoNightCol, threeDayCol, threeSunsetCol, threeNightCol, 22 * 60, solar),
         )
-        assertEquals(
-            TransitPalette,
-            resolvePalette(false, HorizonThemePreset.AUTO, 0xFF00FF00.toInt(), 9),
-        )
-        val custom = resolvePalette(false, HorizonThemePreset.CUSTOM, 0xFF66B8FF.toInt(), 9)
-        assertEquals(Color(0xFF66B8FF), custom.accent)
     }
 }

@@ -86,14 +86,6 @@
             android:screenOrientation="user"
             android:windowSoftInputMode="adjustResize" />
 
-        <activity
-            android:name=".ui.SkyChartActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"
-            android:exported="false"
-            android:label="星图"
-            android:launchMode="singleTop"
-            android:screenOrientation="user"
-            android:windowSoftInputMode="adjustResize" />
 
         <activity
             android:name=".ui.ConnectActivity"

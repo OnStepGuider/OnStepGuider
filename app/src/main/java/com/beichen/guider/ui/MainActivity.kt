@@ -988,7 +988,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val (containerId, frag) = when (tab) {
             BeichenTab.MOUNT -> R.id.pageMountHost to MountControlFragment.newInstance(embedded = true)
             BeichenTab.DSLR -> R.id.pageDslrHost to DslrControlFragment.newInstance(embedded = true)
-            BeichenTab.SKYCHART -> R.id.pageSkyHost to SkyChartFragment.newInstance(embedded = true)
+            BeichenTab.SKYCHART -> R.id.pageSkyHost to StelSkyFragment.newInstance(embedded = true)
             BeichenTab.GUIDER -> return
         }
         supportFragmentManager.beginTransaction()

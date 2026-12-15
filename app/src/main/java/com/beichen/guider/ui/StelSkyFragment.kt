@@ -1,11 +1,17 @@
 package com.beichen.guider.ui
 
 import android.annotation.SuppressLint
+import android.content.pm.ApplicationInfo
 import android.os.Bundle
+import android.util.Log
+import android.widget.FrameLayout
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -84,6 +90,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     // ---- 引擎状态 ----
     private var engineReady by mutableStateOf(false)
     private var engineMsg by mutableStateOf("正在加载星图引擎…")
+    private var diagText by mutableStateOf("")
     private var centerRa by mutableStateOf(0.0)
     private var centerDec by mutableStateOf(0.0)
     private var fovDeg by mutableStateOf(45.0)
@@ -158,6 +165,12 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     private fun effectiveVisible() = tabVisible || !embedded
 
+    /** 仅可调试包打开 WebView 远程调试与详细日志，正式包保持安静。 */
+    private fun isDebuggable(): Boolean {
+        val flags = context?.applicationInfo?.flags ?: return false
+        return flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+    }
+
     private fun syncPolling() {
         pollJob?.cancel()
         pollJob = null
@@ -212,20 +225,56 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private inner class AndroidSkyBridge {
         @JavascriptInterface
         fun onReady(ignored: String) {
+            Log.i(TAG, "Stellarium engine onReady")
             requireActivity().runOnUiThread {
                 engineReady = true
                 engineMsg = ""
+                // 页面在 WebView 首次布局前初始化时 canvas 可能还是 0×0，
+                // ready 后强制补一次 resize，避免 WebGL viewport 为空导致黑屏。
+                evalSky("window.dispatchEvent(new Event('resize'));")
                 applySite()
                 evalSky("BeichenSky.setFov($fovDeg);")
                 evalSky("BeichenSky.setNightVision($nightVision);")
+                evalSky("BeichenSky.requestView();")
+                // 调试包：ready 后抓一次 framebuffer 快照存盘，用于确定性验证引擎绘制内容。
+                if (isDebuggable()) {
+                    webView?.postDelayed({ evalSky("BeichenSky.snapshot(0.5);") }, 2500)
+                }
             }
         }
 
         @JavascriptInterface
         fun onEngineError(message: String) {
+            Log.e(TAG, "Stellarium engine error: $message")
             requireActivity().runOnUiThread {
                 engineReady = false
                 engineMsg = "星图引擎加载失败：$message"
+            }
+        }
+
+        /** JS 侧上报的 WebGL / canvas / UA 诊断，真机黑屏时一眼定位。 */
+        @JavascriptInterface
+        fun onDiag(payload: String) {
+            Log.d(TAG, "diag: $payload")
+            requireActivity().runOnUiThread { diagText = payload }
+        }
+
+        /**
+         * 接收 JS 从 WebGL framebuffer 读回编码的 PNG dataURL，保存到应用私有目录。
+         * 用于绕过合成层截图黑的限制，确定性验证引擎真实绘制内容。仅调试包写文件。
+         */
+        @JavascriptInterface
+        fun onSnapshot(dataUrl: String) {
+            if (!isDebuggable()) return
+            try {
+                val b64 = dataUrl.substringAfter("base64,", "")
+                if (b64.isEmpty()) { Log.w(TAG, "snapshot empty"); return }
+                val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                val out = java.io.File(requireContext().filesDir, "sky_snapshot.png")
+                out.writeBytes(bytes)
+                Log.i(TAG, "snapshot saved: ${out.absolutePath} (${bytes.size} bytes)")
+            } catch (e: Exception) {
+                Log.e(TAG, "snapshot save failed: ${e.message}")
             }
         }
 
@@ -274,31 +323,72 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    /**
+     * 靛空台同款渲染路径：WebView 直接显示引擎 WebGL 画面，不再用 ImageView 覆盖层
+     * 和 readPixels 帧推送（那是黑屏/卡顿的根源）。触摸与短按拾取全部交给引擎 +
+     * JS sky-tap.js 处理，原生层不再拦截。
+     */
+    private fun buildSkyView(): FrameLayout {
+        val wv = buildWebView()
+        return FrameLayout(requireContext()).apply {
+            addView(wv, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun buildWebView(): WebView = WebView(requireContext()).apply {
         setBackgroundColor(android.graphics.Color.BLACK)
+        // 软件层会直接废掉 WebGL，必须保持硬件层。
         setLayerType(View.LAYER_TYPE_HARDWARE, null)
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+        if (isDebuggable()) WebView.setWebContentsDebuggingEnabled(true)
         addJavascriptInterface(AndroidSkyBridge(), "AndroidSky")
+
+        webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                val line = "JS ${message.messageLevel()} @${message.sourceId()}:${message.lineNumber()} ${message.message()}"
+                when (message.messageLevel()) {
+                    ConsoleMessage.MessageLevel.ERROR -> Log.e(TAG, line)
+                    ConsoleMessage.MessageLevel.WARNING -> Log.w(TAG, line)
+                    else -> Log.d(TAG, line)
+                }
+                return true
+            }
+        }
+
         webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 return assetResponse(request.url.toString())
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                Log.e(TAG, "resource failed: ${request.url} code=${error.errorCode} ${error.description}")
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse,
+            ) {
+                Log.e(TAG, "HTTP ${errorResponse.statusCode}: ${request.url}")
             }
         }
         webView = this
         // 必须等 WebView 完成首次布局后再 loadUrl：引擎在 onReady 时按 canvas 真实尺寸
         // 初始化 WebGL viewport，过早加载会得到 0×0 viewport 导致黑屏。
-        post {
-            if (isAttachedToWindow && width > 0 && height > 0) {
+        // 用 OnGlobalLayoutListener 而不是固定 post：Compose 里首次布局可能晚好几帧。
+        viewTreeObserver.addOnGlobalLayoutListener(object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                if (!isAttachedToWindow || width <= 0 || height <= 0) return
+                viewTreeObserver.removeOnGlobalLayoutListener(this)
                 loadUrl("https://beichen.sky/beichen-index.html")
-            } else {
-                post { loadUrl("https://beichen.sky/beichen-index.html") }
             }
-        }
+        })
     }
 
     /** 把 https://beichen.sky/<path> 映射到 assets/stellarium/<path>。 */
@@ -309,7 +399,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         // 防目录穿越
         if (path.contains("..")) return null
         return try {
-            val input = requireContext().assets.open("stellarium/$path")
+            val bytes = requireContext().assets.open("stellarium/$path").use { it.readBytes() }
             val mime = when {
                 path.endsWith(".html") -> "text/html"
                 path.endsWith(".js") -> "application/javascript"
@@ -322,8 +412,19 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 path.endsWith(".dat") || path.endsWith(".txt") || path.endsWith(".eph") || path.endsWith(".utf8") -> "text/plain"
                 else -> "application/octet-stream"
             }
-            WebResourceResponse(mime, "utf-8", ByteArrayInputStream(input.readBytes()))
+            // 二进制资源不能带 charset，否则 WebAssembly.instantiateStreaming 可能拒绝
+            // application/wasm; charset=utf-8 这类 Content-Type。
+            val binary = mime == "application/wasm" || mime == "application/octet-stream" ||
+                mime.startsWith("image/")
+            val encoding = if (binary) null else "utf-8"
+            val headers = mapOf(
+                "Content-Length" to bytes.size.toString(),
+                "Access-Control-Allow-Origin" to "*",
+                "Cache-Control" to "no-store"
+            )
+            WebResourceResponse(mime, encoding, 200, "OK", headers, ByteArrayInputStream(bytes))
         } catch (e: Exception) {
+            Log.w(TAG, "asset miss: $path (${e.javaClass.simpleName})")
             // 目录路径或不存在的文件：返回 404，让引擎按 HTTP 语义正确处理（避免把空串当有效数据）
             WebResourceResponse("text/plain", "utf-8", 404, "Not Found",
                 emptyMap(), ByteArrayInputStream("".toByteArray()))
@@ -429,26 +530,34 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         val c = Beichen.colors
         Box(Modifier.fillMaxSize().background(Color(0xFF000000))) {
             AndroidView(
-                factory = { buildWebView() },
+                factory = { buildSkyView() },
                 update = { it.post { } },
                 modifier = Modifier.fillMaxSize()
             )
 
-            // 顶部状态条
-            Row(
+            // 顶部状态条：未就绪时点按可重新加载；下方显示 JS 侧诊断（真机排查用）
+            Column(
                 Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp)
-                    .background(c.surfaceElevated.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .fillMaxWidth(0.82f)
             ) {
-                Text(
-                    if (engineReady) "星图中心  ${SkyMath.raToHms(centerRa * 15.0)}  ${SkyMath.decPretty(centerDec)}  视场 ${"%.1f".format(fovDeg)}°"
-                    else engineMsg,
-                    color = if (engineReady) c.textPrimary else c.textSecondary,
-                    fontSize = 12.sp
-                )
+                Row(
+                    Modifier
+                        .background(c.surfaceElevated.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
+                        .then(if (engineReady) Modifier else Modifier.clickable { webView?.reload() })
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (engineReady) "星图中心  ${SkyMath.raToHms(centerRa * 15.0)}  ${SkyMath.decPretty(centerDec)}  视场 ${"%.1f".format(fovDeg)}°"
+                        else "$engineMsg（点按重试）",
+                        color = if (engineReady) c.textPrimary else c.textSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                // 诊断文字默认不显示，避免干扰星图观感；仍持续写入 logcat 供排查。
+                // 如需临时查看，可在 logcat 过滤 StelSky 标签的 diag 行。
             }
 
             // 右上工具列
@@ -596,6 +705,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     data class SkyHit(val name: String, val ra: Double, val dec: Double)
 
     companion object {
+        private const val TAG = "StelSky"
         private const val ARG_EMBEDDED = "embedded"
         private const val BASE_URL = "https://beichen.sky/"
         private const val PREFS = "sky_site"

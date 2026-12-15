@@ -79,6 +79,12 @@ android {
             keepDebugSymbols += "**/libusb-1.0.so"
         }
     }
+
+    androidResources {
+        // Stellarium Web 的 wasm/脚本必须保持原始字节，避免被 aapt 压缩后某些 WebView
+        // 在 shouldInterceptRequest 里拿到异常流；同时让 Streaming compile 的 MIME 判断稳定。
+        noCompress += listOf("wasm", "js", "css", "html", "json", "dat", "eph", "utf8", "txt")
+    }
 }
 
 dependencies {

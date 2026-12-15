@@ -43,6 +43,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -74,7 +75,6 @@ import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -948,7 +948,40 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         var altText by remember { mutableStateOf("0") }
         var azText by remember { mutableStateOf("0") }
 
-        // 赤道坐标：必须同时给 RA 与 Dec，先 :Sr/:Sd 再 :MS，缺一不可（单独设一个轴 GOTO 会指向错误的天区）
+        // 设置类命令固件会回一个裸 "1"（成功）/"0"（拒绝）。
+        // 之前这里用 fire() 只写不读，回包滞留串口缓冲区会把后续 :GR/:GD 粘脏，
+        // 固件拒绝 :Sz/:Sr 时也完全看不到，表现就是「指向不对但高度角看着对」。
+        suspend fun setTargetOrToast(cmd: String, label: String): Boolean {
+            val reply = Core.client.safeCmd(cmd, 1800)
+            if (reply == "1") return true
+            toast("$label 被赤道仪拒绝（返回 ${reply ?: "无应答"}）")
+            return false
+        }
+
+        suspend fun startGotoOrToast(cmd: String, isHorizontal: Boolean): Boolean {
+            val reply = Core.client.safeCmd(cmd, 3000)
+            val result = MountCmd.gotoResult(reply ?: "")
+            if (result == MountCmd.GotoResult.STARTED) return true
+            if (result == null) {
+                toast("${if (isHorizontal) ":MA" else ":MS"} 没有收到回包，请打开指令监视确认")
+            } else {
+                val reason = when (result) {
+                    MountCmd.GotoResult.BELOW_HORIZON -> "目标低于地平限位"
+                    MountCmd.GotoResult.OVERHEAD -> "目标超过天顶限位"
+                    MountCmd.GotoResult.STANDBY -> "赤道仪待机，请先解冻/启动跟踪"
+                    MountCmd.GotoResult.PARKED -> "赤道仪处于停放状态，请先解除停放"
+                    MountCmd.GotoResult.GOTO_IN_PROGRESS -> "已有 GOTO 正在执行"
+                    MountCmd.GotoResult.LIMIT_ERROR -> "目标超出限位"
+                    MountCmd.GotoResult.HARDWARE_FAULT -> "赤道仪硬件故障"
+                    MountCmd.GotoResult.ALREADY_MOVING -> "赤道仪正在移动"
+                    else -> "固件返回 ${result.name}"
+                }
+                toast("GOTO 未启动：$reason")
+            }
+            return false
+        }
+
+        // 赤道坐标：RA(小时)+Dec(度)，先 :Sr/:Sd 等应答，再 :MS
         fun gotoEquatorial() {
             if (!guard()) return
             val h = raText.toDoubleOrNull()
@@ -956,16 +989,15 @@ class MountControlFragment : Fragment(), BeichenTabPage {
             if (h == null || d == null) { toast("赤经与赤纬都要填有效数字"); return }
             scope.launch {
                 runCatching {
-                    Core.client.fire(MountCmd.setTargetRa(h))
-                    Core.client.fire(MountCmd.setTargetDec(d))
-                    Core.client.fire(MountCmd.GOTO)
-                    log("指向：赤道坐标 RA %02d:%02d Dec %+.1f° (:MS)".format(
-                        h.toInt(), ((h - h.toInt()) * 60).toInt(), d))
+                    if (!setTargetOrToast(MountCmd.setTargetRa(h), "赤经")) return@launch
+                    if (!setTargetOrToast(MountCmd.setTargetDec(d), "赤纬")) return@launch
+                    if (!startGotoOrToast(MountCmd.GOTO, false)) return@launch
+                    log("指向：赤道坐标 RA ${MountCmd.raString(h)} Dec ${MountCmd.decString(d)} (:MS)")
                 }.onFailure { toast("指向指令失败：${it.message}") }
             }
         }
 
-        // 地平坐标：Alt + Az 一起下发给 :Sa/:Sz，再 :MA 开始 GOTO
+        // 地平坐标：:Sa + :Sz 等应答，再 :MA（仅地平式赤道仪支持）
         fun gotoHorizontal() {
             if (!guard()) return
             val a = altText.toDoubleOrNull()
@@ -973,10 +1005,10 @@ class MountControlFragment : Fragment(), BeichenTabPage {
             if (a == null || z == null) { toast("高度角与方位角都要填有效数字"); return }
             scope.launch {
                 runCatching {
-                    Core.client.fire(MountCmd.setTargetAlt(a))
-                    Core.client.fire(MountCmd.setTargetAz(z))
-                    Core.client.fire(MountCmd.GOTO_ALTAZ)
-                    log("指向：地平坐标 Alt %+.1f° Az %.1f° (:MA)".format(a, z))
+                    if (!setTargetOrToast(MountCmd.setTargetAlt(a), "高度角")) return@launch
+                    if (!setTargetOrToast(MountCmd.setTargetAz(z), "方位角")) return@launch
+                    if (!startGotoOrToast(MountCmd.GOTO_ALTAZ, true)) return@launch
+                    log("指向：地平坐标 Alt %+.1f° Az %.1f° (:MA)（发往固件 ${MountCmd.setTargetAz(z)}）".format(a, z))
                 }.onFailure { toast("指向指令失败：${it.message}") }
             }
         }
@@ -1063,25 +1095,44 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    /** 紧凑坐标输入框：标签固定在上、输入值在下，不用 OutlinedTextField 的浮动 label，
+     *  避免横竖屏下 label 被 52dp 固定高度压到边框上、看起来文字被遮挡。 */
     @Composable
     private fun ManualCoordField(label: String, value: String, onValueChange: (String) -> Unit) {
         val c = Beichen.colors
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            label = { Text(label, fontSize = 11.sp) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-            textStyle = TextStyle(fontSize = 13.sp, color = c.textPrimary),
-        )
+        Surface(
+            color = c.surfaceElevated.copy(alpha = 0.30f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth().height(58.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    text = label,
+                    color = c.textSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.height(4.dp))
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    textStyle = TextStyle(fontSize = 15.sp, color = c.textPrimary),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 
     /** 设备信息标题行 + 2×3 现代大水印状态卡片（HorizontalPager 原生跟手左右滑 + 底部指示条点击切换） */
     @Composable
     private fun MountDeviceInfoSection(compact: Boolean) {
         val c = Beichen.colors
-        val cardH = if (compact) 74.dp else 82.dp
+        val cardH = if (compact) 82.dp else 90.dp
         val pagerState = rememberPagerState(initialPage = infoPage, pageCount = { 2 })
         val scope = rememberCoroutineScope()
         infoPage = pagerState.currentPage

@@ -111,8 +111,11 @@ object MountCmd {
 
     // 地平坐标 GOTO（AltAz mount）：:Sa[sDD*MM]# 设高度、:Sz[DDD*MM]# 设方位、:MA# 开始 Goto
     //   → Goto.command.cpp；仅地平式/ALTALT 赤道仪支持，GEM 用 :Sr/:Sd/:MS
+    // 注意：:Sz 的方位角是 0~360 的无符号值，固件按固定 3 位解析。
+    // 之前复用 dmsString 会发出 ":Sz+123*30#"，多出来的 '+' 让解析失败，
+    // 表现就是「高度角对了、方位角完全不对」。这里单独格式化。
     fun setTargetAlt(deg: Double) = ":Sa" + dmsString(deg, degDigits = 2)
-    fun setTargetAz(deg: Double) = ":Sz" + dmsString(deg, degDigits = 3)
+    fun setTargetAz(deg: Double) = ":Sz" + azString(deg)
     const val GOTO_ALTAZ = ":MA"
 
     /**
@@ -229,6 +232,17 @@ object MountCmd {
         var m = ((absDeg - d) * 60.0).roundToInt()
         if (m >= 60) { m -= 60; d += 1 }
         return "%s%0${degDigits}d*%02d".format(sign, d, m)
+    }
+
+    /** DDD*MM：方位角专用，0~360 环绕、无符号、固定 3 位整数（LX200 :Sz 要求）。 */
+    fun azString(deg: Double): String {
+        var z = deg % 360.0
+        if (z < 0) z += 360.0
+        var d = floor(z).toInt()
+        var m = ((z - d) * 60.0).roundToInt()
+        if (m >= 60) { m -= 60; d += 1 }
+        if (d >= 360) d -= 360
+        return "%03d*%02d".format(d, m)
     }
 
     /** 解析 :GR# 返回的 HH:MM:SS / HH:MM.T 之类，得到小时 */

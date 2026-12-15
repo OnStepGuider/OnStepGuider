@@ -29,6 +29,7 @@
   var mountVec = null;            // VIEW 前先存 JNOW [x,y,z]
   var followMount = false;
   var lastViewPushMs = 0;
+  var lastSelectionKey = "";   // 选中去重，避免 change 回调刷屏
 
   function bridge() { return window.AndroidSky; }
   function notify(method, value) {
@@ -39,20 +40,119 @@
   function absUrl(rel) { return new URL(rel, window.location.href).href; }
   function finite(n) { return typeof n === "number" && isFinite(n); }
 
-  /** 同步 canvas 的 CSS 尺寸到视口——引擎据此计算 WebGL viewport，必须显式设置。 */
+  /** 用独立 canvas 探测 WebGL，避免提前在引擎画布上创建 context 导致属性被锁定。 */
+  function webglSupported() {
+    try {
+      var probe = document.createElement("canvas");
+      var gl = probe.getContext("webgl") || probe.getContext("experimental-webgl");
+      if (!gl) return false;
+      var lose = gl.getExtension("WEBGL_lose_context");
+      if (lose) lose.loseContext();
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /** 把页面/引擎/canvas 状态回报给 Kotlin，真机黑屏时不用接电脑也能判断卡在哪一层。 */
+  function reportDiag(extra) {
+    var c = canvas || document.getElementById("stel-canvas");
+    var info = {
+      webgl: webglSupported(),
+      buffer: c ? c.width + "x" + c.height : null,
+      css: c ? c.clientWidth + "x" + c.clientHeight : null,
+      engine: typeof window.StelWebEngine,
+      stage: ready ? "ready" : "loading"
+    };
+    if (extra) { for (var k in extra) info[k] = extra[k]; }
+    notify("onDiag", JSON.stringify(info));
+  }
+
+  /**
+   * 网格采样读回引擎绘制的像素，统计亮点数（仅供主动诊断，不在主循环里跑）。
+   * 靛空台路径下引擎拥有 WebGL context；这里从 canvas 现场取同一个 context。
+   */
+  function probePixels() {
+    var gl = null;
+    try { gl = canvas && (canvas.getContext("webgl") || canvas.getContext("experimental-webgl")); } catch (e) {}
+    if (!gl) { reportDiag({ stage: "pixel", error: "no-gl" }); return; }
+    function read() {
+      try {
+        var w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+        var buf = new Uint8Array(w * h * 4);
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        var gt128 = 0, gt40 = 0, gt10 = 0, maxLum = 0, sum = 0, n = 0;
+        for (var y = 0; y < h; y += 4) {
+          for (var x = 0; x < w; x += 4) {
+            var i = (y * w + x) * 4;
+            var lum = (buf[i] + buf[i + 1] + buf[i + 2]) / 3;
+            if (lum > maxLum) maxLum = lum;
+            if (lum > 128) gt128++;
+            if (lum > 40) gt40++;
+            if (lum > 10) gt10++;
+            sum += lum; n++;
+          }
+        }
+        reportDiag({
+          stage: "pixel", max: Math.round(maxLum),
+          g128: gt128, g40: gt40, g10: gt10,
+          avg: Math.round(sum / Math.max(1, n)), n: n,
+          size: w + "x" + h
+        });
+      } catch (e) {
+        reportDiag({ stage: "pixel", error: String(e) });
+      }
+    }
+    requestAnimationFrame(function () { requestAnimationFrame(read); });
+  }
+
+  /**
+   * 移植自靛空台：修复引擎触摸状态机残留“手指”的问题。
+   * touchend/mouseup 被吞掉后，引擎内部仍认为有触点未抬起，导致后续拖动/缩放失效。
+   * 这里对已经消失的触点补发一次 up 事件，恢复交互。
+   */
+  function installTouchRecovery(stel) {
+    if (!canvas) return;
+    var core = stel && stel.core;
+    if (!core || typeof stel._core_on_mouse !== "function") return;
+    var tracked = new Map();
+    function record(list) {
+      var rect = canvas.getBoundingClientRect();
+      for (var i = 0; i < list.length; i++) {
+        var t = list[i];
+        tracked.set(t.identifier, { x: t.clientX - rect.left, y: t.clientY - rect.top });
+      }
+    }
+    function changedIds(event) {
+      var s = {};
+      for (var i = 0; i < event.changedTouches.length; i++) s[event.changedTouches[i].identifier] = true;
+      return s;
+    }
+    function releaseVanished(event, already) {
+      var alive = {};
+      for (var i = 0; i < event.touches.length; i++) alive[event.touches[i].identifier] = true;
+      tracked.forEach(function (pos, id) {
+        if (alive[id]) return;
+        tracked.delete(id);
+        if (already[id]) return;
+        try { stel._core_on_mouse(id, 0, pos.x, pos.y, 1); } catch (e) {}
+      });
+    }
+    canvas.addEventListener("touchstart", function (e) { record(e.changedTouches); }, {passive: true});
+    canvas.addEventListener("touchmove", function (e) { record(e.changedTouches); }, {passive: true});
+    canvas.addEventListener("touchend", function (e) { record(e.changedTouches); releaseVanished(e, changedIds(e)); }, {passive: true});
+    canvas.addEventListener("touchcancel", function (e) { record(e.changedTouches); releaseVanished(e, {}); }, {passive: true});
+  }
+
+  /**
+   * 靛空台同款：只同步 CSS 尺寸，drawing buffer 交给引擎自己管理。
+   * 之前手动设 canvas.width/height + 预建 preserveDrawingBuffer context 与引擎冲突，
+   * 是黑屏与卡顿的共同根源，现全部移除。
+   */
   function syncCanvasSize() {
     if (!canvas) return;
     var w = Math.max(window.innerWidth || 0, document.documentElement.clientWidth || 0, 1);
     var h = Math.max(window.innerHeight || 0, document.documentElement.clientHeight || 0, 1);
     canvas.style.width = w + "px";
     canvas.style.height = h + "px";
-    // WebView 里引擎不会自动同步 drawing buffer，必须显式设置，否则停留在默认 300×150 导致黑屏/拉伸。
-    var dpr = Math.min(window.devicePixelRatio || 1, 2);
-    var pw = Math.round(w * dpr), ph = Math.round(h * dpr);
-    if (canvas.width !== pw || canvas.height !== ph) {
-      canvas.width = pw;
-      canvas.height = ph;
-    }
   }
 
   function setStatus(text, isError) {
@@ -154,22 +254,144 @@
     } catch (e) { return { raHours: null, decDegrees: null }; }
   }
 
+  /**
+   * 取天体别名列表。靛空台/引擎的正确 API 是 designations()；
+   * 旧版 getDesignations() 仅作兼容兜底。
+   */
+  function objNames(obj) {
+    if (!obj) return [];
+    try {
+      if (typeof obj.designations === "function") {
+        var d = obj.designations();
+        if (d && d.length) return d;
+      }
+    } catch (e) {}
+    try {
+      if (typeof obj.getDesignations === "function") return obj.getDesignations() || [];
+    } catch (e) {}
+    return [];
+  }
+
+  /** 把天体名翻成中文（大写/拜耳命名也能命中）；未命中则原样返回。 */
+  function zhName(raw) {
+    if (!raw) return raw;
+    try {
+      if (window.BeichenZH && typeof window.BeichenZH.translate === "function") {
+        return window.BeichenZH.translate("", String(raw)) || raw;
+      }
+    } catch (e) {}
+    return raw;
+  }
+
+  /**
+   * 靛空台同款：从引擎原生选中对象读取 JNOW 坐标和名称。
+   * 引擎在 touchend 时自己设置 core.selection，只需读取，不必手动算角距。
+   */
+  function selectedTarget() {
+    if (!engine || !engine.core || !engine.core.selection) return null;
+    var obj = engine.core.selection;
+    try {
+      var rd = objectRadDec(obj);
+      if (!finite(rd.raHours) || !finite(rd.decDegrees)) return null;
+      var names = objNames(obj);
+      var rawName = (names[0] || "选中天体").replace(/^NAME\s+/, "");
+      return {
+        name: zhName(rawName),
+        rawName: rawName,
+        designations: names,
+        raHours: rd.raHours,
+        decDegrees: rd.decDegrees,
+        frame: "JNOW"
+      };
+    } catch (e) { return null; }
+  }
+
+  /** 读取引擎选中并上报，带去重；explicit=true 时强制上报（用户主动点选）。 */
+  function publishSelectionFromEngine(explicit) {
+    var t = selectedTarget();
+    if (!t) return;
+    var key = t.name + "|" + t.raHours.toFixed(6) + "|" + t.decDegrees.toFixed(6);
+    if (key === lastSelectionKey && !explicit) return;
+    lastSelectionKey = key;
+    notify("onTargetSelected", JSON.stringify({
+      name: t.name,
+      rawName: t.rawName,
+      designations: t.designations,
+      raHours: t.raHours,
+      decDegrees: t.decDegrees,
+      frame: "JNOW"
+    }));
+  }
+
+  /** 显式把某个对象设为引擎选中并居中（GOTO/搜索共用）。 */
   function publishSelection(obj) {
     if (!obj) { notify("onSelectionCleared", ""); return; }
     try {
-      var names = [];
-      if (typeof obj.getDesignations === "function") {
-        names = obj.getDesignations() || [];
-      }
+      if (engine && engine.core) engine.core.selection = obj;
+      var names = objNames(obj);
       var rd = objectRadDec(obj);
+      var rawName = (names[0] || "").replace(/^NAME\s+/, "");
       notify("onTargetSelected", JSON.stringify({
-        name: (names[0] || "").replace(/^NAME\s+/, ""),
+        name: zhName(rawName),
+        rawName: rawName,
         designations: names,
         raHours: rd.raHours,
         decDegrees: rd.decDegrees,
         frame: "JNOW"
       }));
     } catch (e) { /* 忽略 */ }
+  }
+
+  /**
+   * 兜底拾取：仅当引擎没有自动选中时，用坐标反查视野内最近天体并设置 core.selection。
+   * 靛空台主路径靠引擎 click 自动选中，这个函数只在引擎不触发时兜底。
+   */
+  function fallbackPickAt(px, py) {
+    if (!engine || !engine.core || !canvas) return false;
+    try {
+      var w = canvas.clientWidth || canvas.width || 1;
+      var h = canvas.clientHeight || canvas.height || 1;
+      var fov = finite(engine.core.fov) ? engine.core.fov : (45 * engine.D2R);
+      var halfY = Math.tan(fov / 2);
+      var halfX = halfY * (w / h);
+      var nx = (px - w / 2) / (w / 2) * halfX;
+      var ny = -(py - h / 2) / (h / 2) * halfY;
+      var vx = nx, vy = ny, vz = 1;
+      var len = Math.sqrt(vx * vx + vy * vy + vz * vz);
+      var target = engine.convertFrame(engine.observer, "VIEW", "JNOW",
+        [vx / len, vy / len, vz / len, 0]);
+      var tn = Math.sqrt(target[0] * target[0] + target[1] * target[1] + target[2] * target[2]);
+      var tx = target[0] / tn, ty = target[1] / tn, tz = target[2] / tn;
+      var core = engine.core;
+      if (!core.listObjs) return false;
+      var objs = core.listObjs(engine.observer, 6.5, function () { return true; });
+      var best = null, bestDot = -2;
+      for (var i = 0; i < objs.length; i++) {
+        var o = objs[i];
+        var r = o.getInfo ? o.getInfo("radec") : null;
+        if (!r || r.length < 3) continue;
+        var jn = engine.convertFrame(engine.observer, "ICRF", "JNOW", [r[0], r[1], r[2], 0]);
+        var jl = Math.sqrt(jn[0] * jn[0] + jn[1] * jn[1] + jn[2] * jn[2]);
+        if (!jl) continue;
+        var dot = (tx * jn[0] + ty * jn[1] + tz * jn[2]) / jl;
+        if (dot > bestDot) { bestDot = dot; best = o; }
+      }
+      var maxAngle = fov * 0.05;
+      if (!best || Math.acos(Math.max(-1, Math.min(1, bestDot))) > maxAngle) return false;
+      engine.core.selection = best;
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /** 短按回调：优先读引擎已设置的选中；否则用坐标兜底。 */
+  function onCanvasTap(px, py) {
+    if (selectedTarget()) {
+      publishSelectionFromEngine(true);
+    } else if (fallbackPickAt(px, py) && selectedTarget()) {
+      publishSelectionFromEngine(true);
+    } else {
+      notify("onSelectionCleared", "");
+    }
   }
 
   function publishMountOverlay() {
@@ -194,32 +416,56 @@
       syncCanvasSize();
       window.addEventListener("resize", syncCanvasSize);
       if (window.visualViewport) window.visualViewport.addEventListener("resize", syncCanvasSize);
+      // Compose/Fragment 的布局可能在脚本执行后才稳定，补几次尺寸同步。
+      if (typeof ResizeObserver !== "undefined") {
+        try { new ResizeObserver(syncCanvasSize).observe(canvas); } catch (e) {}
+      }
+      setTimeout(syncCanvasSize, 60);
+      setTimeout(syncCanvasSize, 400);
+      reportDiag({ stage: "init" });
+      if (!webglSupported()) {
+        var noGl = "此设备 WebView 不支持 WebGL（请更新 Android System WebView/Chrome 或开启硬件加速）";
+        setStatus(noGl, true);
+        reportDiag({ stage: "no-webgl" });
+        notify("onEngineError", noGl);
+        return false;
+      }
+      // 靛空台路径：WebGL context 完全交给引擎创建，只同步 CSS 尺寸。
+      syncCanvasSize();
       setStatus("正在加载 Stellarium Web Engine…", false);
       try {
         window.StelWebEngine({
           wasmFile: wasmFile,
           canvas: canvas,
-          translateFn: function (_domain, text) { return text; },
+          translateFn: function (domain, text) {
+            if (window.BeichenZH && typeof window.BeichenZH.translate === "function") {
+              return window.BeichenZH.translate(domain, text);
+            }
+            return text;
+          },
           onReady: function (stel) {
             engine = stel;
             syncCanvasSize();
+            setTimeout(syncCanvasSize, 50);
+            reportDiag({ stage: "ready", gl: !!(canvas && (canvas.getContext("webgl") || canvas.getContext("experimental-webgl"))) });
             try { addDataSources(stel); } catch (e) {}
             applyObserver();
             applyTime();
             applyFov();
+            // 靛空台①：修复引擎触摸状态机残留触点导致的拖动/缩放失效。
+            try { installTouchRecovery(stel); } catch (e) {}
+            // 靛空台②：短按检测走 sky-tap.js；引擎在 touchend 时自己设置 core.selection，
+            // 这里延后读取选中并上报，不再手动算角距。
             try {
-              stel.on("click", function (ev) {
-                // 点击事件：由 Kotlin 决定是否需要选星；这里仅上报画布坐标
-                notify("onSkyClick", JSON.stringify({
-                  x: ev && ev.point ? ev.point.x : 0,
-                  y: ev && ev.point ? ev.point.y : 0
-                }));
-              });
+              if (window.BeichenSkyTap) {
+                window.BeichenSkyTap.install(canvas, function () { onCanvasTap(0, 0); });
+              }
             } catch (e) {}
+            // 靛空台③：引擎 change 回调里读 core.selection，点选/搜索/GOTO 全部走同一路径。
             try {
               stel.change(function () {
                 publishView(false);
-                publishMountOverlay();
+                publishSelectionFromEngine(false);
               });
             } catch (e) {}
             ready = true;
@@ -229,6 +475,7 @@
         });
       } catch (e) {
         setStatus("Stellarium 引擎初始化失败：" + String(e), true);
+        reportDiag({ stage: "init-throw", error: String(e) });
         notify("onEngineError", String(e));
       }
       return true;
@@ -303,11 +550,10 @@
       try {
         var obj = engine.search(String(query));
         if (obj) {
-          var names = [];
-          if (typeof obj.getDesignations === "function") names = obj.getDesignations() || [];
+          var names = objNames(obj);
           var rd = objectRadDec(obj);
           out.push({
-            name: (names[0] || String(query)).replace(/^NAME\s+/, ""),
+            name: zhName((names[0] || String(query)).replace(/^NAME\s+/, "")),
             designations: names,
             raHours: rd.raHours,
             decDegrees: rd.decDegrees
@@ -343,6 +589,64 @@
     },
 
     /** 主动上报一次视图状态。 */
-    requestView: function () { publishView(true); return true; }
+    requestView: function () { publishView(true); return true; },
+
+    /** 短按拾取（Kotlin 容器点击 / JS sky-tap 均可调用）。引擎已自动选中时直接读，否则坐标兜底。 */
+    pick: function (px, py) {
+      if (selectedTarget()) publishSelectionFromEngine(true);
+      else if (fallbackPickAt(px, py) && selectedTarget()) publishSelectionFromEngine(true);
+      else notify("onSelectionCleared", "");
+      return true;
+    },
+
+    /** 主动读回 framebuffer 像素诊断（Kotlin/真机排查用）。 */
+    probe: function () { probePixels(); return true; },
+
+    /** 上报未翻译的英文词条，便于补全中文词表。 */
+    dumpUntranslated: function () {
+      var list = window.BeichenZH && window.BeichenZH.untranslated
+        ? window.BeichenZH.untranslated() : [];
+      reportDiag({ untranslated: list.slice(0, 200), count: list.length });
+      return JSON.stringify(list);
+    },
+
+    /**
+     * 把 WebGL framebuffer 读回并编码成 PNG dataURL 回传 Kotlin 保存。
+     * 这是绕过“合成层截图黑”限制的确定性验证：看到的就是引擎真实画出的画面。
+     * scale 缩小比例（默认 0.5）避免 base64 过大。
+     */
+    snapshot: function (scale) {
+      var gl = null;
+      try { gl = canvas && (canvas.getContext("webgl") || canvas.getContext("experimental-webgl")); } catch (e) {}
+      if (!gl || !ready) return false;
+      scale = (typeof scale === "number" && scale > 0 && scale <= 1) ? scale : 0.5;
+      try {
+        var w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+        var buf = new Uint8Array(w * h * 4);
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        var cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+        var tmp = document.createElement("canvas");
+        tmp.width = cw; tmp.height = ch;
+        var ctx = tmp.getContext("2d");
+        var img = ctx.createImageData(cw, ch);
+        for (var y = 0; y < ch; y++) {
+          var sy = h - 1 - Math.min(h - 1, Math.floor(y / scale)); // WebGL 原点在左下，翻转 Y
+          for (var x = 0; x < cw; x++) {
+            var sx = Math.min(w - 1, Math.floor(x / scale));
+            var si = (sy * w + sx) * 4, di = (y * cw + x) * 4;
+            img.data[di] = buf[si];
+            img.data[di + 1] = buf[si + 1];
+            img.data[di + 2] = buf[si + 2];
+            img.data[di + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        notify("onSnapshot", tmp.toDataURL("image/png"));
+        return true;
+      } catch (e) {
+        reportDiag({ stage: "snapshot-err", error: String(e) });
+        return false;
+      }
+    }
   };
 })();

@@ -491,6 +491,7 @@
             android:id="@+id/ivBrandIcon"
             android:layout_width="20dp"
             android:layout_height="20dp"
+            android:layout_marginTop="-5dp"
             android:contentDescription="@string/app_name"
             android:src="@drawable/ic_brand" />
 

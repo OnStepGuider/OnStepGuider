@@ -52,7 +52,12 @@ class StatusLimitCodeTest {
     fun onlyMotionAndLimitErrorsLockTheScreen() {
         assertTrue(LimitAlarm.isLockCode(LimitAlarm.ERR_LIMIT_SENSE))
         assertTrue(LimitAlarm.isLockCode(LimitAlarm.ERR_MERIDIAN))
-        assertTrue(LimitAlarm.isLockCode(LimitAlarm.ERR_ALT_MAX))
+        assertTrue(LimitAlarm.isLockCode(LimitAlarm.ERR_MOTOR_FAULT))
+        // 高度角软限位（最低 -10° / 最高 80°）属于目标不可达，不强制锁屏
+        assertFalse(LimitAlarm.isLockCode(LimitAlarm.ERR_ALT_MAX))
+        assertFalse(LimitAlarm.isLockCode(LimitAlarm.ERR_ALT_MIN))
+        assertTrue(LimitAlarm.isAltLimitCode(LimitAlarm.ERR_ALT_MAX))
+        assertTrue(LimitAlarm.isAltLimitCode(LimitAlarm.ERR_ALT_MIN))
         assertFalse(LimitAlarm.isLockCode(LimitAlarm.ERR_NONE))
         assertFalse(LimitAlarm.isLockCode(8)) // 同步失败
         assertFalse(LimitAlarm.isLockCode(15)) // NV 初始化

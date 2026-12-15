@@ -43,6 +43,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -73,6 +74,7 @@ import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -80,9 +82,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -99,6 +103,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.beichen.guider.link.TcpLink
+import com.beichen.guider.onstep.MountCmd
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
@@ -653,7 +658,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         ) {
             MountLocationBar()
             MountConnectConfigSection()
-            MountHeroPowerCard(compact = compactH)
+            MountManualGotoCard(compact = compactH)
             MountDeviceInfoSection(compact = compactH)
         }
     }
@@ -673,7 +678,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
             ) {
                 MountLocationBar()
                 MountConnectConfigSection()
-                MountHeroPowerCard(compact = true)
+                MountManualGotoCard(compact = true)
             }
 
             Column(
@@ -926,103 +931,150 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    /** 中央大号电源连接/断开英雄卡片（参考图核心主交互区） */
+    /**
+     * 手动坐标 GOTO 卡片（取代原来占地方的「大号已连接/未连接」英雄卡片）。
+     * - 顶部：一行紧凑的连接状态 + 右侧连接/断开按钮（保留直连能力，不再用硕大徽标占屏）。
+     * - 主体：两个独立坐标系分组，每个分组各带一个「指向」按钮：
+     *   赤道坐标（目标赤经 + 目标赤纬）走 :Sr/:Sd + :MS；
+     *   地平坐标（目标高度角 + 目标方位角）走 :Sa/:Sz + :MA（AltAz 赤道仪）。
+     *   不再给每个输入框单配按钮，也移除底部协议说明小字。
+     */
     @Composable
-    private fun MountHeroPowerCard(compact: Boolean) {
+    private fun MountManualGotoCard(compact: Boolean) {
         val c = Beichen.colors
-        val cardBg by animateColorAsState(
-            if (connected) c.accentSoft else c.surface,
-            tween(220),
-            label = "powerCardBg",
-        )
-        val borderCol by animateColorAsState(
-            if (connected) c.borderAccent.copy(alpha = 0.65f) else c.borderSubtle,
-            tween(220),
-            label = "powerCardBorder",
-        )
-        val iconCircleBg by animateColorAsState(
-            if (connected) c.accentFill else c.surfaceElevated,
-            tween(220),
-            label = "powerIconBg",
-        )
+        val scope = rememberCoroutineScope()
+        var raText by remember { mutableStateOf("0") }
+        var decText by remember { mutableStateOf("0") }
+        var altText by remember { mutableStateOf("0") }
+        var azText by remember { mutableStateOf("0") }
+
+        // 赤道坐标：必须同时给 RA 与 Dec，先 :Sr/:Sd 再 :MS，缺一不可（单独设一个轴 GOTO 会指向错误的天区）
+        fun gotoEquatorial() {
+            if (!guard()) return
+            val h = raText.toDoubleOrNull()
+            val d = decText.toDoubleOrNull()
+            if (h == null || d == null) { toast("赤经与赤纬都要填有效数字"); return }
+            scope.launch {
+                runCatching {
+                    Core.client.fire(MountCmd.setTargetRa(h))
+                    Core.client.fire(MountCmd.setTargetDec(d))
+                    Core.client.fire(MountCmd.GOTO)
+                    log("指向：赤道坐标 RA %02d:%02d Dec %+.1f° (:MS)".format(
+                        h.toInt(), ((h - h.toInt()) * 60).toInt(), d))
+                }.onFailure { toast("指向指令失败：${it.message}") }
+            }
+        }
+
+        // 地平坐标：Alt + Az 一起下发给 :Sa/:Sz，再 :MA 开始 GOTO
+        fun gotoHorizontal() {
+            if (!guard()) return
+            val a = altText.toDoubleOrNull()
+            val z = azText.toDoubleOrNull()
+            if (a == null || z == null) { toast("高度角与方位角都要填有效数字"); return }
+            scope.launch {
+                runCatching {
+                    Core.client.fire(MountCmd.setTargetAlt(a))
+                    Core.client.fire(MountCmd.setTargetAz(z))
+                    Core.client.fire(MountCmd.GOTO_ALTAZ)
+                    log("指向：地平坐标 Alt %+.1f° Az %.1f° (:MA)".format(a, z))
+                }.onFailure { toast("指向指令失败：${it.message}") }
+            }
+        }
 
         Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(if (compact) 84.dp else 98.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .clickable { onHeroPowerClick() },
-            shape = RoundedCornerShape(18.dp),
-            color = cardBg,
-            border = BorderStroke(if (connected) 1.dp else 0.8.dp, borderCol),
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)),
+            shape = RoundedCornerShape(16.dp),
+            color = c.surface,
+            border = BorderStroke(0.8.dp, c.borderSubtle),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 20.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                // 紧凑连接状态行（取代硕大徽标）
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier.size(9.dp).clip(CircleShape)
+                            .background(if (connected) c.ok else c.textMuted)
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        text = when {
+                            connecting -> "正在连接赤道仪…"
+                            connected -> "已连接 · ${Core.activeLinkName}"
+                            else -> "未连接赤道仪"
+                        },
+                        color = c.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    BeichenButton(
+                        text = if (connected) "断开" else "连接",
+                        onClick = { onHeroPowerClick() },
+                        variant = if (connected) BeichenButtonVariant.Danger else BeichenButtonVariant.Primary,
+                        modifier = Modifier.height(34.dp),
+                    )
+                }
+
+                Text("手动坐标", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
+
+                // 赤道坐标系：RA + Dec 两个输入，共用一个「指向」
                 Surface(
-                    modifier = Modifier.size(if (compact) 48.dp else 54.dp),
-                    shape = CircleShape,
-                    color = iconCircleBg,
-                    border = BorderStroke(0.8.dp, if (connected) c.accent else c.border),
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)),
+                    shape = RoundedCornerShape(12.dp),
+                    color = c.surfaceInput,
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (connecting) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                strokeWidth = 2.4.dp,
-                                color = c.accent,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.PowerSettingsNew,
-                                contentDescription = if (connected) "断开连接" else "点击连接",
-                                tint = if (connected) c.onAccent else c.textPrimary,
-                                modifier = Modifier.size(26.dp),
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ManualCoordField("目标赤经（h）", raText) { raText = it }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(Modifier.weight(1f)) { ManualCoordField("目标赤纬（°）", decText) { decText = it } }
+                            BeichenButton(
+                                text = "指向",
+                                onClick = { gotoEquatorial() },
+                                variant = BeichenButtonVariant.Tonal,
+                                modifier = Modifier.height(44.dp),
                             )
                         }
                     }
                 }
 
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                // 地平坐标系：Alt + Az 两个输入，共用一个「指向」
+                Surface(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)),
+                    shape = RoundedCornerShape(12.dp),
+                    color = c.surfaceInput,
                 ) {
-                    Text(
-                        text = when {
-                            connecting -> "正在连接赤道仪…"
-                            connected -> "已连接 · ${Core.activeLinkName}"
-                            else -> "设备未连接"
-                        },
-                        color = c.textPrimary,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = when {
-                            connecting -> connectHint.ifEmpty { "等待赤道仪应答…" }
-                            connected -> buildString {
-                                if (gvn != "—") append("OnStep v$gvn · ")
-                                append(if (parked) "已停放" else if (slewing) "GOTO 指向中" else if (tracking) "${trackingRateText}追踪中" else "待命")
-                                append(" · 点击断开")
-                            }
-                            connectHint.isNotEmpty() -> connectHint
-                            transportMode == 0 -> "点击直连 Wi-Fi ($hostInput:$portInput)"
-                            else -> "点击打开蓝牙 / USB 设备扫描"
-                        },
-                        color = if (connected) c.accent else c.textSecondary,
-                        style = TextStyle(fontSize = 11.5.sp, fontFeatureSettings = "tnum"),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ManualCoordField("目标高度角（°）", altText) { altText = it }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(Modifier.weight(1f)) { ManualCoordField("目标方位角（°）", azText) { azText = it } }
+                            BeichenButton(
+                                text = "指向",
+                                onClick = { gotoHorizontal() },
+                                variant = BeichenButtonVariant.Tonal,
+                                modifier = Modifier.height(44.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+
+    @Composable
+    private fun ManualCoordField(label: String, value: String, onValueChange: (String) -> Unit) {
+        val c = Beichen.colors
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            label = { Text(label, fontSize = 11.sp) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            textStyle = TextStyle(fontSize = 13.sp, color = c.textPrimary),
+        )
     }
 
     /** 设备信息标题行 + 2×3 现代大水印状态卡片（HorizontalPager 原生跟手左右滑 + 底部指示条点击切换） */

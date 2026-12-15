@@ -18,6 +18,12 @@ object MountCmd {
     fun setUtcOffset(hours: Int, minutes: Int = 0) =
         if (minutes == 0) ":SG%+03d".format(hours) else ":SG%+03d:%02d".format(hours, kotlin.math.abs(minutes))
 
+    // 读取当前站点时间（与上面的写入指令成对）→ Site.command.cpp
+    // :GL# 本地标准时间 HH:MM:SS；:GC# 日期 MM/DD/YY；:GG# UTC 偏移 sHH[:MM]
+    const val GET_LOCAL_TIME = ":GL"
+    const val GET_DATE = ":GC"
+    const val GET_UTC_OFFSET = ":GG"
+
     // :W[n]# 选站点 0..3，:W?# 问当前站点 → Site.command.cpp:252-269
     fun selectSite(n: Int) = ":W$n"
     const val SITE_QUERY = ":W?"

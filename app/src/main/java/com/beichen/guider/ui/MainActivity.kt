@@ -60,6 +60,8 @@ import com.beichen.guider.guide.GuideServer
 import com.beichen.guider.guide.GuideState
 import com.beichen.guider.guide.Star
 import com.beichen.guider.onstep.OnStepCmd
+import com.beichen.guider.onstep.MountCmd
+import com.beichen.guider.onstep.SiteTimeSync
 import com.beichen.guider.util.DeviceProfile
 import com.beichen.guider.util.DeviceStore
 import com.beichen.guider.util.Prefs
@@ -135,6 +137,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private companion object {
         const val REQ_CAMERA = 71
+        const val REQ_SITE_LOCATION = 72
         const val STATE_ACTIVE_TAB = "beichen_active_tab"
         const val TAG_MOUNT = "tab_mount"
         const val TAG_DSLR = "tab_dslr"
@@ -739,7 +742,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         // 只读状态、不做任何动作：连上之后赤道仪该不该转，由用户按「追踪」键决定
                         reportTracking()
                     }
+                    // 连上后核对赤道仪内部时间/坐标与手机是否一致（按项告警 + 一键定位同步）
+                    onMountConnectedSiteCheck()
                 } else {
+                    siteCheckShownForConnection = false
                     b.tvLinkStatus.text = "未连接"
                     b.tvLinkStatus.setTextColor(BeichenThemeState.currentPalette().textSecondary.toAndroidInt())
                     if (msg != null) appendLog("断开：$msg")
@@ -2108,6 +2114,184 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .show()
     }
 
+    // ------------------------------------------------------------------ 连接后：时间/坐标一致性检查与一键定位同步
+    /** 本次连接是否已经弹过站点检查窗（避免重连反复打断用户） */
+    private var siteCheckShownForConnection = false
+    /** 定位权限申请下来后是否要继续做一键同步 */
+    private var siteSyncAfterPermission = false
+
+    private fun hasSiteLocationPermission(): Boolean {
+        val fine = android.content.pm.PackageManager.PERMISSION_GRANTED ==
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                this, android.Manifest.permission.ACCESS_FINE_LOCATION
+            )
+        val coarse = android.content.pm.PackageManager.PERMISSION_GRANTED ==
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                this, android.Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+        return fine || coarse
+    }
+
+    /** 赤道仪连接成功时调用：读取内部时间/坐标，与手机对比并按项告警 */
+    private fun onMountConnectedSiteCheck() {
+        if (prefs.demoMode || Core.client.demoMode) return
+        if (siteCheckShownForConnection) return
+        siteCheckShownForConnection = true
+        lifecycleScope.launch {
+            val mount = readMountSiteSnapshot()
+            val phone = SiteTimeSync.phoneNow()
+            val coord = if (hasSiteLocationPermission()) readPhoneLocation() else null
+            val result = SiteTimeSync.compare(mount, phone, coord)
+            appendLog("站点核对：赤道仪 ${result.timeNote}；${result.coordNote}")
+            showSiteCheckDialog(mount, phone, result, coord)
+        }
+    }
+
+    private suspend fun readMountSiteSnapshot(): SiteTimeSync.MountSnapshot {
+        suspend fun get(cmd: String): String? = runCatching {
+            Core.client.safeCmd(cmd, 1500)?.trim()?.takeIf { it.isNotEmpty() && it != "0" }
+        }.getOrNull()
+        return SiteTimeSync.MountSnapshot(
+            timeRaw = get(MountCmd.GET_LOCAL_TIME),
+            dateRaw = get(MountCmd.GET_DATE),
+            utcOffsetRaw = get(MountCmd.GET_UTC_OFFSET),
+            latRaw = get(MountCmd.GET_LAT),
+            lonRaw = get(MountCmd.GET_LON),
+        )
+    }
+
+    @Suppress("MissingPermission")
+    private suspend fun readPhoneLocation(): Pair<Double, Double>? {
+        val lm = getSystemService(android.content.Context.LOCATION_SERVICE) as? android.location.LocationManager
+            ?: return null
+        val providers = listOf(
+            android.location.LocationManager.GPS_PROVIDER,
+            android.location.LocationManager.NETWORK_PROVIDER,
+        )
+        // 先取缓存定位，最快
+        for (p in providers) {
+            if (lm.isProviderEnabled(p)) {
+                val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull()
+                if (loc != null) return loc.latitude to loc.longitude
+            }
+        }
+        // 缓存没有就等一次实时定位（最多 6 秒）
+        return kotlinx.coroutines.withTimeoutOrNull(6000) {
+            kotlinx.coroutines.suspendCancellableCoroutine<Pair<Double, Double>?> { cont ->
+                val listener = object : android.location.LocationListener {
+                    override fun onLocationChanged(l: android.location.Location) {
+                        if (cont.isActive) cont.resumeWith(Result.success(l.latitude to l.longitude))
+                    }
+                    override fun onProviderEnabled(provider: String) {}
+                    override fun onProviderDisabled(provider: String) {}
+                    @Deprecated("API<30")
+                    override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+                }
+                var asked = false
+                for (p in providers) {
+                    if (lm.isProviderEnabled(p)) {
+                        runCatching {
+                            lm.requestLocationUpdates(p, 0L, 0f, listener, android.os.Looper.getMainLooper())
+                        }
+                        asked = true
+                    }
+                }
+                cont.invokeOnCancellation { runCatching { lm.removeUpdates(listener) } }
+                if (!asked && cont.isActive) cont.resumeWith(Result.success(null))
+            }
+        }
+    }
+
+    private fun siteWarningText(r: SiteTimeSync.CompareResult): String = when {
+        r.timeMismatch && r.coordMismatch ->
+            "警告：赤道仪内部时间与地理坐标均与您手机不同，继续 GOTO 会发生打腿危险。"
+        r.timeMismatch ->
+            "警告：赤道仪内部时间与您手机时间不同，继续 GOTO 会发生打腿危险。"
+        r.coordMismatch ->
+            "警告：赤道仪地理坐标与您手机地理坐标不同，继续 GOTO 会发生打腿危险。"
+        else -> "赤道仪内部时间与地理坐标均与手机一致，无需校准。"
+    }
+
+    private fun showSiteCheckDialog(
+        mount: SiteTimeSync.MountSnapshot,
+        phone: SiteTimeSync.PhoneSnapshot,
+        result: SiteTimeSync.CompareResult,
+        coord: Pair<Double, Double>?,
+    ) {
+        val msg = buildString {
+            append(siteWarningText(result)).append("\n\n")
+            append("【时间】").append(result.timeNote).append("\n")
+            append("【坐标】").append(result.coordNote).append("\n")
+            if (!result.hasPhoneCoord) append("（未授权手机定位，无法对比坐标；点「一键定位同步」可先授权）")
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("赤道仪 / 手机 时间与坐标核对")
+            .setMessage(msg)
+            .setNeutralButton("不校准，我已知", null)
+            .setPositiveButton("一键定位同步", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                dlg.dismiss()
+                startSiteSync()
+            }
+        }
+        dlg.show()
+    }
+
+    /** 一键定位同步入口：先确保定位权限，再下发手机时间/坐标/UTC 偏移 */
+    private fun startSiteSync() {
+        if (!hasSiteLocationPermission()) {
+            siteSyncAfterPermission = true
+            androidx.core.app.ActivityCompat.requestPermissions(
+                this,
+                arrayOf(
+                    android.Manifest.permission.ACCESS_FINE_LOCATION,
+                    android.Manifest.permission.ACCESS_COARSE_LOCATION,
+                ),
+                REQ_SITE_LOCATION,
+            )
+            toast("请先允许手机定位权限，用于读取当前坐标")
+            return
+        }
+        lifecycleScope.launch { performSiteSync() }
+    }
+
+    private suspend fun performSiteSync() {
+        val coord = readPhoneLocation()
+        if (coord == null) {
+            toast("未能获取手机定位，请在室外或打开定位后重试")
+            return
+        }
+        val located = SiteTimeSync.LocatedPhone(SiteTimeSync.phoneNow(), coord.first, coord.second)
+        val cmds = SiteTimeSync.syncCommands(located)
+        cmds.forEach { runCatching { Core.client.fire(it) } }
+        appendLog("一键定位同步：已下发 ${cmds.size} 条（纬度/经度/UTC偏移/日期/时间）")
+        kotlinx.coroutines.delay(500)
+        // 回读并与手机重新对比
+        val mount = readMountSiteSnapshot()
+        val phone = SiteTimeSync.phoneNow()
+        val result = SiteTimeSync.compare(mount, phone, coord)
+        val msg = buildString {
+            append("已向赤道仪同步手机当前时间、坐标与 UTC 偏移。\n\n")
+            append("【赤道仪内部时间】").append(mount.timeRaw ?: "—")
+                .append("  ").append(mount.dateRaw ?: "—").append("\n")
+            append("【赤道仪地理坐标】纬度 ").append(mount.latRaw ?: "—")
+                .append("  经度 ").append(mount.lonRaw ?: "—").append("\n")
+            append("【赤道仪 UTC 偏移】").append(mount.utcOffsetRaw ?: "—")
+                .append("（手机 ").append(SiteTimeSync.formatUtcOffset(phone.utcOffsetHours)).append("）\n\n")
+            append("再次对比：").append(if (result.anyMismatch) "仍有差异 → " else "已一致 → ")
+                .append(siteWarningText(result)).append("\n")
+            append("【时间】").append(result.timeNote).append("\n")
+            append("【坐标】").append(result.coordNote)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (result.anyMismatch) "同步完成（存在差异）" else "同步完成（一致）")
+            .setMessage(msg)
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
     private fun uvcFragment(): UvcFragment? =
         runCatching {
             supportFragmentManager.findFragmentById(com.beichen.guider.R.id.uvcHost) as? UvcFragment
@@ -2119,6 +2303,19 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_SITE_LOCATION) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (granted && siteSyncAfterPermission) {
+                siteSyncAfterPermission = false
+                appendLog("定位权限已允许，继续一键定位同步")
+                lifecycleScope.launch { performSiteSync() }
+            } else if (!granted) {
+                siteSyncAfterPermission = false
+                toast("未授权定位，无法读取手机坐标")
+            }
+            return
+        }
         if (requestCode != REQ_CAMERA) return
         if (grantResults.isNotEmpty() &&
             grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -2149,6 +2346,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     override fun onDestroy() {
         BeichenThemeState.removeListener(themeListener)
+        trackDotBlinkJob?.cancel()
+        trackDotBlinkJob = null
         tributeSplashDialog?.dismissImmediately()
         tributeSplashDialog = null
         super.onDestroy()
@@ -2605,6 +2804,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var mountTrackingRate: OnStepCmd.TrackingRate = OnStepCmd.TrackingRate.SIDEREAL
     private var mountGoto = false
     private var gotoBlink: android.animation.ValueAnimator? = null
+    /** 追踪状态圆点闪烁协程：追踪时绿灯闪烁，不追踪时常亮红灯 */
+    private var trackDotBlinkJob: kotlinx.coroutines.Job? = null
+    private var trackDotAlpha = 1.0f
 
     private var statusPollJob: kotlinx.coroutines.Job? = null
 
@@ -2687,7 +2889,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
      * - 锁定后整颗胶囊亮起琥珀色保护边框，收起下拉箭头，禁止打开追踪菜单并同步锁定方向键。
      */
     private fun refreshTrackHoldUi() {
-        val on = mountTracking
+        // 追踪状态属于赤道仪实时读数：只有连上并从 :GU# 读到状态后才显示开/关。
+        // 未连接时显示中性的「未连接」，绝不亮绿点冒充"正在追踪"。
+        val connected = Core.client.isReady()
+        val on = connected && mountTracking
         val locked = prefs.padLocked
         val rate = mountTrackingRate
         val p = BeichenThemeState.currentPalette()
@@ -2695,15 +2900,16 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         overlayState.trackingOn = on
         overlayState.trackingRate = rate
-        overlayState.mountConnected = Core.client.isReady()
+        overlayState.mountConnected = connected
 
         val pillFill = when {
+            !connected -> p.surface.toAndroidInt()
             on -> p.accentSoft.toAndroidInt()
             else -> p.surface.toAndroidInt()
         }
         val pillStroke = when {
             locked -> p.warn.toAndroidInt()
-            on -> p.borderAccent.copy(alpha = 0.45f).toAndroidInt()
+            connected && on -> p.borderAccent.copy(alpha = 0.45f).toAndroidInt()
             else -> p.borderSubtle.toAndroidInt()
         }
         b.trackPillGroup.background = GradientDrawable().apply {
@@ -2714,11 +2920,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
 
         val chevron = if (locked) "" else " ▾"
-        b.btnTrackHold.text = if (on) "● ${rate.shortLabel}$chevron" else "○ 追踪$chevron"
-        b.btnTrackHold.setTextColor(
-            if (on) p.accent.toAndroidInt() else p.textMuted.toAndroidInt()
-        )
-        b.btnTrackHold.alpha = if (locked) 0.82f else 1.0f
+        updateTrackingDotUi(on, rate.shortLabel, chevron, locked, connected)
+        refreshTrackingDotBlink(on, connected)
 
         b.trackPillDivider.setBackgroundColor(
             if (locked) p.warn.copy(alpha = 0.45f).toAndroidInt() else p.border.toAndroidInt()
@@ -2732,6 +2935,67 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             if (locked) p.warn.toAndroidInt() else p.textSecondary.toAndroidInt()
         )
         b.btnPadLock.contentDescription = if (locked) "已锁定追踪与方向键，点击解锁" else "锁定追踪与方向键"
+    }
+
+    /**
+     * 只更新「追踪」胶囊里的状态圆点。
+     * 未连接赤道仪：中性空心圆 + 「未连接」，灰色常亮（不显示任何追踪状态）。
+     * 已连接：追踪=绿色闪烁，不追踪=红色常亮。
+     * 用 SpannableString 只给圆点上色，后面的速率/「追踪」文字保持主文字色。
+     */
+    private fun updateTrackingDotUi(
+        on: Boolean,
+        shortLabel: String,
+        chevron: String,
+        locked: Boolean,
+        connected: Boolean = Core.client.isReady(),
+    ) {
+        val p = BeichenThemeState.currentPalette()
+        val dot = if (connected) "●" else "○"
+        val label = when {
+            !connected -> " 未连接$chevron"
+            on -> " ${shortLabel}$chevron"
+            else -> " 追踪$chevron"
+        }
+        val baseColor = when {
+            !connected -> p.textMuted
+            on -> p.ok
+            else -> p.danger
+        }
+        val alpha = if (connected && on) trackDotAlpha else 1.0f
+        val dotColor = baseColor.copy(alpha = alpha).toAndroidInt()
+        val sp = android.text.SpannableString(dot + label)
+        sp.setSpan(android.text.style.ForegroundColorSpan(dotColor), 0, dot.length,
+            android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        b.btnTrackHold.text = sp
+        b.btnTrackHold.setTextColor(p.textPrimary.toAndroidInt())
+        b.btnTrackHold.alpha = if (locked) 0.82f else 1.0f
+    }
+
+    /**
+     * 启动/停止追踪圆点闪烁：仅连接且追踪中时绿点在 1.0/0.25 间慢闪（周期≈1.2s）。
+     * 未连接或追踪停止时停闪烁，常亮（未连接灰、停止红）。
+     */
+    private fun refreshTrackingDotBlink(on: Boolean, connected: Boolean = Core.client.isReady()) {
+        if (!connected || !on) {
+            trackDotBlinkJob?.cancel()
+            trackDotBlinkJob = null
+            trackDotAlpha = 1.0f
+            updateTrackingDotUi(on, mountTrackingRate.shortLabel,
+                if (prefs.padLocked) "" else " ▾", prefs.padLocked, connected)
+            return
+        }
+        if (trackDotBlinkJob?.isActive == true) return
+        trackDotBlinkJob = lifecycleScope.launch {
+            var bright = true
+            while (isActive && mountTracking && Core.client.isReady()) {
+                trackDotAlpha = if (bright) 1.0f else 0.25f
+                bright = !bright
+                updateTrackingDotUi(true, mountTrackingRate.shortLabel,
+                    if (prefs.padLocked) "" else " ▾", prefs.padLocked, connected = true)
+                kotlinx.coroutines.delay(600)
+            }
+        }
     }
 
     /** 开启或关闭赤道仪跟踪（带完整断链/拒单兜底） */

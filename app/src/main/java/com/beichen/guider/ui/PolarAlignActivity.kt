@@ -1,10 +1,12 @@
 package com.beichen.guider.ui
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -40,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,12 +54,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.camera.FrameRender
+import com.beichen.guider.onstep.MountCmd
+import com.beichen.guider.onstep.OnStepCmd
+import com.beichen.guider.sky.SkyMath
 import com.beichen.guider.polar.CatalogPlateSolver
 import com.beichen.guider.polar.DemoPlateSolver
 import com.beichen.guider.polar.PolarAlignController
@@ -69,9 +80,12 @@ import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
 import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 三点极轴对准独立页面。
@@ -84,6 +98,13 @@ class PolarAlignActivity : AppCompatActivity() {
     private val logsFlow = MutableStateFlow<List<String>>(emptyList())
     /** 星表在 IO 线程加载，加载完成前 UI 显示进度，不阻塞 onCreate（避免模拟器 ANR） */
     private val catalogReadyFlow = MutableStateFlow(false)
+
+    /** 赤道仪当前指向（双坐标系）：赤经°/赤纬° + 高度°/方位°。null=未读到 */
+    data class CurrentPointing(
+        val raHours: Double, val decDeg: Double, val altDeg: Double, val azDeg: Double,
+    )
+    private val pointingFlow = MutableStateFlow<CurrentPointing?>(null)
+
     private lateinit var controller: PolarAlignController
     private var isDemo = false
 
@@ -124,6 +145,33 @@ class PolarAlignActivity : AppCompatActivity() {
             exposureMs = prefs.exposureMs.takeIf { it > 0 } ?: 1000
         }
 
+        // 双坐标系「当前指向」后台轮询：读赤道仪自己的 :GR/:GD/:GA/:GZ，
+        // 全部走 safeCmd，断链/超时只记日志不抛异常，避免把本页带崩。
+        lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                try {
+                    val gr = Core.client.safeCmd(MountCmd.GET_RA, 1500)
+                    val gd = Core.client.safeCmd(MountCmd.GET_DEC, 1500)
+                    val ga = Core.client.safeCmd(":GA", 1500)
+                    val gz = Core.client.safeCmd(":GZ", 1500)
+                    val raH = gr?.let { MountCmd.parseRa(it) }
+                    val dec = gd?.let { MountCmd.parseDec(it) }
+                    val alt = ga?.let { MountCmd.parseDec(it) }   // :GA 也是 ±DD*MM:SS
+                    val az = gz?.let { runCatching { it.trim().trimEnd('#').toDoubleOrNull() }.getOrNull() }
+                    if (raH != null && dec != null) {
+                        // 优先用固件回报的高度/方位；:GZ 解析不到时用站点+恒星时兜底算 Alt/Az
+                        val (calcAlt, calcAz) = SkyMath.altAz(raH * 15.0, dec,
+                            SkyMath.localSiderealHours(System.currentTimeMillis(), controller.longitudeDeg),
+                            controller.latitudeDeg)
+                        pointingFlow.value = CurrentPointing(raH, dec, alt ?: calcAlt, az ?: calcAz)
+                    }
+                } catch (e: Exception) {
+                    // 轮询容错：赤道仪没连上或正在 GOTO 时不刷新，保留上次读数
+                }
+                kotlinx.coroutines.delay(1200)
+            }
+        }
+
         setContent {
             BeichenTheme(nightRed = BeichenThemeState.nightRed) {
                 PolarAlignScreen(
@@ -131,6 +179,7 @@ class PolarAlignActivity : AppCompatActivity() {
                     stateFlow = stateFlow,
                     logsFlow = logsFlow,
                     catalogReadyFlow = catalogReadyFlow,
+                    pointingFlow = pointingFlow,
                     isDemo = isDemo,
                     onBack = { finish() },
                 )
@@ -150,6 +199,7 @@ private fun PolarAlignScreen(
     stateFlow: StateFlow<PolarAlignController.State>,
     logsFlow: StateFlow<List<String>>,
     catalogReadyFlow: MutableStateFlow<Boolean>,
+    pointingFlow: StateFlow<PolarAlignActivity.CurrentPointing?>,
     isDemo: Boolean,
     onBack: () -> Unit,
 ) {
@@ -157,6 +207,7 @@ private fun PolarAlignScreen(
     val state by stateFlow.collectAsState()
     val logs by logsFlow.collectAsState()
     val catalogReady by catalogReadyFlow.collectAsState()
+    val pointing by pointingFlow.collectAsState()
 
     var raText by remember { mutableStateOf("120.0") }
     var decText by remember { mutableStateOf("+55.0") }
@@ -166,11 +217,42 @@ private fun PolarAlignScreen(
     var altText by remember { mutableStateOf("45.0") }
     var showHelp by remember { mutableStateOf(true) }
     var showStartWarning by remember { mutableStateOf(false) }
+    var showNoCameraDialog by remember { mutableStateOf(false) }
+
+    // 相机画面：轮询 FrameHub 最新帧（plate solve 用的就是这一帧），在后台线程转 Bitmap。
+    // 不占用 FrameHub.onNewFrame 回调，避免干扰导星页的渲染订阅。
+    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var cameraSeq by remember { mutableStateOf(-1L) }
+    var cameraFresh by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        var lastSeq = -1L
+        while (true) {
+            val f = FrameHub.latest
+            cameraFresh = FrameHub.isCameraFresh()
+            if (f != null && f.seq != lastSeq) {
+                lastSeq = f.seq
+                val bmp = withContext(Dispatchers.IO) {
+                    runCatching { FrameRender.toBitmap(f) }.getOrNull()
+                }
+                if (bmp != null) {
+                    previewBitmap = bmp
+                    cameraSeq = f.seq
+                }
+            }
+            delay(250)
+        }
+    }
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     fun beginMeasurement() {
+        // 真实模式下没有相机帧就没法 plate solve：旧代码会拿全黑图解析、必然失败且报错含糊。
+        // 这里明确拦截并提示用户先去导星页打开相机，而不是静默跑飞。
+        if (!isDemo && FrameHub.latest == null) {
+            showNoCameraDialog = true
+            return
+        }
         controller.pointSpacingDeg = spacingText.toDoubleOrNull()?.coerceIn(5.0, 40.0) ?: 15.0
         applyExposure(context, exposureText) { ms -> controller.exposureMs = ms }
         val ra = raText.toDoubleOrNull() ?: 120.0
@@ -219,6 +301,10 @@ private fun PolarAlignScreen(
         }
 
         if (showHelp) InfoCard(onClose = { showHelp = false })
+
+        CameraPreviewCard(bitmap = previewBitmap, seq = cameraSeq, fresh = cameraFresh, isDemo = isDemo)
+
+        CurrentPointingCard(pointing = pointing)
 
         if (!isDemo && !catalogReady) {
             Text("星表加载中（11.7 万颗，后台解析）…", fontSize = 12.sp, color = c.accent)
@@ -343,7 +429,8 @@ private fun PolarAlignScreen(
             },
             text = {
                 Text(
-                    "警告：使用此功能期间，会导致赤道仪暂时停止追踪。",
+                    "1. 使用此功能期间，赤道仪会暂时停止追踪。\n\n" +
+                        "2. 如果解析失败，赤道仪可能会自动开启追踪，请留意望远镜与周围人员的安全。",
                     fontSize = 15.sp, lineHeight = 22.sp, color = c.textPrimary,
                 )
             },
@@ -355,6 +442,27 @@ private fun PolarAlignScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showStartWarning = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showNoCameraDialog) {
+        AlertDialog(
+            onDismissRequest = { showNoCameraDialog = false },
+            containerColor = c.surface,
+            title = {
+                Text("未检测到相机画面", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.danger)
+            },
+            text = {
+                Text(
+                    "三点对极轴需要相机拍摄的星点来做 plate solve（自动识别视场中心的赤经赤纬），" +
+                        "当前没有收到任何相机帧。\n\n请先回到「导星」页打开导星相机（UVC / 手机 / 天文相机均可），" +
+                        "确认能看到星点画面后，再返回本页。演示模式不受此限制。",
+                    fontSize = 14.sp, lineHeight = 21.sp, color = c.textPrimary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showNoCameraDialog = false }) { Text("我知道了") }
             },
         )
     }
@@ -521,6 +629,160 @@ private fun InfoCard(onClose: () -> Unit) {
                 "演示模式用合成数据跑通流程，不接相机。",
             fontSize = 13.sp, lineHeight = 19.sp, color = c.textSecondary,
         )
+    }
+}
+
+/** 赤经 → "21h 49m 13s" */
+private fun fmtRaHms(hours: Double): String {
+    var h = ((hours % 24) + 24) % 24
+    var hh = h.toInt()
+    val mFloat = (h - hh) * 60.0
+    var mm = mFloat.toInt()
+    var ss = ((mFloat - mm) * 60.0).toInt()
+    if (ss >= 60) { ss -= 60; mm += 1 }
+    if (mm >= 60) { mm -= 60; hh += 1 }
+    return "%02dh %02dm %02ds".format(hh, mm, ss)
+}
+
+/** 度 → "+33° 42′ 00″"（带符号，方位角不需要符号时用 signed=false） */
+private fun fmtDms(deg: Double, signed: Boolean = true): String {
+    val neg = deg < 0.0
+    val a = kotlin.math.abs(deg)
+    var d = a.toInt()
+    val mFloat = (a - d) * 60.0
+    var m = mFloat.toInt()
+    var s = ((mFloat - m) * 60.0).toInt()
+    if (s >= 60) { s -= 60; m += 1 }
+    if (m >= 60) { m -= 60; d += 1 }
+    val sign = if (!signed) "" else if (neg) "-" else "+"
+    return "%s%02d° %02d′ %02d″".format(sign, d, m, s)
+}
+
+/**
+ * 当前指向：双坐标系（赤道坐标 RA/Dec + 地平坐标 Alt/Az）。
+ * 布局按用户参考图：实心圆形导航图标 + 标题 → 分隔线 → 2×2 网格。
+ * 未连上/未读到时也保留同样的四项结构，用虚位符占位，不再只显示一行灰字。
+ */
+@Composable
+private fun CurrentPointingCard(pointing: PolarAlignActivity.CurrentPointing?) {
+    val c = Beichen.colors
+    Column(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(c.surface).padding(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier.size(20.dp).clip(CircleShape).background(c.accent),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.Navigation,
+                    contentDescription = null,
+                    tint = c.onAccent,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text("当前指向", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.textPrimary)
+        }
+        Spacer(Modifier.height(10.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
+
+        val known = pointing != null
+        val valueColor = if (known) c.textPrimary else c.textMuted
+        Spacer(Modifier.height(12.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("赤经", fontSize = 11.sp, color = c.textMuted)
+                    Text(
+                        pointing?.let { fmtRaHms(it.raHours) } ?: "--h --m --s",
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold, color = valueColor,
+                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("赤纬", fontSize = 11.sp, color = c.textMuted)
+                    Text(
+                        pointing?.let { fmtDms(it.decDeg) } ?: "--° --′ --″",
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold, color = valueColor,
+                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("高度", fontSize = 11.sp, color = c.textMuted)
+                    Text(
+                        pointing?.let { fmtDms(it.altDeg) } ?: "--° --′ --″",
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold, color = valueColor,
+                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("方位", fontSize = 11.sp, color = c.textMuted)
+                    Text(
+                        pointing?.let { fmtDms(it.azDeg, signed = false) } ?: "---° --′ --″",
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold, color = valueColor,
+                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraPreviewCard(bitmap: Bitmap?, seq: Long, fresh: Boolean, isDemo: Boolean) {
+    val c = Beichen.colors
+    Column(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(c.surface).padding(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("相机画面", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.textPrimary)
+            Spacer(Modifier.width(8.dp))
+            val (dotColor, statusText) = when {
+                isDemo -> c.accent to "演示模式"
+                !fresh || bitmap == null -> c.danger to "未检测到相机帧"
+                else -> c.ok to "出帧中"
+            }
+            Box(
+                modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor)
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(statusText, fontSize = 11.sp, color = c.textMuted)
+        }
+        Spacer(Modifier.height(8.dp))
+        Box(
+            modifier = Modifier.fillMaxWidth().height(180.dp).clip(RoundedCornerShape(8.dp))
+                .background(androidx.compose.ui.graphics.Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "相机拍摄的星点画面",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Fit,
+                )
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Rounded.Info, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(28.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Text("暂无画面", fontSize = 13.sp, color = c.textMuted)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            if (isDemo) "演示模式使用合成星点，画面由解析器直接生成，无需相机。"
+            else "这是导星相机刚拍下、供恒星识别（plate solve）使用的那一帧。看不到星点请先到「导星」页打开相机；画面与解析用图完全一致。",
+            fontSize = 11.sp, lineHeight = 16.sp, color = c.textMuted,
+        )
+        if (bitmap != null && seq > 0) {
+            Text("帧序号 $seq", fontSize = 10.sp, color = c.textMuted)
+        }
     }
 }
 

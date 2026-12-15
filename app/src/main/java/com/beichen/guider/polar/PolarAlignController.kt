@@ -81,7 +81,11 @@ class PolarAlignController(
             try {
                 // 从赤道仪读取站点经纬度（:Gt/:Gg），读不到就用默认值
                 client.safeCmd(MountCmd.GET_LAT)?.let { parseDdMm(it) }?.let { if (abs(it) <= 90) latitudeDeg = it }
-                client.safeCmd(MountCmd.GET_LON)?.let { parseDdMm(it) }?.let { if (abs(it) <= 180) longitudeDeg = it }
+                // :Gg 西经为正/东经为负 → localSiderealHours 要东经为正，取反（与星图页一致）
+                client.safeCmd(MountCmd.GET_LON)?.let { parseDdMm(it) }?.let { v ->
+                    val eastDeg = -v
+                    if (abs(eastDeg) <= 180) longitudeDeg = eastDeg
+                }
                 if (plateSolver is DemoPlateSolver) {
                     (plateSolver as DemoPlateSolver).latitudeDeg = latitudeDeg
                     (plateSolver as DemoPlateSolver).lstHours = SkyMath.localSiderealHours(System.currentTimeMillis(), longitudeDeg)
@@ -183,6 +187,12 @@ class PolarAlignController(
      * @return 成功 true；失败会 emit ERROR 并可能触发限位告警
      */
     fun gotoAltAz(azDeg: Double, altDeg: Double) {
+        // 输入防御：真机上曾出现「写入非法/极端地点后点 Goto 闪退」。这里集中做有限性校验，
+        // 任何 NaN/Inf 都在进协程之前拦掉，避免下游 String.format / 三角函数产生非法值。
+        if (!azDeg.isFinite() || !altDeg.isFinite()) {
+            emit(State(Phase.ERROR, message = "Goto 坐标无效：请输入有效数字"))
+            return
+        }
         if (!client.isReady()) {
             emit(State(Phase.ERROR, message = "赤道仪未连接，无法 Goto"))
             return
@@ -191,11 +201,23 @@ class PolarAlignController(
         job = scope.launch(Dispatchers.Default) {
             try {
                 client.safeCmd(MountCmd.GET_LAT)?.let { parseDdMm(it) }?.let { if (abs(it) <= 90) latitudeDeg = it }
-                client.safeCmd(MountCmd.GET_LON)?.let { parseDdMm(it) }?.let { if (abs(it) <= 180) longitudeDeg = it }
+                // 关键修复：OnStep 的 :Gg 约定「西经为正、东经为负」（固件 Site.command.cpp）。
+                // localSiderealHours 要求「东经为正」，必须取反；否则 LST 差约 2×经度，
+                // 换算出的 RA 完全错误——表现就是「输入的方位/高度角与望远镜实际转向不符」。
+                // 星图页 (SkyChartFragment) 早已用 `-it` 做同样换算，这里之前漏了。
+                client.safeCmd(MountCmd.GET_LON)?.let { parseDdMm(it) }?.let { v ->
+                    val eastDeg = -v
+                    if (abs(eastDeg) <= 180) longitudeDeg = eastDeg
+                }
                 val lst = SkyMath.localSiderealHours(System.currentTimeMillis(), longitudeDeg)
                 val (ra, dec) = SkyMath.raDecFromAltAz(altDeg, azDeg, lst, latitudeDeg)
+                if (!ra.isFinite() || !dec.isFinite()) {
+                    emit(State(Phase.ERROR, message = "该方位/高度角无法换算为有效赤道坐标，请换个目标"))
+                    return@launch
+                }
                 withContext(Dispatchers.Main) {
-                    onLog("自由选天区：Az %.1f° Alt %.1f° → RA %.2f° Dec %.2f°（LST %.2f h）".format(azDeg, altDeg, ra, dec, lst))
+                    onLog("自由选天区：Az %.1f° Alt %.1f° → RA %.2f° Dec %.2f°（LST %.2f h，东经 %.2f°）".format(
+                        azDeg, altDeg, ra, dec, lst, longitudeDeg))
                 }
                 emit(State(Phase.MEASURING, 0, message = "等待相机曝光结束…"))
                 if (!awaitExposureDone()) {
@@ -210,8 +232,11 @@ class PolarAlignController(
                               else "已发出 Goto，到位确认超时（Az %.1f° Alt %.1f°）".format(azDeg, altDeg),
                 ))
                 withContext(Dispatchers.Main) { onLog("自由选天区 Goto 完成（settled=$settled）") }
-            } catch (e: Exception) {
-                emit(State(Phase.ERROR, message = "自由选天区出错：${e.message}"))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // 用 Throwable 兜底：真机上偶发的格式化/协议异常此前会穿透scope.launch导致进程崩溃（闪退）。
+                emit(State(Phase.ERROR, message = "自由选天区出错：${e.javaClass.simpleName}: ${e.message}"))
             }
         }
     }
@@ -219,9 +244,11 @@ class PolarAlignController(
     fun startCorrection() {
         stop()
         job = scope.launch(Dispatchers.Default) {
+            try {
             // 修正阶段需要赤道仪跟踪着绕极轴走，星点才会画出极轴圆
-            client.cmd(MountCmd.RATE_SIDEREAL)
-            client.cmd(MountCmd.TRACK_ENABLE)
+            // 用 safeCmd：cmd 在链路断开时会抛 IOException，未捕获会直接崩进程。
+            client.safeCmd(MountCmd.RATE_SIDEREAL)
+            client.safeCmd(MountCmd.TRACK_ENABLE)
             while (isActive) {
                 // 三个名义天区固定不动，按当前极轴状态重新解析三点并拟合。
                 val fresh = ArrayList<PolarAlignSolver.SkyPoint>(3)
@@ -241,6 +268,11 @@ class PolarAlignController(
                     emit(State(Phase.CORRECTING, 3, message = "解析失败，稍后重试"))
                 }
                 delay(1200)
+            }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                emit(State(Phase.ERROR, message = "调整模式出错：${e.javaClass.simpleName}: ${e.message}"))
             }
         }
     }
@@ -297,16 +329,18 @@ class PolarAlignController(
         val res = MountCmd.gotoResult(ms ?: "")
         if (res != null && res.isLimit) {
             val reason = when (res) {
-                MountCmd.GotoResult.BELOW_HORIZON -> "低于地平限位"
-                MountCmd.GotoResult.OVERHEAD -> "超过天顶限位"
-                MountCmd.GotoResult.LIMIT_ERROR -> "超出限位"
-                else -> "限位触发"
+                MountCmd.GotoResult.BELOW_HORIZON -> "目标低于地平限位（最低高度角）"
+                MountCmd.GotoResult.OVERHEAD -> "目标超过天顶限位（最高高度角）"
+                MountCmd.GotoResult.LIMIT_ERROR -> "目标超出限位范围"
+                else -> "目标不可达"
             }
+            // GOTO 被固件拒绝 = 赤道仪没有执行任何运动，不存在撞机/越界危险。
+            // 高度角软限位（如最高 80°、最低 −10°）只是「目标不可达」，按用户要求
+            // 不再拉起全屏限位锁屏页，只在页内记录日志与错误状态。
             withContext(Dispatchers.Main) {
-                onLog("Goto 被拒绝：$reason（:MS 返回 ${ms}）")
-                onLimitTriggered("$reason：Goto 目标 RA %.2f° Dec %.2f°".format(raDeg, decDeg))
+                onLog("Goto 被拒绝：$reason（:MS 返回 ${ms}）——赤道仪未运动，不触发全屏限位告警")
             }
-            emit(State(Phase.ERROR, message = "Goto 被赤道仪拒绝：$reason，请检查限位设置"))
+            emit(State(Phase.ERROR, message = "Goto 被赤道仪拒绝：$reason，请换一个高度角更合适的目标"))
             return false
         }
         if (res == MountCmd.GotoResult.HARDWARE_FAULT) {

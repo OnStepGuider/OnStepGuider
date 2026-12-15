@@ -1678,11 +1678,15 @@ private fun TrackingMenuDialog(
                     }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = if (trackingOn) c.accentSoft else c.surfaceInput,
+                        color = if (state.mountConnected && trackingOn) c.accentSoft else c.surfaceInput,
                     ) {
                         Text(
-                            text = if (trackingOn) "● ${currentRate.shortLabel}" else "○ 待命",
-                            color = if (trackingOn) c.accent else c.textMuted,
+                            text = when {
+                                !state.mountConnected -> "○ 未连接"
+                                trackingOn -> "● ${currentRate.shortLabel}"
+                                else -> "○ 待命"
+                            },
+                            color = if (state.mountConnected && trackingOn) c.accent else c.textMuted,
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),

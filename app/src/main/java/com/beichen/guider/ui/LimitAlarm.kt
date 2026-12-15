@@ -25,7 +25,9 @@ import kotlinx.coroutines.withContext
  *   0=无 1=电机故障 2=低于地平 3=物理限位开关 4=赤纬软限位
  *   5=方位软限位 6=极轴下侧限位 7=子午线限位 8=同步失败 9=停泊失败
  *   10=Goto 同步失败 11=未指定 12=超过天顶 13=天气 14=站点 15=NV
- *  其中 1/2/3/4/5/6/7/12 属于需要锁屏的运动/限位类错误。
+ *  其中 1/3/4/5/6/7 属于需要锁屏的危险类错误。
+ *  2=低于地平 / 12=超过天顶 是「高度角软限位」：GOTO 目标超出高度角范围时固件只是拒绝，
+ *  赤道仪并未运动、不会撞坏机械，按用户要求降级为普通提示，不再强制拉起全屏锁屏页。
  *  该固件的限位开关锁定逻辑位于 Limits.h:72-97（LIMIT_MANUAL_HOME_ESCAPE）。
  *
  * 触发后拉起全屏锁定页 [LimitLockoutActivity]（不可返回、长按 5 秒确认才解除）。
@@ -45,10 +47,21 @@ object LimitAlarm {
     const val ERR_MERIDIAN = 7
     const val ERR_ALT_MAX = 12
 
+    /**
+     * 需要拉起全屏锁定的「危险」错误码。
+     * 高度角软限位（ERR_ALT_MIN=低于地平 / ERR_ALT_MAX=超过天顶）不在其中：
+     * 用户配置的如「最高 80°、最低 −10°」属于 GOTO 目标可行性限制，
+     * 固件会直接拒绝该目标而不运动，不存在撞机风险，故只提示、不锁屏。
+     */
     private val LOCK_CODES = setOf(
-        ERR_MOTOR_FAULT, ERR_ALT_MIN, ERR_LIMIT_SENSE, ERR_DEC_LIMIT,
-        ERR_AZM_LIMIT, ERR_UNDER_POLE, ERR_MERIDIAN, ERR_ALT_MAX,
+        ERR_MOTOR_FAULT, ERR_LIMIT_SENSE, ERR_DEC_LIMIT,
+        ERR_AZM_LIMIT, ERR_UNDER_POLE, ERR_MERIDIAN,
     )
+
+    /** 高度角软限位码：降级为普通提示，不锁屏 */
+    val ALT_LIMIT_CODES = setOf(ERR_ALT_MIN, ERR_ALT_MAX)
+
+    fun isAltLimitCode(code: Int?): Boolean = code != null && code in ALT_LIMIT_CODES
 
     /** 是否需要拉起全局锁定（其余错误码只记录，不锁屏） */
     fun isLockCode(code: Int?): Boolean = code != null && code in LOCK_CODES

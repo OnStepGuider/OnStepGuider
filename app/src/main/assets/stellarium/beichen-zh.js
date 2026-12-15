@@ -199,6 +199,16 @@
       return text;
     },
     toLatin: toLatin,
+    /** 中文 -> 拉丁词条，供搜索联想使用。 */
+    entries: function () {
+      var a = [];
+      for (var zh in REVERSE) {
+        if (Object.prototype.hasOwnProperty.call(REVERSE, zh)) {
+          a.push({ zh: zh, latin: REVERSE[zh] });
+        }
+      }
+      return a;
+    },
     untranslated: function () { return Object.keys(untranslated); },
     size: function () { return Object.keys(D).length; }
   };

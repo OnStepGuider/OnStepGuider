@@ -33,7 +33,9 @@
             if (completed && completed.valid && now() - completed.at <= 500) {
                 // 引擎的 touchend/mouseup 监听即使注册更晚也会先处理选中；
                 // 这里延后入队，确保读到的是引擎已更新的 core.selection。
-                enqueue(onTap);
+                // 带上短按落点，供 JS 侧做梅西耶圈的屏幕坐标命中（圈标不拦截拖动）。
+                var tapX = x, tapY = y;
+                enqueue(function () { onTap(tapX, tapY); });
             }
         }
         canvas.addEventListener("touchstart", function (event) {

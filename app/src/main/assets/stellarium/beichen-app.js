@@ -30,6 +30,19 @@
   var followMount = false;
   var lastViewPushMs = 0;
   var lastSelectionKey = "";   // 选中去重，避免 change 回调刷屏
+  var compassEnabled = true;
+  var pendingAtmosphereVisible = false;
+  var pendingLandscapeVisible = false;
+  var pendingDssVisible = false;   // 深空影像默认关闭；开启后才按需下载 HiPS 瓦片
+  var dssSourceAdded = false;
+  var overlayPending = false;      // 合并引擎 change 回调，一帧最多刷新一次叠加层
+  // 靛空台同款网格/星座开关；在引擎 ready 后统一应用。
+  var pendingSkyAppearance = {
+    equatorialGrid: true,
+    azimuthalGrid: true,
+    meridian: true,
+    constellationLines: false
+  };
 
   function bridge() { return window.AndroidSky; }
   function notify(method, value) {
@@ -153,6 +166,7 @@
     var h = Math.max(window.innerHeight || 0, document.documentElement.clientHeight || 0, 1);
     canvas.style.width = w + "px";
     canvas.style.height = h + "px";
+    if (ready) publishCompass(true);
   }
 
   function setStatus(text, isError) {
@@ -177,7 +191,8 @@
       } catch (e) { /* 可选数据缺失忽略 */ }
     }
     add(core && core.stars, "stars");
-    add(core && core.dso, "dso");
+    // 引擎 wasm 注册的是 core.dsos（复数）；保留 core.dso 兼容旧版本。
+    add(core && (core.dsos || core.dso), "dso");
     add(core && core.milkyway, "surveys/milkyway");
     add(core && core.skycultures, "skycultures/western", "western");
     add(core && core.landscapes, "landscapes/guereins", "guereins");
@@ -185,6 +200,20 @@
     add(core && core.planets, "surveys/sso/sun", "sun");
     add(core && core.comets, "CometEls.txt", "mpc_comets");
     add(core && core.minor_planets, "mpcorb.dat", "mpc_asteroids");
+  }
+
+  /** DSS 深空影像：只在用户打开开关时挂一次在线 HiPS 数据源（瓦片由 Kotlin 侧缓存代理）。 */
+  function applyDssVisibility() {
+    if (!engine || !engine.core || !engine.core.dss) return;
+    var dss = engine.core.dss;
+    try {
+      if (pendingDssVisible && !dssSourceAdded) {
+        // 引擎只在小视场（约 <10°）请求 HiPS 瓦片；Kotlin 侧按需从 CDS 拉取并缓存。
+        dss.addDataSource({ url: absUrl("./hips/dss") });
+        dssSourceAdded = true;
+      }
+      dss.visible = Boolean(pendingDssVisible);
+    } catch (e) { /* 老版本引擎无 dss 模块时静默降级 */ }
   }
 
   function applyObserver() {
@@ -208,16 +237,80 @@
     try { engine.zoomTo(pendingFov, 0); } catch (e) { /* 忽略 */ }
   }
 
-  // JNOW 赤道坐标 -> VIEW 向量（供 lookAt/居中）
+  /** 靛空台同款：按 id 设置引擎 lines 子网格显隐。 */
+  function setChildVisible(parent, id, visible) {
+    if (!parent || !parent[id]) return;
+    try { parent[id].visible = Boolean(visible); } catch (e) { /* 引擎版本可能无此网格 */ }
+  }
+
+  function applySkyAppearance() {
+    if (!engine || !engine.core) return;
+    var lines = engine.core.lines;
+    if (lines) {
+      try { lines.visible = true; } catch (e) {}
+      // JNOW 赤道网格与赤道仪坐标一致；azimuthal 是地平坐标；meridian 是子午圈。
+      setChildVisible(lines, "equatorial_jnow", pendingSkyAppearance.equatorialGrid);
+      setChildVisible(lines, "azimuthal", pendingSkyAppearance.azimuthalGrid);
+      setChildVisible(lines, "meridian", pendingSkyAppearance.meridian);
+    }
+    var cs = engine.core.constellations;
+    if (cs) {
+      try { cs.lines_visible = Boolean(pendingSkyAppearance.constellationLines); } catch (e) {}
+    }
+  }
+
+  function applyAtmosphereVisibility() {
+    if (!engine || !engine.core || !engine.core.atmosphere) return;
+    var a = engine.core.atmosphere;
+    try { a.visible = Boolean(pendingAtmosphereVisible); } catch (e) {}
+    try { a.setAttr("visible", Boolean(pendingAtmosphereVisible)); } catch (e) {}
+  }
+
+  function applyLandscapeVisibility() {
+    if (!engine || !engine.core) return;
+    setChildVisible(engine.core, "landscapes", pendingLandscapeVisible);
+  }
+
+  // JNOW 赤道坐标 -> VIEW 向量（仅用于屏幕投影，不喂给 lookAt）
   function jnowToView(raHours, decDeg) {
     if (!engine) return null;
     try {
       var ra = raHours * 15 * engine.D2R;
       var dec = decDeg * engine.D2R;
       var jnow = engine.s2c(ra, dec);
-      var view = engine.convertFrame(engine.observer, "JNOW", "VIEW", [jnow[0], jnow[1], jnow[2], 0]);
+      // 球面点必须用 w=1；w=0 会按纯向量变换，结果跑到对踵点。
+      var view = engine.convertFrame(engine.observer, "JNOW", "VIEW", [jnow[0], jnow[1], jnow[2], 1]);
       return [view[0], view[1], view[2]];
     } catch (e) { return null; }
+  }
+
+  /**
+   * JNOW 赤道坐标 -> OBSERVED 方向，供引擎 lookAt() 使用。
+   * 与靛空台 app.js 的 centerOnRaDec 完全一致：core_lookat() 消费 OBSERVED 方向，
+   * 且必须直接传入 convertFrame 的结果，不能取负，否则目标会落到视场背后（看起来没居中）。
+   */
+  function jnowToLook(raHours, decDeg) {
+    if (!engine) return null;
+    try {
+      var ra = Number(raHours) * Math.PI / 12;
+      var dec = Number(decDeg) * engine.D2R;
+      var obs = engine.convertFrame(
+        (engine.core && engine.core.observer) || engine.observer,
+        "JNOW", "OBSERVED", engine.s2c(ra, dec));
+      if (!obs) return null;
+      return [obs[0], obs[1], obs[2]];
+    } catch (e) { return null; }
+  }
+
+  /** 本引擎 VIEW 光轴实际指向 -Z（靛空台按 observer yaw/pitch 动态判断，写法保持一致）。 */
+  function viewForwardSign() {
+    if (!engine) return -1;
+    try {
+      var o = (engine.core && engine.core.observer) || engine.observer;
+      var look = engine.s2c(o.yaw, o.pitch);
+      var v = engine.convertFrame(o, "OBSERVED", "VIEW", look);
+      return (v && v[2] >= 0) ? 1 : -1;
+    } catch (e) { return -1; }
   }
 
   function publishView(force) {
@@ -227,10 +320,10 @@
     lastViewPushMs = now;
     try {
       var fovDeg = finite(engine.core.fov) ? engine.core.fov * engine.R2D : 0;
-      // VIEW 中心 -> JNOW，取 RA/Dec
-      var center = engine.c2s([0, 0, 1]);
-      var jnow = engine.convertFrame(engine.observer, "VIEW", "JNOW",
-        [Math.cos(center[1]) * Math.cos(center[0]), Math.cos(center[1]) * Math.sin(center[0]), Math.sin(center[1]), 0]);
+      // VIEW 光轴是 -Z（不是 +Z），直接取 [0,0,1] 会把中心报成对踵点。
+      var jnow = engine.convertFrame(
+        (engine.core && engine.core.observer) || engine.observer,
+        "VIEW", "JNOW", [0, 0, viewForwardSign(), 1]);
       var raHours = engine.anp(Math.atan2(jnow[1], jnow[0])) * engine.R2D / 15;
       var decDeg = Math.asin(Math.max(-1, Math.min(1, jnow[2]))) * engine.R2D;
       notify("onViewChanged", JSON.stringify({
@@ -383,8 +476,12 @@
     } catch (e) { return false; }
   }
 
-  /** 短按回调：优先读引擎已设置的选中；否则用坐标兜底。 */
+  /**
+   * 短按回调：先做梅西耶圈的屏幕坐标命中，再读引擎选中。
+   * 圈标纯显示、不接管 pointer-events，因此拖动永远不会被圈吞掉。
+   */
   function onCanvasTap(px, py) {
+    if (finite(px) && finite(py) && messierEnabled && messierHitAt(px, py)) return;
     if (selectedTarget()) {
       publishSelectionFromEngine(true);
     } else if (fallbackPickAt(px, py) && selectedTarget()) {
@@ -394,22 +491,28 @@
     }
   }
 
-  // ---- 望远镜视场框：随赤道仪实时指向移动 + 随北天极方向旋转 ----
-  var scopeEnabled = true;
+  // ---- 视场框/梅西耶圈默认关闭；方位罗盘默认开启 ----
+  var scopeEnabled = false;
   var lastScopeDrawMs = 0;
+  var messierEnabled = false;
+  var lastMessierDrawMs = 0;
+  var messierNodes = [];      // {item, node, j:[x,y,z], sx, sy, visible}
+  var messierMatrix = null;   // 每帧只算 3 次 convertFrame，替代 110 次逐天体变换
 
-  /** 把 VIEW 单位向量投影到画布 CSS 像素坐标。VIEW: +Z 光轴, +X 右, +Y 上。 */
+  /** 把 VIEW 单位向量投影到画布 CSS 像素坐标。光轴是 ±Z（本引擎为 -Z），+X 右、+Y 上。 */
   function viewToScreen(v) {
     if (!engine || !v) return null;
     var w = canvas ? (canvas.clientWidth || window.innerWidth || 1) : (window.innerWidth || 1);
     var h = canvas ? (canvas.clientHeight || window.innerHeight || 1) : (window.innerHeight || 1);
-    if (!finite(v[0]) || !finite(v[1]) || !finite(v[2]) || !(v[2] > 0)) return null; // NaN 或目标在视场背后
+    if (!finite(v[0]) || !finite(v[1]) || !finite(v[2])) return null;
     try {
       var fov = finite(engine.core.fov) ? engine.core.fov : (45 * engine.D2R);
       var halfY = Math.tan(fov / 2);
       var halfX = halfY * (w / h);
-      var nx = v[0] / v[2] / halfX; // -1..1 映射到 0..w
-      var ny = v[1] / v[2] / halfY;
+      var depth = v[2] * viewForwardSign();
+      if (!(depth > 1e-6)) return null; // 目标在视场背后
+      var nx = v[0] / depth / halfX; // -1..1 映射到 0..w
+      var ny = v[1] / depth / halfY;
       return { x: (nx + 1) * 0.5 * w, y: (1 - ny) * 0.5 * h };
     } catch (e) { return null; }
   }
@@ -418,12 +521,10 @@
   function northAngleDeg() {
     if (!engine) return 0;
     try {
-      // 视图中心 VIEW [0,0,1] -> JNOW，写法与 publishView 一致
-      var center = engine.c2s([0, 0, 1]);
-      var cDir = [Math.cos(center[1]) * Math.cos(center[0]),
-                  Math.cos(center[1]) * Math.sin(center[0]),
-                  Math.sin(center[1]), 0];
-      var cJ = engine.convertFrame(engine.observer, "VIEW", "JNOW", cDir);
+      // 视图中心是 ±Z（本引擎 -Z），先转到 JNOW 再算“天球北”的屏幕投影角。
+      var cJ = engine.convertFrame(
+        (engine.core && engine.core.observer) || engine.observer,
+        "VIEW", "JNOW", [0, 0, viewForwardSign(), 0]);
       if (!cJ) return 0;
       var x = cJ[0], y = cJ[1], z = cJ[2];
       var ra = Math.atan2(y, x);
@@ -460,6 +561,230 @@
       g.setAttribute("transform",
         "translate(" + p.x.toFixed(1) + "," + p.y.toFixed(1) + ") rotate(" + ang.toFixed(1) + ")");
     } catch (e) { g.style.display = "none"; }
+  }
+
+  /**
+   * 罗盘：固定在屏幕底部中央的小十字，四个字按“当前视线方位”绕中心排布。
+   * 视线朝北时 北在上/东在右/南在下/西在左；朝南时自动翻转，和真实星空一致。
+   * 实测引擎 OBSERVED→VIEW：yaw=0 视线朝北，yaw=90 朝东，yaw=180 朝南，yaw=270 朝西。
+   */
+  function publishCompass(force) {
+    var g = document.getElementById("compass-model");
+    if (!g) return;
+    if (!compassEnabled) { g.style.display = "none"; return; }
+    var w = canvas ? (canvas.clientWidth || window.innerWidth || 1) : (window.innerWidth || 1);
+    var h = canvas ? (canvas.clientHeight || window.innerHeight || 1) : (window.innerHeight || 1);
+    var yaw = 0;
+    if (engine && engine.core && engine.core.observer && finite(engine.core.observer.yaw)) {
+      yaw = engine.core.observer.yaw * engine.R2D;
+    }
+    var r = 23;
+    function place(id, azDeg) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      // 相对视线的方位差：0° 在罗盘正上方，顺时针为正（右手边）。
+      var a = (azDeg - yaw) * (engine ? engine.D2R : Math.PI / 180);
+      el.setAttribute("x", (Math.sin(a) * r).toFixed(1));
+      el.setAttribute("y", (-Math.cos(a) * r).toFixed(1));
+    }
+    place("compass-n", 0);
+    place("compass-e", 90);
+    place("compass-s", 180);
+    place("compass-w", 270);
+    g.setAttribute("transform", "translate(" + (w / 2).toFixed(1) + "," + (h - 52).toFixed(1) + ")");
+    g.style.display = "";
+  }
+
+  /**
+   * 创建梅西耶/著名深空天体圈。
+   * 关键性能修复：圈标不接管 pointer-events（CSS 统一 none），命中改为短按后用
+   * 屏幕坐标反查；同时预计算每个天体的 JNOW 单位向量，避免拖动时每帧 110 次
+   * WASM convertFrame 调用——那是之前圈一开就卡死的主因。
+   */
+  function initMessierOverlay() {
+    var root = document.getElementById("messier-overlay");
+    if (!root || messierNodes.length || !window.BeichenMessier || !engine) return;
+    window.BeichenMessier.list.forEach(function (item) {
+      var g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+      g.setAttribute("class", "messier-item");
+      g.setAttribute("data-id", item.id);
+      g.setAttribute("pointer-events", "none");
+      g.style.display = "none";
+      var ellipse = document.createElementNS("http://www.w3.org/2000/svg", "ellipse");
+      ellipse.setAttribute("rx", "17");
+      ellipse.setAttribute("ry", "11");
+      ellipse.setAttribute("fill", "none");
+      ellipse.setAttribute("stroke", "#4dd0e1");
+      ellipse.setAttribute("stroke-width", "1.6");
+      ellipse.setAttribute("stroke-opacity", "0.9");
+      var label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      label.setAttribute("x", "0");
+      label.setAttribute("y", "-17");
+      label.setAttribute("text-anchor", "middle");
+      label.textContent = item.name;
+      g.appendChild(ellipse);
+      g.appendChild(label);
+      root.appendChild(g);
+      var j = engine.s2c(Number(item.raHours) * Math.PI / 12, Number(item.decDegrees) * engine.D2R);
+      messierNodes.push({
+        item: item, node: g,
+        j: [j[0], j[1], j[2]],
+        sx: NaN, sy: NaN, visible: false
+      });
+    });
+  }
+
+  /** 屏幕坐标命中梅西耶圈（半径 22px），由短按回调调用，不影响拖动。 */
+  function messierHitAt(px, py) {
+    var best = null, bestD = 22 * 22;
+    for (var i = 0; i < messierNodes.length; i++) {
+      var e = messierNodes[i];
+      if (!e.visible) continue;
+      var dx = px - e.sx, dy = py - e.sy;
+      var d = dx * dx + dy * dy;
+      if (d < bestD) { bestD = d; best = e; }
+    }
+    return best ? selectMessier(best.item.id) : false;
+  }
+
+  function selectMessier(id) {
+    var item = window.BeichenMessier && window.BeichenMessier.byId(id);
+    if (!item || !engine) return false;
+    try {
+      var obj = null;
+      try { obj = BeichenSky.resolveObj(id); } catch (e) {}
+      if (obj) { try { engine.core.selection = obj; } catch (e2) {} }
+      BeichenSky.centerOnRaDec(item.raHours, item.decDegrees, 0.6);
+      notify("onTargetSelected", JSON.stringify({
+        name: item.name, raHours: item.raHours, decDegrees: item.decDegrees
+      }));
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /**
+   * 按当前视图刷新天体圈位置。
+   * 性能：每帧只做 4 次 convertFrame（构造 JNOW→VIEW 旋转矩阵 + 中心方向），
+   * 110 个天体全部走纯 JS 矩阵乘法；再用点积剔除视场外目标、位置变化小于
+   * 0.7px 不写 DOM。实测拖动时不再有明显的叠加层掉帧。
+   */
+  function publishMessier(force) {
+    var now = Date.now();
+    if (!force && now - lastMessierDrawMs < 80) return;
+    lastMessierDrawMs = now;
+    if (!messierNodes.length) return;
+    var root = document.getElementById("messier-overlay");
+    if (!root) return;
+    if (!messierEnabled || !engine || !ready) {
+      if (root.style.display !== "none") {
+        root.style.display = "none";
+        for (var k = 0; k < messierNodes.length; k++) messierNodes[k].visible = false;
+      }
+      return;
+    }
+    root.style.display = "";
+    var w = canvas ? (canvas.clientWidth || window.innerWidth || 1) : (window.innerWidth || 1);
+    var h = canvas ? (canvas.clientHeight || window.innerHeight || 1) : (window.innerHeight || 1);
+    var obs = (engine.core && engine.core.observer) || engine.observer;
+    var sign = viewForwardSign();
+    var fov = finite(engine.core.fov) ? engine.core.fov : (45 * engine.D2R);
+    var halfY = Math.tan(fov / 2), halfX = halfY * (w / h);
+    try {
+      // JNOW 三个基向量在 VIEW 中的像；JNOW→VIEW 是纯旋转，故对任意向量线性。
+      var ex = engine.convertFrame(obs, "JNOW", "VIEW", [1, 0, 0, 0]);
+      var ey = engine.convertFrame(obs, "JNOW", "VIEW", [0, 1, 0, 0]);
+      var ez = engine.convertFrame(obs, "JNOW", "VIEW", [0, 0, 1, 0]);
+      var cJ = engine.convertFrame(obs, "VIEW", "JNOW", [0, 0, sign, 0]);
+      if (!ex || !ey || !ez || !cJ) return;
+      messierMatrix = [ex, ey, ez];
+      var cosLimit = Math.cos(Math.min(1.4, fov * 0.8));
+      for (var i = 0; i < messierNodes.length; i++) {
+        var e = messierNodes[i];
+        var jx = e.j[0], jy = e.j[1], jz = e.j[2];
+        // 视场外快速剔除（JNOW 下直接点积，无需投影）
+        if (jx * cJ[0] + jy * cJ[1] + jz * cJ[2] < cosLimit) {
+          if (e.visible) { e.node.style.display = "none"; e.visible = false; e.sx = NaN; e.sy = NaN; }
+          continue;
+        }
+        var vx = jx * ex[0] + jy * ey[0] + jz * ez[0];
+        var vy = jx * ex[1] + jy * ey[1] + jz * ez[1];
+        var vz = jx * ex[2] + jy * ey[2] + jz * ez[2];
+        var depth = vz * sign;
+        var sx = NaN, sy = NaN;
+        if (depth > 1e-6) {
+          sx = (vx / depth / halfX + 1) * 0.5 * w;
+          sy = (1 - vy / depth / halfY) * 0.5 * h;
+        }
+        if (!finite(sx) || sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) {
+          if (e.visible) { e.node.style.display = "none"; e.visible = false; e.sx = NaN; e.sy = NaN; }
+          continue;
+        }
+        if (!e.visible) { e.node.style.display = ""; e.visible = true; }
+        if (!finite(e.sx) || Math.abs(sx - e.sx) > 0.7 || Math.abs(sy - e.sy) > 0.7) {
+          e.node.setAttribute("transform", "translate(" + sx.toFixed(1) + "," + sy.toFixed(1) + ")");
+          e.sx = sx; e.sy = sy;
+        }
+      }
+    } catch (err) { /* 单帧异常不影响星图本体 */ }
+  }
+
+  /** 首字母/中文前缀联想：不依赖引擎，引擎未就绪也能显示候选。 */
+  function suggestTargets(query) {
+    var q = String(query || "").trim();
+    if (!q) return "[]";
+    var ql = q.toLowerCase();
+    var compact = ql.replace(/\s+/g, "");
+    var out = [];
+    var seen = {};
+    function push(name, latin, fixedRa, fixedDec) {
+      if (!name || seen[name]) return;
+      seen[name] = 1;
+      var raH = finite(fixedRa) ? Number(fixedRa) : NaN;
+      var decD = finite(fixedDec) ? Number(fixedDec) : NaN;
+      if (!finite(raH) && engine && latin) {
+        try {
+          var obj = BeichenSky.resolveObj(latin);
+          if (obj) {
+            var rd = objectRadDec(obj);
+            if (finite(rd.raHours) && finite(rd.decDegrees)) {
+              raH = rd.raHours; decD = rd.decDegrees;
+            }
+          }
+        } catch (e) {}
+      }
+      out.push({
+        name: name,
+        designations: latin ? [latin] : [],
+        raHours: finite(raH) ? raH : 0,
+        decDegrees: finite(decD) ? decD : 0
+      });
+    }
+    // 中文词条（水 -> 水星 / 水委一 / 水蛇座…）
+    if (window.BeichenZH && typeof BeichenZH.entries === "function") {
+      BeichenZH.entries().forEach(function (e) {
+        if (e.zh.indexOf(q) === 0 && out.length < 12) push(e.zh, e.latin);
+      });
+    }
+    // 梅西耶编号（m3 -> M3 / M30..M39 / M31 / M32…）
+    var m = /^m\s*0*(\d+)$/.exec(compact);
+    if (m && window.BeichenMessier) {
+      var prefix = m[1];
+      BeichenMessier.list.forEach(function (item) {
+        var num = /^M(\d+)$/.exec(item.id);
+        if (num && num[1].indexOf(prefix) === 0 && out.length < 12) {
+          push(item.name + "（" + item.id + "）", item.id, item.raHours, item.decDegrees);
+        }
+      });
+    }
+    // 拉丁名前缀（jup -> Jupiter）
+    if (window.BeichenZH && typeof BeichenZH.entries === "function" && out.length < 12) {
+      BeichenZH.entries().forEach(function (e) {
+        if (e.latin && e.latin.toLowerCase().indexOf(ql) === 0 && out.length < 12) {
+          push(e.zh, e.latin);
+        }
+      });
+    }
+    return JSON.stringify(out);
   }
 
   window.BeichenSky = {
@@ -513,24 +838,39 @@
             applyObserver();
             applyTime();
             applyFov();
+            applySkyAppearance();
+            applyAtmosphereVisibility();
+            applyLandscapeVisibility();
             // 靛空台①：修复引擎触摸状态机残留触点导致的拖动/缩放失效。
             try { installTouchRecovery(stel); } catch (e) {}
             // 靛空台②：短按检测走 sky-tap.js；引擎在 touchend 时自己设置 core.selection，
             // 这里延后读取选中并上报，不再手动算角距。
             try {
               if (window.BeichenSkyTap) {
-                window.BeichenSkyTap.install(canvas, function () { onCanvasTap(0, 0); });
+                window.BeichenSkyTap.install(canvas, function (x, y) { onCanvasTap(x, y); });
               }
             } catch (e) {}
             // 靛空台③：引擎 change 回调里读 core.selection，点选/搜索/GOTO 全部走同一路径。
+            // 用 rAF 合并：引擎拖动时一帧可能触发多次 change，只刷新一次叠加层。
             try {
               stel.change(function () {
-                publishView(false);
-                publishSelectionFromEngine(false);
-                publishMountOverlay(false);
+                if (overlayPending) return;
+                overlayPending = true;
+                requestAnimationFrame(function () {
+                  overlayPending = false;
+                  publishView(false);
+                  publishSelectionFromEngine(false);
+                  publishMountOverlay(false);
+                  publishCompass(false);
+                  publishMessier(false);
+                });
               });
             } catch (e) {}
+            applyDssVisibility();
             ready = true;
+            initMessierOverlay();
+            publishCompass(true);
+            publishMessier(true);
             setStatus("", false);
             notify("onReady", "");
           }
@@ -571,7 +911,7 @@
 
     /** 居中到 JNOW 赤道坐标（raHours, decDegrees）。 */
     centerOnRaDec: function (raHours, decDeg, duration) {
-      var v = jnowToView(Number(raHours), Number(decDeg));
+      var v = jnowToLook(Number(raHours), Number(decDeg));
       if (!v || !engine) return false;
       try { engine.lookAt(v, duration === undefined ? 0.6 : Number(duration)); }
       catch (e) { return false; }
@@ -591,7 +931,7 @@
     setMount: function (raHours, decDeg) {
       var ra = Number(raHours), dec = Number(decDeg);
       // 断链时 Kotlin 会传 NaN：清空指向，视场框回落显示到星图中心
-      mountVec = (isFinite(ra) && isFinite(dec)) ? jnowToView(ra, dec) : null;
+      mountVec = (isFinite(ra) && isFinite(dec)) ? jnowToLook(ra, dec) : null;
       if (followMount && mountVec && engine) {
         try { engine.lookAt(mountVec.slice(0, 3), 0); } catch (e) {}
       }
@@ -608,10 +948,57 @@
       return true;
     },
 
-    /** 开关望远镜视场框叠加层。 */
+    /** 开关望远镜视场框叠加层（默认关闭）。 */
     setScopeVisible: function (enabled) {
       scopeEnabled = !!enabled;
       publishMountOverlay(true);
+      return true;
+    },
+
+    /** 开关跟随星空的方位罗盘。 */
+    setCompassVisible: function (enabled) {
+      compassEnabled = !!enabled;
+      publishCompass(true);
+      return true;
+    },
+
+    /** 开关梅西耶天体圈（默认关闭）。 */
+    setMessierVisible: function (enabled) {
+      messierEnabled = !!enabled;
+      publishMessier(true);
+      return true;
+    },
+
+    /** 开关 DSS 深空影像（在线 HiPS 瓦片，首次开启才加载，默认关闭）。 */
+    setDssVisible: function (enabled) {
+      pendingDssVisible = !!enabled;
+      applyDssVisibility();
+      return true;
+    },
+
+    /** 搜索联想候选：中文前缀 / M 编号前缀 / 拉丁名前缀。 */
+    suggest: function (query) {
+      return suggestTargets(query);
+    },
+
+    /**
+     * 靛空台同款网格开关：
+     * equatorialGrid / azimuthalGrid / meridian / constellationLines
+     */
+    setSkyAppearance: function (equatorialGrid, azimuthalGrid, meridian, constellationLines) {
+      pendingSkyAppearance = {
+        equatorialGrid: !!equatorialGrid,
+        azimuthalGrid: !!azimuthalGrid,
+        meridian: !!meridian,
+        constellationLines: !!constellationLines
+      };
+      applySkyAppearance();
+      return true;
+    },
+
+    setLandscapeVisible: function (enabled) {
+      pendingLandscapeVisible = !!enabled;
+      applyLandscapeVisibility();
       return true;
     },
 
@@ -624,6 +1011,9 @@
     resolveObj: function (query) {
       if (!engine || !query) return null;
       var q = String(query).trim();
+      // 联想候选形如「仙女座星系（M31）」：优先取括号里的引擎 designation。
+      var paren = /^[^\（(]*[（(]\s*([A-Za-z0-9\s]+)\s*[）)]$/.exec(q);
+      if (paren && paren[1].trim()) q = paren[1].trim();
       var latin = (window.BeichenZH && BeichenZH.toLatin) ? BeichenZH.toLatin(q) : q;
       var base = [];
       function add(v) { if (v && base.indexOf(v) < 0) base.push(v); }
@@ -669,7 +1059,13 @@
       try {
         var obj = this.resolveObj(name);
         if (!obj) return false;
-        engine.pointAndLock(obj, duration === undefined ? 0.8 : Number(duration));
+        // 写入引擎选中态供信息卡/高亮使用；但本引擎 pointAndLock() 会落到对踵点，
+        // 真正的居中统一走 centerOnRaDec()（已按实测修正取向）。
+        try { engine.core.selection = obj; } catch (e) {}
+        var rd = objectRadDec(obj);
+        if (finite(rd.raHours) && finite(rd.decDegrees)) {
+          this.centerOnRaDec(rd.raHours, rd.decDegrees, duration === undefined ? 0.8 : Number(duration));
+        }
         publishSelection(obj);
         return true;
       } catch (e) { return false; }
@@ -681,10 +1077,10 @@
       return true;
     },
 
-    /** 大气层/地景/网格显隐（走引擎原生 module 属性）。 */
+    /** 大气层显隐（走引擎原生 module 属性，ready 前也可先记录）。 */
     setAtmosphereVisible: function (enabled) {
-      if (!engine || !engine.core || !engine.core.atmosphere) return false;
-      try { engine.core.atmosphere.setAttr("visible", !!enabled); } catch (e) {}
+      pendingAtmosphereVisible = !!enabled;
+      applyAtmosphereVisibility();
       return true;
     },
 

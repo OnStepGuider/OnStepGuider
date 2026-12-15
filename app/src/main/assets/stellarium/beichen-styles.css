@@ -29,6 +29,29 @@ html, body {
   z-index: 2;
 }
 html.night-vision #scope-overlay { opacity: 0.75; }
+#compass-model text {
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.75);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+/* 梅西耶天体圈：纯显示层，绝不拦截触摸；点选由 sky-tap 短按后按屏幕坐标反查。
+   之前透明命中区 pointer-events:all 会吞掉拖动，是圈一开就卡住的根因。 */
+.messier-item,
+.messier-item ellipse,
+.messier-item circle,
+.messier-item text { pointer-events: none; }
+.messier-item text {
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.8);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  font-family: system-ui, sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  fill: #80deea;
+  pointer-events: none;
+}
 #engine-status {
   position: absolute;
   left: 50%;

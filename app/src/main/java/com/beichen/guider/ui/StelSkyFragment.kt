@@ -1,7 +1,11 @@
 package com.beichen.guider.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.os.Bundle
 import android.util.Log
 import android.widget.FrameLayout
@@ -18,6 +22,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,16 +36,25 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -51,11 +66,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.sky.HipsTileCache
 import com.beichen.guider.sky.SkyMath
 import com.beichen.guider.ui.components.BeichenTabPage
 import com.beichen.guider.ui.theme.Beichen
@@ -68,7 +85,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.ByteArrayInputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -86,6 +108,11 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         get() = arguments?.getBoolean(ARG_EMBEDDED, true) ?: true
 
     private var webView: WebView? = null
+    /** DSS 深空影像瓦片缓存；只有用户打开影像开关时才会产生网络请求。 */
+    private val hipsCache: HipsTileCache by lazy {
+        val ctx = requireContext().applicationContext
+        HipsTileCache.create(java.io.File(ctx.filesDir, HipsTileCache.CACHE_DIR_NAME))
+    }
 
     // ---- 引擎状态 ----
     private var engineReady by mutableStateOf(false)
@@ -97,17 +124,53 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     // ---- 赤道仪 / 站点 ----
     private var connected by mutableStateOf(false)
-    private var latDeg = 33.65
-    private var lonDeg = -118.30 // OnStep :Gg 东经为负；这里存东经为正
+    private var latDeg = 39.9042   // 默认北京；首次弹窗可一键同步或手动覆盖
+    private var lonDeg = 116.4074  // 东经为正（OnStep :Gg 为西经正，下发时取负）
     private var mountRa = Double.NaN
     private var mountDec = Double.NaN
+
+    // ---- 星图时间/位置同步 ----
+    private var siteSetupOpen by mutableStateOf(false)
+    private var siteLatText by mutableStateOf("")
+    private var siteLonText by mutableStateOf("")
+    private var siteDateText by mutableStateOf("")
+    private var siteTimeText by mutableStateOf("")
+    private var timeAuto by mutableStateOf(true)   // true=跟随设备当前时间；false=手动固定时刻
+    private var timeMillis = System.currentTimeMillis()
+
+    private val requestLocationPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) syncSiteFromDevice()
+        else {
+            // 定位权限被拒也要把设备当前时间同步给星图，坐标留给用户手填。
+            timeAuto = true
+            timeMillis = System.currentTimeMillis()
+            siteDateText = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(timeMillis))
+            siteTimeText = SimpleDateFormat("HH:mm", Locale.US).format(Date(timeMillis))
+            applySite()
+            showToast("未获得定位权限；时间已同步，请手动输入经纬度")
+        }
+    }
 
     // ---- HUD 交互 ----
     private var followMount by mutableStateOf(false)
     private var nightVision by mutableStateOf(false)
+    private var settingsOpen by mutableStateOf(false)
+    // 用户要求：打开 APP 时这些叠加层全部默认关闭。
+    private var showConstellationLines by mutableStateOf(false)
+    private var showAtmosphere by mutableStateOf(false)
+    private var showEquatorialGrid by mutableStateOf(false)
+    private var showHorizontalGrid by mutableStateOf(false)
+    private var showMeridian by mutableStateOf(false)
+    private var showLandscape by mutableStateOf(false)
+    private var showMessier by mutableStateOf(false)
+    private var showDss by mutableStateOf(false)
     private var searchOpen by mutableStateOf(false)
     private var searchQuery by mutableStateOf("")
     private var searchResults by mutableStateOf<List<SkyHit>>(emptyList())
+    // evaluateJavascript 回调可能晚于下一次输入；用序号丢弃过期结果，避免"木"的空结果覆盖"木星"。
+    private var searchSeq = 0
     private var selected by mutableStateOf<SkyHit?>(null)
     private var gotoBusy = false
     private var toastText by mutableStateOf("")
@@ -157,6 +220,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     override fun handleBackPress(): Boolean {
         when {
+            siteSetupOpen -> { siteSetupOpen = false; saveSitePrefs(); return true }
             searchOpen -> { searchOpen = false; return true }
             selected != null -> { selected = null; return true }
         }
@@ -178,6 +242,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         pollJob = lifecycleScope.launch {
             while (isActive) {
                 if (!gotoBusy) refreshMount()
+                // 自动模式下持续把设备当前时间推送给星图，保证星空随时间流动。
+                if (timeAuto && engineReady) evalSky("BeichenSky.setTime(${System.currentTimeMillis()});")
                 delay(1200)
             }
         }
@@ -186,9 +252,85 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private fun reloadSiteFromPrefs() {
         val ctx = context ?: return
         val p = ctx.getSharedPreferences(PREFS, 0)
-        latDeg = p.getFloat(KEY_LAT, 33.65f).toDouble()
-        // 偏好里存东经为正；若只有旧值则用默认
-        lonDeg = p.getFloat(KEY_LON, -118.30f).toDouble()
+        latDeg = p.getFloat(KEY_LAT, 39.9042f).toDouble()
+        // 偏好里存东经为正；若只有旧值则用默认北京
+        lonDeg = p.getFloat(KEY_LON, 116.4074f).toDouble()
+        timeAuto = p.getBoolean(KEY_TIME_AUTO, true)
+        timeMillis = p.getLong(KEY_TIME_MILLIS, 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
+        siteLatText = "%.5f".format(latDeg)
+        siteLonText = "%.5f".format(lonDeg)
+        siteDateText = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(timeMillis))
+        siteTimeText = SimpleDateFormat("HH:mm", Locale.US).format(Date(timeMillis))
+        // 首次打开星图时引导用户填写/同步观测地点与时间。
+        siteSetupOpen = !p.getBoolean(KEY_SETUP_DONE, false)
+    }
+
+    private fun saveSitePrefs() {
+        val ctx = context ?: return
+        ctx.getSharedPreferences(PREFS, 0).edit()
+            .putFloat(KEY_LAT, latDeg.toFloat())
+            .putFloat(KEY_LON, lonDeg.toFloat())
+            .putBoolean(KEY_SETUP_DONE, true)
+            .putBoolean(KEY_TIME_AUTO, timeAuto)
+            .putLong(KEY_TIME_MILLIS, timeMillis)
+            .apply()
+    }
+
+    /** 一键同步：用设备最后已知定位 + 设备当前时间，并立即写入星图引擎。 */
+    @SuppressLint("MissingPermission")
+    private fun syncSiteFromDevice() {
+        val ctx = context ?: return
+        val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val loc = listOf(
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER,
+        ).firstNotNullOfOrNull { provider ->
+            runCatching { lm?.getLastKnownLocation(provider) }.getOrNull()
+        }
+        if (loc != null) {
+            latDeg = loc.latitude
+            lonDeg = loc.longitude
+        }
+        timeAuto = true
+        timeMillis = System.currentTimeMillis()
+        siteLatText = "%.5f".format(latDeg)
+        siteLonText = "%.5f".format(lonDeg)
+        siteDateText = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(timeMillis))
+        siteTimeText = SimpleDateFormat("HH:mm", Locale.US).format(Date(timeMillis))
+        saveSitePrefs()
+        applySite()
+        siteSetupOpen = false
+        showToast(if (loc != null) "已同步设备位置与当前时间" else "未取得定位，已同步当前时间；请手动填坐标")
+    }
+
+    /** 手动输入：纬度北纬为正、经度东经为正；日期时间为设备本地时区。 */
+    private fun saveManualSite() {
+        val lat = siteLatText.trim().toDoubleOrNull()
+        val lon = siteLonText.trim().toDoubleOrNull()
+        if (lat == null || lon == null || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            showToast("经纬度无效：纬度 -90~90，经度 -180~180（东经为正）")
+            return
+        }
+        val date = runCatching { SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(siteDateText.trim()) }.getOrNull()
+        val time = runCatching { SimpleDateFormat("HH:mm", Locale.US).parse(siteTimeText.trim()) }.getOrNull()
+        if (date == null || time == null) {
+            showToast("时间格式：日期 YYYY-MM-DD，时刻 HH:MM")
+            return
+        }
+        val cal = Calendar.getInstance().apply { this.time = date }
+        val tcal = Calendar.getInstance().apply { this.time = time }
+        cal.set(Calendar.HOUR_OF_DAY, tcal.get(Calendar.HOUR_OF_DAY))
+        cal.set(Calendar.MINUTE, tcal.get(Calendar.MINUTE))
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        latDeg = lat
+        lonDeg = lon
+        timeMillis = cal.timeInMillis
+        saveSitePrefs()
+        applySite()
+        siteSetupOpen = false
+        showToast(if (timeAuto) "已保存位置；时间仍跟随设备" else "已保存位置与手动时间")
     }
 
     private suspend fun refreshMount() {
@@ -217,8 +359,16 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     private fun applySite() {
-        val now = System.currentTimeMillis()
+        val now = if (timeAuto) System.currentTimeMillis() else timeMillis
         evalSky("BeichenSky.setObserver($latDeg,$lonDeg,$now);")
+    }
+
+    /** 把 Compose 里的显示开关一次性同步给 JS/引擎。 */
+    private fun applySkyAppearance() {
+        evalSky("BeichenSky.setSkyAppearance($showEquatorialGrid,$showHorizontalGrid,$showMeridian,$showConstellationLines);")
+        evalSky("BeichenSky.setAtmosphereVisible($showAtmosphere);")
+        evalSky("BeichenSky.setLandscapeVisible($showLandscape);")
+        evalSky("BeichenSky.setDssVisible($showDss);")
     }
 
     // ---- JS 桥：引擎 -> Kotlin ----
@@ -235,7 +385,12 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 applySite()
                 evalSky("BeichenSky.setFov($fovDeg);")
                 evalSky("BeichenSky.setNightVision($nightVision);")
+                evalSky("BeichenSky.setMessierVisible($showMessier);")
+                applySkyAppearance()
                 evalSky("BeichenSky.requestView();")
+                // 引擎加载较慢时用户可能已经输入了搜索词；ready 后补搜一次，
+                // 否则 doSearch 早退留下空结果，界面误报"未找到"。
+                if (searchQuery.isNotBlank()) doSearch(searchQuery)
                 // 调试包：ready 后抓一次 framebuffer 快照存盘，用于确定性验证引擎绘制内容。
                 if (isDebuggable()) {
                     webView?.postDelayed({ evalSky("BeichenSky.snapshot(0.5);") }, 2500)
@@ -398,6 +553,18 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         if (path.isEmpty()) path = "beichen-index.html"
         // 防目录穿越
         if (path.contains("..")) return null
+        // DSS 深空影像瓦片：本地缓存优先，缺失时联网拉取 CDS DSSColor。
+        // 任何异常都必须转成 404，否则会把异常抛到 Chromium UI 线程导致闪退。
+        if (path.startsWith("hips/dss/")) {
+            return try {
+                val rel = HipsTileCache.parsePath(url) ?: return HipsTileCache.notFound()
+                val file = hipsCache.getOrFetch(rel) ?: return HipsTileCache.notFound()
+                HipsTileCache.response(file, rel)
+            } catch (e: Exception) {
+                Log.w(TAG, "DSS tile failed: $path (${e.message})")
+                HipsTileCache.notFound()
+            }
+        }
         return try {
             val bytes = requireContext().assets.open("stellarium/$path").use { it.readBytes() }
             val mime = when {
@@ -442,21 +609,41 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     // ---- 搜索 / GOTO ----
     private fun doSearch(query: String) {
-        if (!engineReady || query.isBlank()) {
+        val seq = ++searchSeq
+        if (query.isBlank()) {
             searchResults = emptyList()
             return
         }
         webView?.evaluateJavascript("BeichenSky.search(${jsQuote(query)});") { raw ->
-            val list = parseSearchResult(raw)
-            requireActivity().runOnUiThread { searchResults = list }
+            val exact = parseSearchResult(raw)
+            requireActivity().runOnUiThread {
+                // 只接受最新一次查询的结果，避免逐字输入时旧回调覆盖新结果。
+                if (seq == searchSeq && query == searchQuery) searchResults = exact
+            }
+            // 精确匹配不到时给出联想候选：中文前缀（水 -> 水星/水委一）、编号前缀（m3 -> M31/M32）。
+            if (exact.isEmpty()) {
+                webView?.evaluateJavascript("BeichenSky.suggest(${jsQuote(query)});") { suggested ->
+                    val list = parseSearchResult(suggested)
+                    requireActivity().runOnUiThread {
+                        if (seq == searchSeq && query == searchQuery) searchResults = list
+                    }
+                }
+            }
         }
     }
 
     private fun parseSearchResult(raw: String?): List<SkyHit> {
         if (raw.isNullOrBlank() || raw == "null") return emptyList()
-        val s = raw.trim().trim('"')
         return try {
-            val arr = JSONArray(s)
+            // WebView.evaluateJavascript 把 JS 返回值编码为 JSON 值：
+            // JS 返回 '[{"name":"木星"}]' 时，raw 实际是 '"[{\\"name\\":\\"木星\\"}]"'。
+            // 早期只做 trim('"') 会留下反斜杠，导致 JSONArray 解析失败、永远显示"未找到"。
+            val value = JSONTokener(raw).nextValue()
+            val arr = when (value) {
+                is JSONArray -> value
+                is String -> JSONArray(value)
+                else -> return emptyList()
+            }
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val name = o.optString("name", "")
@@ -465,14 +652,33 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 if (name.isBlank() || !ra.isFinite() || !dec.isFinite()) null
                 else SkyHit(name, ra, dec)
             }
-        } catch (e: Exception) { emptyList() }
+        } catch (e: Exception) {
+            Log.w(TAG, "parseSearchResult failed: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /** 仅居中/选中星图目标，与赤道仪是否连接无关。 */
+    private fun centerOnSky(hit: SkyHit) {
+        selected = hit
+        // 优先让引擎按名称选中并锁定；失败再用搜索结果里的精确坐标兜底居中。
+        webView?.evaluateJavascript("BeichenSky.selectByName(${jsQuote(hit.name)},0.8);") { raw ->
+            if (raw?.trim() != "true") {
+                requireActivity().runOnUiThread {
+                    evalSky("BeichenSky.centerOnRaDec(${hit.ra},${hit.dec},0.8);")
+                }
+            }
+        }
     }
 
     private fun requestGoto(hit: SkyHit) {
-        if (gotoBusy) { showToast("上一条 GOTO 仍在执行"); return }
-        if (!Core.client.isReady()) { showToast("请先连接赤道仪"); return }
-        selected = hit
-        evalSky("BeichenSky.selectByName(${jsQuote(hit.name)},0.8);")
+        // 无论赤道仪是否连接，点搜索结果都先把目标放到屏幕中央。
+        centerOnSky(hit)
+        if (gotoBusy) { showToast("上一条 GOTO 仍在执行，星图已居中"); return }
+        if (!Core.client.isReady()) {
+            showToast("已居中 ${hit.name}；连接赤道仪后可 GOTO")
+            return
+        }
         lifecycleScope.launch {
             gotoBusy = true
             try {
@@ -584,6 +790,10 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         RoundedCornerShape(10.dp)
                     ).size(44.dp)
                 ) { Icon(Icons.Rounded.MyLocation, "跟随赤道仪", tint = if (followMount) c.accent else c.textSecondary) }
+                IconButton(
+                    onClick = { settingsOpen = !settingsOpen },
+                    modifier = Modifier.background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
+                ) { Icon(Icons.Rounded.Settings, "显示设置", tint = if (settingsOpen) c.accent else c.textSecondary) }
             }
 
             // 夜视开关
@@ -603,6 +813,70 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 Spacer(Modifier.width(6.dp))
                 Text(if (nightVision) "开" else "关", color = if (nightVision) c.accent else c.textMuted,
                     fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+
+            @Composable
+            fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 0.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        label,
+                        color = c.textPrimary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f).clickable { onChange(!checked) }
+                    )
+                    Switch(checked = checked, onCheckedChange = onChange, modifier = Modifier.height(30.dp))
+                }
+            }
+
+            // 显示设置：靛空台同款网格/星座开关 + 跟随赤道仪
+            if (settingsOpen) {
+                Column(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 112.dp, end = 12.dp)
+                        .width(210.dp)
+                        .heightIn(max = 320.dp)
+                        .background(c.surfaceElevated.copy(alpha = 0.96f), RoundedCornerShape(12.dp))
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp)
+                ) {
+                    ToggleRow("星座连线", showConstellationLines) {
+                        showConstellationLines = it; applySkyAppearance()
+                    }
+                    ToggleRow("大气层", showAtmosphere) {
+                        showAtmosphere = it; applySkyAppearance()
+                    }
+                    ToggleRow("赤道坐标系", showEquatorialGrid) {
+                        showEquatorialGrid = it; applySkyAppearance()
+                    }
+                    ToggleRow("地平坐标系", showHorizontalGrid) {
+                        showHorizontalGrid = it; applySkyAppearance()
+                    }
+                    ToggleRow("子午圈", showMeridian) {
+                        showMeridian = it; applySkyAppearance()
+                    }
+                    ToggleRow("地景", showLandscape) {
+                        showLandscape = it; applySkyAppearance()
+                    }
+                    ToggleRow("梅西耶天体圈", showMessier) {
+                        showMessier = it
+                        evalSky("BeichenSky.setMessierVisible($showMessier);")
+                    }
+                    ToggleRow("深空影像 DSS", showDss) {
+                        showDss = it
+                        evalSky("BeichenSky.setDssVisible($showDss);")
+                        if (showDss) showToast("深空影像已开启；放大到小视场（约 10° 以内）可见")
+                    }
+                    ToggleRow("跟随赤道仪", followMount) {
+                        followMount = it
+                        evalSky("BeichenSky.setFollowMount($followMount);")
+                    }
+                }
             }
 
             // 选中目标卡
@@ -692,6 +966,90 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                 )
             }
+
+            // 首次打开星图：位置 / 时间同步弹窗。
+            if (siteSetupOpen) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color(0xCC000000))
+                        .clickable { },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        Modifier
+                            .padding(16.dp)
+                            .widthIn(max = 560.dp)
+                            .fillMaxWidth()
+                            .fillMaxHeight(0.94f)
+                            .background(c.surfaceElevated, RoundedCornerShape(16.dp))
+                            .padding(18.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text("星图时间 / 位置同步", color = c.textPrimary,
+                            fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "星图需要观测地点与时刻才能正确显示星空。可一键同步设备定位与当前时间，也可手动输入（东经为正）。",
+                            color = c.textSecondary, fontSize = 12.sp
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Button(
+                            onClick = {
+                                if (ContextCompat.checkSelfPermission(
+                                        requireContext(), Manifest.permission.ACCESS_FINE_LOCATION
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                ) syncSiteFromDevice()
+                                else requestLocationPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("一键同步设备位置与时间") }
+                        Spacer(Modifier.height(12.dp))
+                        Text("或手动输入", color = c.textMuted, fontSize = 12.sp)
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = siteLatText, onValueChange = { siteLatText = it },
+                            label = { Text("纬度，北纬为正") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = siteLonText, onValueChange = { siteLonText = it },
+                            label = { Text("经度，东经为正") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = siteDateText, onValueChange = { siteDateText = it },
+                                label = { Text("日期 YYYY-MM-DD") }, singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = siteTimeText, onValueChange = { siteTimeText = it },
+                                label = { Text("时刻 HH:MM") }, singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        ToggleRow("时间跟随设备当前时刻", timeAuto) { timeAuto = it }
+                        Spacer(Modifier.height(10.dp))
+                        Button(onClick = { saveManualSite() }, modifier = Modifier.fillMaxWidth()) {
+                            Text("保存并进入星图")
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "暂不设置，使用默认坐标",
+                            color = c.textMuted, fontSize = 12.sp,
+                            modifier = Modifier
+                                .clickable { siteSetupOpen = false; saveSitePrefs() }
+                                .padding(8.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -711,6 +1069,9 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         private const val PREFS = "sky_site"
         private const val KEY_LAT = "lat"
         private const val KEY_LON = "lon"
+        private const val KEY_SETUP_DONE = "setup_done"
+        private const val KEY_TIME_AUTO = "time_auto"
+        private const val KEY_TIME_MILLIS = "time_millis"
 
         fun newInstance(embedded: Boolean = true): StelSkyFragment = StelSkyFragment().apply {
             arguments = Bundle().apply { putBoolean(ARG_EMBEDDED, embedded) }

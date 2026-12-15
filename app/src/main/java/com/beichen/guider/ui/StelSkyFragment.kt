@@ -157,14 +157,14 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private var followMount by mutableStateOf(false)
     private var nightVision by mutableStateOf(false)
     private var settingsOpen by mutableStateOf(false)
-    // 用户要求：打开 APP 时这些叠加层全部默认关闭。
+    // 显示叠加层默认关闭；星座中文名标签默认开启（由引擎原生 WebGL 渲染）。
     private var showConstellationLines by mutableStateOf(false)
+    private var showConstellationLabels by mutableStateOf(true)
     private var showAtmosphere by mutableStateOf(false)
     private var showEquatorialGrid by mutableStateOf(false)
     private var showHorizontalGrid by mutableStateOf(false)
     private var showMeridian by mutableStateOf(false)
     private var showLandscape by mutableStateOf(false)
-    private var showMessier by mutableStateOf(false)
     private var showDss by mutableStateOf(false)
     private var searchOpen by mutableStateOf(false)
     private var searchQuery by mutableStateOf("")
@@ -355,7 +355,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     private fun evalSky(script: String) {
-        webView?.evaluateJavascript(script, null)
+        if (engineReady) webView?.evaluateJavascript(script, null)
     }
 
     private fun applySite() {
@@ -365,7 +365,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     /** 把 Compose 里的显示开关一次性同步给 JS/引擎。 */
     private fun applySkyAppearance() {
-        evalSky("BeichenSky.setSkyAppearance($showEquatorialGrid,$showHorizontalGrid,$showMeridian,$showConstellationLines);")
+        evalSky("BeichenSky.setSkyAppearance($showEquatorialGrid,$showHorizontalGrid,$showMeridian,$showConstellationLines,$showConstellationLabels);")
         evalSky("BeichenSky.setAtmosphereVisible($showAtmosphere);")
         evalSky("BeichenSky.setLandscapeVisible($showLandscape);")
         evalSky("BeichenSky.setDssVisible($showDss);")
@@ -385,7 +385,6 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 applySite()
                 evalSky("BeichenSky.setFov($fovDeg);")
                 evalSky("BeichenSky.setNightVision($nightVision);")
-                evalSky("BeichenSky.setMessierVisible($showMessier);")
                 applySkyAppearance()
                 evalSky("BeichenSky.requestView();")
                 // 引擎加载较慢时用户可能已经输入了搜索词；ready 后补搜一次，
@@ -576,13 +575,15 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 path.endsWith(".png") -> "image/png"
                 path.endsWith(".webp") -> "image/webp"
                 path.endsWith(".jpg") -> "image/jpeg"
+                path.endsWith(".ttf") -> "font/ttf"
+                path.endsWith(".otf") -> "font/otf"
                 path.endsWith(".dat") || path.endsWith(".txt") || path.endsWith(".eph") || path.endsWith(".utf8") -> "text/plain"
                 else -> "application/octet-stream"
             }
             // 二进制资源不能带 charset，否则 WebAssembly.instantiateStreaming 可能拒绝
             // application/wasm; charset=utf-8 这类 Content-Type。
             val binary = mime == "application/wasm" || mime == "application/octet-stream" ||
-                mime.startsWith("image/")
+                mime.startsWith("image/") || mime.startsWith("font/")
             val encoding = if (binary) null else "utf-8"
             val headers = mapOf(
                 "Content-Length" to bytes.size.toString(),
@@ -610,7 +611,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     // ---- 搜索 / GOTO ----
     private fun doSearch(query: String) {
         val seq = ++searchSeq
-        if (query.isBlank()) {
+        if (!engineReady || query.isBlank()) {
             searchResults = emptyList()
             return
         }
@@ -848,6 +849,9 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     ToggleRow("星座连线", showConstellationLines) {
                         showConstellationLines = it; applySkyAppearance()
                     }
+                    ToggleRow("星座名称", showConstellationLabels) {
+                        showConstellationLabels = it; applySkyAppearance()
+                    }
                     ToggleRow("大气层", showAtmosphere) {
                         showAtmosphere = it; applySkyAppearance()
                     }
@@ -862,10 +866,6 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     }
                     ToggleRow("地景", showLandscape) {
                         showLandscape = it; applySkyAppearance()
-                    }
-                    ToggleRow("梅西耶天体圈", showMessier) {
-                        showMessier = it
-                        evalSky("BeichenSky.setMessierVisible($showMessier);")
                     }
                     ToggleRow("深空影像 DSS", showDss) {
                         showDss = it

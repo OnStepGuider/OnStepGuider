@@ -2,1299 +2,4757 @@
   "id": "western",
   "region": "Europe",
   "fallback_to_international_names": true,
-  "langs_use_native_names": ["en", "pt", "es"],
+  "langs_use_native_names": [
+    "en",
+    "zh",
+    "pt",
+    "es"
+  ],
   "constellations": [
     {
       "id": "CON western Aql",
-      "lines": [[98036, 97649, 97278], [97649, 95501, 97804], [99473, 97804], [95501, 93747, 93244], [95501, 93805]],
+      "lines": [
+        [
+          98036,
+          97649,
+          97278
+        ],
+        [
+          97649,
+          95501,
+          97804
+        ],
+        [
+          99473,
+          97804
+        ],
+        [
+          95501,
+          93747,
+          93244
+        ],
+        [
+          95501,
+          93805
+        ]
+      ],
       "image": {
         "file": "illustrations/aquila.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [163, 232], "hip": 97649},
-          {"pos": [385, 131], "hip": 93244},
-          {"pos": [397, 397], "hip": 93805}
+          {
+            "pos": [
+              163,
+              232
+            ],
+            "hip": 97649
+          },
+          {
+            "pos": [
+              385,
+              131
+            ],
+            "hip": 93244
+          },
+          {
+            "pos": [
+              397,
+              397
+            ],
+            "hip": 93805
+          }
         ]
       },
-      "common_name": {"english": "Eagle", "native": "Aquila"},
+      "common_name": {
+        "english": "天鹰座",
+        "native": "天鹰座"
+      },
       "iau": "Aql"
     },
     {
       "id": "CON western And",
-      "lines": [[677, 3092, 5447], [9640, 5447, 4436, 3881]],
+      "lines": [
+        [
+          677,
+          3092,
+          5447
+        ],
+        [
+          9640,
+          5447,
+          4436,
+          3881
+        ]
+      ],
       "image": {
         "file": "illustrations/andromeda.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [198, 215], "hip": 3881},
-          {"pos": [337, 136], "hip": 3092},
-          {"pos": [224, 428], "hip": 9640}
+          {
+            "pos": [
+              198,
+              215
+            ],
+            "hip": 3881
+          },
+          {
+            "pos": [
+              337,
+              136
+            ],
+            "hip": 3092
+          },
+          {
+            "pos": [
+              224,
+              428
+            ],
+            "hip": 9640
+          }
         ]
       },
-      "common_name": {"english": "Chained Maiden", "native": "Andromeda"},
+      "common_name": {
+        "english": "仙女座",
+        "native": "仙女座"
+      },
       "iau": "And"
     },
     {
       "id": "CON western Scl",
-      "lines": [[116231, 4577, 115102, 116231]],
+      "lines": [
+        [
+          116231,
+          4577,
+          115102,
+          116231
+        ]
+      ],
       "image": {
         "file": "illustrations/sculptor.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [231, 39], "hip": 115102},
-          {"pos": [240, 106], "hip": 116231},
-          {"pos": [32, 174], "hip": 4577}
+          {
+            "pos": [
+              231,
+              39
+            ],
+            "hip": 115102
+          },
+          {
+            "pos": [
+              240,
+              106
+            ],
+            "hip": 116231
+          },
+          {
+            "pos": [
+              32,
+              174
+            ],
+            "hip": 4577
+          }
         ]
       },
-      "common_name": {"english": "Sculptor", "native": "Sculptor"},
+      "common_name": {
+        "english": "玉夫座",
+        "native": "玉夫座"
+      },
       "iau": "Scl"
     },
     {
       "id": "CON western Ara",
-      "lines": [[88714, 85792, 83081, 82363, 85727, 85267, 85258, 88714]],
+      "lines": [
+        [
+          88714,
+          85792,
+          83081,
+          82363,
+          85727,
+          85267,
+          85258,
+          88714
+        ]
+      ],
       "image": {
         "file": "illustrations/ara.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [98, 70], "hip": 83081},
-          {"pos": [191, 93], "hip": 85727},
-          {"pos": [107, 249], "hip": 88714}
+          {
+            "pos": [
+              98,
+              70
+            ],
+            "hip": 83081
+          },
+          {
+            "pos": [
+              191,
+              93
+            ],
+            "hip": 85727
+          },
+          {
+            "pos": [
+              107,
+              249
+            ],
+            "hip": 88714
+          }
         ]
       },
-      "common_name": {"english": "Altar", "native": "Ara"},
+      "common_name": {
+        "english": "天坛座",
+        "native": "天坛座"
+      },
       "iau": "Ara"
     },
     {
       "id": "CON western Lib",
-      "lines": [[77853, 76333, 74785, 72622, 73714, 76333]],
+      "lines": [
+        [
+          77853,
+          76333,
+          74785,
+          72622,
+          73714,
+          76333
+        ]
+      ],
       "image": {
         "file": "illustrations/libra.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [41, 27], "hip": 74785},
-          {"pos": [58, 170], "hip": 77853},
-          {"pos": [224, 107], "hip": 73714}
+          {
+            "pos": [
+              41,
+              27
+            ],
+            "hip": 74785
+          },
+          {
+            "pos": [
+              58,
+              170
+            ],
+            "hip": 77853
+          },
+          {
+            "pos": [
+              224,
+              107
+            ],
+            "hip": 73714
+          }
         ]
       },
-      "common_name": {"english": "Scales", "native": "Libra"},
+      "common_name": {
+        "english": "天秤座",
+        "native": "天秤座"
+      },
       "iau": "Lib"
     },
     {
       "id": "CON western Cet",
-      "lines": [[10324, 11484], [8102, 3419, 1562], [3419, 5364, 6537, 8645, 11345, 12390, 12770, 11783, 8102], [10826, 12390], [10826, 12387, 12706, 14135, 13954, 12828, 11484, 12093, 12706]],
+      "lines": [
+        [
+          10324,
+          11484
+        ],
+        [
+          8102,
+          3419,
+          1562
+        ],
+        [
+          3419,
+          5364,
+          6537,
+          8645,
+          11345,
+          12390,
+          12770,
+          11783,
+          8102
+        ],
+        [
+          10826,
+          12390
+        ],
+        [
+          10826,
+          12387,
+          12706,
+          14135,
+          13954,
+          12828,
+          11484,
+          12093,
+          12706
+        ]
+      ],
       "image": {
         "file": "illustrations/cetus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [87, 63], "hip": 14143},
-          {"pos": [28, 274], "hip": 12770},
-          {"pos": [412, 440], "hip": 1562}
+          {
+            "pos": [
+              87,
+              63
+            ],
+            "hip": 14143
+          },
+          {
+            "pos": [
+              28,
+              274
+            ],
+            "hip": 12770
+          },
+          {
+            "pos": [
+              412,
+              440
+            ],
+            "hip": 1562
+          }
         ]
       },
-      "common_name": {"english": "Sea Monster", "native": "Cetus"},
+      "common_name": {
+        "english": "鲸鱼座",
+        "native": "鲸鱼座"
+      },
       "iau": "Cet"
     },
     {
       "id": "CON western Ari",
-      "lines": [[13209, 9884, 8903, 8832]],
+      "lines": [
+        [
+          13209,
+          9884,
+          8903,
+          8832
+        ]
+      ],
       "image": {
         "file": "illustrations/aries.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [12, 130], "hip": 13209},
-          {"pos": [58, 206], "hip": 13914},
-          {"pos": [210, 47], "hip": 8832}
+          {
+            "pos": [
+              12,
+              130
+            ],
+            "hip": 13209
+          },
+          {
+            "pos": [
+              58,
+              206
+            ],
+            "hip": 13914
+          },
+          {
+            "pos": [
+              210,
+              47
+            ],
+            "hip": 8832
+          }
         ]
       },
-      "common_name": {"english": "Ram", "native": "Aries"},
+      "common_name": {
+        "english": "白羊座",
+        "native": "白羊座"
+      },
       "iau": "Ari"
     },
     {
       "id": "CON western Sct",
-      "lines": [[92175, 92202, 92814, 90595, 91117, 92175]],
+      "lines": [
+        [
+          92175,
+          92202,
+          92814,
+          90595,
+          91117,
+          92175
+        ]
+      ],
       "image": {
         "file": "illustrations/scutum.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [52, 17], "hip": 92175},
-          {"pos": [224, 124], "hip": 90595},
-          {"pos": [139, 206], "hip": 92814}
+          {
+            "pos": [
+              52,
+              17
+            ],
+            "hip": 92175
+          },
+          {
+            "pos": [
+              224,
+              124
+            ],
+            "hip": 90595
+          },
+          {
+            "pos": [
+              139,
+              206
+            ],
+            "hip": 92814
+          }
         ]
       },
-      "common_name": {"english": "Shield", "native": "Scutum"},
+      "common_name": {
+        "english": "盾牌座",
+        "native": "盾牌座"
+      },
       "iau": "Sct"
     },
     {
       "id": "CON western Pyx",
-      "lines": [[42515, 42828, 43409]],
+      "lines": [
+        [
+          42515,
+          42828,
+          43409
+        ]
+      ],
       "image": {
         "file": "illustrations/pyxis.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [152, 220], "hip": 41723},
-          {"pos": [94, 159], "hip": 42828},
-          {"pos": [44, 202], "hip": 42515}
+          {
+            "pos": [
+              152,
+              220
+            ],
+            "hip": 41723
+          },
+          {
+            "pos": [
+              94,
+              159
+            ],
+            "hip": 42828
+          },
+          {
+            "pos": [
+              44,
+              202
+            ],
+            "hip": 42515
+          }
         ]
       },
-      "common_name": {"english": "Compass", "native": "Pyxis"},
+      "common_name": {
+        "english": "罗盘座",
+        "native": "罗盘座"
+      },
       "iau": "Pyx"
     },
     {
       "id": "CON western Boo",
-      "lines": [[71795, 69673, 72105, 74666, 73555, 71075, 71053, 69673, 67927, 67459]],
+      "lines": [
+        [
+          71795,
+          69673,
+          72105,
+          74666,
+          73555,
+          71075,
+          71053,
+          69673,
+          67927,
+          67459
+        ]
+      ],
       "image": {
         "file": "illustrations/bootes.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [225, 222], "hip": 72105},
-          {"pos": [365, 184], "hip": 71075},
-          {"pos": [207, 401], "hip": 67927}
+          {
+            "pos": [
+              225,
+              222
+            ],
+            "hip": 72105
+          },
+          {
+            "pos": [
+              365,
+              184
+            ],
+            "hip": 71075
+          },
+          {
+            "pos": [
+              207,
+              401
+            ],
+            "hip": 67927
+          }
         ]
       },
-      "common_name": {"english": "Herdsman", "native": "Bootes"},
+      "common_name": {
+        "english": "牧夫座",
+        "native": "牧夫座"
+      },
       "iau": "Boo"
     },
     {
       "id": "CON western Cae",
-      "lines": [[21060, 21770, 21861]],
+      "lines": [
+        [
+          21060,
+          21770,
+          21861
+        ]
+      ],
       "image": {
         "file": "illustrations/caelum.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [16, 231], "hip": 21060},
-          {"pos": [76, 145], "hip": 21770},
-          {"pos": [199, 75], "hip": 21861}
+          {
+            "pos": [
+              16,
+              231
+            ],
+            "hip": 21060
+          },
+          {
+            "pos": [
+              76,
+              145
+            ],
+            "hip": 21770
+          },
+          {
+            "pos": [
+              199,
+              75
+            ],
+            "hip": 21861
+          }
         ]
       },
-      "common_name": {"english": "Engraving Tool", "native": "Caelum"},
+      "common_name": {
+        "english": "雕具座",
+        "native": "雕具座"
+      },
       "iau": "Cae"
     },
     {
       "id": "CON western Cha",
-      "lines": [[40702, 51839, 60000]],
+      "lines": [
+        [
+          40702,
+          51839,
+          60000
+        ]
+      ],
       "image": {
         "file": "illustrations/chamaeleon.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [29, 214], "hip": 60000},
-          {"pos": [73, 123], "hip": 51839},
-          {"pos": [184, 33], "hip": 40702}
+          {
+            "pos": [
+              29,
+              214
+            ],
+            "hip": 60000
+          },
+          {
+            "pos": [
+              73,
+              123
+            ],
+            "hip": 51839
+          },
+          {
+            "pos": [
+              184,
+              33
+            ],
+            "hip": 40702
+          }
         ]
       },
-      "common_name": {"english": "Chameleon", "native": "Chamaeleon"},
+      "common_name": {
+        "english": "蝘蜓座",
+        "native": "蝘蜓座"
+      },
       "iau": "Cha"
     },
     {
       "id": "CON western Cnc",
-      "lines": [[43103, 42806, 40843], [42806, 42911, 40526], [42911, 44066]],
+      "lines": [
+        [
+          43103,
+          42806,
+          40843
+        ],
+        [
+          42806,
+          42911,
+          40526
+        ],
+        [
+          42911,
+          44066
+        ]
+      ],
       "image": {
         "file": "illustrations/cancer.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [29, 166], "hip": 44066},
-          {"pos": [101, 255], "hip": 40526},
-          {"pos": [206, 91], "hip": 40843}
+          {
+            "pos": [
+              29,
+              166
+            ],
+            "hip": 44066
+          },
+          {
+            "pos": [
+              101,
+              255
+            ],
+            "hip": 40526
+          },
+          {
+            "pos": [
+              206,
+              91
+            ],
+            "hip": 40843
+          }
         ]
       },
-      "common_name": {"english": "Crab", "native": "Cancer"},
+      "common_name": {
+        "english": "巨蟹座",
+        "native": "巨蟹座"
+      },
       "iau": "Cnc"
     },
     {
       "id": "CON western Cap",
-      "lines": [[100064, 100345, 104139, 105515, 106985, 107556], [105515, 105881, 104139], [100345, 102485], [104139, 102978]],
+      "lines": [
+        [
+          100064,
+          100345,
+          104139,
+          105515,
+          106985,
+          107556
+        ],
+        [
+          105515,
+          105881,
+          104139
+        ],
+        [
+          100345,
+          102485
+        ],
+        [
+          104139,
+          102978
+        ]
+      ],
       "image": {
         "file": "illustrations/capricornus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [15, 436], "hip": 107556},
-          {"pos": [403, 7], "hip": 100064},
-          {"pos": [460, 438], "hip": 102978}
+          {
+            "pos": [
+              15,
+              436
+            ],
+            "hip": 107556
+          },
+          {
+            "pos": [
+              403,
+              7
+            ],
+            "hip": 100064
+          },
+          {
+            "pos": [
+              460,
+              438
+            ],
+            "hip": 102978
+          }
         ]
       },
-      "common_name": {"english": "Sea Goat", "native": "Capricornus"},
+      "common_name": {
+        "english": "摩羯座",
+        "native": "摩羯座"
+      },
       "iau": "Cap"
     },
     {
       "id": "CON western Car",
-      "lines": [[45238, 50099, 52419, 52468, 54463, 53253, 51232, 50371, 45556], [42568, 41037, 30438], [45080, 45556], [45080, 42568], [30438, 31685], [41037, 39429]],
+      "lines": [
+        [
+          45238,
+          50099,
+          52419,
+          52468,
+          54463,
+          53253,
+          51232,
+          50371,
+          45556
+        ],
+        [
+          42568,
+          41037,
+          30438
+        ],
+        [
+          45080,
+          45556
+        ],
+        [
+          45080,
+          42568
+        ],
+        [
+          30438,
+          31685
+        ],
+        [
+          41037,
+          39429
+        ]
+      ],
       "image": {
         "file": "illustrations/argonavis.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [202, 455], "hip": 45238},
-          {"pos": [62, 216], "hip": 50191},
-          {"pos": [298, 22], "hip": 39757}
+          {
+            "pos": [
+              202,
+              455
+            ],
+            "hip": 45238
+          },
+          {
+            "pos": [
+              62,
+              216
+            ],
+            "hip": 50191
+          },
+          {
+            "pos": [
+              298,
+              22
+            ],
+            "hip": 39757
+          }
         ]
       },
-      "common_name": {"english": "Keel", "native": "Carina"},
+      "common_name": {
+        "english": "船底座",
+        "native": "船底座"
+      },
       "iau": "Car"
     },
     {
       "id": "CON western Cas",
-      "lines": [[8886, 6686, 4427, 3179, 746]],
+      "lines": [
+        [
+          8886,
+          6686,
+          4427,
+          3179,
+          746
+        ]
+      ],
       "image": {
         "file": "illustrations/cassiopeia.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [390, 336], "hip": 8886},
-          {"pos": [163, 156], "hip": 3179},
-          {"pos": [73, 243], "hip": 746}
+          {
+            "pos": [
+              390,
+              336
+            ],
+            "hip": 8886
+          },
+          {
+            "pos": [
+              163,
+              156
+            ],
+            "hip": 3179
+          },
+          {
+            "pos": [
+              73,
+              243
+            ],
+            "hip": 746
+          }
         ]
       },
-      "common_name": {"english": "Seated Queen", "native": "Cassiopeia"},
+      "common_name": {
+        "english": "仙后座",
+        "native": "仙后座"
+      },
       "iau": "Cas"
     },
     {
       "id": "CON western Cen",
-      "lines": [[71683, 68702, 66657, 68002, 68282, 67472, 67464, 65936, 65109], [67464, 68933], [67472, 71352, 73334], [68002, 61932, 60823, 59196, 56480, 56561]],
+      "lines": [
+        [
+          71683,
+          68702,
+          66657,
+          68002,
+          68282,
+          67472,
+          67464,
+          65936,
+          65109
+        ],
+        [
+          67464,
+          68933
+        ],
+        [
+          67472,
+          71352,
+          73334
+        ],
+        [
+          68002,
+          61932,
+          60823,
+          59196,
+          56480,
+          56561
+        ]
+      ],
       "image": {
         "file": "illustrations/centaurus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [118, 157], "hip": 68933},
-          {"pos": [194, 444], "hip": 71683},
-          {"pos": [463, 412], "hip": 56561}
+          {
+            "pos": [
+              118,
+              157
+            ],
+            "hip": 68933
+          },
+          {
+            "pos": [
+              194,
+              444
+            ],
+            "hip": 71683
+          },
+          {
+            "pos": [
+              463,
+              412
+            ],
+            "hip": 56561
+          }
         ]
       },
-      "common_name": {"english": "Centaur", "native": "Centaurus"},
+      "common_name": {
+        "english": "半人马座",
+        "native": "半人马座"
+      },
       "iau": "Cen"
     },
     {
       "id": "CON western Cep",
-      "lines": [[109492, 112724, 106032, 105199, 109492], [112724, 116727, 106032]],
+      "lines": [
+        [
+          109492,
+          112724,
+          106032,
+          105199,
+          109492
+        ],
+        [
+          112724,
+          116727,
+          106032
+        ]
+      ],
       "image": {
         "file": "illustrations/cepheus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [60, 335], "hip": 116727},
-          {"pos": [125, 170], "hip": 106032},
-          {"pos": [335, 147], "hip": 109492}
+          {
+            "pos": [
+              60,
+              335
+            ],
+            "hip": 116727
+          },
+          {
+            "pos": [
+              125,
+              170
+            ],
+            "hip": 106032
+          },
+          {
+            "pos": [
+              335,
+              147
+            ],
+            "hip": 109492
+          }
         ]
       },
-      "common_name": {"english": "King", "native": "Cepheus"},
+      "common_name": {
+        "english": "仙王座",
+        "native": "仙王座"
+      },
       "iau": "Cep"
     },
     {
       "id": "CON western Com",
-      "lines": [[64241, 64394, 60742]],
+      "lines": [
+        [
+          64241,
+          64394,
+          60742
+        ]
+      ],
       "image": {
         "file": "illustrations/coma-berenices.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [27, 199], "hip": 64241},
-          {"pos": [38, 58], "hip": 64394},
-          {"pos": [172, 64], "hip": 60742}
+          {
+            "pos": [
+              27,
+              199
+            ],
+            "hip": 64241
+          },
+          {
+            "pos": [
+              38,
+              58
+            ],
+            "hip": 64394
+          },
+          {
+            "pos": [
+              172,
+              64
+            ],
+            "hip": 60742
+          }
         ]
       },
-      "common_name": {"english": "Bernice's Hair", "native": "Coma Berenices"},
+      "common_name": {
+        "english": "后发座",
+        "native": "后发座"
+      },
       "iau": "Com"
     },
     {
       "id": "CON western Cvn",
-      "lines": [[61317, 63125]],
+      "lines": [
+        [
+          61317,
+          63125
+        ]
+      ],
       "image": {
         "file": "illustrations/canes-venatici.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [117, 113], "hip": 63901},
-          {"pos": [206, 40], "hip": 61317},
-          {"pos": [207, 152], "hip": 61309}
+          {
+            "pos": [
+              117,
+              113
+            ],
+            "hip": 63901
+          },
+          {
+            "pos": [
+              206,
+              40
+            ],
+            "hip": 61317
+          },
+          {
+            "pos": [
+              207,
+              152
+            ],
+            "hip": 61309
+          }
         ]
       },
-      "common_name": {"english": "Hunting Dogs", "native": "Canes Venatici"},
+      "common_name": {
+        "english": "猎犬座",
+        "native": "猎犬座"
+      },
       "iau": "Cvn"
     },
     {
       "id": "CON western Aur",
-      "lines": [[28380, 28360, 24608, 23453, 23015], [25428, 23015], [25428, 28380]],
+      "lines": [
+        [
+          28380,
+          28360,
+          24608,
+          23453,
+          23015
+        ],
+        [
+          25428,
+          23015
+        ],
+        [
+          25428,
+          28380
+        ]
+      ],
       "image": {
         "file": "illustrations/auriga.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [196, 189], "hip": 28380},
-          {"pos": [419, 208], "hip": 24608},
-          {"pos": [290, 423], "hip": 23015}
+          {
+            "pos": [
+              196,
+              189
+            ],
+            "hip": 28380
+          },
+          {
+            "pos": [
+              419,
+              208
+            ],
+            "hip": 24608
+          },
+          {
+            "pos": [
+              290,
+              423
+            ],
+            "hip": 23015
+          }
         ]
       },
-      "common_name": {"english": "Charioteer", "native": "Auriga"},
+      "common_name": {
+        "english": "御夫座",
+        "native": "御夫座"
+      },
       "iau": "Aur"
     },
     {
       "id": "CON western Col",
-      "lines": [[30277, 29807, 28199, 27628, 28328], [27628, 26634, 25859]],
+      "lines": [
+        [
+          30277,
+          29807,
+          28199,
+          27628,
+          28328
+        ],
+        [
+          27628,
+          26634,
+          25859
+        ]
+      ],
       "image": {
         "file": "illustrations/columba.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [139, 29], "hip": 30277},
-          {"pos": [40, 190], "hip": 28328},
-          {"pos": [204, 211], "hip": 25859}
+          {
+            "pos": [
+              139,
+              29
+            ],
+            "hip": 30277
+          },
+          {
+            "pos": [
+              40,
+              190
+            ],
+            "hip": 28328
+          },
+          {
+            "pos": [
+              204,
+              211
+            ],
+            "hip": 25859
+          }
         ]
       },
-      "common_name": {"english": "Dove", "native": "Columba"},
+      "common_name": {
+        "english": "天鸽座",
+        "native": "天鸽座"
+      },
       "iau": "Col"
     },
     {
       "id": "CON western Cir",
-      "lines": [[71908, 75323], [71908, 74824]],
+      "lines": [
+        [
+          71908,
+          75323
+        ],
+        [
+          71908,
+          74824
+        ]
+      ],
       "image": {
         "file": "illustrations/circinus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [5, 36], "hip": 75323},
-          {"pos": [39, 11], "hip": 74824},
-          {"pos": [235, 239], "hip": 71908}
+          {
+            "pos": [
+              5,
+              36
+            ],
+            "hip": 75323
+          },
+          {
+            "pos": [
+              39,
+              11
+            ],
+            "hip": 74824
+          },
+          {
+            "pos": [
+              235,
+              239
+            ],
+            "hip": 71908
+          }
         ]
       },
-      "common_name": {"english": "Compass", "native": "Circinus"},
+      "common_name": {
+        "english": "圆规座",
+        "native": "圆规座"
+      },
       "iau": "Cir"
     },
     {
       "id": "CON western Crt",
-      "lines": [[53740, 54682, 55705, 55282, 53740], [55282, 55687, 56633, 58188, 57283, 55705]],
+      "lines": [
+        [
+          53740,
+          54682,
+          55705,
+          55282,
+          53740
+        ],
+        [
+          55282,
+          55687,
+          56633,
+          58188,
+          57283,
+          55705
+        ]
+      ],
       "image": {
         "file": "illustrations/crater.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [45, 41], "hip": 58188},
-          {"pos": [160, 149], "hip": 55282},
-          {"pos": [55, 242], "hip": 54682}
+          {
+            "pos": [
+              45,
+              41
+            ],
+            "hip": 58188
+          },
+          {
+            "pos": [
+              160,
+              149
+            ],
+            "hip": 55282
+          },
+          {
+            "pos": [
+              55,
+              242
+            ],
+            "hip": 54682
+          }
         ]
       },
-      "common_name": {"english": "Cup", "native": "Crater"},
+      "common_name": {
+        "english": "巨爵座",
+        "native": "巨爵座"
+      },
       "iau": "Crt"
     },
     {
       "id": "CON western CrA",
-      "lines": [[91875, 92989, 93174, 93825, 94114, 94160, 94005, 93542, 92953], [91875, 90887]],
+      "lines": [
+        [
+          91875,
+          92989,
+          93174,
+          93825,
+          94114,
+          94160,
+          94005,
+          93542,
+          92953
+        ],
+        [
+          91875,
+          90887
+        ]
+      ],
       "image": {
         "file": "illustrations/corona-australis.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [14, 142], "hip": 93825},
-          {"pos": [218, 34], "hip": 90887},
-          {"pos": [195, 208], "hip": 92953}
+          {
+            "pos": [
+              14,
+              142
+            ],
+            "hip": 93825
+          },
+          {
+            "pos": [
+              218,
+              34
+            ],
+            "hip": 90887
+          },
+          {
+            "pos": [
+              195,
+              208
+            ],
+            "hip": 92953
+          }
         ]
       },
-      "common_name": {"english": "Southern Crown", "native": "Corona Australis"},
+      "common_name": {
+        "english": "南冕座",
+        "native": "南冕座"
+      },
       "iau": "CrA"
     },
     {
       "id": "CON western CrB",
-      "lines": [[76127, 75695, 76267, 76952, 77512, 78159, 78493]],
+      "lines": [
+        [
+          76127,
+          75695,
+          76267,
+          76952,
+          77512,
+          78159,
+          78493
+        ]
+      ],
       "image": {
         "file": "illustrations/corona-borealis.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [16, 186], "hip": 78493},
-          {"pos": [201, 203], "hip": 76952},
-          {"pos": [157, 20], "hip": 76127}
+          {
+            "pos": [
+              16,
+              186
+            ],
+            "hip": 78493
+          },
+          {
+            "pos": [
+              201,
+              203
+            ],
+            "hip": 76952
+          },
+          {
+            "pos": [
+              157,
+              20
+            ],
+            "hip": 76127
+          }
         ]
       },
-      "common_name": {"english": "Northern Crown", "native": "Corona Borealis"},
+      "common_name": {
+        "english": "北冕座",
+        "native": "北冕座"
+      },
       "iau": "CrB"
     },
     {
       "id": "CON western Crv",
-      "lines": [[61174, 60965, 59803, 59316, 59199], [59316, 61359, 60965]],
+      "lines": [
+        [
+          61174,
+          60965,
+          59803,
+          59316,
+          59199
+        ],
+        [
+          59316,
+          61359,
+          60965
+        ]
+      ],
       "image": {
         "file": "illustrations/corvus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [65, 59], "hip": 60965},
-          {"pos": [77, 235], "hip": 61359},
-          {"pos": [213, 187], "hip": 59316}
+          {
+            "pos": [
+              65,
+              59
+            ],
+            "hip": 60965
+          },
+          {
+            "pos": [
+              77,
+              235
+            ],
+            "hip": 61359
+          },
+          {
+            "pos": [
+              213,
+              187
+            ],
+            "hip": 59316
+          }
         ]
       },
-      "common_name": {"english": "Crow", "native": "Corvus"},
+      "common_name": {
+        "english": "乌鸦座",
+        "native": "乌鸦座"
+      },
       "iau": "Crv"
     },
     {
       "id": "CON western Cru",
-      "lines": [[61084, 60718], [62434, 59747]],
+      "lines": [
+        [
+          61084,
+          60718
+        ],
+        [
+          62434,
+          59747
+        ]
+      ],
       "image": {
         "file": "illustrations/crux.webp",
-        "size": [128, 128],
+        "size": [
+          128,
+          128
+        ],
         "anchors": [
-          {"pos": [112, 21], "hip": 61084},
-          {"pos": [42, 20], "hip": 62434},
-          {"pos": [21, 106], "hip": 60718}
+          {
+            "pos": [
+              112,
+              21
+            ],
+            "hip": 61084
+          },
+          {
+            "pos": [
+              42,
+              20
+            ],
+            "hip": 62434
+          },
+          {
+            "pos": [
+              21,
+              106
+            ],
+            "hip": 60718
+          }
         ]
       },
-      "common_name": {"english": "Southern Cross", "native": "Crux"},
+      "common_name": {
+        "english": "南十字座",
+        "native": "南十字座"
+      },
       "iau": "Cru"
     },
     {
       "id": "CON western Cyg",
-      "lines": [[94779, 95853, 97165, 100453, 102098], [100453, 102488, 104732, 107310], [100453, 98110, 95947]],
+      "lines": [
+        [
+          94779,
+          95853,
+          97165,
+          100453,
+          102098
+        ],
+        [
+          100453,
+          102488,
+          104732,
+          107310
+        ],
+        [
+          100453,
+          98110,
+          95947
+        ]
+      ],
       "image": {
         "file": "illustrations/cygnus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [7, 382], "hip": 107310},
-          {"pos": [474, 46], "hip": 94779},
-          {"pos": [467, 453], "hip": 95947}
+          {
+            "pos": [
+              7,
+              382
+            ],
+            "hip": 107310
+          },
+          {
+            "pos": [
+              474,
+              46
+            ],
+            "hip": 94779
+          },
+          {
+            "pos": [
+              467,
+              453
+            ],
+            "hip": 95947
+          }
         ]
       },
-      "common_name": {"english": "Swan", "native": "Cygnus"},
+      "common_name": {
+        "english": "天鹅座",
+        "native": "天鹅座"
+      },
       "iau": "Cyg"
     },
     {
       "id": "CON western Del",
-      "lines": [[101421, 101769, 101958, 102532, 102281, 101769]],
+      "lines": [
+        [
+          101421,
+          101769,
+          101958,
+          102532,
+          102281,
+          101769
+        ]
+      ],
       "image": {
         "file": "illustrations/delphinus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [59, 31], "hip": 102532},
-          {"pos": [75, 148], "hip": 102805},
-          {"pos": [211, 143], "hip": 101421}
+          {
+            "pos": [
+              59,
+              31
+            ],
+            "hip": 102532
+          },
+          {
+            "pos": [
+              75,
+              148
+            ],
+            "hip": 102805
+          },
+          {
+            "pos": [
+              211,
+              143
+            ],
+            "hip": 101421
+          }
         ]
       },
-      "common_name": {"english": "Dolphin", "native": "Delphinus"},
+      "common_name": {
+        "english": "海豚座",
+        "native": "海豚座"
+      },
       "iau": "Del"
     },
     {
       "id": "CON western Dor",
-      "lines": [[27100, 27890, 26069, 27100], [26069, 21281, 19893]],
+      "lines": [
+        [
+          27100,
+          27890,
+          26069,
+          27100
+        ],
+        [
+          26069,
+          21281,
+          19893
+        ]
+      ],
       "image": {
         "file": "illustrations/dorado.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [56, 197], "hip": 27890},
-          {"pos": [75, 228], "hip": 27100},
-          {"pos": [219, 46], "hip": 19893}
+          {
+            "pos": [
+              56,
+              197
+            ],
+            "hip": 27890
+          },
+          {
+            "pos": [
+              75,
+              228
+            ],
+            "hip": 27100
+          },
+          {
+            "pos": [
+              219,
+              46
+            ],
+            "hip": 19893
+          }
         ]
       },
-      "common_name": {"english": "Swordfish", "native": "Dorado"},
+      "common_name": {
+        "english": "剑鱼座",
+        "native": "剑鱼座"
+      },
       "iau": "Dor"
     },
     {
       "id": "CON western Dra",
-      "lines": [[87585, 87833, 85670, 85829, 87585, 94376, 97433, 94648, 89937, 83895, 80331, 78527, 75458, 68756, 61281, 56211]],
+      "lines": [
+        [
+          87585,
+          87833,
+          85670,
+          85829,
+          87585,
+          94376,
+          97433,
+          94648,
+          89937,
+          83895,
+          80331,
+          78527,
+          75458,
+          68756,
+          61281,
+          56211
+        ]
+      ],
       "image": {
         "file": "illustrations/draco.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [13, 411], "hip": 56211},
-          {"pos": [361, 154], "hip": 85670},
-          {"pos": [449, 429], "hip": 97433}
+          {
+            "pos": [
+              13,
+              411
+            ],
+            "hip": 56211
+          },
+          {
+            "pos": [
+              361,
+              154
+            ],
+            "hip": 85670
+          },
+          {
+            "pos": [
+              449,
+              429
+            ],
+            "hip": 97433
+          }
         ]
       },
-      "common_name": {"english": "Dragon", "native": "Draco"},
+      "common_name": {
+        "english": "天龙座",
+        "native": "天龙座"
+      },
       "iau": "Dra"
     },
     {
       "id": "CON western Nor",
-      "lines": [[79509, 80000, 80582, 78639, 80000], [78639, 79509]],
+      "lines": [
+        [
+          79509,
+          80000,
+          80582,
+          78639,
+          80000
+        ],
+        [
+          78639,
+          79509
+        ]
+      ],
       "image": {
         "file": "illustrations/norma.webp",
-        "size": [128, 128],
+        "size": [
+          128,
+          128
+        ],
         "anchors": [
-          {"pos": [17, 45], "hip": 78639},
-          {"pos": [101, 38], "hip": 79509},
-          {"pos": [16, 112], "hip": 80582}
+          {
+            "pos": [
+              17,
+              45
+            ],
+            "hip": 78639
+          },
+          {
+            "pos": [
+              101,
+              38
+            ],
+            "hip": 79509
+          },
+          {
+            "pos": [
+              16,
+              112
+            ],
+            "hip": 80582
+          }
         ]
       },
-      "common_name": {"english": "Carpenter's Square", "native": "Norma"},
+      "common_name": {
+        "english": "矩尺座",
+        "native": "矩尺座"
+      },
       "iau": "Nor"
     },
     {
       "id": "CON western Eri",
-      "lines": [[7588, 9007, 10602, 11407, 12413, 12486, 13847, 15510, 17797, 17874, 20042, 20535, 21393, 17651, 16611, 15474, 14146, 12843, 13701, 15197, 16537, 17378, 21444, 22109, 22701, 23875, 23972, 21594]],
+      "lines": [
+        [
+          7588,
+          9007,
+          10602,
+          11407,
+          12413,
+          12486,
+          13847,
+          15510,
+          17797,
+          17874,
+          20042,
+          20535,
+          21393,
+          17651,
+          16611,
+          15474,
+          14146,
+          12843,
+          13701,
+          15197,
+          16537,
+          17378,
+          21444,
+          22109,
+          22701,
+          23875,
+          23972,
+          21594
+        ]
+      ],
       "image": {
         "file": "illustrations/eridanus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [41, 95], "hip": 22109},
-          {"pos": [296, 44], "hip": 13701},
-          {"pos": [493, 490], "hip": 7588}
+          {
+            "pos": [
+              41,
+              95
+            ],
+            "hip": 22109
+          },
+          {
+            "pos": [
+              296,
+              44
+            ],
+            "hip": 13701
+          },
+          {
+            "pos": [
+              493,
+              490
+            ],
+            "hip": 7588
+          }
         ]
       },
-      "common_name": {"english": "River", "native": "Eridanus"},
+      "common_name": {
+        "english": "波江座",
+        "native": "波江座"
+      },
       "iau": "Eri"
     },
     {
       "id": "CON western Sge",
-      "lines": [[96837, 97365, 96757], [97365, 98337, 98920]],
+      "lines": [
+        [
+          96837,
+          97365,
+          96757
+        ],
+        [
+          97365,
+          98337,
+          98920
+        ]
+      ],
       "image": {
         "file": "illustrations/sagitta.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [6, 12], "hip": 98920},
-          {"pos": [249, 213], "hip": 96757},
-          {"pos": [218, 243], "hip": 96837}
+          {
+            "pos": [
+              6,
+              12
+            ],
+            "hip": 98920
+          },
+          {
+            "pos": [
+              249,
+              213
+            ],
+            "hip": 96757
+          },
+          {
+            "pos": [
+              218,
+              243
+            ],
+            "hip": 96837
+          }
         ]
       },
-      "common_name": {"english": "Arrow", "native": "Sagitta"},
+      "common_name": {
+        "english": "天箭座",
+        "native": "天箭座"
+      },
       "iau": "Sge"
     },
     {
       "id": "CON western For",
-      "lines": [[13147, 14879]],
+      "lines": [
+        [
+          13147,
+          14879
+        ]
+      ],
       "image": {
         "file": "illustrations/fornax.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [42, 125], "hip": 14879},
-          {"pos": [128, 37], "hip": 13202},
-          {"pos": [190, 129], "hip": 13147}
+          {
+            "pos": [
+              42,
+              125
+            ],
+            "hip": 14879
+          },
+          {
+            "pos": [
+              128,
+              37
+            ],
+            "hip": 13202
+          },
+          {
+            "pos": [
+              190,
+              129
+            ],
+            "hip": 13147
+          }
         ]
       },
-      "common_name": {"english": "Furnace", "native": "Fornax"},
+      "common_name": {
+        "english": "天炉座",
+        "native": "天炉座"
+      },
       "iau": "For"
     },
     {
       "id": "CON western Gem",
-      "lines": [[31681, 34088, 35550, 35350, 32362], [35550, 36962, 37740], [36962, 37826], [36962, 36046, 34693, 36850], [34693, 33018], [34693, 32246, 30883], [32246, 30343, 29655, 28734]],
+      "lines": [
+        [
+          31681,
+          34088,
+          35550,
+          35350,
+          32362
+        ],
+        [
+          35550,
+          36962,
+          37740
+        ],
+        [
+          36962,
+          37826
+        ],
+        [
+          36962,
+          36046,
+          34693,
+          36850
+        ],
+        [
+          34693,
+          33018
+        ],
+        [
+          34693,
+          32246,
+          30883
+        ],
+        [
+          32246,
+          30343,
+          29655,
+          28734
+        ]
+      ],
       "image": {
         "file": "illustrations/gemini.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [14, 81], "hip": 37740},
-          {"pos": [117, 252], "hip": 32362},
-          {"pos": [249, 165], "hip": 28734}
+          {
+            "pos": [
+              14,
+              81
+            ],
+            "hip": 37740
+          },
+          {
+            "pos": [
+              117,
+              252
+            ],
+            "hip": 32362
+          },
+          {
+            "pos": [
+              249,
+              165
+            ],
+            "hip": 28734
+          }
         ]
       },
-      "common_name": {"english": "Twins", "native": "Gemini"},
+      "common_name": {
+        "english": "双子座",
+        "native": "双子座"
+      },
       "iau": "Gem"
     },
     {
       "id": "CON western Cam",
-      "lines": [[16228, 18505, 22783], [16228, 17959, 22783], [17959, 25110]],
+      "lines": [
+        [
+          16228,
+          18505,
+          22783
+        ],
+        [
+          16228,
+          17959,
+          22783
+        ],
+        [
+          17959,
+          25110
+        ]
+      ],
       "image": {
         "file": "illustrations/camelopardalis.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [77, 46], "hip": 25110},
-          {"pos": [128, 135], "hip": 22783},
-          {"pos": [219, 136], "hip": 16228}
+          {
+            "pos": [
+              77,
+              46
+            ],
+            "hip": 25110
+          },
+          {
+            "pos": [
+              128,
+              135
+            ],
+            "hip": 22783
+          },
+          {
+            "pos": [
+              219,
+              136
+            ],
+            "hip": 16228
+          }
         ]
       },
-      "common_name": {"english": "Giraffe", "native": "Camelopardalis"},
+      "common_name": {
+        "english": "鹿豹座",
+        "native": "鹿豹座"
+      },
       "iau": "Cam"
     },
     {
       "id": "CON western CMa",
-      "lines": [[33160, 34045, 33347, 32349, 33977, 34444, 35037, 35904], [33579, 33856, 34444], [33856, 33152, 31592, 31416], [31592, 30324], [31592, 32349], [33579, 32759], [30122, 33579], [33347, 33160]],
+      "lines": [
+        [
+          33160,
+          34045,
+          33347,
+          32349,
+          33977,
+          34444,
+          35037,
+          35904
+        ],
+        [
+          33579,
+          33856,
+          34444
+        ],
+        [
+          33856,
+          33152,
+          31592,
+          31416
+        ],
+        [
+          31592,
+          30324
+        ],
+        [
+          31592,
+          32349
+        ],
+        [
+          33579,
+          32759
+        ],
+        [
+          30122,
+          33579
+        ],
+        [
+          33347,
+          33160
+        ]
+      ],
       "image": {
         "file": "illustrations/canis-major.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [21, 347], "hip": 35904},
-          {"pos": [321, 24], "hip": 33160},
-          {"pos": [318, 492], "hip": 30122}
+          {
+            "pos": [
+              21,
+              347
+            ],
+            "hip": 35904
+          },
+          {
+            "pos": [
+              321,
+              24
+            ],
+            "hip": 33160
+          },
+          {
+            "pos": [
+              318,
+              492
+            ],
+            "hip": 30122
+          }
         ]
       },
-      "common_name": {"english": "Great Dog", "native": "Canis Major"},
+      "common_name": {
+        "english": "大犬座",
+        "native": "大犬座"
+      },
       "iau": "CMa"
     },
     {
       "id": "CON western UMa",
-      "lines": [[67301, 65378, 62956, 59774, 54061, 53910, 58001, 59774], [58001, 57399, 54539, 50372], [54539, 50801], [53910, 48402, 46853, 44471], [46853, 44127], [48402, 48319, 41704, 46733, 54061]],
+      "lines": [
+        [
+          67301,
+          65378,
+          62956,
+          59774,
+          54061,
+          53910,
+          58001,
+          59774
+        ],
+        [
+          58001,
+          57399,
+          54539,
+          50372
+        ],
+        [
+          54539,
+          50801
+        ],
+        [
+          53910,
+          48402,
+          46853,
+          44471
+        ],
+        [
+          46853,
+          44127
+        ],
+        [
+          48402,
+          48319,
+          41704,
+          46733,
+          54061
+        ]
+      ],
       "image": {
         "file": "illustrations/ursa-major.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [26, 75], "hip": 67301},
-          {"pos": [452, 272], "hip": 41704},
-          {"pos": [258, 394], "hip": 50372}
+          {
+            "pos": [
+              26,
+              75
+            ],
+            "hip": 67301
+          },
+          {
+            "pos": [
+              452,
+              272
+            ],
+            "hip": 41704
+          },
+          {
+            "pos": [
+              258,
+              394
+            ],
+            "hip": 50372
+          }
         ]
       },
-      "common_name": {"english": "Great Bear", "native": "Ursa Major"},
+      "common_name": {
+        "english": "大熊座",
+        "native": "大熊座"
+      },
       "iau": "UMa"
     },
     {
       "id": "CON western Gru",
-      "lines": [[114131, 110997, 109268, 112122, 114421, 114131], [112122, 113638], [112122, 112623], [109268, 109111, 108085]],
+      "lines": [
+        [
+          114131,
+          110997,
+          109268,
+          112122,
+          114421,
+          114131
+        ],
+        [
+          112122,
+          113638
+        ],
+        [
+          112122,
+          112623
+        ],
+        [
+          109268,
+          109111,
+          108085
+        ]
+      ],
       "image": {
         "file": "illustrations/grus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [49, 109], "hip": 114131},
-          {"pos": [85, 206], "hip": 112623},
-          {"pos": [220, 45], "hip": 108085}
+          {
+            "pos": [
+              49,
+              109
+            ],
+            "hip": 114131
+          },
+          {
+            "pos": [
+              85,
+              206
+            ],
+            "hip": 112623
+          },
+          {
+            "pos": [
+              220,
+              45
+            ],
+            "hip": 108085
+          }
         ]
       },
-      "common_name": {"english": "Crane", "native": "Grus"},
+      "common_name": {
+        "english": "天鹤座",
+        "native": "天鹤座"
+      },
       "iau": "Gru"
     },
     {
       "id": "CON western Her",
-      "lines": [[86414, 87808, 85112, 84606, 84380, 81833, 81126, 79992, 77760], [81833, 81693, 80816, 80170], [81693, 83207, 85693, 84379], [86974, 87933, 88794], [83207, 84380], [86974, 85693]],
+      "lines": [
+        [
+          86414,
+          87808,
+          85112,
+          84606,
+          84380,
+          81833,
+          81126,
+          79992,
+          77760
+        ],
+        [
+          81833,
+          81693,
+          80816,
+          80170
+        ],
+        [
+          81693,
+          83207,
+          85693,
+          84379
+        ],
+        [
+          86974,
+          87933,
+          88794
+        ],
+        [
+          83207,
+          84380
+        ],
+        [
+          86974,
+          85693
+        ]
+      ],
       "image": {
         "file": "illustrations/hercules.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [44, 115], "hip": 80170},
-          {"pos": [254, 477], "hip": 79992},
-          {"pos": [441, 102], "hip": 88794}
+          {
+            "pos": [
+              44,
+              115
+            ],
+            "hip": 80170
+          },
+          {
+            "pos": [
+              254,
+              477
+            ],
+            "hip": 79992
+          },
+          {
+            "pos": [
+              441,
+              102
+            ],
+            "hip": 88794
+          }
         ]
       },
-      "common_name": {"english": "Hercules", "native": "Hercules"},
+      "common_name": {
+        "english": "武仙座",
+        "native": "武仙座"
+      },
       "iau": "Her"
     },
     {
       "id": "CON western Hor",
-      "lines": [[19747, 12484, 14240]],
+      "lines": [
+        [
+          19747,
+          12484,
+          14240
+        ]
+      ],
       "image": {
         "file": "illustrations/horlogium.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [16, 235], "hip": 19747},
-          {"pos": [184, 67], "hip": 12484},
-          {"pos": [235, 119], "hip": 14240}
+          {
+            "pos": [
+              16,
+              235
+            ],
+            "hip": 19747
+          },
+          {
+            "pos": [
+              184,
+              67
+            ],
+            "hip": 12484
+          },
+          {
+            "pos": [
+              235,
+              119
+            ],
+            "hip": 14240
+          }
         ]
       },
-      "common_name": {"english": "Clock", "native": "Horologium"},
+      "common_name": {
+        "english": "时钟座",
+        "native": "时钟座"
+      },
       "iau": "Hor"
     },
     {
       "id": "CON western Hya",
-      "lines": [[42799, 42402, 42313, 43109, 43234, 42799], [43234, 43813, 45336, 46776, 46509, 46390, 48356, 49841, 51069, 52943, 56343, 57936, 64166, 64962]],
+      "lines": [
+        [
+          42799,
+          42402,
+          42313,
+          43109,
+          43234,
+          42799
+        ],
+        [
+          43234,
+          43813,
+          45336,
+          46776,
+          46509,
+          46390,
+          48356,
+          49841,
+          51069,
+          52943,
+          56343,
+          57936,
+          64166,
+          64962
+        ]
+      ],
       "image": {
         "file": "illustrations/hydra.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [26, 491], "hip": 64962},
-          {"pos": [111, 149], "hip": 55434},
-          {"pos": [401, 33], "hip": 43813}
+          {
+            "pos": [
+              26,
+              491
+            ],
+            "hip": 64962
+          },
+          {
+            "pos": [
+              111,
+              149
+            ],
+            "hip": 55434
+          },
+          {
+            "pos": [
+              401,
+              33
+            ],
+            "hip": 43813
+          }
         ]
       },
-      "common_name": {"english": "Female Water Snake", "native": "Hydra"},
+      "common_name": {
+        "english": "长蛇座",
+        "native": "长蛇座"
+      },
       "iau": "Hya"
     },
     {
       "id": "CON western Hyi",
-      "lines": [[2021, 17678, 12394, 11001, 9236]],
+      "lines": [
+        [
+          2021,
+          17678,
+          12394,
+          11001,
+          9236
+        ]
+      ],
       "image": {
         "file": "illustrations/hydrus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [14, 204], "hip": 9236},
-          {"pos": [201, 43], "hip": 2021},
-          {"pos": [241, 215], "hip": 17678}
+          {
+            "pos": [
+              14,
+              204
+            ],
+            "hip": 9236
+          },
+          {
+            "pos": [
+              201,
+              43
+            ],
+            "hip": 2021
+          },
+          {
+            "pos": [
+              241,
+              215
+            ],
+            "hip": 17678
+          }
         ]
       },
-      "common_name": {"english": "Male Water Snake", "native": "Hydrus"},
+      "common_name": {
+        "english": "水蛇座",
+        "native": "水蛇座"
+      },
       "iau": "Hyi"
     },
     {
       "id": "CON western Ind",
-      "lines": [[105319, 101772, 103227, 105319]],
+      "lines": [
+        [
+          105319,
+          101772,
+          103227,
+          105319
+        ]
+      ],
       "image": {
         "file": "illustrations/indus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [64, 143], "hip": 101772},
-          {"pos": [154, 20], "hip": 103227},
-          {"pos": [175, 98], "hip": 105319}
+          {
+            "pos": [
+              64,
+              143
+            ],
+            "hip": 101772
+          },
+          {
+            "pos": [
+              154,
+              20
+            ],
+            "hip": 103227
+          },
+          {
+            "pos": [
+              175,
+              98
+            ],
+            "hip": 105319
+          }
         ]
       },
-      "common_name": {"english": "Indian", "native": "Indus"},
+      "common_name": {
+        "english": "印第安座",
+        "native": "印第安座"
+      },
       "iau": "Ind"
     },
     {
       "id": "CON western Lac",
-      "lines": [[109937, 111104, 111022, 110609, 110538, 111169, 111022]],
+      "lines": [
+        [
+          109937,
+          111104,
+          111022,
+          110609,
+          110538,
+          111169,
+          111022
+        ]
+      ],
       "image": {
         "file": "illustrations/lacerta.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [249, 42], "hip": 110538},
-          {"pos": [108, 123], "hip": 111104},
-          {"pos": [67, 215], "hip": 109937}
+          {
+            "pos": [
+              249,
+              42
+            ],
+            "hip": 110538
+          },
+          {
+            "pos": [
+              108,
+              123
+            ],
+            "hip": 111104
+          },
+          {
+            "pos": [
+              67,
+              215
+            ],
+            "hip": 109937
+          }
         ]
       },
-      "common_name": {"english": "Lizard", "native": "Lacerta"},
+      "common_name": {
+        "english": "蝎虎座",
+        "native": "蝎虎座"
+      },
       "iau": "Lac"
     },
     {
       "id": "CON western Mon",
-      "lines": [[29651, 30867, 34769, 30419, 29151], [34769, 39863, 37447]],
+      "lines": [
+        [
+          29651,
+          30867,
+          34769,
+          30419,
+          29151
+        ],
+        [
+          34769,
+          39863,
+          37447
+        ]
+      ],
       "image": {
         "file": "illustrations/monoceros.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [20, 306], "hip": 39863},
-          {"pos": [394, 80], "hip": 31978},
-          {"pos": [509, 359], "hip": 29651}
+          {
+            "pos": [
+              20,
+              306
+            ],
+            "hip": 39863
+          },
+          {
+            "pos": [
+              394,
+              80
+            ],
+            "hip": 31978
+          },
+          {
+            "pos": [
+              509,
+              359
+            ],
+            "hip": 29651
+          }
         ]
       },
-      "common_name": {"english": "Unicorn", "native": "Monoceros"},
+      "common_name": {
+        "english": "麒麟座",
+        "native": "麒麟座"
+      },
       "iau": "Mon"
     },
     {
       "id": "CON western Lep",
-      "lines": [[28910, 28103, 27288, 25985, 24305], [25985, 27654, 27072, 25606, 23685], [25985, 25606], [24305, 24845], [24305, 24327], [23685, 24305], [24327, 24244], [24845, 24873]],
+      "lines": [
+        [
+          28910,
+          28103,
+          27288,
+          25985,
+          24305
+        ],
+        [
+          25985,
+          27654,
+          27072,
+          25606,
+          23685
+        ],
+        [
+          25985,
+          25606
+        ],
+        [
+          24305,
+          24845
+        ],
+        [
+          24305,
+          24327
+        ],
+        [
+          23685,
+          24305
+        ],
+        [
+          24327,
+          24244
+        ],
+        [
+          24845,
+          24873
+        ]
+      ],
       "image": {
         "file": "illustrations/lepus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [21, 48], "hip": 28910},
-          {"pos": [246, 62], "hip": 24244},
-          {"pos": [213, 235], "hip": 23685}
+          {
+            "pos": [
+              21,
+              48
+            ],
+            "hip": 28910
+          },
+          {
+            "pos": [
+              246,
+              62
+            ],
+            "hip": 24244
+          },
+          {
+            "pos": [
+              213,
+              235
+            ],
+            "hip": 23685
+          }
         ]
       },
-      "common_name": {"english": "Hare", "native": "Lepus"},
+      "common_name": {
+        "english": "天兔座",
+        "native": "天兔座"
+      },
       "iau": "Lep"
     },
     {
       "id": "CON western Leo",
-      "lines": [[57632, 54879, 49669, 49583, 50583, 54872, 57632], [50583, 50335, 48455, 47908], [54872, 54879]],
+      "lines": [
+        [
+          57632,
+          54879,
+          49669,
+          49583,
+          50583,
+          54872,
+          57632
+        ],
+        [
+          50583,
+          50335,
+          48455,
+          47908
+        ],
+        [
+          54872,
+          54879
+        ]
+      ],
       "image": {
         "file": "illustrations/leo.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [69, 411], "hip": 57632},
-          {"pos": [383, 186], "hip": 49669},
-          {"pos": [321, 32], "hip": 47908}
+          {
+            "pos": [
+              69,
+              411
+            ],
+            "hip": 57632
+          },
+          {
+            "pos": [
+              383,
+              186
+            ],
+            "hip": 49669
+          },
+          {
+            "pos": [
+              321,
+              32
+            ],
+            "hip": 47908
+          }
         ]
       },
-      "common_name": {"english": "Lion", "native": "Leo"},
+      "common_name": {
+        "english": "狮子座",
+        "native": "狮子座"
+      },
       "iau": "Leo"
     },
     {
       "id": "CON western Lup",
-      "lines": [[77634, 78970, 78384, 77634], [78384, 76297, 75141, 75177], [75141, 73273], [76297, 76552, 74395, 71860], [74395, 71536], [71860, 70576], [71860, 73273]],
+      "lines": [
+        [
+          77634,
+          78970,
+          78384,
+          77634
+        ],
+        [
+          78384,
+          76297,
+          75141,
+          75177
+        ],
+        [
+          75141,
+          73273
+        ],
+        [
+          76297,
+          76552,
+          74395,
+          71860
+        ],
+        [
+          74395,
+          71536
+        ],
+        [
+          71860,
+          70576
+        ],
+        [
+          71860,
+          73273
+        ]
+      ],
       "image": {
         "file": "illustrations/lupus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [90, 257], "hip": 74395},
-          {"pos": [207, 435], "hip": 70576},
-          {"pos": [425, 239], "hip": 75177}
+          {
+            "pos": [
+              90,
+              257
+            ],
+            "hip": 74395
+          },
+          {
+            "pos": [
+              207,
+              435
+            ],
+            "hip": 70576
+          },
+          {
+            "pos": [
+              425,
+              239
+            ],
+            "hip": 75177
+          }
         ]
       },
-      "common_name": {"english": "Wolf", "native": "Lupus"},
+      "common_name": {
+        "english": "豺狼座",
+        "native": "豺狼座"
+      },
       "iau": "Lup"
     },
     {
       "id": "CON western Lyn",
-      "lines": [[45860, 45688, 44700, 44248, 41075, 36145, 33449, 30060]],
+      "lines": [
+        [
+          45860,
+          45688,
+          44700,
+          44248,
+          41075,
+          36145,
+          33449,
+          30060
+        ]
+      ],
       "image": {
         "file": "illustrations/lynx.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [100, 216], "hip": 44248},
-          {"pos": [337, 212], "hip": 36145},
-          {"pos": [472, 119], "hip": 30060}
+          {
+            "pos": [
+              100,
+              216
+            ],
+            "hip": 44248
+          },
+          {
+            "pos": [
+              337,
+              212
+            ],
+            "hip": 36145
+          },
+          {
+            "pos": [
+              472,
+              119
+            ],
+            "hip": 30060
+          }
         ]
       },
-      "common_name": {"english": "Lynx", "native": "Lynx"},
+      "common_name": {
+        "english": "天猫座",
+        "native": "天猫座"
+      },
       "iau": "Lyn"
     },
     {
       "id": "CON western Lyr",
-      "lines": [[91262, 91971, 92420, 93194, 92791, 91971]],
+      "lines": [
+        [
+          91262,
+          91971,
+          92420,
+          93194,
+          92791,
+          91971
+        ]
+      ],
       "image": {
         "file": "illustrations/lyra.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [100, 96], "hip": 92791},
-          {"pos": [157, 38], "hip": 91262},
-          {"pos": [139, 162], "hip": 92420}
+          {
+            "pos": [
+              100,
+              96
+            ],
+            "hip": 92791
+          },
+          {
+            "pos": [
+              157,
+              38
+            ],
+            "hip": 91262
+          },
+          {
+            "pos": [
+              139,
+              162
+            ],
+            "hip": 92420
+          }
         ]
       },
-      "common_name": {"english": "Lyre", "native": "Lyra"},
+      "common_name": {
+        "english": "天琴座",
+        "native": "天琴座"
+      },
       "iau": "Lyr"
     },
     {
       "id": "CON western Ant",
-      "lines": [[51172, 48926]],
+      "lines": [
+        [
+          51172,
+          48926
+        ]
+      ],
       "image": {
         "file": "illustrations/antlia.webp",
-        "size": [128, 128],
+        "size": [
+          128,
+          128
+        ],
         "anchors": [
-          {"pos": [4, 84], "hip": 51172},
-          {"pos": [72, 69], "hip": 47758},
-          {"pos": [42, 120], "hip": 48926}
+          {
+            "pos": [
+              4,
+              84
+            ],
+            "hip": 51172
+          },
+          {
+            "pos": [
+              72,
+              69
+            ],
+            "hip": 47758
+          },
+          {
+            "pos": [
+              42,
+              120
+            ],
+            "hip": 48926
+          }
         ]
       },
-      "common_name": {"english": "Air Pump", "native": "Antlia"},
+      "common_name": {
+        "english": "唧筒座",
+        "native": "唧筒座"
+      },
       "iau": "Ant"
     },
     {
       "id": "CON western Mic",
-      "lines": [[105140, 103738, 102831]],
+      "lines": [
+        [
+          105140,
+          103738,
+          102831
+        ]
+      ],
       "image": {
         "file": "illustrations/microscopium.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [122, 226], "hip": 105140},
-          {"pos": [168, 148], "hip": 103738},
-          {"pos": [234, 115], "hip": 102831}
+          {
+            "pos": [
+              122,
+              226
+            ],
+            "hip": 105140
+          },
+          {
+            "pos": [
+              168,
+              148
+            ],
+            "hip": 103738
+          },
+          {
+            "pos": [
+              234,
+              115
+            ],
+            "hip": 102831
+          }
         ]
       },
-      "common_name": {"english": "Microscope", "native": "Microscopium"},
+      "common_name": {
+        "english": "显微镜座",
+        "native": "显微镜座"
+      },
       "iau": "Mic"
     },
     {
       "id": "CON western Mus",
-      "lines": [[62322, 57363, 61199, 61585, 62322]],
+      "lines": [
+        [
+          62322,
+          57363,
+          61199,
+          61585,
+          62322
+        ]
+      ],
       "image": {
         "file": "illustrations/musca.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [57, 52], "hip": 61199},
-          {"pos": [177, 68], "hip": 62322},
-          {"pos": [129, 236], "hip": 57363}
+          {
+            "pos": [
+              57,
+              52
+            ],
+            "hip": 61199
+          },
+          {
+            "pos": [
+              177,
+              68
+            ],
+            "hip": 62322
+          },
+          {
+            "pos": [
+              129,
+              236
+            ],
+            "hip": 57363
+          }
         ]
       },
-      "common_name": {"english": "Fly", "native": "Musca"},
+      "common_name": {
+        "english": "苍蝇座",
+        "native": "苍蝇座"
+      },
       "iau": "Mus"
     },
     {
       "id": "CON western Oct",
-      "lines": [[107089, 112405, 70638, 107089]],
+      "lines": [
+        [
+          107089,
+          112405,
+          70638,
+          107089
+        ]
+      ],
       "image": {
         "file": "illustrations/octans.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [15, 16], "hip": 70638},
-          {"pos": [236, 239], "hip": 107089},
-          {"pos": [247, 140], "hip": 112405}
+          {
+            "pos": [
+              15,
+              16
+            ],
+            "hip": 70638
+          },
+          {
+            "pos": [
+              236,
+              239
+            ],
+            "hip": 107089
+          },
+          {
+            "pos": [
+              247,
+              140
+            ],
+            "hip": 112405
+          }
         ]
       },
-      "common_name": {"english": "Octant", "native": "Octans"},
+      "common_name": {
+        "english": "南极座",
+        "native": "南极座"
+      },
       "iau": "Oct"
     },
     {
       "id": "CON western Aps",
-      "lines": [[72370, 81065, 81852]],
+      "lines": [
+        [
+          72370,
+          81065,
+          81852
+        ]
+      ],
       "image": {
         "file": "illustrations/apus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [66, 60], "hip": 81852},
-          {"pos": [76, 87], "hip": 81065},
-          {"pos": [163, 110], "hip": 72370}
+          {
+            "pos": [
+              66,
+              60
+            ],
+            "hip": 81852
+          },
+          {
+            "pos": [
+              76,
+              87
+            ],
+            "hip": 81065
+          },
+          {
+            "pos": [
+              163,
+              110
+            ],
+            "hip": 72370
+          }
         ]
       },
-      "common_name": {"english": "Bird of Paradise", "native": "Apus"},
+      "common_name": {
+        "english": "天燕座",
+        "native": "天燕座"
+      },
       "iau": "Aps"
     },
     {
       "id": "CON western Oph",
-      "lines": [[86032, 86742], [84012, 86742], [86032, 83000, 79882, 81377, 84012, 85755]],
+      "lines": [
+        [
+          86032,
+          86742
+        ],
+        [
+          84012,
+          86742
+        ],
+        [
+          86032,
+          83000,
+          79882,
+          81377,
+          84012,
+          85755
+        ]
+      ],
       "image": {
         "file": "illustrations/ophiuchus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [5, 183], "hip": 92946},
-          {"pos": [452, 47], "hip": 77233},
-          {"pos": [238, 453], "hip": 85755}
+          {
+            "pos": [
+              5,
+              183
+            ],
+            "hip": 92946
+          },
+          {
+            "pos": [
+              452,
+              47
+            ],
+            "hip": 77233
+          },
+          {
+            "pos": [
+              238,
+              453
+            ],
+            "hip": 85755
+          }
         ]
       },
-      "common_name": {"english": "Serpent Bearer", "native": "Ophiuchus"},
+      "common_name": {
+        "english": "蛇夫座",
+        "native": "蛇夫座"
+      },
       "iau": "Oph"
     },
     {
       "id": "CON western Ori",
-      "lines": [[26727, 26311, 25930], [28691, 29426, 29038, 27913], [29426, 28614, 27989, 26727, 27366, 24436, 25930, 25336, 26207, 27989], [25336, 22449, 22549, 22730, 23123], [22449, 22509, 22845], [29038, 28614]],
+      "lines": [
+        [
+          26727,
+          26311,
+          25930
+        ],
+        [
+          28691,
+          29426,
+          29038,
+          27913
+        ],
+        [
+          29426,
+          28614,
+          27989,
+          26727,
+          27366,
+          24436,
+          25930,
+          25336,
+          26207,
+          27989
+        ],
+        [
+          25336,
+          22449,
+          22549,
+          22730,
+          23123
+        ],
+        [
+          22449,
+          22509,
+          22845
+        ],
+        [
+          29038,
+          28614
+        ]
+      ],
       "image": {
         "file": "illustrations/orion.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [59, 11], "hip": 27913},
-          {"pos": [329, 477], "hip": 27366},
-          {"pos": [421, 91], "hip": 22449}
+          {
+            "pos": [
+              59,
+              11
+            ],
+            "hip": 27913
+          },
+          {
+            "pos": [
+              329,
+              477
+            ],
+            "hip": 27366
+          },
+          {
+            "pos": [
+              421,
+              91
+            ],
+            "hip": 22449
+          }
         ]
       },
-      "common_name": {"english": "Hunter", "native": "Orion"},
+      "common_name": {
+        "english": "猎户座",
+        "native": "猎户座"
+      },
       "iau": "Ori"
     },
     {
       "id": "CON western Pav",
-      "lines": [[100751, 105858, 102395, 99240, 100751], [99240, 98495, 91792, 93015, 99240], [93015, 92609, 90098, 88866, 92609], [88866, 86929]],
+      "lines": [
+        [
+          100751,
+          105858,
+          102395,
+          99240,
+          100751
+        ],
+        [
+          99240,
+          98495,
+          91792,
+          93015,
+          99240
+        ],
+        [
+          93015,
+          92609,
+          90098,
+          88866,
+          92609
+        ],
+        [
+          88866,
+          86929
+        ]
+      ],
       "image": {
         "file": "illustrations/pavo.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [55, 60], "hip": 100751},
-          {"pos": [110, 208], "hip": 98495},
-          {"pos": [235, 146], "hip": 86929}
+          {
+            "pos": [
+              55,
+              60
+            ],
+            "hip": 100751
+          },
+          {
+            "pos": [
+              110,
+              208
+            ],
+            "hip": 98495
+          },
+          {
+            "pos": [
+              235,
+              146
+            ],
+            "hip": 86929
+          }
         ]
       },
-      "common_name": {"english": "Peacock", "native": "Pavo"},
+      "common_name": {
+        "english": "孔雀座",
+        "native": "孔雀座"
+      },
       "iau": "Pav"
     },
     {
       "id": "CON western Peg",
-      "lines": [[1067, 113963], [113881, 112158, 109352], [113881, 112748, 112440, 109176, 107354], [113963, 112447, 112029, 109427, 107315], [677, 113881], [677, 1067], [113881, 113963]],
+      "lines": [
+        [
+          1067,
+          113963
+        ],
+        [
+          113881,
+          112158,
+          109352
+        ],
+        [
+          113881,
+          112748,
+          112440,
+          109176,
+          107354
+        ],
+        [
+          113963,
+          112447,
+          112029,
+          109427,
+          107315
+        ],
+        [
+          677,
+          113881
+        ],
+        [
+          677,
+          1067
+        ],
+        [
+          113881,
+          113963
+        ]
+      ],
       "image": {
         "file": "illustrations/pegasus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [164, 41], "hip": 107315},
-          {"pos": [47, 283], "hip": 109410},
-          {"pos": [409, 349], "hip": 1067}
+          {
+            "pos": [
+              164,
+              41
+            ],
+            "hip": 107315
+          },
+          {
+            "pos": [
+              47,
+              283
+            ],
+            "hip": 109410
+          },
+          {
+            "pos": [
+              409,
+              349
+            ],
+            "hip": 1067
+          }
         ]
       },
-      "common_name": {"english": "Winged Horse", "native": "Pegasus"},
+      "common_name": {
+        "english": "飞马座",
+        "native": "飞马座"
+      },
       "iau": "Peg"
     },
     {
       "id": "CON western Pic",
-      "lines": [[32607, 27530, 27321]],
+      "lines": [
+        [
+          32607,
+          27530,
+          27321
+        ]
+      ],
       "image": {
         "file": "illustrations/pictor.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [4, 252], "hip": 32607},
-          {"pos": [148, 138], "hip": 27530},
-          {"pos": [167, 38], "hip": 27321}
+          {
+            "pos": [
+              4,
+              252
+            ],
+            "hip": 32607
+          },
+          {
+            "pos": [
+              148,
+              138
+            ],
+            "hip": 27530
+          },
+          {
+            "pos": [
+              167,
+              38
+            ],
+            "hip": 27321
+          }
         ]
       },
-      "common_name": {"english": "Painter's Easel", "native": "Pictor"},
+      "common_name": {
+        "english": "绘架座",
+        "native": "绘架座"
+      },
       "iau": "Pic"
     },
     {
       "id": "CON western Per",
-      "lines": [[17448, 18246, 18614, 18532, 17358, 15863, 14328, 13268], [15863, 14576, 14354, 13254]],
+      "lines": [
+        [
+          17448,
+          18246,
+          18614,
+          18532,
+          17358,
+          15863,
+          14328,
+          13268
+        ],
+        [
+          15863,
+          14576,
+          14354,
+          13254
+        ]
+      ],
       "image": {
         "file": "illustrations/perseus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [164, 323], "hip": 18532},
-          {"pos": [299, 175], "hip": 15863},
-          {"pos": [385, 386], "hip": 13254}
+          {
+            "pos": [
+              164,
+              323
+            ],
+            "hip": 18532
+          },
+          {
+            "pos": [
+              299,
+              175
+            ],
+            "hip": 15863
+          },
+          {
+            "pos": [
+              385,
+              386
+            ],
+            "hip": 13254
+          }
         ]
       },
-      "common_name": {"english": "Hero", "native": "Perseus"},
+      "common_name": {
+        "english": "英仙座",
+        "native": "英仙座"
+      },
       "iau": "Per"
     },
     {
       "id": "CON western Equ",
-      "lines": [[104521, 104858, 105570, 104987, 104521]],
+      "lines": [
+        [
+          104521,
+          104858,
+          105570,
+          104987,
+          104521
+        ]
+      ],
       "image": {
         "file": "illustrations/equuleus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [17, 180], "hip": 104521},
-          {"pos": [149, 86], "hip": 104987},
-          {"pos": [160, 160], "hip": 105570}
+          {
+            "pos": [
+              17,
+              180
+            ],
+            "hip": 104521
+          },
+          {
+            "pos": [
+              149,
+              86
+            ],
+            "hip": 104987
+          },
+          {
+            "pos": [
+              160,
+              160
+            ],
+            "hip": 105570
+          }
         ]
       },
-      "common_name": {"english": "Little Horse", "native": "Equuleus"},
+      "common_name": {
+        "english": "小马座",
+        "native": "小马座"
+      },
       "iau": "Equ"
     },
     {
       "id": "CON western CMi",
-      "lines": [[37279, 36188]],
+      "lines": [
+        [
+          37279,
+          36188
+        ]
+      ],
       "image": {
         "file": "illustrations/canis-minor.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [96, 43], "hip": 37921},
-          {"pos": [101, 171], "hip": 37279},
-          {"pos": [184, 124], "hip": 36188}
+          {
+            "pos": [
+              96,
+              43
+            ],
+            "hip": 37921
+          },
+          {
+            "pos": [
+              101,
+              171
+            ],
+            "hip": 37279
+          },
+          {
+            "pos": [
+              184,
+              124
+            ],
+            "hip": 36188
+          }
         ]
       },
-      "common_name": {"english": "Lesser Dog", "native": "Canis Minor"},
+      "common_name": {
+        "english": "小犬座",
+        "native": "小犬座"
+      },
       "iau": "CMi"
     },
     {
       "id": "CON western LMi",
-      "lines": [[53229, 51233, 49593, 46952], [49593, 53229]],
+      "lines": [
+        [
+          53229,
+          51233,
+          49593,
+          46952
+        ],
+        [
+          49593,
+          53229
+        ]
+      ],
       "image": {
         "file": "illustrations/leo-minor.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [8, 40], "hip": 53229},
-          {"pos": [214, 127], "hip": 46952},
-          {"pos": [61, 155], "hip": 50303}
+          {
+            "pos": [
+              8,
+              40
+            ],
+            "hip": 53229
+          },
+          {
+            "pos": [
+              214,
+              127
+            ],
+            "hip": 46952
+          },
+          {
+            "pos": [
+              61,
+              155
+            ],
+            "hip": 50303
+          }
         ]
       },
-      "common_name": {"english": "Lesser Lion", "native": "Leo Minor"},
+      "common_name": {
+        "english": "小狮座",
+        "native": "小狮座"
+      },
       "iau": "LMi"
     },
     {
       "id": "CON western Vul",
-      "lines": [[95771, 98543]],
+      "lines": [
+        [
+          95771,
+          98543
+        ]
+      ],
       "image": {
         "file": "illustrations/vulpecula.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [35, 133], "hip": 98543},
-          {"pos": [174, 111], "hip": 95771},
-          {"pos": [242, 135], "hip": 94703}
+          {
+            "pos": [
+              35,
+              133
+            ],
+            "hip": 98543
+          },
+          {
+            "pos": [
+              174,
+              111
+            ],
+            "hip": 95771
+          },
+          {
+            "pos": [
+              242,
+              135
+            ],
+            "hip": 94703
+          }
         ]
       },
-      "common_name": {"english": "Fox", "native": "Vulpecula"},
+      "common_name": {
+        "english": "狐狸座",
+        "native": "狐狸座"
+      },
       "iau": "Vul"
     },
     {
       "id": "CON western UMi",
-      "lines": [[11767, 85822, 82080, 77055, 79822, 75097, 72607, 77055]],
+      "lines": [
+        [
+          11767,
+          85822,
+          82080,
+          77055,
+          79822,
+          75097,
+          72607,
+          77055
+        ]
+      ],
       "image": {
         "file": "illustrations/ursa-minor.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [15, 20], "hip": 11767},
-          {"pos": [193, 51], "hip": 59504},
-          {"pos": [93, 209], "hip": 79822}
+          {
+            "pos": [
+              15,
+              20
+            ],
+            "hip": 11767
+          },
+          {
+            "pos": [
+              193,
+              51
+            ],
+            "hip": 59504
+          },
+          {
+            "pos": [
+              93,
+              209
+            ],
+            "hip": 79822
+          }
         ]
       },
-      "common_name": {"english": "Little Bear", "native": "Ursa Minor"},
+      "common_name": {
+        "english": "小熊座",
+        "native": "小熊座"
+      },
       "iau": "UMi"
     },
     {
       "id": "CON western Phe",
-      "lines": [[5348, 5165, 2072, 5348], [5165, 7083, 8837, 5165, 6867, 2072, 2081, 765, 2072]],
+      "lines": [
+        [
+          5348,
+          5165,
+          2072,
+          5348
+        ],
+        [
+          5165,
+          7083,
+          8837,
+          5165,
+          6867,
+          2072,
+          2081,
+          765,
+          2072
+        ]
+      ],
       "image": {
         "file": "illustrations/phoenix.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [55, 243], "hip": 8837},
-          {"pos": [209, 15], "hip": 765},
-          {"pos": [229, 214], "hip": 5348}
+          {
+            "pos": [
+              55,
+              243
+            ],
+            "hip": 8837
+          },
+          {
+            "pos": [
+              209,
+              15
+            ],
+            "hip": 765
+          },
+          {
+            "pos": [
+              229,
+              214
+            ],
+            "hip": 5348
+          }
         ]
       },
-      "common_name": {"english": "Phoenix", "native": "Phoenix"},
+      "common_name": {
+        "english": "凤凰座",
+        "native": "凤凰座"
+      },
       "iau": "Phe"
     },
     {
       "id": "CON western Psc",
-      "lines": [[4889, 5742], [4889, 6193, 5742, 7097, 8198, 9487, 8833, 7884, 7007, 4906, 3760, 1645, 118268, 116771, 116928, 115738, 114971, 115830, 116771]],
+      "lines": [
+        [
+          4889,
+          5742
+        ],
+        [
+          4889,
+          6193,
+          5742,
+          7097,
+          8198,
+          9487,
+          8833,
+          7884,
+          7007,
+          4906,
+          3760,
+          1645,
+          118268,
+          116771,
+          116928,
+          115738,
+          114971,
+          115830,
+          116771
+        ]
+      ],
       "image": {
         "file": "illustrations/pisces.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [24, 104], "hip": 4889},
-          {"pos": [111, 489], "hip": 9487},
-          {"pos": [481, 155], "hip": 114971}
+          {
+            "pos": [
+              24,
+              104
+            ],
+            "hip": 4889
+          },
+          {
+            "pos": [
+              111,
+              489
+            ],
+            "hip": 9487
+          },
+          {
+            "pos": [
+              481,
+              155
+            ],
+            "hip": 114971
+          }
         ]
       },
-      "common_name": {"english": "Fishes", "native": "Pisces"},
+      "common_name": {
+        "english": "双鱼座",
+        "native": "双鱼座"
+      },
       "iau": "Psc"
     },
     {
       "id": "CON western PsA",
-      "lines": [[113368, 111954, 108661, 107608, 109422, 111188, 113246]],
+      "lines": [
+        [
+          113368,
+          111954,
+          108661,
+          107608,
+          109422,
+          111188,
+          113246
+        ]
+      ],
       "image": {
         "file": "illustrations/piscis-austrinus.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [190, 5], "hip": 113246},
-          {"pos": [82, 202], "hip": 107608},
-          {"pos": [236, 92], "hip": 111954}
+          {
+            "pos": [
+              190,
+              5
+            ],
+            "hip": 113246
+          },
+          {
+            "pos": [
+              82,
+              202
+            ],
+            "hip": 107608
+          },
+          {
+            "pos": [
+              236,
+              92
+            ],
+            "hip": 111954
+          }
         ]
       },
-      "common_name": {"english": "Southern Fish", "native": "Piscis Austrinus"},
+      "common_name": {
+        "english": "南鱼座",
+        "native": "南鱼座"
+      },
       "iau": "PsA"
     },
     {
       "id": "CON western Vol",
-      "lines": [[37504, 34481, 39794, 37504], [39794, 35228], [39794, 41312, 44382, 39794]],
+      "lines": [
+        [
+          37504,
+          34481,
+          39794,
+          37504
+        ],
+        [
+          39794,
+          35228
+        ],
+        [
+          39794,
+          41312,
+          44382,
+          39794
+        ]
+      ],
       "image": {
         "file": "illustrations/volans.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [55, 85], "hip": 44382},
-          {"pos": [210, 122], "hip": 35228},
-          {"pos": [207, 163], "hip": 34481}
+          {
+            "pos": [
+              55,
+              85
+            ],
+            "hip": 44382
+          },
+          {
+            "pos": [
+              210,
+              122
+            ],
+            "hip": 35228
+          },
+          {
+            "pos": [
+              207,
+              163
+            ],
+            "hip": 34481
+          }
         ]
       },
-      "common_name": {"english": "Flying Fish", "native": "Volans"},
+      "common_name": {
+        "english": "飞鱼座",
+        "native": "飞鱼座"
+      },
       "iau": "Vol"
     },
     {
       "id": "CON western Pup",
-      "lines": [[39757, 38146, 35264, 31685, 32768, 36377, 39429, 39757]],
-      "common_name": {"english": "Stern", "native": "Puppis"},
+      "lines": [
+        [
+          39757,
+          38146,
+          35264,
+          31685,
+          32768,
+          36377,
+          39429,
+          39757
+        ]
+      ],
+      "common_name": {
+        "english": "船尾座",
+        "native": "船尾座"
+      },
       "iau": "Pup"
     },
     {
       "id": "CON western Ret",
-      "lines": [[19780, 19921, 18597, 17440, 19780]],
+      "lines": [
+        [
+          19780,
+          19921,
+          18597,
+          17440,
+          19780
+        ]
+      ],
       "image": {
         "file": "illustrations/reticulum.webp",
-        "size": [128, 128],
+        "size": [
+          128,
+          128
+        ],
         "anchors": [
-          {"pos": [47, 56], "hip": 18597},
-          {"pos": [78, 88], "hip": 19780},
-          {"pos": [16, 111], "hip": 19921}
+          {
+            "pos": [
+              47,
+              56
+            ],
+            "hip": 18597
+          },
+          {
+            "pos": [
+              78,
+              88
+            ],
+            "hip": 19780
+          },
+          {
+            "pos": [
+              16,
+              111
+            ],
+            "hip": 19921
+          }
         ]
       },
-      "common_name": {"english": "Reticle", "native": "Reticulum"},
+      "common_name": {
+        "english": "网罟座",
+        "native": "网罟座"
+      },
       "iau": "Ret"
     },
     {
       "id": "CON western Sgr",
-      "lines": [[89931, 90496], [89642, 90185, 88635, 87072], [88635, 89931, 90185, 93506, 92041, 89931], [92041, 90496, 89341], [93506, 93864, 92855, 92041], [92855, 93085, 93683, 94820, 95168], [93864, 96406, 98688, 98412, 98032, 95347], [98032, 95294]],
+      "lines": [
+        [
+          89931,
+          90496
+        ],
+        [
+          89642,
+          90185,
+          88635,
+          87072
+        ],
+        [
+          88635,
+          89931,
+          90185,
+          93506,
+          92041,
+          89931
+        ],
+        [
+          92041,
+          90496,
+          89341
+        ],
+        [
+          93506,
+          93864,
+          92855,
+          92041
+        ],
+        [
+          92855,
+          93085,
+          93683,
+          94820,
+          95168
+        ],
+        [
+          93864,
+          96406,
+          98688,
+          98412,
+          98032,
+          95347
+        ],
+        [
+          98032,
+          95294
+        ]
+      ],
       "image": {
         "file": "illustrations/sagittarius.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [96, 82], "hip": 95168},
-          {"pos": [307, 492], "hip": 95294},
-          {"pos": [506, 100], "hip": 87072}
+          {
+            "pos": [
+              96,
+              82
+            ],
+            "hip": 95168
+          },
+          {
+            "pos": [
+              307,
+              492
+            ],
+            "hip": 95294
+          },
+          {
+            "pos": [
+              506,
+              100
+            ],
+            "hip": 87072
+          }
         ]
       },
-      "common_name": {"english": "Archer", "native": "Sagittarius"},
+      "common_name": {
+        "english": "人马座",
+        "native": "人马座"
+      },
       "iau": "Sgr"
     },
     {
       "id": "CON western Sco",
-      "lines": [[85927, 86670, 87073, 86228, 84143, 82671, 82514, 82396, 81266, 80763, 78401], [80763, 78265], [80763, 78820]],
+      "lines": [
+        [
+          85927,
+          86670,
+          87073,
+          86228,
+          84143,
+          82671,
+          82514,
+          82396,
+          81266,
+          80763,
+          78401
+        ],
+        [
+          80763,
+          78265
+        ],
+        [
+          80763,
+          78820
+        ]
+      ],
       "image": {
         "file": "illustrations/scorpius.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [447, 29], "hip": 78820},
-          {"pos": [62, 365], "hip": 85927},
-          {"pos": [217, 462], "hip": 82729}
+          {
+            "pos": [
+              447,
+              29
+            ],
+            "hip": 78820
+          },
+          {
+            "pos": [
+              62,
+              365
+            ],
+            "hip": 85927
+          },
+          {
+            "pos": [
+              217,
+              462
+            ],
+            "hip": 82729
+          }
         ]
       },
-      "common_name": {"english": "Scorpion", "native": "Scorpius"},
+      "common_name": {
+        "english": "天蝎座",
+        "native": "天蝎座"
+      },
       "iau": "Sco"
     },
     {
       "id": "CON western Ser",
-      "lines": [[77516, 77622, 77070, 76276, 77233, 78072, 77450, 77233], [92946, 89962, 86565, 86263, 84880]],
-      "common_name": {"english": "Serpent", "native": "Serpens"},
+      "lines": [
+        [
+          77516,
+          77622,
+          77070,
+          76276,
+          77233,
+          78072,
+          77450,
+          77233
+        ],
+        [
+          92946,
+          89962,
+          86565,
+          86263,
+          84880
+        ]
+      ],
+      "common_name": {
+        "english": "巨蛇座",
+        "native": "巨蛇座"
+      },
       "iau": "Ser"
     },
     {
       "id": "CON western Sex",
-      "lines": [[51437, 49641]],
+      "lines": [
+        [
+          51437,
+          49641
+        ]
+      ],
       "image": {
         "file": "illustrations/sextans.webp",
-        "size": [128, 128],
+        "size": [
+          128,
+          128
+        ],
         "anchors": [
-          {"pos": [26, 54], "hip": 51437},
-          {"pos": [68, 36], "hip": 49641},
-          {"pos": [118, 84], "hip": 48437}
+          {
+            "pos": [
+              26,
+              54
+            ],
+            "hip": 51437
+          },
+          {
+            "pos": [
+              68,
+              36
+            ],
+            "hip": 49641
+          },
+          {
+            "pos": [
+              118,
+              84
+            ],
+            "hip": 48437
+          }
         ]
       },
-      "common_name": {"english": "Sextant", "native": "Sextans"},
+      "common_name": {
+        "english": "六分仪座",
+        "native": "六分仪座"
+      },
       "iau": "Sex"
     },
     {
       "id": "CON western Men",
-      "lines": [[25918, 21949]],
+      "lines": [
+        [
+          25918,
+          21949
+        ]
+      ],
       "image": {
         "file": "illustrations/mensa.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [100, 67], "hip": 21949},
-          {"pos": [179, 136], "hip": 25918},
-          {"pos": [54, 183], "hip": 29134}
+          {
+            "pos": [
+              100,
+              67
+            ],
+            "hip": 21949
+          },
+          {
+            "pos": [
+              179,
+              136
+            ],
+            "hip": 25918
+          },
+          {
+            "pos": [
+              54,
+              183
+            ],
+            "hip": 29134
+          }
         ]
       },
-      "common_name": {"english": "Table Mountain", "native": "Mensa"},
+      "common_name": {
+        "english": "山案座",
+        "native": "山案座"
+      },
       "iau": "Men"
     },
     {
       "id": "CON western Tau",
-      "lines": [[25428, 21881, 20889], [21421, 26451], [20205, 20455], [20205, 18724, 15900], [21421, 20889], [21421, 20894, 20205], [20889, 20648, 20455, 17847]],
+      "lines": [
+        [
+          25428,
+          21881,
+          20889
+        ],
+        [
+          21421,
+          26451
+        ],
+        [
+          20205,
+          20455
+        ],
+        [
+          20205,
+          18724,
+          15900
+        ],
+        [
+          21421,
+          20889
+        ],
+        [
+          21421,
+          20894,
+          20205
+        ],
+        [
+          20889,
+          20648,
+          20455,
+          17847
+        ]
+      ],
       "image": {
         "file": "illustrations/taurus.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [13, 92], "hip": 26451},
-          {"pos": [399, 438], "hip": 15900},
-          {"pos": [382, 192], "hip": 17847}
+          {
+            "pos": [
+              13,
+              92
+            ],
+            "hip": 26451
+          },
+          {
+            "pos": [
+              399,
+              438
+            ],
+            "hip": 15900
+          },
+          {
+            "pos": [
+              382,
+              192
+            ],
+            "hip": 17847
+          }
         ]
       },
-      "common_name": {"english": "Bull", "native": "Taurus"},
+      "common_name": {
+        "english": "金牛座",
+        "native": "金牛座"
+      },
       "iau": "Tau"
     },
     {
       "id": "CON western Tel",
-      "lines": [[90568, 90422]],
+      "lines": [
+        [
+          90568,
+          90422
+        ]
+      ],
       "image": {
         "file": "illustrations/telescopium.webp",
-        "size": [128, 128],
+        "size": [
+          128,
+          128
+        ],
         "anchors": [
-          {"pos": [30, 66], "hip": 91589},
-          {"pos": [101, 40], "hip": 90422},
-          {"pos": [106, 92], "hip": 90568}
+          {
+            "pos": [
+              30,
+              66
+            ],
+            "hip": 91589
+          },
+          {
+            "pos": [
+              101,
+              40
+            ],
+            "hip": 90422
+          },
+          {
+            "pos": [
+              106,
+              92
+            ],
+            "hip": 90568
+          }
         ]
       },
-      "common_name": {"english": "Telescope", "native": "Telescopium"},
+      "common_name": {
+        "english": "望远镜座",
+        "native": "望远镜座"
+      },
       "iau": "Tel"
     },
     {
       "id": "CON western Tuc",
-      "lines": [[110130, 114996, 1599], [114996, 2484]],
+      "lines": [
+        [
+          110130,
+          114996,
+          1599
+        ],
+        [
+          114996,
+          2484
+        ]
+      ],
       "image": {
         "file": "illustrations/tucana.webp",
-        "size": [256, 256],
+        "size": [
+          256,
+          256
+        ],
         "anchors": [
-          {"pos": [53, 121], "hip": 2484},
-          {"pos": [154, 86], "hip": 114996},
-          {"pos": [224, 141], "hip": 110130}
+          {
+            "pos": [
+              53,
+              121
+            ],
+            "hip": 2484
+          },
+          {
+            "pos": [
+              154,
+              86
+            ],
+            "hip": 114996
+          },
+          {
+            "pos": [
+              224,
+              141
+            ],
+            "hip": 110130
+          }
         ]
       },
-      "common_name": {"english": "Toucan", "native": "Tucana"},
+      "common_name": {
+        "english": "杜鹃座",
+        "native": "杜鹃座"
+      },
       "iau": "Tuc"
     },
     {
       "id": "CON western Tri",
-      "lines": [[10670, 10064, 8796, 10670]],
+      "lines": [
+        [
+          10670,
+          10064,
+          8796,
+          10670
+        ]
+      ],
       "image": {
         "file": "illustrations/triangulum.webp",
-        "size": [128, 128],
+        "size": [
+          128,
+          128
+        ],
         "anchors": [
-          {"pos": [16, 42], "hip": 10064},
-          {"pos": [13, 70], "hip": 10559},
-          {"pos": [97, 78], "hip": 8796}
+          {
+            "pos": [
+              16,
+              42
+            ],
+            "hip": 10064
+          },
+          {
+            "pos": [
+              13,
+              70
+            ],
+            "hip": 10559
+          },
+          {
+            "pos": [
+              97,
+              78
+            ],
+            "hip": 8796
+          }
         ]
       },
-      "common_name": {"english": "Triangle", "native": "Triangulum"},
+      "common_name": {
+        "english": "三角座",
+        "native": "三角座"
+      },
       "iau": "Tri"
     },
     {
       "id": "CON western Tra",
-      "lines": [[82273, 74946, 77952, 82273]],
+      "lines": [
+        [
+          82273,
+          74946,
+          77952,
+          82273
+        ]
+      ],
       "image": {
         "file": "illustrations/triangulum-australe.webp",
-        "size": [128, 128],
+        "size": [
+          128,
+          128
+        ],
         "anchors": [
-          {"pos": [26, 12], "hip": 77952},
-          {"pos": [108, 15], "hip": 74946},
-          {"pos": [60, 106], "hip": 82273}
+          {
+            "pos": [
+              26,
+              12
+            ],
+            "hip": 77952
+          },
+          {
+            "pos": [
+              108,
+              15
+            ],
+            "hip": 74946
+          },
+          {
+            "pos": [
+              60,
+              106
+            ],
+            "hip": 82273
+          }
         ]
       },
-      "common_name": {"english": "Southern Triangle", "native": "Triangulum Australe"},
+      "common_name": {
+        "english": "南三角座",
+        "native": "南三角座"
+      },
       "iau": "Tra"
     },
     {
       "id": "CON western Aqr",
-      "lines": [[106278, 109074, 110395, 110960, 111497, 112961, 114855, 115438], [109074, 110003, 109139], [110003, 111123, 112716, 113136, 114341], [102618, 106278]],
+      "lines": [
+        [
+          106278,
+          109074,
+          110395,
+          110960,
+          111497,
+          112961,
+          114855,
+          115438
+        ],
+        [
+          109074,
+          110003,
+          109139
+        ],
+        [
+          110003,
+          111123,
+          112716,
+          113136,
+          114341
+        ],
+        [
+          102618,
+          106278
+        ]
+      ],
       "image": {
         "file": "illustrations/aquarius.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [144, 464], "hip": 115438},
-          {"pos": [179, 98], "hip": 109074},
-          {"pos": [465, 49], "hip": 102618}
+          {
+            "pos": [
+              144,
+              464
+            ],
+            "hip": 115438
+          },
+          {
+            "pos": [
+              179,
+              98
+            ],
+            "hip": 109074
+          },
+          {
+            "pos": [
+              465,
+              49
+            ],
+            "hip": 102618
+          }
         ]
       },
-      "common_name": {"english": "Water Bearer", "native": "Aquarius"},
+      "common_name": {
+        "english": "宝瓶座",
+        "native": "宝瓶座"
+      },
       "iau": "Aqr"
     },
     {
       "id": "CON western Vir",
-      "lines": [[57380, 60030, 61941, 65474, 69427, 69701, 71957], [65474, 66249, 68520, 72220], [66249, 63090, 63608], [63090, 61941]],
+      "lines": [
+        [
+          57380,
+          60030,
+          61941,
+          65474,
+          69427,
+          69701,
+          71957
+        ],
+        [
+          65474,
+          66249,
+          68520,
+          72220
+        ],
+        [
+          66249,
+          63090,
+          63608
+        ],
+        [
+          63090,
+          61941
+        ]
+      ],
       "image": {
         "file": "illustrations/virgo.webp",
-        "size": [512, 512],
+        "size": [
+          512,
+          512
+        ],
         "anchors": [
-          {"pos": [65, 389], "hip": 72220},
-          {"pos": [454, 57], "hip": 57380},
-          {"pos": [338, 382], "hip": 65474}
+          {
+            "pos": [
+              65,
+              389
+            ],
+            "hip": 72220
+          },
+          {
+            "pos": [
+              454,
+              57
+            ],
+            "hip": 57380
+          },
+          {
+            "pos": [
+              338,
+              382
+            ],
+            "hip": 65474
+          }
         ]
       },
-      "common_name": {"english": "Maiden", "native": "Virgo"},
+      "common_name": {
+        "english": "室女座",
+        "native": "室女座"
+      },
       "iau": "Vir"
     },
     {
       "id": "CON western Vel",
-      "lines": [[39953, 42536, 42913, 45941, 48774, 52727, 51986, 50191, 46651, 44816, 39953]],
-      "common_name": {"english": "Sails", "native": "Vela"},
+      "lines": [
+        [
+          39953,
+          42536,
+          42913,
+          45941,
+          48774,
+          52727,
+          51986,
+          50191,
+          46651,
+          44816,
+          39953
+        ]
+      ],
+      "common_name": {
+        "english": "船帆座",
+        "native": "船帆座"
+      },
       "iau": "Vel"
     }
   ],
@@ -2081,5 +5539,3349 @@
     "412:411 M+ 20:34:00 +19:30:00 20:34:00 +20:30:00 VUL DEL",
     "410:690 M+ 20:15:00 +20:30:00 20:15:00 +21:15:00 VUL SGE",
     "687:686 M+ 19:15:00 +19:10:00 19:15:00 +21:05:00 VUL SGE"
-  ]
+  ],
+  "common_names": {
+    "HIP 32349": [
+      {
+        "english": "天狼星",
+        "native": "天狼星"
+      }
+    ],
+    "HIP 30438": [
+      {
+        "english": "老人星",
+        "native": "老人星"
+      }
+    ],
+    "HIP 71683": [
+      {
+        "english": "南门二",
+        "native": "南门二"
+      }
+    ],
+    "HIP 69673": [
+      {
+        "english": "大角星",
+        "native": "大角星"
+      }
+    ],
+    "HIP 91262": [
+      {
+        "english": "织女星",
+        "native": "织女星"
+      }
+    ],
+    "HIP 24608": [
+      {
+        "english": "五车二",
+        "native": "五车二"
+      }
+    ],
+    "HIP 24436": [
+      {
+        "english": "参宿七",
+        "native": "参宿七"
+      }
+    ],
+    "HIP 37279": [
+      {
+        "english": "南河三",
+        "native": "南河三"
+      }
+    ],
+    "HIP 7588": [
+      {
+        "english": "水委一",
+        "native": "水委一"
+      }
+    ],
+    "HIP 27989": [
+      {
+        "english": "参宿四",
+        "native": "参宿四"
+      }
+    ],
+    "HIP 68702": [
+      {
+        "english": "马腹一",
+        "native": "马腹一"
+      }
+    ],
+    "HIP 97649": [
+      {
+        "english": "牛郎星",
+        "native": "牛郎星"
+      }
+    ],
+    "HIP 60718": [
+      {
+        "english": "十字架二",
+        "native": "十字架二"
+      }
+    ],
+    "HIP 21421": [
+      {
+        "english": "毕宿五",
+        "native": "毕宿五"
+      }
+    ],
+    "HIP 80763": [
+      {
+        "english": "心宿二",
+        "native": "心宿二"
+      }
+    ],
+    "HIP 65474": [
+      {
+        "english": "角宿一",
+        "native": "角宿一"
+      }
+    ],
+    "HIP 37826": [
+      {
+        "english": "北河三",
+        "native": "北河三"
+      }
+    ],
+    "HIP 113368": [
+      {
+        "english": "北落师门",
+        "native": "北落师门"
+      }
+    ],
+    "HIP 102098": [
+      {
+        "english": "天津四",
+        "native": "天津四"
+      }
+    ],
+    "HIP 62434": [
+      {
+        "english": "十字架三",
+        "native": "十字架三"
+      }
+    ],
+    "HIP 49669": [
+      {
+        "english": "轩辕十四",
+        "native": "轩辕十四"
+      }
+    ],
+    "HIP 33579": [
+      {
+        "english": "弧矢七",
+        "native": "弧矢七"
+      }
+    ],
+    "HIP 36850": [
+      {
+        "english": "北河二",
+        "native": "北河二"
+      }
+    ],
+    "HIP 61084": [
+      {
+        "english": "十字架一",
+        "native": "十字架一"
+      }
+    ],
+    "HIP 85927": [
+      {
+        "english": "尾宿八",
+        "native": "尾宿八"
+      }
+    ],
+    "HIP 25336": [
+      {
+        "english": "参宿五",
+        "native": "参宿五"
+      }
+    ],
+    "HIP 25428": [
+      {
+        "english": "五车五",
+        "native": "五车五"
+      }
+    ],
+    "HIP 45238": [
+      {
+        "english": "南船五",
+        "native": "南船五"
+      }
+    ],
+    "HIP 26311": [
+      {
+        "english": "参宿二",
+        "native": "参宿二"
+      }
+    ],
+    "HIP 109268": [
+      {
+        "english": "鹤一",
+        "native": "鹤一"
+      }
+    ],
+    "HIP 26727": [
+      {
+        "english": "参宿一",
+        "native": "参宿一"
+      }
+    ],
+    "HIP 62956": [
+      {
+        "english": "玉衡",
+        "native": "玉衡"
+      }
+    ],
+    "HIP 54061": [
+      {
+        "english": "天枢",
+        "native": "天枢"
+      }
+    ],
+    "HIP 15863": [
+      {
+        "english": "天船三",
+        "native": "天船三"
+      }
+    ],
+    "HIP 34444": [
+      {
+        "english": "弧矢一",
+        "native": "弧矢一"
+      }
+    ],
+    "HIP 86228": [
+      {
+        "english": "尾宿五",
+        "native": "尾宿五"
+      }
+    ],
+    "HIP 90185": [
+      {
+        "english": "箕宿三",
+        "native": "箕宿三"
+      }
+    ],
+    "HIP 41037": [
+      {
+        "english": "海石一",
+        "native": "海石一"
+      }
+    ],
+    "HIP 67301": [
+      {
+        "english": "摇光",
+        "native": "摇光"
+      }
+    ],
+    "HIP 28360": [
+      {
+        "english": "五车三",
+        "native": "五车三"
+      }
+    ],
+    "HIP 82273": [
+      {
+        "english": "三角形三",
+        "native": "三角形三"
+      }
+    ],
+    "HIP 31681": [
+      {
+        "english": "井宿三",
+        "native": "井宿三"
+      }
+    ],
+    "HIP 100751": [
+      {
+        "english": "孔雀十一",
+        "native": "孔雀十一"
+      }
+    ],
+    "HIP 42913": [
+      {
+        "english": "天社一",
+        "native": "天社一"
+      }
+    ],
+    "HIP 30324": [
+      {
+        "english": "军市一",
+        "native": "军市一"
+      }
+    ],
+    "HIP 11767": [
+      {
+        "english": "北极星",
+        "native": "北极星"
+      }
+    ],
+    "HIP 46390": [
+      {
+        "english": "星宿一",
+        "native": "星宿一"
+      }
+    ],
+    "HIP 25930": [
+      {
+        "english": "参宿三",
+        "native": "参宿三"
+      }
+    ],
+    "HIP 3179": [
+      {
+        "english": "王良四",
+        "native": "王良四"
+      }
+    ],
+    "HIP 9640": [
+      {
+        "english": "天大将军一",
+        "native": "天大将军一"
+      }
+    ],
+    "HIP 3419": [
+      {
+        "english": "土司空",
+        "native": "土司空"
+      }
+    ],
+    "HIP 92855": [
+      {
+        "english": "斗宿四",
+        "native": "斗宿四"
+      }
+    ],
+    "HIP 68933": [
+      {
+        "english": "库楼三",
+        "native": "库楼三"
+      }
+    ],
+    "HIP 5447": [
+      {
+        "english": "奎宿九",
+        "native": "奎宿九"
+      }
+    ],
+    "HIP 677": [
+      {
+        "english": "壁宿二",
+        "native": "壁宿二"
+      }
+    ],
+    "HIP 86032": [
+      {
+        "english": "候",
+        "native": "候"
+      }
+    ],
+    "HIP 72607": [
+      {
+        "english": "北极二",
+        "native": "北极二"
+      }
+    ],
+    "HIP 27366": [
+      {
+        "english": "参宿六",
+        "native": "参宿六"
+      }
+    ],
+    "HIP 57632": [
+      {
+        "english": "五帝座一",
+        "native": "五帝座一"
+      }
+    ],
+    "HIP 14576": [
+      {
+        "english": "大陵五",
+        "native": "大陵五"
+      }
+    ],
+    "HIP 112122": [
+      {
+        "english": "鹤二",
+        "native": "鹤二"
+      }
+    ],
+    "HIP 61932": [
+      {
+        "english": "库楼七",
+        "native": "库楼七"
+      }
+    ],
+    "HIP 45556": [
+      {
+        "english": "海石二",
+        "native": "海石二"
+      }
+    ],
+    "HIP 44816": [
+      {
+        "english": "天记",
+        "native": "天记"
+      }
+    ],
+    "HIP 76267": [
+      {
+        "english": "贯索四",
+        "native": "贯索四"
+      }
+    ],
+    "HIP 65378": [
+      {
+        "english": "开阳",
+        "native": "开阳"
+      }
+    ],
+    "HIP 65477": [
+      {
+        "english": "辅",
+        "native": "辅"
+      }
+    ],
+    "HIP 100453": [
+      {
+        "english": "天津一",
+        "native": "天津一"
+      }
+    ],
+    "HIP 87833": [
+      {
+        "english": "天棓四",
+        "native": "天棓四"
+      }
+    ],
+    "HIP 39429": [
+      {
+        "english": "弧矢增二十二",
+        "native": "弧矢增二十二"
+      }
+    ],
+    "HIP 746": [
+      {
+        "english": "王良一",
+        "native": "王良一"
+      }
+    ],
+    "HIP 78401": [
+      {
+        "english": "房宿三",
+        "native": "房宿三"
+      }
+    ],
+    "HIP 82396": [
+      {
+        "english": "尾宿三",
+        "native": "尾宿三"
+      }
+    ],
+    "HIP 53910": [
+      {
+        "english": "天璇",
+        "native": "天璇"
+      }
+    ],
+    "HIP 72105": [
+      {
+        "english": "梗河一",
+        "native": "梗河一"
+      }
+    ],
+    "HIP 107315": [
+      {
+        "english": "危宿三",
+        "native": "危宿三"
+      }
+    ],
+    "HIP 2081": [
+      {
+        "english": "火鸟六",
+        "native": "火鸟六"
+      }
+    ],
+    "HIP 58001": [
+      {
+        "english": "天玑",
+        "native": "天玑"
+      }
+    ],
+    "HIP 84012": [
+      {
+        "english": "宋",
+        "native": "宋"
+      }
+    ],
+    "HIP 113881": [
+      {
+        "english": "室宿二",
+        "native": "室宿二"
+      }
+    ],
+    "HIP 35904": [
+      {
+        "english": "弧矢二",
+        "native": "弧矢二"
+      }
+    ],
+    "HIP 113963": [
+      {
+        "english": "室宿一",
+        "native": "室宿一"
+      }
+    ],
+    "HIP 59803": [
+      {
+        "english": "轸宿一",
+        "native": "轸宿一"
+      }
+    ],
+    "HIP 78820": [
+      {
+        "english": "房宿四",
+        "native": "房宿四"
+      }
+    ],
+    "HIP 105199": [
+      {
+        "english": "天钩五",
+        "native": "天钩五"
+      }
+    ],
+    "HIP 6686": [
+      {
+        "english": "阁道三",
+        "native": "阁道三"
+      }
+    ],
+    "HIP 23875": [
+      {
+        "english": "玉井三",
+        "native": "玉井三"
+      }
+    ],
+    "HIP 9884": [
+      {
+        "english": "娄宿三",
+        "native": "娄宿三"
+      }
+    ],
+    "HIP 77070": [
+      {
+        "english": "蜀",
+        "native": "蜀"
+      }
+    ],
+    "HIP 67927": [
+      {
+        "english": "右摄提一",
+        "native": "右摄提一"
+      }
+    ],
+    "HIP 89931": [
+      {
+        "english": "箕宿二",
+        "native": "箕宿二"
+      }
+    ],
+    "HIP 90496": [
+      {
+        "english": "箕宿一",
+        "native": "箕宿一"
+      }
+    ],
+    "HIP 93506": [
+      {
+        "english": "斗宿六",
+        "native": "斗宿六"
+      }
+    ],
+    "HIP 85696": [
+      {
+        "english": "尾宿九",
+        "native": "尾宿九"
+      }
+    ],
+    "HIP 80112": [
+      {
+        "english": "心宿一",
+        "native": "心宿一"
+      }
+    ],
+    "HIP 74785": [
+      {
+        "english": "氐宿四",
+        "native": "氐宿四"
+      }
+    ],
+    "HIP 72622": [
+      {
+        "english": "氐宿一",
+        "native": "氐宿一"
+      }
+    ],
+    "HIP 63608": [
+      {
+        "english": "东次将",
+        "native": "东次将"
+      }
+    ],
+    "HIP 61941": [
+      {
+        "english": "东上相",
+        "native": "东上相"
+      }
+    ],
+    "HIP 50583": [
+      {
+        "english": "轩辕十二",
+        "native": "轩辕十二"
+      }
+    ],
+    "HIP 54872": [
+      {
+        "english": "西上相",
+        "native": "西上相"
+      }
+    ],
+    "HIP 54879": [
+      {
+        "english": "西次相",
+        "native": "西次相"
+      }
+    ],
+    "HIP 75097": [
+      {
+        "english": "北极一",
+        "native": "北极一"
+      }
+    ],
+    "HIP 68756": [
+      {
+        "english": "右枢",
+        "native": "右枢"
+      }
+    ],
+    "HIP 85670": [
+      {
+        "english": "天棓三",
+        "native": "天棓三"
+      }
+    ],
+    "HIP 94376": [
+      {
+        "english": "天厨一",
+        "native": "天厨一"
+      }
+    ],
+    "HIP 95947": [
+      {
+        "english": "辇道增七",
+        "native": "辇道增七"
+      }
+    ],
+    "HIP 97165": [
+      {
+        "english": "天津二",
+        "native": "天津二"
+      }
+    ],
+    "HIP 97278": [
+      {
+        "english": "河鼓三",
+        "native": "河鼓三"
+      }
+    ],
+    "HIP 98036": [
+      {
+        "english": "河鼓二",
+        "native": "河鼓二"
+      }
+    ],
+    "HIP 1067": [
+      {
+        "english": "壁宿一",
+        "native": "壁宿一"
+      }
+    ],
+    "HIP 8903": [
+      {
+        "english": "娄宿二",
+        "native": "娄宿二"
+      }
+    ],
+    "HIP 14135": [
+      {
+        "english": "天囷一",
+        "native": "天囷一"
+      }
+    ],
+    "HIP 10826": [
+      {
+        "english": "蒭藁增二",
+        "native": "蒭藁增二"
+      }
+    ],
+    "HIP 8645": [
+      {
+        "english": "天仓四",
+        "native": "天仓四"
+      }
+    ],
+    "HIP 59774": [
+      {
+        "english": "天权",
+        "native": "天权"
+      }
+    ],
+    "HIP 63125": [
+      {
+        "english": "常陈一",
+        "native": "常陈一"
+      }
+    ],
+    "HIP 84345": [
+      {
+        "english": "帝座",
+        "native": "帝座"
+      }
+    ],
+    "HIP 80816": [
+      {
+        "english": "河中",
+        "native": "河中"
+      }
+    ],
+    "HIP 86742": [
+      {
+        "english": "宗正一",
+        "native": "宗正一"
+      }
+    ],
+    "HIP 109074": [
+      {
+        "english": "危宿一",
+        "native": "危宿一"
+      }
+    ],
+    "HIP 106278": [
+      {
+        "english": "虚宿一",
+        "native": "虚宿一"
+      }
+    ],
+    "HIP 113136": [
+      {
+        "english": "羽林军二十六",
+        "native": "羽林军二十六"
+      }
+    ],
+    "HIP 107556": [
+      {
+        "english": "垒壁阵四",
+        "native": "垒壁阵四"
+      }
+    ],
+    "HIP 100345": [
+      {
+        "english": "牛宿一",
+        "native": "牛宿一"
+      }
+    ],
+    "HIP 106032": [
+      {
+        "english": "天钩四",
+        "native": "天钩四"
+      }
+    ],
+    "HIP 116727": [
+      {
+        "english": "少卫增八",
+        "native": "少卫增八"
+      }
+    ],
+    "HIP 17702": [
+      {
+        "english": "昴宿六",
+        "native": "昴宿六"
+      }
+    ],
+    "HIP 17847": [
+      {
+        "english": "昴宿七",
+        "native": "昴宿七"
+      }
+    ],
+    "HIP 17489": [
+      {
+        "english": "昴宿一",
+        "native": "昴宿一"
+      }
+    ],
+    "HIP 17573": [
+      {
+        "english": "昴宿四",
+        "native": "昴宿四"
+      }
+    ],
+    "HIP 17608": [
+      {
+        "english": "昴宿五",
+        "native": "昴宿五"
+      }
+    ],
+    "HIP 17531": [
+      {
+        "english": "昴宿二",
+        "native": "昴宿二"
+      }
+    ],
+    "HIP 25985": [
+      {
+        "english": "厕一",
+        "native": "厕一"
+      }
+    ],
+    "HIP 25606": [
+      {
+        "english": "厕二",
+        "native": "厕二"
+      }
+    ],
+    "HIP 26634": [
+      {
+        "english": "丈人一",
+        "native": "丈人一"
+      }
+    ],
+    "HIP 27628": [
+      {
+        "english": "丈人二",
+        "native": "丈人二"
+      }
+    ],
+    "HIP 18543": [
+      {
+        "english": "天苑一",
+        "native": "天苑一"
+      }
+    ],
+    "HIP 13847": [
+      {
+        "english": "天园六",
+        "native": "天园六"
+      }
+    ],
+    "HIP 32246": [
+      {
+        "english": "井宿五",
+        "native": "井宿五"
+      }
+    ],
+    "HIP 30343": [
+      {
+        "english": "井宿一",
+        "native": "井宿一"
+      }
+    ],
+    "HIP 35550": [
+      {
+        "english": "天樽二",
+        "native": "天樽二"
+      }
+    ],
+    "HIP 34088": [
+      {
+        "english": "井宿七",
+        "native": "井宿七"
+      }
+    ],
+    "HIP 36188": [
+      {
+        "english": "南河二",
+        "native": "南河二"
+      }
+    ],
+    "HIP 53740": [
+      {
+        "english": "翼宿一",
+        "native": "翼宿一"
+      }
+    ],
+    "HIP 60965": [
+      {
+        "english": "轸宿三",
+        "native": "轸宿三"
+      }
+    ],
+    "HIP 61359": [
+      {
+        "english": "轸宿四",
+        "native": "轸宿四"
+      }
+    ],
+    "HIP 59316": [
+      {
+        "english": "轸宿二",
+        "native": "轸宿二"
+      }
+    ],
+    "HIP 8886": [
+      {
+        "english": "阁道二",
+        "native": "阁道二"
+      }
+    ],
+    "HIP 4427": [
+      {
+        "english": "策",
+        "native": "策"
+      }
+    ],
+    "HIP 23015": [
+      {
+        "english": "五车一",
+        "native": "五车一"
+      }
+    ],
+    "HIP 9487": [
+      {
+        "english": "外屏七",
+        "native": "外屏七"
+      }
+    ],
+    "HIP 101958": [
+      {
+        "english": "瓠瓜一",
+        "native": "瓠瓜一"
+      }
+    ],
+    "HIP 101769": [
+      {
+        "english": "瓠瓜四",
+        "native": "瓠瓜四"
+      }
+    ],
+    "HIP 96757": [
+      {
+        "english": "左旗一",
+        "native": "左旗一"
+      }
+    ],
+    "HIP 75458": [
+      {
+        "english": "左枢",
+        "native": "左枢"
+      }
+    ],
+    "HIP 70890": [
+      {
+        "english": "比邻星",
+        "native": "比邻星"
+      }
+    ],
+    "HIP 42911": [
+      {
+        "english": "柳宿增十",
+        "native": "柳宿增十"
+      }
+    ],
+    "HIP 44066": [
+      {
+        "english": "柳宿增三",
+        "native": "柳宿增三"
+      }
+    ],
+    "HIP 54539": [
+      {
+        "english": "三台上台一",
+        "native": "三台上台一"
+      }
+    ],
+    "HIP 50372": [
+      {
+        "english": "三台中台一",
+        "native": "三台中台一"
+      }
+    ],
+    "HIP 55203": [
+      {
+        "english": "三台下台一",
+        "native": "三台下台一"
+      }
+    ],
+    "HIP 46733": [
+      {
+        "english": "内阶一",
+        "native": "内阶一"
+      }
+    ],
+    "HIP 73555": [
+      {
+        "english": "七公增五",
+        "native": "七公增五"
+      }
+    ],
+    "HIP 71075": [
+      {
+        "english": "招摇",
+        "native": "招摇"
+      }
+    ],
+    "HIP 48455": [
+      {
+        "english": "轩辕九",
+        "native": "轩辕九"
+      }
+    ],
+    "HIP 50335": [
+      {
+        "english": "轩辕十一",
+        "native": "轩辕十一"
+      }
+    ],
+    "HIP 57757": [
+      {
+        "english": "右执法",
+        "native": "右执法"
+      }
+    ],
+    "HIP 66249": [
+      {
+        "english": "角宿二",
+        "native": "角宿二"
+      }
+    ],
+    "HIP 63090": [
+      {
+        "english": "东次相",
+        "native": "东次相"
+      }
+    ],
+    "HIP 69701": [
+      {
+        "english": "亢宿一",
+        "native": "亢宿一"
+      }
+    ],
+    "HIP 73714": [
+      {
+        "english": "氐宿三",
+        "native": "氐宿三"
+      }
+    ],
+    "HIP 94141": [
+      {
+        "english": "建一",
+        "native": "建一"
+      }
+    ],
+    "HIP 89341": [
+      {
+        "english": "斗宿二",
+        "native": "斗宿二"
+      }
+    ],
+    "HIP 110960": [
+      {
+        "english": "坟墓一",
+        "native": "坟墓一"
+      }
+    ],
+    "HIP 102618": [
+      {
+        "english": "女宿一",
+        "native": "女宿一"
+      }
+    ],
+    "HIP 112158": [
+      {
+        "english": "离宫四",
+        "native": "离宫四"
+      }
+    ],
+    "HIP 112029": [
+      {
+        "english": "雷电一",
+        "native": "雷电一"
+      }
+    ],
+    "HIP 8832": [
+      {
+        "english": "娄宿一",
+        "native": "娄宿一"
+      }
+    ],
+    "HIP 30122": [
+      {
+        "english": "孙增一",
+        "native": "孙增一"
+      }
+    ],
+    "HIP 34045": [
+      {
+        "english": "天狼增四",
+        "native": "天狼增四"
+      }
+    ],
+    "HIP 102488": [
+      {
+        "english": "天津九",
+        "native": "天津九"
+      }
+    ],
+    "HIP 107259": [
+      {
+        "english": "造父四",
+        "native": "造父四"
+      }
+    ],
+    "HIP 61585": [
+      {
+        "english": "十字架四",
+        "native": "十字架四"
+      }
+    ],
+    "HIP 110395": [
+      {
+        "english": "羽林军二十九",
+        "native": "羽林军二十九"
+      }
+    ],
+    "HIP 106985": [
+      {
+        "english": "垒壁阵三",
+        "native": "垒壁阵三"
+      }
+    ],
+    "HIP 99473": [
+      {
+        "english": "天桴一",
+        "native": "天桴一"
+      }
+    ],
+    "HIP 95501": [
+      {
+        "english": "右旗三",
+        "native": "右旗三"
+      }
+    ],
+    "HIP 104987": [
+      {
+        "english": "司非一",
+        "native": "司非一"
+      }
+    ],
+    "HIP 104732": [
+      {
+        "english": "天津八",
+        "native": "天津八"
+      }
+    ],
+    "HIP 92420": [
+      {
+        "english": "渐台二",
+        "native": "渐台二"
+      }
+    ],
+    "HIP 91971": [
+      {
+        "english": "渐台三",
+        "native": "渐台三"
+      }
+    ],
+    "HIP 84143": [
+      {
+        "english": "天市右垣一",
+        "native": "天市右垣一"
+      }
+    ],
+    "HIP 81266": [
+      {
+        "english": "天市右垣七",
+        "native": "天市右垣七"
+      }
+    ],
+    "HIP 81377": [
+      {
+        "english": "天市右垣八",
+        "native": "天市右垣八"
+      }
+    ],
+    "HIP 79593": [
+      {
+        "english": "天市右垣十",
+        "native": "天市右垣十"
+      }
+    ],
+    "HIP 88635": [
+      {
+        "english": "箕宿四",
+        "native": "箕宿四"
+      }
+    ],
+    "HIP 93805": [
+      {
+        "english": "天弁七",
+        "native": "天弁七"
+      }
+    ],
+    "HIP 91117": [
+      {
+        "english": "天弁一",
+        "native": "天弁一"
+      }
+    ],
+    "HIP 92814": [
+      {
+        "english": "天弁四",
+        "native": "天弁四"
+      }
+    ],
+    "NAME Sun": [
+      {
+        "english": "太阳",
+        "native": "太阳"
+      }
+    ],
+    "NAME Moon": [
+      {
+        "english": "月球",
+        "native": "月球"
+      }
+    ],
+    "NAME Mercury": [
+      {
+        "english": "水星",
+        "native": "水星"
+      }
+    ],
+    "NAME Venus": [
+      {
+        "english": "金星",
+        "native": "金星"
+      }
+    ],
+    "NAME Mars": [
+      {
+        "english": "火星",
+        "native": "火星"
+      }
+    ],
+    "NAME Jupiter": [
+      {
+        "english": "木星",
+        "native": "木星"
+      }
+    ],
+    "NAME Saturn": [
+      {
+        "english": "土星",
+        "native": "土星"
+      }
+    ],
+    "NAME Uranus": [
+      {
+        "english": "天王星",
+        "native": "天王星"
+      }
+    ],
+    "NAME Neptune": [
+      {
+        "english": "海王星",
+        "native": "海王星"
+      }
+    ],
+    "NAME Pluto": [
+      {
+        "english": "冥王星",
+        "native": "冥王星"
+      }
+    ],
+    "M 1": [
+      {
+        "english": "蟹状星云 M1",
+        "native": "蟹状星云 M1"
+      }
+    ],
+    "M 6": [
+      {
+        "english": "蝴蝶星团 M6",
+        "native": "蝴蝶星团 M6"
+      }
+    ],
+    "M 7": [
+      {
+        "english": "托勒密星团 M7",
+        "native": "托勒密星团 M7"
+      }
+    ],
+    "M 8": [
+      {
+        "english": "礁湖星云 M8",
+        "native": "礁湖星云 M8"
+      }
+    ],
+    "M 11": [
+      {
+        "english": "野鸭星团 M11",
+        "native": "野鸭星团 M11"
+      }
+    ],
+    "M 13": [
+      {
+        "english": "武仙座星团 M13",
+        "native": "武仙座星团 M13"
+      }
+    ],
+    "M 15": [
+      {
+        "english": "飞马座星团 M15",
+        "native": "飞马座星团 M15"
+      }
+    ],
+    "M 16": [
+      {
+        "english": "鹰状星云 M16",
+        "native": "鹰状星云 M16"
+      }
+    ],
+    "M 17": [
+      {
+        "english": "天鹅星云 M17",
+        "native": "天鹅星云 M17"
+      }
+    ],
+    "M 20": [
+      {
+        "english": "三裂星云 M20",
+        "native": "三裂星云 M20"
+      }
+    ],
+    "M 22": [
+      {
+        "english": "人马座星团 M22",
+        "native": "人马座星团 M22"
+      }
+    ],
+    "M 27": [
+      {
+        "english": "哑铃星云 M27",
+        "native": "哑铃星云 M27"
+      }
+    ],
+    "M 31": [
+      {
+        "english": "仙女座星系 M31",
+        "native": "仙女座星系 M31"
+      }
+    ],
+    "M 32": [
+      {
+        "english": "仙女座矮星系 M32",
+        "native": "仙女座矮星系 M32"
+      }
+    ],
+    "M 33": [
+      {
+        "english": "三角座星系 M33",
+        "native": "三角座星系 M33"
+      }
+    ],
+    "M 42": [
+      {
+        "english": "猎户座大星云 M42",
+        "native": "猎户座大星云 M42"
+      }
+    ],
+    "M 43": [
+      {
+        "english": "德梅朗星云 M43",
+        "native": "德梅朗星云 M43"
+      }
+    ],
+    "M 44": [
+      {
+        "english": "蜂巢星团 M44",
+        "native": "蜂巢星团 M44"
+      }
+    ],
+    "M 45": [
+      {
+        "english": "昴星团 M45",
+        "native": "昴星团 M45"
+      }
+    ],
+    "M 51": [
+      {
+        "english": "涡状星系 M51",
+        "native": "涡状星系 M51"
+      }
+    ],
+    "M 57": [
+      {
+        "english": "环状星云 M57",
+        "native": "环状星云 M57"
+      }
+    ],
+    "M 63": [
+      {
+        "english": "向日葵星系 M63",
+        "native": "向日葵星系 M63"
+      }
+    ],
+    "M 64": [
+      {
+        "english": "黑眼星系 M64",
+        "native": "黑眼星系 M64"
+      }
+    ],
+    "M 74": [
+      {
+        "english": "幻影星系 M74",
+        "native": "幻影星系 M74"
+      }
+    ],
+    "M 76": [
+      {
+        "english": "小哑铃星云 M76",
+        "native": "小哑铃星云 M76"
+      }
+    ],
+    "M 78": [
+      {
+        "english": "猎户座反射星云 M78",
+        "native": "猎户座反射星云 M78"
+      }
+    ],
+    "M 81": [
+      {
+        "english": "波德星系 M81",
+        "native": "波德星系 M81"
+      }
+    ],
+    "M 82": [
+      {
+        "english": "雪茄星系 M82",
+        "native": "雪茄星系 M82"
+      }
+    ],
+    "M 83": [
+      {
+        "english": "南风车星系 M83",
+        "native": "南风车星系 M83"
+      }
+    ],
+    "M 87": [
+      {
+        "english": "室女A星系 M87",
+        "native": "室女A星系 M87"
+      }
+    ],
+    "M 97": [
+      {
+        "english": "猫头鹰星云 M97",
+        "native": "猫头鹰星云 M97"
+      }
+    ],
+    "M 101": [
+      {
+        "english": "风车星系 M101",
+        "native": "风车星系 M101"
+      }
+    ],
+    "M 104": [
+      {
+        "english": "草帽星系 M104",
+        "native": "草帽星系 M104"
+      }
+    ],
+    "M 110": [
+      {
+        "english": "仙女座矮椭圆星系 M110",
+        "native": "仙女座矮椭圆星系 M110"
+      }
+    ],
+    "NGC 7000": [
+      {
+        "english": "北美洲星云",
+        "native": "北美洲星云"
+      }
+    ],
+    "NGC 2244": [
+      {
+        "english": "玫瑰星云疏散星团",
+        "native": "玫瑰星云疏散星团"
+      }
+    ],
+    "NGC 6960": [
+      {
+        "english": "西面纱星云",
+        "native": "西面纱星云"
+      }
+    ],
+    "NGC 6992": [
+      {
+        "english": "东面纱星云",
+        "native": "东面纱星云"
+      }
+    ],
+    "NGC 7293": [
+      {
+        "english": "螺旋星云",
+        "native": "螺旋星云"
+      }
+    ],
+    "NGC 6543": [
+      {
+        "english": "猫眼星云",
+        "native": "猫眼星云"
+      }
+    ],
+    "NGC 2024": [
+      {
+        "english": "火焰星云",
+        "native": "火焰星云"
+      }
+    ],
+    "IC 434": [
+      {
+        "english": "马头星云",
+        "native": "马头星云"
+      }
+    ],
+    "NGC 1499": [
+      {
+        "english": "加利福尼亚星云",
+        "native": "加利福尼亚星云"
+      }
+    ],
+    "IC 1805": [
+      {
+        "english": "心脏星云",
+        "native": "心脏星云"
+      }
+    ],
+    "IC 1848": [
+      {
+        "english": "灵魂星云",
+        "native": "灵魂星云"
+      }
+    ],
+    "NGC 869": [
+      {
+        "english": "英仙座双星团",
+        "native": "英仙座双星团"
+      }
+    ],
+    "NGC 5139": [
+      {
+        "english": "半人马座ω星团",
+        "native": "半人马座ω星团"
+      }
+    ],
+    "NGC 104": [
+      {
+        "english": "杜鹃座47",
+        "native": "杜鹃座47"
+      }
+    ],
+    "NGC 3372": [
+      {
+        "english": "船底座大星云",
+        "native": "船底座大星云"
+      }
+    ],
+    "NGC 2070": [
+      {
+        "english": "蜘蛛星云",
+        "native": "蜘蛛星云"
+      }
+    ],
+    "NGC 253": [
+      {
+        "english": "玉夫座星系",
+        "native": "玉夫座星系"
+      }
+    ],
+    "NGC 5128": [
+      {
+        "english": "半人马座A星系",
+        "native": "半人马座A星系"
+      }
+    ],
+    "NGC 1952": [
+      {
+        "english": "蟹状星云 M1",
+        "native": "蟹状星云 M1"
+      }
+    ],
+    "Messier 1": [
+      {
+        "english": "蟹状星云 M1",
+        "native": "蟹状星云 M1"
+      }
+    ],
+    "M 2": [
+      {
+        "english": "宝瓶座球状星团 M2",
+        "native": "宝瓶座球状星团 M2"
+      }
+    ],
+    "NGC 7089": [
+      {
+        "english": "宝瓶座球状星团 M2",
+        "native": "宝瓶座球状星团 M2"
+      }
+    ],
+    "Messier 2": [
+      {
+        "english": "宝瓶座球状星团 M2",
+        "native": "宝瓶座球状星团 M2"
+      }
+    ],
+    "M 3": [
+      {
+        "english": "猎犬座球状星团 M3",
+        "native": "猎犬座球状星团 M3"
+      }
+    ],
+    "NGC 5272": [
+      {
+        "english": "猎犬座球状星团 M3",
+        "native": "猎犬座球状星团 M3"
+      }
+    ],
+    "Messier 3": [
+      {
+        "english": "猎犬座球状星团 M3",
+        "native": "猎犬座球状星团 M3"
+      }
+    ],
+    "M 4": [
+      {
+        "english": "天蝎座球状星团 M4",
+        "native": "天蝎座球状星团 M4"
+      }
+    ],
+    "NGC 6121": [
+      {
+        "english": "天蝎座球状星团 M4",
+        "native": "天蝎座球状星团 M4"
+      }
+    ],
+    "Messier 4": [
+      {
+        "english": "天蝎座球状星团 M4",
+        "native": "天蝎座球状星团 M4"
+      }
+    ],
+    "M 5": [
+      {
+        "english": "巨蛇座球状星团 M5",
+        "native": "巨蛇座球状星团 M5"
+      }
+    ],
+    "NGC 5904": [
+      {
+        "english": "巨蛇座球状星团 M5",
+        "native": "巨蛇座球状星团 M5"
+      }
+    ],
+    "Messier 5": [
+      {
+        "english": "巨蛇座球状星团 M5",
+        "native": "巨蛇座球状星团 M5"
+      }
+    ],
+    "NGC 6405": [
+      {
+        "english": "蝴蝶星团 M6",
+        "native": "蝴蝶星团 M6"
+      }
+    ],
+    "Messier 6": [
+      {
+        "english": "蝴蝶星团 M6",
+        "native": "蝴蝶星团 M6"
+      }
+    ],
+    "NGC 6475": [
+      {
+        "english": "托勒密星团 M7",
+        "native": "托勒密星团 M7"
+      }
+    ],
+    "Messier 7": [
+      {
+        "english": "托勒密星团 M7",
+        "native": "托勒密星团 M7"
+      }
+    ],
+    "NGC 6523": [
+      {
+        "english": "礁湖星云 M8",
+        "native": "礁湖星云 M8"
+      }
+    ],
+    "Messier 8": [
+      {
+        "english": "礁湖星云 M8",
+        "native": "礁湖星云 M8"
+      }
+    ],
+    "M 9": [
+      {
+        "english": "蛇夫座球状星团 M9",
+        "native": "蛇夫座球状星团 M9"
+      }
+    ],
+    "NGC 6333": [
+      {
+        "english": "蛇夫座球状星团 M9",
+        "native": "蛇夫座球状星团 M9"
+      }
+    ],
+    "Messier 9": [
+      {
+        "english": "蛇夫座球状星团 M9",
+        "native": "蛇夫座球状星团 M9"
+      }
+    ],
+    "M 10": [
+      {
+        "english": "蛇夫座球状星团 M10",
+        "native": "蛇夫座球状星团 M10"
+      }
+    ],
+    "NGC 6254": [
+      {
+        "english": "蛇夫座球状星团 M10",
+        "native": "蛇夫座球状星团 M10"
+      }
+    ],
+    "Messier 10": [
+      {
+        "english": "蛇夫座球状星团 M10",
+        "native": "蛇夫座球状星团 M10"
+      }
+    ],
+    "NGC 6705": [
+      {
+        "english": "野鸭星团 M11",
+        "native": "野鸭星团 M11"
+      }
+    ],
+    "Messier 11": [
+      {
+        "english": "野鸭星团 M11",
+        "native": "野鸭星团 M11"
+      }
+    ],
+    "M 12": [
+      {
+        "english": "蛇夫座球状星团 M12",
+        "native": "蛇夫座球状星团 M12"
+      }
+    ],
+    "NGC 6218": [
+      {
+        "english": "蛇夫座球状星团 M12",
+        "native": "蛇夫座球状星团 M12"
+      }
+    ],
+    "Messier 12": [
+      {
+        "english": "蛇夫座球状星团 M12",
+        "native": "蛇夫座球状星团 M12"
+      }
+    ],
+    "NGC 6205": [
+      {
+        "english": "武仙座星团 M13",
+        "native": "武仙座星团 M13"
+      }
+    ],
+    "Messier 13": [
+      {
+        "english": "武仙座星团 M13",
+        "native": "武仙座星团 M13"
+      }
+    ],
+    "M 14": [
+      {
+        "english": "蛇夫座球状星团 M14",
+        "native": "蛇夫座球状星团 M14"
+      }
+    ],
+    "NGC 6402": [
+      {
+        "english": "蛇夫座球状星团 M14",
+        "native": "蛇夫座球状星团 M14"
+      }
+    ],
+    "Messier 14": [
+      {
+        "english": "蛇夫座球状星团 M14",
+        "native": "蛇夫座球状星团 M14"
+      }
+    ],
+    "NGC 7078": [
+      {
+        "english": "飞马座星团 M15",
+        "native": "飞马座星团 M15"
+      }
+    ],
+    "Messier 15": [
+      {
+        "english": "飞马座星团 M15",
+        "native": "飞马座星团 M15"
+      }
+    ],
+    "NGC 6611": [
+      {
+        "english": "鹰状星云 M16",
+        "native": "鹰状星云 M16"
+      }
+    ],
+    "Messier 16": [
+      {
+        "english": "鹰状星云 M16",
+        "native": "鹰状星云 M16"
+      }
+    ],
+    "NGC 6618": [
+      {
+        "english": "天鹅星云 M17",
+        "native": "天鹅星云 M17"
+      }
+    ],
+    "Messier 17": [
+      {
+        "english": "天鹅星云 M17",
+        "native": "天鹅星云 M17"
+      }
+    ],
+    "M 18": [
+      {
+        "english": "人马座疏散星团 M18",
+        "native": "人马座疏散星团 M18"
+      }
+    ],
+    "NGC 6613": [
+      {
+        "english": "人马座疏散星团 M18",
+        "native": "人马座疏散星团 M18"
+      }
+    ],
+    "Messier 18": [
+      {
+        "english": "人马座疏散星团 M18",
+        "native": "人马座疏散星团 M18"
+      }
+    ],
+    "M 19": [
+      {
+        "english": "蛇夫座球状星团 M19",
+        "native": "蛇夫座球状星团 M19"
+      }
+    ],
+    "NGC 6273": [
+      {
+        "english": "蛇夫座球状星团 M19",
+        "native": "蛇夫座球状星团 M19"
+      }
+    ],
+    "Messier 19": [
+      {
+        "english": "蛇夫座球状星团 M19",
+        "native": "蛇夫座球状星团 M19"
+      }
+    ],
+    "NGC 6514": [
+      {
+        "english": "三裂星云 M20",
+        "native": "三裂星云 M20"
+      }
+    ],
+    "Messier 20": [
+      {
+        "english": "三裂星云 M20",
+        "native": "三裂星云 M20"
+      }
+    ],
+    "M 21": [
+      {
+        "english": "人马座疏散星团 M21",
+        "native": "人马座疏散星团 M21"
+      }
+    ],
+    "NGC 6531": [
+      {
+        "english": "人马座疏散星团 M21",
+        "native": "人马座疏散星团 M21"
+      }
+    ],
+    "Messier 21": [
+      {
+        "english": "人马座疏散星团 M21",
+        "native": "人马座疏散星团 M21"
+      }
+    ],
+    "NGC 6656": [
+      {
+        "english": "人马座星团 M22",
+        "native": "人马座星团 M22"
+      }
+    ],
+    "Messier 22": [
+      {
+        "english": "人马座星团 M22",
+        "native": "人马座星团 M22"
+      }
+    ],
+    "M 23": [
+      {
+        "english": "人马座疏散星团 M23",
+        "native": "人马座疏散星团 M23"
+      }
+    ],
+    "NGC 6494": [
+      {
+        "english": "人马座疏散星团 M23",
+        "native": "人马座疏散星团 M23"
+      }
+    ],
+    "Messier 23": [
+      {
+        "english": "人马座疏散星团 M23",
+        "native": "人马座疏散星团 M23"
+      }
+    ],
+    "M 24": [
+      {
+        "english": "人马座小恒星云 M24",
+        "native": "人马座小恒星云 M24"
+      }
+    ],
+    "IC 4715": [
+      {
+        "english": "人马座小恒星云 M24",
+        "native": "人马座小恒星云 M24"
+      }
+    ],
+    "Messier 24": [
+      {
+        "english": "人马座小恒星云 M24",
+        "native": "人马座小恒星云 M24"
+      }
+    ],
+    "M 25": [
+      {
+        "english": "人马座疏散星团 M25",
+        "native": "人马座疏散星团 M25"
+      }
+    ],
+    "IC 4725": [
+      {
+        "english": "人马座疏散星团 M25",
+        "native": "人马座疏散星团 M25"
+      }
+    ],
+    "Messier 25": [
+      {
+        "english": "人马座疏散星团 M25",
+        "native": "人马座疏散星团 M25"
+      }
+    ],
+    "M 26": [
+      {
+        "english": "盾牌座疏散星团 M26",
+        "native": "盾牌座疏散星团 M26"
+      }
+    ],
+    "NGC 6694": [
+      {
+        "english": "盾牌座疏散星团 M26",
+        "native": "盾牌座疏散星团 M26"
+      }
+    ],
+    "Messier 26": [
+      {
+        "english": "盾牌座疏散星团 M26",
+        "native": "盾牌座疏散星团 M26"
+      }
+    ],
+    "NGC 6853": [
+      {
+        "english": "哑铃星云 M27",
+        "native": "哑铃星云 M27"
+      }
+    ],
+    "Messier 27": [
+      {
+        "english": "哑铃星云 M27",
+        "native": "哑铃星云 M27"
+      }
+    ],
+    "M 28": [
+      {
+        "english": "人马座球状星团 M28",
+        "native": "人马座球状星团 M28"
+      }
+    ],
+    "NGC 6626": [
+      {
+        "english": "人马座球状星团 M28",
+        "native": "人马座球状星团 M28"
+      }
+    ],
+    "Messier 28": [
+      {
+        "english": "人马座球状星团 M28",
+        "native": "人马座球状星团 M28"
+      }
+    ],
+    "M 29": [
+      {
+        "english": "天鹅座疏散星团 M29",
+        "native": "天鹅座疏散星团 M29"
+      }
+    ],
+    "NGC 6913": [
+      {
+        "english": "天鹅座疏散星团 M29",
+        "native": "天鹅座疏散星团 M29"
+      }
+    ],
+    "Messier 29": [
+      {
+        "english": "天鹅座疏散星团 M29",
+        "native": "天鹅座疏散星团 M29"
+      }
+    ],
+    "M 30": [
+      {
+        "english": "摩羯座球状星团 M30",
+        "native": "摩羯座球状星团 M30"
+      }
+    ],
+    "NGC 7099": [
+      {
+        "english": "摩羯座球状星团 M30",
+        "native": "摩羯座球状星团 M30"
+      }
+    ],
+    "Messier 30": [
+      {
+        "english": "摩羯座球状星团 M30",
+        "native": "摩羯座球状星团 M30"
+      }
+    ],
+    "NGC 224": [
+      {
+        "english": "仙女座星系 M31",
+        "native": "仙女座星系 M31"
+      }
+    ],
+    "Messier 31": [
+      {
+        "english": "仙女座星系 M31",
+        "native": "仙女座星系 M31"
+      }
+    ],
+    "NGC 221": [
+      {
+        "english": "仙女座矮星系 M32",
+        "native": "仙女座矮星系 M32"
+      }
+    ],
+    "Messier 32": [
+      {
+        "english": "仙女座矮星系 M32",
+        "native": "仙女座矮星系 M32"
+      }
+    ],
+    "NGC 598": [
+      {
+        "english": "三角座星系 M33",
+        "native": "三角座星系 M33"
+      }
+    ],
+    "Messier 33": [
+      {
+        "english": "三角座星系 M33",
+        "native": "三角座星系 M33"
+      }
+    ],
+    "M 34": [
+      {
+        "english": "英仙座疏散星团 M34",
+        "native": "英仙座疏散星团 M34"
+      }
+    ],
+    "NGC 1039": [
+      {
+        "english": "英仙座疏散星团 M34",
+        "native": "英仙座疏散星团 M34"
+      }
+    ],
+    "Messier 34": [
+      {
+        "english": "英仙座疏散星团 M34",
+        "native": "英仙座疏散星团 M34"
+      }
+    ],
+    "M 35": [
+      {
+        "english": "双子座疏散星团 M35",
+        "native": "双子座疏散星团 M35"
+      }
+    ],
+    "NGC 2168": [
+      {
+        "english": "双子座疏散星团 M35",
+        "native": "双子座疏散星团 M35"
+      }
+    ],
+    "Messier 35": [
+      {
+        "english": "双子座疏散星团 M35",
+        "native": "双子座疏散星团 M35"
+      }
+    ],
+    "M 36": [
+      {
+        "english": "御夫座疏散星团 M36",
+        "native": "御夫座疏散星团 M36"
+      }
+    ],
+    "NGC 1960": [
+      {
+        "english": "御夫座疏散星团 M36",
+        "native": "御夫座疏散星团 M36"
+      }
+    ],
+    "Messier 36": [
+      {
+        "english": "御夫座疏散星团 M36",
+        "native": "御夫座疏散星团 M36"
+      }
+    ],
+    "M 37": [
+      {
+        "english": "御夫座疏散星团 M37",
+        "native": "御夫座疏散星团 M37"
+      }
+    ],
+    "NGC 2099": [
+      {
+        "english": "御夫座疏散星团 M37",
+        "native": "御夫座疏散星团 M37"
+      }
+    ],
+    "Messier 37": [
+      {
+        "english": "御夫座疏散星团 M37",
+        "native": "御夫座疏散星团 M37"
+      }
+    ],
+    "M 38": [
+      {
+        "english": "御夫座疏散星团 M38",
+        "native": "御夫座疏散星团 M38"
+      }
+    ],
+    "NGC 1912": [
+      {
+        "english": "御夫座疏散星团 M38",
+        "native": "御夫座疏散星团 M38"
+      }
+    ],
+    "Messier 38": [
+      {
+        "english": "御夫座疏散星团 M38",
+        "native": "御夫座疏散星团 M38"
+      }
+    ],
+    "M 39": [
+      {
+        "english": "天鹅座疏散星团 M39",
+        "native": "天鹅座疏散星团 M39"
+      }
+    ],
+    "NGC 7092": [
+      {
+        "english": "天鹅座疏散星团 M39",
+        "native": "天鹅座疏散星团 M39"
+      }
+    ],
+    "Messier 39": [
+      {
+        "english": "天鹅座疏散星团 M39",
+        "native": "天鹅座疏散星团 M39"
+      }
+    ],
+    "M 40": [
+      {
+        "english": "温尼克双星 M40",
+        "native": "温尼克双星 M40"
+      }
+    ],
+    "Messier 40": [
+      {
+        "english": "温尼克双星 M40",
+        "native": "温尼克双星 M40"
+      }
+    ],
+    "M 41": [
+      {
+        "english": "大犬座疏散星团 M41",
+        "native": "大犬座疏散星团 M41"
+      }
+    ],
+    "NGC 2287": [
+      {
+        "english": "大犬座疏散星团 M41",
+        "native": "大犬座疏散星团 M41"
+      }
+    ],
+    "Messier 41": [
+      {
+        "english": "大犬座疏散星团 M41",
+        "native": "大犬座疏散星团 M41"
+      }
+    ],
+    "NGC 1976": [
+      {
+        "english": "猎户座大星云 M42",
+        "native": "猎户座大星云 M42"
+      }
+    ],
+    "Messier 42": [
+      {
+        "english": "猎户座大星云 M42",
+        "native": "猎户座大星云 M42"
+      }
+    ],
+    "NGC 1982": [
+      {
+        "english": "德梅朗星云 M43",
+        "native": "德梅朗星云 M43"
+      }
+    ],
+    "Messier 43": [
+      {
+        "english": "德梅朗星云 M43",
+        "native": "德梅朗星云 M43"
+      }
+    ],
+    "NGC 2632": [
+      {
+        "english": "蜂巢星团 M44",
+        "native": "蜂巢星团 M44"
+      }
+    ],
+    "Messier 44": [
+      {
+        "english": "蜂巢星团 M44",
+        "native": "蜂巢星团 M44"
+      }
+    ],
+    "Messier 45": [
+      {
+        "english": "昴星团 M45",
+        "native": "昴星团 M45"
+      }
+    ],
+    "M 46": [
+      {
+        "english": "船尾座疏散星团 M46",
+        "native": "船尾座疏散星团 M46"
+      }
+    ],
+    "NGC 2437": [
+      {
+        "english": "船尾座疏散星团 M46",
+        "native": "船尾座疏散星团 M46"
+      }
+    ],
+    "Messier 46": [
+      {
+        "english": "船尾座疏散星团 M46",
+        "native": "船尾座疏散星团 M46"
+      }
+    ],
+    "M 47": [
+      {
+        "english": "船尾座疏散星团 M47",
+        "native": "船尾座疏散星团 M47"
+      }
+    ],
+    "NGC 2422": [
+      {
+        "english": "船尾座疏散星团 M47",
+        "native": "船尾座疏散星团 M47"
+      }
+    ],
+    "Messier 47": [
+      {
+        "english": "船尾座疏散星团 M47",
+        "native": "船尾座疏散星团 M47"
+      }
+    ],
+    "M 48": [
+      {
+        "english": "长蛇座疏散星团 M48",
+        "native": "长蛇座疏散星团 M48"
+      }
+    ],
+    "NGC 2548": [
+      {
+        "english": "长蛇座疏散星团 M48",
+        "native": "长蛇座疏散星团 M48"
+      }
+    ],
+    "Messier 48": [
+      {
+        "english": "长蛇座疏散星团 M48",
+        "native": "长蛇座疏散星团 M48"
+      }
+    ],
+    "M 49": [
+      {
+        "english": "室女座椭圆星系 M49",
+        "native": "室女座椭圆星系 M49"
+      }
+    ],
+    "NGC 4472": [
+      {
+        "english": "室女座椭圆星系 M49",
+        "native": "室女座椭圆星系 M49"
+      }
+    ],
+    "Messier 49": [
+      {
+        "english": "室女座椭圆星系 M49",
+        "native": "室女座椭圆星系 M49"
+      }
+    ],
+    "M 50": [
+      {
+        "english": "麒麟座疏散星团 M50",
+        "native": "麒麟座疏散星团 M50"
+      }
+    ],
+    "NGC 2323": [
+      {
+        "english": "麒麟座疏散星团 M50",
+        "native": "麒麟座疏散星团 M50"
+      }
+    ],
+    "Messier 50": [
+      {
+        "english": "麒麟座疏散星团 M50",
+        "native": "麒麟座疏散星团 M50"
+      }
+    ],
+    "NGC 5194": [
+      {
+        "english": "涡状星系 M51",
+        "native": "涡状星系 M51"
+      }
+    ],
+    "Messier 51": [
+      {
+        "english": "涡状星系 M51",
+        "native": "涡状星系 M51"
+      }
+    ],
+    "M 52": [
+      {
+        "english": "仙后座疏散星团 M52",
+        "native": "仙后座疏散星团 M52"
+      }
+    ],
+    "NGC 7654": [
+      {
+        "english": "仙后座疏散星团 M52",
+        "native": "仙后座疏散星团 M52"
+      }
+    ],
+    "Messier 52": [
+      {
+        "english": "仙后座疏散星团 M52",
+        "native": "仙后座疏散星团 M52"
+      }
+    ],
+    "M 53": [
+      {
+        "english": "后发座球状星团 M53",
+        "native": "后发座球状星团 M53"
+      }
+    ],
+    "NGC 5024": [
+      {
+        "english": "后发座球状星团 M53",
+        "native": "后发座球状星团 M53"
+      }
+    ],
+    "Messier 53": [
+      {
+        "english": "后发座球状星团 M53",
+        "native": "后发座球状星团 M53"
+      }
+    ],
+    "M 54": [
+      {
+        "english": "人马座球状星团 M54",
+        "native": "人马座球状星团 M54"
+      }
+    ],
+    "NGC 6715": [
+      {
+        "english": "人马座球状星团 M54",
+        "native": "人马座球状星团 M54"
+      }
+    ],
+    "Messier 54": [
+      {
+        "english": "人马座球状星团 M54",
+        "native": "人马座球状星团 M54"
+      }
+    ],
+    "M 55": [
+      {
+        "english": "人马座球状星团 M55",
+        "native": "人马座球状星团 M55"
+      }
+    ],
+    "NGC 6809": [
+      {
+        "english": "人马座球状星团 M55",
+        "native": "人马座球状星团 M55"
+      }
+    ],
+    "Messier 55": [
+      {
+        "english": "人马座球状星团 M55",
+        "native": "人马座球状星团 M55"
+      }
+    ],
+    "M 56": [
+      {
+        "english": "天琴座球状星团 M56",
+        "native": "天琴座球状星团 M56"
+      }
+    ],
+    "NGC 6779": [
+      {
+        "english": "天琴座球状星团 M56",
+        "native": "天琴座球状星团 M56"
+      }
+    ],
+    "Messier 56": [
+      {
+        "english": "天琴座球状星团 M56",
+        "native": "天琴座球状星团 M56"
+      }
+    ],
+    "NGC 6720": [
+      {
+        "english": "环状星云 M57",
+        "native": "环状星云 M57"
+      }
+    ],
+    "Messier 57": [
+      {
+        "english": "环状星云 M57",
+        "native": "环状星云 M57"
+      }
+    ],
+    "M 58": [
+      {
+        "english": "室女座星系 M58",
+        "native": "室女座星系 M58"
+      }
+    ],
+    "NGC 4579": [
+      {
+        "english": "室女座星系 M58",
+        "native": "室女座星系 M58"
+      }
+    ],
+    "Messier 58": [
+      {
+        "english": "室女座星系 M58",
+        "native": "室女座星系 M58"
+      }
+    ],
+    "M 59": [
+      {
+        "english": "室女座椭圆星系 M59",
+        "native": "室女座椭圆星系 M59"
+      }
+    ],
+    "NGC 4621": [
+      {
+        "english": "室女座椭圆星系 M59",
+        "native": "室女座椭圆星系 M59"
+      }
+    ],
+    "Messier 59": [
+      {
+        "english": "室女座椭圆星系 M59",
+        "native": "室女座椭圆星系 M59"
+      }
+    ],
+    "M 60": [
+      {
+        "english": "室女座椭圆星系 M60",
+        "native": "室女座椭圆星系 M60"
+      }
+    ],
+    "NGC 4649": [
+      {
+        "english": "室女座椭圆星系 M60",
+        "native": "室女座椭圆星系 M60"
+      }
+    ],
+    "Messier 60": [
+      {
+        "english": "室女座椭圆星系 M60",
+        "native": "室女座椭圆星系 M60"
+      }
+    ],
+    "M 61": [
+      {
+        "english": "室女座螺旋星系 M61",
+        "native": "室女座螺旋星系 M61"
+      }
+    ],
+    "NGC 4303": [
+      {
+        "english": "室女座螺旋星系 M61",
+        "native": "室女座螺旋星系 M61"
+      }
+    ],
+    "Messier 61": [
+      {
+        "english": "室女座螺旋星系 M61",
+        "native": "室女座螺旋星系 M61"
+      }
+    ],
+    "M 62": [
+      {
+        "english": "蛇夫座球状星团 M62",
+        "native": "蛇夫座球状星团 M62"
+      }
+    ],
+    "NGC 6266": [
+      {
+        "english": "蛇夫座球状星团 M62",
+        "native": "蛇夫座球状星团 M62"
+      }
+    ],
+    "Messier 62": [
+      {
+        "english": "蛇夫座球状星团 M62",
+        "native": "蛇夫座球状星团 M62"
+      }
+    ],
+    "NGC 5055": [
+      {
+        "english": "向日葵星系 M63",
+        "native": "向日葵星系 M63"
+      }
+    ],
+    "Messier 63": [
+      {
+        "english": "向日葵星系 M63",
+        "native": "向日葵星系 M63"
+      }
+    ],
+    "NGC 4826": [
+      {
+        "english": "黑眼星系 M64",
+        "native": "黑眼星系 M64"
+      }
+    ],
+    "Messier 64": [
+      {
+        "english": "黑眼星系 M64",
+        "native": "黑眼星系 M64"
+      }
+    ],
+    "M 65": [
+      {
+        "english": "狮子座星系 M65",
+        "native": "狮子座星系 M65"
+      }
+    ],
+    "NGC 3623": [
+      {
+        "english": "狮子座星系 M65",
+        "native": "狮子座星系 M65"
+      }
+    ],
+    "Messier 65": [
+      {
+        "english": "狮子座星系 M65",
+        "native": "狮子座星系 M65"
+      }
+    ],
+    "M 66": [
+      {
+        "english": "狮子座星系 M66",
+        "native": "狮子座星系 M66"
+      }
+    ],
+    "NGC 3627": [
+      {
+        "english": "狮子座星系 M66",
+        "native": "狮子座星系 M66"
+      }
+    ],
+    "Messier 66": [
+      {
+        "english": "狮子座星系 M66",
+        "native": "狮子座星系 M66"
+      }
+    ],
+    "M 67": [
+      {
+        "english": "巨蟹座疏散星团 M67",
+        "native": "巨蟹座疏散星团 M67"
+      }
+    ],
+    "NGC 2682": [
+      {
+        "english": "巨蟹座疏散星团 M67",
+        "native": "巨蟹座疏散星团 M67"
+      }
+    ],
+    "Messier 67": [
+      {
+        "english": "巨蟹座疏散星团 M67",
+        "native": "巨蟹座疏散星团 M67"
+      }
+    ],
+    "M 68": [
+      {
+        "english": "长蛇座球状星团 M68",
+        "native": "长蛇座球状星团 M68"
+      }
+    ],
+    "NGC 4590": [
+      {
+        "english": "长蛇座球状星团 M68",
+        "native": "长蛇座球状星团 M68"
+      }
+    ],
+    "Messier 68": [
+      {
+        "english": "长蛇座球状星团 M68",
+        "native": "长蛇座球状星团 M68"
+      }
+    ],
+    "M 69": [
+      {
+        "english": "人马座球状星团 M69",
+        "native": "人马座球状星团 M69"
+      }
+    ],
+    "NGC 6637": [
+      {
+        "english": "人马座球状星团 M69",
+        "native": "人马座球状星团 M69"
+      }
+    ],
+    "Messier 69": [
+      {
+        "english": "人马座球状星团 M69",
+        "native": "人马座球状星团 M69"
+      }
+    ],
+    "M 70": [
+      {
+        "english": "人马座球状星团 M70",
+        "native": "人马座球状星团 M70"
+      }
+    ],
+    "NGC 6681": [
+      {
+        "english": "人马座球状星团 M70",
+        "native": "人马座球状星团 M70"
+      }
+    ],
+    "Messier 70": [
+      {
+        "english": "人马座球状星团 M70",
+        "native": "人马座球状星团 M70"
+      }
+    ],
+    "M 71": [
+      {
+        "english": "天箭座球状星团 M71",
+        "native": "天箭座球状星团 M71"
+      }
+    ],
+    "NGC 6838": [
+      {
+        "english": "天箭座球状星团 M71",
+        "native": "天箭座球状星团 M71"
+      }
+    ],
+    "Messier 71": [
+      {
+        "english": "天箭座球状星团 M71",
+        "native": "天箭座球状星团 M71"
+      }
+    ],
+    "M 72": [
+      {
+        "english": "宝瓶座球状星团 M72",
+        "native": "宝瓶座球状星团 M72"
+      }
+    ],
+    "NGC 6981": [
+      {
+        "english": "宝瓶座球状星团 M72",
+        "native": "宝瓶座球状星团 M72"
+      }
+    ],
+    "Messier 72": [
+      {
+        "english": "宝瓶座球状星团 M72",
+        "native": "宝瓶座球状星团 M72"
+      }
+    ],
+    "M 73": [
+      {
+        "english": "宝瓶座四星群 M73",
+        "native": "宝瓶座四星群 M73"
+      }
+    ],
+    "NGC 6994": [
+      {
+        "english": "宝瓶座四星群 M73",
+        "native": "宝瓶座四星群 M73"
+      }
+    ],
+    "Messier 73": [
+      {
+        "english": "宝瓶座四星群 M73",
+        "native": "宝瓶座四星群 M73"
+      }
+    ],
+    "NGC 628": [
+      {
+        "english": "幻影星系 M74",
+        "native": "幻影星系 M74"
+      }
+    ],
+    "Messier 74": [
+      {
+        "english": "幻影星系 M74",
+        "native": "幻影星系 M74"
+      }
+    ],
+    "M 75": [
+      {
+        "english": "人马座球状星团 M75",
+        "native": "人马座球状星团 M75"
+      }
+    ],
+    "NGC 6864": [
+      {
+        "english": "人马座球状星团 M75",
+        "native": "人马座球状星团 M75"
+      }
+    ],
+    "Messier 75": [
+      {
+        "english": "人马座球状星团 M75",
+        "native": "人马座球状星团 M75"
+      }
+    ],
+    "NGC 650": [
+      {
+        "english": "小哑铃星云 M76",
+        "native": "小哑铃星云 M76"
+      }
+    ],
+    "Messier 76": [
+      {
+        "english": "小哑铃星云 M76",
+        "native": "小哑铃星云 M76"
+      }
+    ],
+    "M 77": [
+      {
+        "english": "鲸鱼座螺旋星系 M77",
+        "native": "鲸鱼座螺旋星系 M77"
+      }
+    ],
+    "NGC 1068": [
+      {
+        "english": "鲸鱼座螺旋星系 M77",
+        "native": "鲸鱼座螺旋星系 M77"
+      }
+    ],
+    "Messier 77": [
+      {
+        "english": "鲸鱼座螺旋星系 M77",
+        "native": "鲸鱼座螺旋星系 M77"
+      }
+    ],
+    "NGC 2068": [
+      {
+        "english": "猎户座反射星云 M78",
+        "native": "猎户座反射星云 M78"
+      }
+    ],
+    "Messier 78": [
+      {
+        "english": "猎户座反射星云 M78",
+        "native": "猎户座反射星云 M78"
+      }
+    ],
+    "M 79": [
+      {
+        "english": "天兔座球状星团 M79",
+        "native": "天兔座球状星团 M79"
+      }
+    ],
+    "NGC 1904": [
+      {
+        "english": "天兔座球状星团 M79",
+        "native": "天兔座球状星团 M79"
+      }
+    ],
+    "Messier 79": [
+      {
+        "english": "天兔座球状星团 M79",
+        "native": "天兔座球状星团 M79"
+      }
+    ],
+    "M 80": [
+      {
+        "english": "天蝎座球状星团 M80",
+        "native": "天蝎座球状星团 M80"
+      }
+    ],
+    "NGC 6093": [
+      {
+        "english": "天蝎座球状星团 M80",
+        "native": "天蝎座球状星团 M80"
+      }
+    ],
+    "Messier 80": [
+      {
+        "english": "天蝎座球状星团 M80",
+        "native": "天蝎座球状星团 M80"
+      }
+    ],
+    "NGC 3031": [
+      {
+        "english": "波德星系 M81",
+        "native": "波德星系 M81"
+      }
+    ],
+    "Messier 81": [
+      {
+        "english": "波德星系 M81",
+        "native": "波德星系 M81"
+      }
+    ],
+    "NGC 3034": [
+      {
+        "english": "雪茄星系 M82",
+        "native": "雪茄星系 M82"
+      }
+    ],
+    "Messier 82": [
+      {
+        "english": "雪茄星系 M82",
+        "native": "雪茄星系 M82"
+      }
+    ],
+    "NGC 5236": [
+      {
+        "english": "南风车星系 M83",
+        "native": "南风车星系 M83"
+      }
+    ],
+    "Messier 83": [
+      {
+        "english": "南风车星系 M83",
+        "native": "南风车星系 M83"
+      }
+    ],
+    "M 84": [
+      {
+        "english": "室女座透镜状星系 M84",
+        "native": "室女座透镜状星系 M84"
+      }
+    ],
+    "NGC 4374": [
+      {
+        "english": "室女座透镜状星系 M84",
+        "native": "室女座透镜状星系 M84"
+      }
+    ],
+    "Messier 84": [
+      {
+        "english": "室女座透镜状星系 M84",
+        "native": "室女座透镜状星系 M84"
+      }
+    ],
+    "M 85": [
+      {
+        "english": "后发座透镜状星系 M85",
+        "native": "后发座透镜状星系 M85"
+      }
+    ],
+    "NGC 4382": [
+      {
+        "english": "后发座透镜状星系 M85",
+        "native": "后发座透镜状星系 M85"
+      }
+    ],
+    "Messier 85": [
+      {
+        "english": "后发座透镜状星系 M85",
+        "native": "后发座透镜状星系 M85"
+      }
+    ],
+    "M 86": [
+      {
+        "english": "室女座透镜状星系 M86",
+        "native": "室女座透镜状星系 M86"
+      }
+    ],
+    "NGC 4406": [
+      {
+        "english": "室女座透镜状星系 M86",
+        "native": "室女座透镜状星系 M86"
+      }
+    ],
+    "Messier 86": [
+      {
+        "english": "室女座透镜状星系 M86",
+        "native": "室女座透镜状星系 M86"
+      }
+    ],
+    "NGC 4486": [
+      {
+        "english": "室女A星系 M87",
+        "native": "室女A星系 M87"
+      }
+    ],
+    "Messier 87": [
+      {
+        "english": "室女A星系 M87",
+        "native": "室女A星系 M87"
+      }
+    ],
+    "M 88": [
+      {
+        "english": "后发座螺旋星系 M88",
+        "native": "后发座螺旋星系 M88"
+      }
+    ],
+    "NGC 4501": [
+      {
+        "english": "后发座螺旋星系 M88",
+        "native": "后发座螺旋星系 M88"
+      }
+    ],
+    "Messier 88": [
+      {
+        "english": "后发座螺旋星系 M88",
+        "native": "后发座螺旋星系 M88"
+      }
+    ],
+    "M 89": [
+      {
+        "english": "室女座椭圆星系 M89",
+        "native": "室女座椭圆星系 M89"
+      }
+    ],
+    "NGC 4552": [
+      {
+        "english": "室女座椭圆星系 M89",
+        "native": "室女座椭圆星系 M89"
+      }
+    ],
+    "Messier 89": [
+      {
+        "english": "室女座椭圆星系 M89",
+        "native": "室女座椭圆星系 M89"
+      }
+    ],
+    "M 90": [
+      {
+        "english": "室女座螺旋星系 M90",
+        "native": "室女座螺旋星系 M90"
+      }
+    ],
+    "NGC 4569": [
+      {
+        "english": "室女座螺旋星系 M90",
+        "native": "室女座螺旋星系 M90"
+      }
+    ],
+    "Messier 90": [
+      {
+        "english": "室女座螺旋星系 M90",
+        "native": "室女座螺旋星系 M90"
+      }
+    ],
+    "M 91": [
+      {
+        "english": "后发座星系 M91",
+        "native": "后发座星系 M91"
+      }
+    ],
+    "NGC 4548": [
+      {
+        "english": "后发座星系 M91",
+        "native": "后发座星系 M91"
+      }
+    ],
+    "Messier 91": [
+      {
+        "english": "后发座星系 M91",
+        "native": "后发座星系 M91"
+      }
+    ],
+    "M 92": [
+      {
+        "english": "武仙座球状星团 M92",
+        "native": "武仙座球状星团 M92"
+      }
+    ],
+    "NGC 6341": [
+      {
+        "english": "武仙座球状星团 M92",
+        "native": "武仙座球状星团 M92"
+      }
+    ],
+    "Messier 92": [
+      {
+        "english": "武仙座球状星团 M92",
+        "native": "武仙座球状星团 M92"
+      }
+    ],
+    "M 93": [
+      {
+        "english": "船尾座疏散星团 M93",
+        "native": "船尾座疏散星团 M93"
+      }
+    ],
+    "NGC 2447": [
+      {
+        "english": "船尾座疏散星团 M93",
+        "native": "船尾座疏散星团 M93"
+      }
+    ],
+    "Messier 93": [
+      {
+        "english": "船尾座疏散星团 M93",
+        "native": "船尾座疏散星团 M93"
+      }
+    ],
+    "M 94": [
+      {
+        "english": "猎犬座螺旋星系 M94",
+        "native": "猎犬座螺旋星系 M94"
+      }
+    ],
+    "NGC 4736": [
+      {
+        "english": "猎犬座螺旋星系 M94",
+        "native": "猎犬座螺旋星系 M94"
+      }
+    ],
+    "Messier 94": [
+      {
+        "english": "猎犬座螺旋星系 M94",
+        "native": "猎犬座螺旋星系 M94"
+      }
+    ],
+    "M 95": [
+      {
+        "english": "狮子座星系 M95",
+        "native": "狮子座星系 M95"
+      }
+    ],
+    "NGC 3351": [
+      {
+        "english": "狮子座星系 M95",
+        "native": "狮子座星系 M95"
+      }
+    ],
+    "Messier 95": [
+      {
+        "english": "狮子座星系 M95",
+        "native": "狮子座星系 M95"
+      }
+    ],
+    "M 96": [
+      {
+        "english": "狮子座螺旋星系 M96",
+        "native": "狮子座螺旋星系 M96"
+      }
+    ],
+    "NGC 3368": [
+      {
+        "english": "狮子座螺旋星系 M96",
+        "native": "狮子座螺旋星系 M96"
+      }
+    ],
+    "Messier 96": [
+      {
+        "english": "狮子座螺旋星系 M96",
+        "native": "狮子座螺旋星系 M96"
+      }
+    ],
+    "NGC 3587": [
+      {
+        "english": "猫头鹰星云 M97",
+        "native": "猫头鹰星云 M97"
+      }
+    ],
+    "Messier 97": [
+      {
+        "english": "猫头鹰星云 M97",
+        "native": "猫头鹰星云 M97"
+      }
+    ],
+    "M 98": [
+      {
+        "english": "后发座螺旋星系 M98",
+        "native": "后发座螺旋星系 M98"
+      }
+    ],
+    "NGC 4192": [
+      {
+        "english": "后发座螺旋星系 M98",
+        "native": "后发座螺旋星系 M98"
+      }
+    ],
+    "Messier 98": [
+      {
+        "english": "后发座螺旋星系 M98",
+        "native": "后发座螺旋星系 M98"
+      }
+    ],
+    "M 99": [
+      {
+        "english": "后发座螺旋星系 M99",
+        "native": "后发座螺旋星系 M99"
+      }
+    ],
+    "NGC 4254": [
+      {
+        "english": "后发座螺旋星系 M99",
+        "native": "后发座螺旋星系 M99"
+      }
+    ],
+    "Messier 99": [
+      {
+        "english": "后发座螺旋星系 M99",
+        "native": "后发座螺旋星系 M99"
+      }
+    ],
+    "M 100": [
+      {
+        "english": "后发座螺旋星系 M100",
+        "native": "后发座螺旋星系 M100"
+      }
+    ],
+    "NGC 4321": [
+      {
+        "english": "后发座螺旋星系 M100",
+        "native": "后发座螺旋星系 M100"
+      }
+    ],
+    "Messier 100": [
+      {
+        "english": "后发座螺旋星系 M100",
+        "native": "后发座螺旋星系 M100"
+      }
+    ],
+    "NGC 5457": [
+      {
+        "english": "风车星系 M101",
+        "native": "风车星系 M101"
+      }
+    ],
+    "Messier 101": [
+      {
+        "english": "风车星系 M101",
+        "native": "风车星系 M101"
+      }
+    ],
+    "M 102": [
+      {
+        "english": "纺锤星系 M102",
+        "native": "纺锤星系 M102"
+      }
+    ],
+    "NGC 5866": [
+      {
+        "english": "纺锤星系 M102",
+        "native": "纺锤星系 M102"
+      }
+    ],
+    "Messier 102": [
+      {
+        "english": "纺锤星系 M102",
+        "native": "纺锤星系 M102"
+      }
+    ],
+    "M 103": [
+      {
+        "english": "仙后座疏散星团 M103",
+        "native": "仙后座疏散星团 M103"
+      }
+    ],
+    "NGC 581": [
+      {
+        "english": "仙后座疏散星团 M103",
+        "native": "仙后座疏散星团 M103"
+      }
+    ],
+    "Messier 103": [
+      {
+        "english": "仙后座疏散星团 M103",
+        "native": "仙后座疏散星团 M103"
+      }
+    ],
+    "NGC 4594": [
+      {
+        "english": "草帽星系 M104",
+        "native": "草帽星系 M104"
+      }
+    ],
+    "Messier 104": [
+      {
+        "english": "草帽星系 M104",
+        "native": "草帽星系 M104"
+      }
+    ],
+    "M 105": [
+      {
+        "english": "狮子座椭圆星系 M105",
+        "native": "狮子座椭圆星系 M105"
+      }
+    ],
+    "NGC 3379": [
+      {
+        "english": "狮子座椭圆星系 M105",
+        "native": "狮子座椭圆星系 M105"
+      }
+    ],
+    "Messier 105": [
+      {
+        "english": "狮子座椭圆星系 M105",
+        "native": "狮子座椭圆星系 M105"
+      }
+    ],
+    "M 106": [
+      {
+        "english": "猎犬座螺旋星系 M106",
+        "native": "猎犬座螺旋星系 M106"
+      }
+    ],
+    "NGC 4258": [
+      {
+        "english": "猎犬座螺旋星系 M106",
+        "native": "猎犬座螺旋星系 M106"
+      }
+    ],
+    "Messier 106": [
+      {
+        "english": "猎犬座螺旋星系 M106",
+        "native": "猎犬座螺旋星系 M106"
+      }
+    ],
+    "M 107": [
+      {
+        "english": "蛇夫座球状星团 M107",
+        "native": "蛇夫座球状星团 M107"
+      }
+    ],
+    "NGC 6171": [
+      {
+        "english": "蛇夫座球状星团 M107",
+        "native": "蛇夫座球状星团 M107"
+      }
+    ],
+    "Messier 107": [
+      {
+        "english": "蛇夫座球状星团 M107",
+        "native": "蛇夫座球状星团 M107"
+      }
+    ],
+    "M 108": [
+      {
+        "english": "大熊座星系 M108",
+        "native": "大熊座星系 M108"
+      }
+    ],
+    "NGC 3556": [
+      {
+        "english": "大熊座星系 M108",
+        "native": "大熊座星系 M108"
+      }
+    ],
+    "Messier 108": [
+      {
+        "english": "大熊座星系 M108",
+        "native": "大熊座星系 M108"
+      }
+    ],
+    "M 109": [
+      {
+        "english": "大熊座星系 M109",
+        "native": "大熊座星系 M109"
+      }
+    ],
+    "NGC 3992": [
+      {
+        "english": "大熊座星系 M109",
+        "native": "大熊座星系 M109"
+      }
+    ],
+    "Messier 109": [
+      {
+        "english": "大熊座星系 M109",
+        "native": "大熊座星系 M109"
+      }
+    ],
+    "NGC 205": [
+      {
+        "english": "仙女座矮椭圆星系 M110",
+        "native": "仙女座矮椭圆星系 M110"
+      }
+    ],
+    "Messier 110": [
+      {
+        "english": "仙女座矮椭圆星系 M110",
+        "native": "仙女座矮椭圆星系 M110"
+      }
+    ],
+    "NGC 2237": [
+      {
+        "english": "玫瑰星云",
+        "native": "玫瑰星云"
+      }
+    ]
+  }
 }

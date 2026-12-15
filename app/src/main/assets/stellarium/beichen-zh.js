@@ -150,6 +150,34 @@
     return constellation + " " + greek;
   }
 
+  // ---- 中文 -> 拉丁反向索引：供搜索把中文名还原成引擎可识别的 designation ----
+  var REVERSE = {};
+  for (var rk in D) {
+    if (!Object.prototype.hasOwnProperty.call(D, rk)) continue;
+    var zh = D[rk];
+    // 多拉丁对应同一中文时保留第一个；像「木星」这类唯一映射稳定命中。
+    if (!REVERSE[zh]) REVERSE[zh] = rk;
+  }
+  var GREEK_REV = {};
+  for (var gk in GREEK) GREEK_REV[GREEK[gk]] = gk;
+  var GEN_REV = {};
+  for (var gn in GENITIVE) GEN_REV[GENITIVE[gn]] = gn;
+
+  /** 把中文名还原为拉丁 designation；已经是拉丁/编号则原样返回。 */
+  function toLatin(text) {
+    if (!text) return text;
+    var t = String(text).trim();
+    if (Object.prototype.hasOwnProperty.call(REVERSE, t)) return REVERSE[t];
+    // 中文拜耳名：「大熊座 ζ」/「大熊座ζ」 -> "Zeta Ursae Majoris"
+    var m = /^(.+?座)\s*([α-ω])$/.exec(t);
+    if (m && GEN_REV[m[1]] && GREEK_REV[m[2]]) {
+      var g = GREEK_REV[m[2]];
+      g = g.charAt(0).toUpperCase() + g.slice(1);
+      return g + " " + GEN_REV[m[1]];
+    }
+    return t; // 拉丁名/编号（Jupiter、M 31、NGC 224）原样
+  }
+
   window.BeichenZH = {
     translate: function (domain, text) {
       if (!text) return text;
@@ -170,6 +198,7 @@
       if (t && Object.keys(untranslated).length < 500) untranslated[t] = 1;
       return text;
     },
+    toLatin: toLatin,
     untranslated: function () { return Object.keys(untranslated); },
     size: function () { return Object.keys(D).length; }
   };

@@ -394,11 +394,72 @@
     }
   }
 
-  function publishMountOverlay() {
-    if (!engine || !mountVec) return;
+  // ---- 望远镜视场框：随赤道仪实时指向移动 + 随北天极方向旋转 ----
+  var scopeEnabled = true;
+  var lastScopeDrawMs = 0;
+
+  /** 把 VIEW 单位向量投影到画布 CSS 像素坐标。VIEW: +Z 光轴, +X 右, +Y 上。 */
+  function viewToScreen(v) {
+    if (!engine || !v) return null;
+    var w = canvas ? (canvas.clientWidth || window.innerWidth || 1) : (window.innerWidth || 1);
+    var h = canvas ? (canvas.clientHeight || window.innerHeight || 1) : (window.innerHeight || 1);
+    if (!finite(v[0]) || !finite(v[1]) || !finite(v[2]) || !(v[2] > 0)) return null; // NaN 或目标在视场背后
     try {
-      // 在画布角落显示赤道仪当前指向文本（由 Kotlin 侧 HUD 负责，这里仅占位防止多余 DOM）
-    } catch (e) { /* 忽略 */ }
+      var fov = finite(engine.core.fov) ? engine.core.fov : (45 * engine.D2R);
+      var halfY = Math.tan(fov / 2);
+      var halfX = halfY * (w / h);
+      var nx = v[0] / v[2] / halfX; // -1..1 映射到 0..w
+      var ny = v[1] / v[2] / halfY;
+      return { x: (nx + 1) * 0.5 * w, y: (1 - ny) * 0.5 * h };
+    } catch (e) { return null; }
+  }
+
+  /** 视场框旋转角：视图中心处“天球北”(赤纬增大方向)在屏幕内的投影角，全天区稳定。 */
+  function northAngleDeg() {
+    if (!engine) return 0;
+    try {
+      // 视图中心 VIEW [0,0,1] -> JNOW，写法与 publishView 一致
+      var center = engine.c2s([0, 0, 1]);
+      var cDir = [Math.cos(center[1]) * Math.cos(center[0]),
+                  Math.cos(center[1]) * Math.sin(center[0]),
+                  Math.sin(center[1]), 0];
+      var cJ = engine.convertFrame(engine.observer, "VIEW", "JNOW", cDir);
+      if (!cJ) return 0;
+      var x = cJ[0], y = cJ[1], z = cJ[2];
+      var ra = Math.atan2(y, x);
+      var dec = Math.atan2(z, Math.sqrt(x * x + y * y));
+      // JNOW 天球“北”切向量（赤纬增大方向），w=0 表示纯方向
+      var northJ = [-Math.sin(dec) * Math.cos(ra), -Math.sin(dec) * Math.sin(ra), Math.cos(dec), 0];
+      var northV = engine.convertFrame(engine.observer, "JNOW", "VIEW", northJ);
+      if (!northV) return 0;
+      var vx = northV[0], vy = northV[1]; // VIEW +Y = 屏幕上
+      if (!finite(vx) || !finite(vy) || (vx * vx + vy * vy) < 1e-12) return 0;
+      // SVG 北箭头默认指向 -Y（上）；atan2(vx, vy) 给出从“上”顺时针的旋转角。
+      return Math.atan2(vx, vy) * engine.R2D;
+    } catch (e) { return 0; }
+  }
+
+  function publishMountOverlay(force) {
+    var g = document.getElementById("scope-model");
+    if (!g) return;
+    var now = Date.now();
+    if (!force && now - lastScopeDrawMs < 60) return; // ~16fps，足够顺滑且不吃性能
+    lastScopeDrawMs = now;
+    if (!scopeEnabled || !engine || !ready) {
+      g.style.display = "none";
+      return;
+    }
+    try {
+      // 未连接赤道仪时固定在星图中心（VIEW 光轴 [0,0,1]），演示模式也能看到视场框。
+      var vec = mountVec || [0, 0, 1];
+      var p = viewToScreen(vec);
+      if (!p) { g.style.display = "none"; return; }
+      var ang = northAngleDeg();
+      g.style.display = "";
+      // translate 到指向像素，rotate 到北向角；viewBox 用像素坐标，框大小随视场缩放。
+      g.setAttribute("transform",
+        "translate(" + p.x.toFixed(1) + "," + p.y.toFixed(1) + ") rotate(" + ang.toFixed(1) + ")");
+    } catch (e) { g.style.display = "none"; }
   }
 
   window.BeichenSky = {
@@ -466,6 +527,7 @@
               stel.change(function () {
                 publishView(false);
                 publishSelectionFromEngine(false);
+                publishMountOverlay(false);
               });
             } catch (e) {}
             ready = true;
@@ -527,10 +589,13 @@
 
     /** 设置赤道仪当前指向（JNOW），用于准星与跟随。 */
     setMount: function (raHours, decDeg) {
-      mountVec = jnowToView(Number(raHours), Number(decDeg));
+      var ra = Number(raHours), dec = Number(decDeg);
+      // 断链时 Kotlin 会传 NaN：清空指向，视场框回落显示到星图中心
+      mountVec = (isFinite(ra) && isFinite(dec)) ? jnowToView(ra, dec) : null;
       if (followMount && mountVec && engine) {
         try { engine.lookAt(mountVec.slice(0, 3), 0); } catch (e) {}
       }
+      publishMountOverlay(true);
       return true;
     },
 
@@ -543,12 +608,47 @@
       return true;
     },
 
+    /** 开关望远镜视场框叠加层。 */
+    setScopeVisible: function (enabled) {
+      scopeEnabled = !!enabled;
+      publishMountOverlay(true);
+      return true;
+    },
+
     /** 按名称搜索目标，返回 JSON 数组 [{\"name\",\"raHours\",\"decDegrees\"}]。 */
+    /**
+     * 解析名称到引擎对象。
+     * 关键：引擎只暴露 getObj()->core_search()，仅匹配已加载瓦片里的精确拉丁 designation；
+     * 不存在 engine.search()。中文名必须先经 BeichenZH.toLatin 还原，再用多种写法重试。
+     */
+    resolveObj: function (query) {
+      if (!engine || !query) return null;
+      var q = String(query).trim();
+      var latin = (window.BeichenZH && BeichenZH.toLatin) ? BeichenZH.toLatin(q) : q;
+      var base = [];
+      function add(v) { if (v && base.indexOf(v) < 0) base.push(v); }
+      add(q);
+      add(latin);
+      // 编号规范：M31 -> "M 31"，NGC224 -> "NGC 224"
+      var num = /^([MNGCIC])\s*0*(\d+)$/i.exec(latin);
+      if (num) add(num[1].toUpperCase() + " " + num[2]);
+      // 行星/亮星常用 "NAME Jupiter" 形式
+      var all = base.slice();
+      for (var b = 0; b < base.length; b++) all.push("NAME " + base[b]);
+      for (var k = 0; k < all.length; k++) {
+        try {
+          var o = engine.getObj(all[k]);
+          if (o) return o;
+        } catch (e) { /* 尝试下一个写法 */ }
+      }
+      return null;
+    },
+
     search: function (query) {
       if (!engine || !query) return "[]";
       var out = [];
       try {
-        var obj = engine.search(String(query));
+        var obj = this.resolveObj(query);
         if (obj) {
           var names = objNames(obj);
           var rd = objectRadDec(obj);
@@ -567,7 +667,7 @@
     selectByName: function (name, duration) {
       if (!engine || !name) return false;
       try {
-        var obj = engine.search(String(name));
+        var obj = this.resolveObj(name);
         if (!obj) return false;
         engine.pointAndLock(obj, duration === undefined ? 0.8 : Number(duration));
         publishSelection(obj);

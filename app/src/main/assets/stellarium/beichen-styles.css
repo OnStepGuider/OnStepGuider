@@ -19,6 +19,16 @@ html, body {
   touch-action: none;
   outline: none;
 }
+/* 望远镜视场框：铺满视口，点击穿透到底层 WebGL 星图 */
+#scope-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 2;
+}
+html.night-vision #scope-overlay { opacity: 0.75; }
 #engine-status {
   position: absolute;
   left: 50%;

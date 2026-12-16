@@ -2286,10 +2286,74 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             append("【时间】").append(result.timeNote).append("\n")
             append("【坐标】").append(result.coordNote)
         }
-        AlertDialog.Builder(this)
+        val syncDlg = AlertDialog.Builder(this)
             .setTitle(if (result.anyMismatch) "同步完成（存在差异）" else "同步完成（一致）")
             .setMessage(msg)
             .setPositiveButton("知道了", null)
+            .create()
+        // 校准（时间+地理）完成后串行弹出太阳观测安全声明，避免两个弹窗叠加
+        syncDlg.setOnShowListener {
+            syncDlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                syncDlg.dismiss()
+                showSolarSafetyWarning()
+            }
+        }
+        syncDlg.show()
+    }
+
+    /**
+     * 校准完成后串行的太阳观测安全声明：
+     * 标题「警告」二字黄色；正文「永久失明」「不可逆损毁」红色加粗；
+     * 底部「取消」与「我已知晓，将严格遵守」两个按钮。
+     */
+    private fun showSolarSafetyWarning() {
+        val p = BeichenThemeState.currentPalette()
+        val yellow = getColor(com.beichen.guider.R.color.warn)
+        val red = p.danger.toAndroidInt()
+
+        // 标题：⚠️本应用对用户的警告⚠️（仅「警告」二字黄色）
+        val title = SpannableStringBuilder("⚠️本应用对用户的")
+        val warnStart = title.length
+        title.append("警告")
+        title.setSpan(
+            ForegroundColorSpan(yellow), warnStart, title.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        title.append("⚠️")
+
+        // 正文：两处危险词红色加粗
+        val body = SpannableStringBuilder()
+        fun highlight(text: String) {
+            val s = body.length
+            body.append(text)
+            body.setSpan(ForegroundColorSpan(red), s, body.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            body.setSpan(
+                android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                s, body.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        body.append("本应用不会阻止、也不会替你判断望远镜是否指向或扫掠太阳。GOTO 等功能可将望远镜指向天空任意目标，包括太阳。\n\n")
+        body.append("太阳会瞬间造成")
+        highlight("永久失明")
+        body.append("，以及相机传感器、目镜等器材的")
+        highlight("不可逆损毁")
+        body.append("。使用望远镜观测太阳（含寻星镜、目镜、取景器、相机取景）时，必须全程加装合格的专业太阳观测滤镜（如巴德膜），且滤镜须完好并置于光路前端。\n\n")
+        body.append("请严格遵守太阳观测安全流程。未配备专业滤镜时，切勿将望远镜对准太阳。因违规操作造成的人身伤害与设备损失，由操作者自行承担。")
+
+        // 正文较长，用 ScrollView 包裹，横竖屏都可滚动，不会遮挡按钮
+        val tv = TextView(this).apply {
+            text = body
+            setTextColor(p.textPrimary.toAndroidInt())
+            textSize = 14f
+            setLineSpacing(0f, 1.2f)
+            setPadding(0, 6, 0, 0)
+        }
+        val box = ScrollView(this).apply { addView(tv) }
+
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("我已知晓，将严格遵守", null)
             .show()
     }
 

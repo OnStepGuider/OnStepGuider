@@ -74,8 +74,11 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -1297,12 +1300,21 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                                 Text("⚠ 危险操作：GOTO 太阳", color = Color(0xFFFF8A80),
                                     fontSize = 17.sp, fontWeight = FontWeight.Bold)
                                 Spacer(Modifier.height(10.dp))
+                                // 危险词加粗红色强调，其余保持正文色；已删去"唯一"二字。
+                                val dangerHi = Color(0xFFFF5252)
                                 Text(
-                                    "太阳是唯一会直接伤害设备与视力的天体。让望远镜对准太阳，" +
-                                        "会在瞬间烧毁相机传感器、目镜及光学器件；" +
-                                        "若通过目镜或取景器直视，将造成永久失明。\n\n" +
-                                        "只有安装合格的巴德膜/专用减光镜，并确认设备与人员都受到保护时，才可继续。" +
-                                        "请自行承担全部风险。",
+                                    buildAnnotatedString {
+                                        append("太阳是会直接伤害设备与视力的天体。让望远镜对准太阳，会在瞬间")
+                                        withStyle(SpanStyle(color = dangerHi, fontWeight = FontWeight.Bold)) {
+                                            append("烧毁")
+                                        }
+                                        append("相机传感器、目镜及光学器件；若通过目镜或取景器直视，将造成永久")
+                                        withStyle(SpanStyle(color = dangerHi, fontWeight = FontWeight.Bold)) {
+                                            append("失明")
+                                        }
+                                        append("。\n\n只有安装合格的巴德膜/专用减光镜，并确认设备与人员都受到保护时，" +
+                                            "才可继续。请自行承担全部风险。")
+                                    },
                                     color = c.textPrimary, fontSize = 12.sp, lineHeight = 17.sp
                                 )
                             }
@@ -1324,7 +1336,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                                         executeGoto(t)
                                     },
                                     modifier = Modifier.weight(1f)
-                                ) { Text("我已知晓，风险自负，继续", fontSize = 11.sp, maxLines = 2) }
+                                ) { Text("我已知晓，风险自负", fontSize = 11.sp, maxLines = 2) }
                             }
                         }
                     }

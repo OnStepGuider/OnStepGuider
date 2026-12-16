@@ -53,6 +53,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -115,7 +118,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.link.NikonAperture
 import com.beichen.guider.link.PtpCameraLink
+import com.beichen.guider.link.SonyRemote
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
 import com.beichen.guider.ui.components.BeichenCard
@@ -154,7 +159,7 @@ import java.io.File
 import java.util.Calendar
 
 /**
- * 单反相机控制工作台 Fragment（USB OTG + PTP，目标机型：尼康 D610）。
+ * 单反 / 微单相机控制工作台（USB OTG + PTP，包括尼康与索尼 PC Remote）。
  *
  * 嵌入 MainActivity 共享舞台后，切页时 PtpCameraLink 连接、定时/连拍任务和 USB 授权广播全程保活不断开。
  */
@@ -198,6 +203,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var singleCaptureJob: Job? = null
     private var keepAliveJob: Job? = null
     private var previewLoadJob: Job? = null
+    private var apertureJob: Job? = null
+    private var apertureRevision = 0
     @Volatile
     private var captureInFlight: Boolean = false
     @Volatile
@@ -231,6 +238,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var shutterInput by mutableStateOf("1")
     private var isoInput by mutableStateOf("800")
     private var saveToPhone by mutableStateOf(false)
+    private val sonyConnected get() = connected && ptp.isSonyCamera
+    private val phoneTarget get() = saveToPhone && !sonyConnected
+    private val previewPrompt get() = when {
+        connecting -> "正在连接相机…"
+        sonyConnected -> "${ptp.info?.model ?: "索尼"} · 开启取景"
+        connected -> "开启相机预览"
+        else -> if (previewHint == "未开启预览") "USB 连接\n索尼选「遥控拍摄」" else previewHint
+    }
     private var delayClockInput by mutableStateOf("")
     private var burstEnabled by mutableStateOf(false)
     private var burstGapInput by mutableStateOf("2")
@@ -252,6 +267,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     // 弹窗状态
     private var keypadReq by mutableStateOf<KeypadReq?>(null)
     private var deviceChooser by mutableStateOf<List<UsbDevice>?>(null)
+    private var apertureChooser by mutableStateOf<NikonAperture.Options?>(null)
     private var shutterWarnSec by mutableStateOf<Double?>(null)
     private var isoWarnVal by mutableStateOf<Int?>(null)
     private var photoDialogOpen by mutableStateOf(false)
@@ -363,6 +379,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun handleLinkLostUi(reason: String) {
+        resetAperture()
         keepAliveJob?.cancel(); keepAliveJob = null
         liveJob?.cancel(); liveJob = null
         burstJob?.cancel(); burstJob = null
@@ -413,6 +430,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         when {
             keypadReq != null -> { keypadReq = null; return true }
             deviceChooser != null -> { deviceChooser = null; return true }
+            apertureChooser != null -> { apertureChooser = null; return true }
             shutterWarnSec != null -> { shutterWarnSec = null; return true }
             isoWarnVal != null -> { isoWarnVal = null; return true }
             photoDialogOpen -> { photoDialogOpen = false; return true }
@@ -422,6 +440,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     override fun onDestroy() {
+        resetAperture()
         keepAliveJob?.cancel()
         timerJob?.cancel()
         burstJob?.cancel()
@@ -449,7 +468,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val c = Beichen.colors
         if (!embedded) {
             BackHandler(
-                enabled = keypadReq == null && deviceChooser == null && shutterWarnSec == null &&
+                enabled = keypadReq == null && deviceChooser == null && apertureChooser == null && shutterWarnSec == null &&
                     isoWarnVal == null && !photoDialogOpen && diagDialogText == null
             ) {
                 activity?.switchBeichenTab(BeichenTab.DSLR, BeichenTab.GUIDER)
@@ -591,8 +610,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
         deviceChooser?.let { devs ->
             SimpleChoiceDialog(
-                title = "选择 USB 单反相机",
-                items = devs.mapIndexed { i, d -> "${i + 1}. VID %04X · PID %04X".format(d.vendorId, d.productId) },
+                title = "选择 USB 相机",
+                items = devs.mapIndexed { i, d ->
+                    val brand = if (d.vendorId == PtpCameraLink.VID_SONY) "索尼 " else ""
+                    "${i + 1}. ${brand}VID %04X · PID %04X".format(d.vendorId, d.productId)
+                },
                 onPick = { idx ->
                     deviceChooser = null
                     requestOrConnect(devs[idx])
@@ -600,6 +622,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 onDismiss = { deviceChooser = null },
             )
         }
+
+        apertureChooser?.let { options -> ApertureDialog(options) }
 
         shutterWarnSec?.let { sec ->
             ShutterWarningDialog(
@@ -721,6 +745,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             modifier = modifier
                 .clickable {
                     when {
+                        sonyConnected -> toggleLive()
                         bmp != null && connected -> showLastPhoto()
                         connected -> toggleLive()
                         else -> onConnectClick()
@@ -760,7 +785,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         }
                     }
                     Text(
-                        text = if (connected) "开启相机预览" else previewHint,
+                        text = previewPrompt,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         color = c.textSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
@@ -913,7 +939,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(Icons.Rounded.PlayArrow, "开启相机预览", tint = c.textSecondary,
                             modifier = Modifier.size(36.dp))
-                        Text(if (connected) "开启相机预览" else previewHint, color = c.textSecondary,
+                        Text(previewPrompt, color = c.textSecondary,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -939,6 +966,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         }
                         Text(
                             text = when {
+                                sonyConnected && !liveRunning -> "SONY USB"
                                 liveRunning -> "LIVE VIEW"
                                 previewBitmap != null -> "LAST FRAME"
                                 else -> "PREVIEW OFF"
@@ -1120,20 +1148,16 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     },
                 )
                 LandCategoryCell(
-                    label = "F 光圈",
-                    value = apertureReadout,
-                    active = false,
-                    onClick = { if (connected) refreshAll() },
+                    label = if (connected && ptp.isNikonCamera) "光圈 ▾" else "F 光圈",
+                    value = apertureReadout.removeSuffix(".0"),
+                    active = apertureChooser != null,
+                    onClick = { adjustAperture() },
                 )
                 LandCategoryCell(
                     label = "存储",
-                    value = if (saveToPhone) "手机" else "SD",
-                    active = saveToPhone,
-                    onClick = {
-                        saveToPhone = !saveToPhone
-                        savePrefs()
-                        toast(if (saveToPhone) "拍摄后自动下载到手机" else "拍摄后保存到相机 SD 卡")
-                    },
+                    value = if (phoneTarget) "手机" else "SD",
+                    active = phoneTarget,
+                    onClick = ::toggleStorage,
                 )
                 LandCategoryCell(
                     label = "定时",
@@ -1643,14 +1667,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 )
                 ExposureCategoryColumn(
                     label = "光圈",
-                    valueMain = apertureReadout,
+                    valueMain = apertureReadout.removeSuffix(".0"),
                     valueUnit = "",
-                    selected = false,
-                    showChevron = false,
+                    selected = apertureChooser != null,
+                    showChevron = connected && ptp.isNikonCamera,
                     modifier = Modifier
-                        .weight(0.85f)
-                        .padding(start = 12.dp),
-                    onClick = { if (connected) refreshAll() },
+                        .weight(1f)
+                        .padding(start = 8.dp),
+                    onClick = { adjustAperture() },
                 )
             }
 
@@ -1708,22 +1732,19 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                saveToPhone = !saveToPhone
-                                savePrefs()
-                            }
+                            .clickable(onClick = ::toggleStorage)
                             .padding(horizontal = 2.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
-                            imageVector = if (saveToPhone) Icons.Rounded.Smartphone else Icons.Rounded.SdStorage,
+                            imageVector = if (phoneTarget) Icons.Rounded.Smartphone else Icons.Rounded.SdStorage,
                             contentDescription = null,
                             tint = c.textSecondary,
                             modifier = Modifier.size(15.dp),
                         )
                         Text(
-                            text = if (saveToPhone) "下载到手机" else "保存到相机",
+                            text = if (phoneTarget) "下载到手机" else "保存到相机",
                             color = c.textSecondary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -2135,6 +2156,54 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     @Composable
+    private fun ApertureDialog(options: NikonAperture.Options) {
+        val c = Beichen.colors
+        val cellWidth = (58 * androidx.compose.ui.platform.LocalDensity.current.fontScale).coerceAtLeast(68f).dp
+        Dialog(
+            onDismissRequest = { apertureChooser = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).widthIn(max = 632.dp),
+                shape = RoundedCornerShape(18.dp),
+                color = c.surface,
+                border = BorderStroke(1.dp, c.border),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("选择光圈", Modifier.weight(1f), color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        BeichenButton("取消", variant = BeichenButtonVariant.Ghost, onClick = { apertureChooser = null })
+                    }
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(cellWidth),
+                        modifier = Modifier.weight(1f, fill = false).heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(options.values, key = { it }) { value ->
+                            val selected = value == options.current
+                            Surface(
+                                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                                    apertureChooser = null
+                                    if (!selected) adjustAperture(value)
+                                },
+                                color = if (selected) c.accentSoft else c.surfaceElevated,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, if (selected) c.accent else c.borderSubtle),
+                            ) {
+                                Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                                    Text(NikonAperture.label(value).removeSuffix(".0"),
+                                        color = if (selected) c.accent else c.textPrimary, fontSize = 15.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
     private fun SimpleChoiceDialog(
         title: String,
         items: List<String>,
@@ -2357,7 +2426,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    // ------------------------------------------------------------------ 业务逻辑（100% 保留原有 PTP 行为）
+    // ------------------------------------------------------------------ 相机控制
 
     private fun loadSavedPrefs() {
         runCatching {
@@ -2386,6 +2455,16 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         while (logs.size > 100) logs.removeAt(0)
     }
 
+    private fun toggleStorage() {
+        if (sonyConnected) {
+            toast("索尼暂支持机身存卡，请设置「仅拍摄装置」")
+            return
+        }
+        saveToPhone = !saveToPhone
+        savePrefs()
+        toast(if (saveToPhone) "拍摄后自动下载到手机" else "拍摄后保存到相机 SD 卡")
+    }
+
     private fun guard(block: () -> Unit) {
         if (!ptp.isConnected) {
             toast("请先连接相机"); return
@@ -2403,6 +2482,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             return
         }
         if (ptp.isConnected) {
+            resetAperture()
             keepAliveJob?.cancel(); timerJob?.cancel(); burstJob?.cancel(); singleCaptureJob?.cancel(); previewLoadJob?.cancel()
             keepAliveJob = null; timerJob = null; burstJob = null; singleCaptureJob = null; previewLoadJob = null
             timerRunning = false; burstRunning = false; captureInFlight = false; singleCapturing = false; bulbExposing = false
@@ -2423,8 +2503,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         lifecycleScope.launch {
             val devices = withContext(Dispatchers.IO) { ptp.scan() }
             if (devices.isEmpty()) {
-                toast("未找到相机，请确认相机设为 PTP 模式并已开机")
-                log("扫描：无候选 USB 相机设备（检查 OTG 线与 PTP 模式）")
+                toast("请检查 OTG 数据线。索尼选「遥控拍摄 / PC Remote」，其他相机选 PTP")
+                log("未找到 USB 相机。索尼请使用遥控拍摄模式，勿选 MTP、海量存储或直播。")
                 return@launch
             }
             if (devices.size == 1) {
@@ -2461,6 +2541,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             val result = withContext(Dispatchers.IO) { ptp.connect(dev) }
             connecting = false
             if (result.startsWith("OK:")) {
+                resetAperture()
+                previewBitmap = null
+                lastPhotoPath = null
+                lastPhotoBytes = null
                 connected = true
                 statusText = "已连接"
                 log(result.removePrefix("OK:"))
@@ -2469,7 +2553,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     buildString {
                         appendLine("${info.manufacturer} ${info.model}".trim())
                         appendLine("固件 ${info.deviceVersion}  序列号 ${info.serialNumber}")
-                        append("VendorExt ${info.vendorExtensionId} · ${if (info.isNikon) "尼康" else "其他厂商"}")
+                        append("VendorExt ${info.vendorExtensionId} · ${ptp.sonyDescription ?: if (info.isNikon) "尼康" else "其他厂商"}")
                     }
                 } else {
                     buildString {
@@ -2478,6 +2562,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         append(if (ptp.isNikonCamera) "尼康设备 · 已尝试进入电脑控制模式" else "非尼康设备")
                     }
                 }
+                if (ptp.isSonyCamera) log("${ptp.sonyDescription} · 机身存卡，请在遥控拍摄设置中选择「仅拍摄装置」")
                 refreshAll()
                 startKeepAlive()
             } else {
@@ -2490,6 +2575,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun refreshAll() {
+        val revision = apertureRevision
         lifecycleScope.launch {
             if (!connected || !ptp.isConnected) return@launch
             statusText = "读取参数…"
@@ -2497,8 +2583,15 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             if (!connected || !ptp.isConnected) return@launch
             statusText = "已连接"
             val s = snap.status
+            if (sonyConnected) {
+                log(s.message)
+                if (!ptp.sonyCardOnly) log(SonyRemote.STORE_HINT)
+                // 机身也可以通过拨轮修改参数。B 门的计时秒数仍由用户指定。
+                ptp.sonyShutterSeconds?.let { shutterInput = it.toString() }
+                if (s.iso.toIntOrNull() != null) isoInput = s.iso
+            }
             shutterReadout = s.shutter
-            apertureReadout = s.aperture
+            if (revision == apertureRevision && apertureJob?.isActive != true) apertureReadout = s.aperture
             isoReadout = s.iso
             batteryReadout = if (s.battery > 0) "${s.battery}%" else "—"
 
@@ -2508,6 +2601,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             shutterCapSource = range.source
             isoSupported = snap.isoValues
             shutterCapText = "常规快门 ${fmtSec(shutterMinSec)}~${fmtSec(shutterMaxSec)} · >${fmtSec(shutterMaxSec)} 自动 B 门"
+            if (sonyConnected && !range.supportsBulb) shutterCapText = "索尼 · B 门未声明，请检查机身 M 档"
             log("参数：快门 ${s.shutter} / 光圈 ${s.aperture} / ISO ${s.iso} / 电量 ${s.battery}%")
             log("能力：常规快门 ${fmtSec(shutterMinSec)}~${fmtSec(shutterMaxSec)}（$shutterCapSource），B门=${if (range.supportsBulb) "支持" else "未声明"}，ISO ${isoSupported.size} 档")
         }
@@ -2562,8 +2656,65 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     refreshAll()
                 } else {
                     log("快门写入失败（请确认相机转盘处于 M/S 档，可点诊断查看详情）")
-                    toast("快门写入失败，请检查相机是否为 M/S 档")
+                    toast(if (sonyConnected) "请在机身调节快门并刷新，或检查 M/S 档" else "快门写入失败，请检查相机是否为 M/S 档")
                 }
+            }
+        }
+    }
+
+    private fun resetAperture() {
+        apertureRevision++
+        apertureJob?.cancel()
+        apertureChooser = null
+        apertureReadout = "—"
+    }
+
+    private fun adjustAperture(target: Int? = null) {
+        if (!connected || !ptp.isConnected) {
+            toast("请先连接相机")
+            return
+        }
+        if (!ptp.isNikonCamera) {
+            if (target == null) refreshAll()
+            toast("请在机身调节光圈后刷新")
+            return
+        }
+        if (captureInFlight || ptp.isCaptureActive) {
+            toast("曝光中，请结束后再调光圈")
+            return
+        }
+        if (apertureJob?.isActive == true) return
+        val revision = ++apertureRevision
+        apertureJob = lifecycleScope.launch {
+            statusText = if (target == null) "读取光圈…" else "写入光圈…"
+            try {
+                if (target == null) {
+                    val state = withContext(Dispatchers.IO) { ptp.apertureOptions() }
+                    if (!connected || !ptp.isConnected || revision != apertureRevision) return@launch
+                    state.current?.let { apertureReadout = NikonAperture.label(it) }
+                    if (state.values.isEmpty()) {
+                        log(state.hint)
+                        toast(state.hint)
+                    } else apertureChooser = state
+                    return@launch
+                }
+                suspend fun send() = withContext(Dispatchers.IO) { ptp.setAperture(target) }
+                var result = send()
+                if (result.retryAfterLive && liveRunning && !captureInFlight && ptp.isConnected) {
+                    log("暂停取景后重试光圈 · ${result.detail}")
+                    stopLiveViewInternal()
+                    try {
+                        if (!captureInFlight && ptp.isConnected) result = send()
+                    } finally {
+                        if (isActive && connected && ptp.isConnected && !captureInFlight && !liveRunning) toggleLive()
+                    }
+                }
+                if (!connected || !ptp.isConnected || revision != apertureRevision) return@launch
+                apertureReadout = result.actual?.let(NikonAperture::label) ?: "—"
+                log("光圈 ${result.detail} · ${result.message}")
+                toast(result.message)
+            } finally {
+                if (connected && revision == apertureRevision) statusText = "已连接"
             }
         }
     }
@@ -2591,7 +2742,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 refreshAll()
             } else {
                 log("ISO 写入失败（请关闭机身自动 ISO，可点诊断查看详情）")
-                toast("ISO 写入失败，请检查机身自动 ISO 是否关闭")
+                toast(if (sonyConnected) "请在机身调节 ISO 并刷新" else "ISO 写入失败，请检查机身自动 ISO 是否关闭")
             }
         }
     }
@@ -2695,8 +2846,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 toast("实时预览开启失败")
                 return@launch
             }
-            // startLiveView 内部已轮询 0x90C8 DeviceReady 等待反光板就位
             var frames = 0
+            var missingFrames = 0
             var consecutiveTransportErr = 0
             var lastEventDrainMs = System.currentTimeMillis()
             try {
@@ -2709,6 +2860,12 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         if (!alive || !ptp.isConnected) break
                     }
                     val frameRes = withContext(Dispatchers.IO) { ptp.getLiveViewFrameResult() }
+                    if (sonyConnected && !frameRes.isTransportError) missingFrames++
+                    if (missingFrames > 25) {
+                        log("索尼未返回 JPEG 取景画面，请检查机身模式和实时取景设置")
+                        toast("请检查索尼相机的实时取景设置")
+                        break
+                    }
                     when {
                         frameRes.ok -> {
                             consecutiveTransportErr = 0
@@ -2723,6 +2880,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                             if (decoded != null) {
                                 val (bmp, size) = decoded
                                 previewBitmap = bmp
+                                missingFrames = 0
                                 frames++
                                 previewHint = "实时预览 · 第 $frames 帧 · ${size / 1024} KB"
                             } else {
@@ -2754,7 +2912,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             } catch (t: Throwable) {
                 previewHint = "实时预览中断：${t.message ?: "USB 可能已断开"}"
             } finally {
-                // 严格只发送一次 EndLiveView，避免重复发 0x9202 导致机身报错或 STALL
+                // 尼康只发送一次 EndLiveView，索尼停止读取虚拟取景对象即可。
                 withContext(NonCancellable + Dispatchers.IO) {
                     if (ptp.isConnected) runCatching { ptp.endLiveView() }
                 }
@@ -2765,6 +2923,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun showLastPhoto() {
+        if (sonyConnected) {
+            toast("索尼照片请在机身存储卡查看")
+            return
+        }
         photoDialogOpen = true
         photoDialogBitmap = previewBitmap
         photoDialogState = "正在读取相机最新照片…"
@@ -2897,7 +3059,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     statusText = "连拍第 $n 张…"
                     val ok = doCapture(loadPreview = false)
                     if (!ptp.isConnected || !isActive) break
-                    log(if (ok) "第 $n 张曝光与写卡完成" else "第 $n 张触发失败")
+                    if (sonyConnected && !ok) break
+                    log(if (sonyConnected) "第 $n 张快门已释放" else if (ok) "第 $n 张曝光与写卡完成" else "第 $n 张触发失败")
                     n++
                     statusText = "连拍间隔 ${gap}s…"
                     delay((gap * 1000).toLong())
@@ -2921,7 +3084,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         singleCaptureJob = lifecycleScope.launch {
             try {
                 val ok = doCapture(loadPreview = true)
-                if (ok) log("拍摄完成")
+                if (ok && !sonyConnected) log("拍摄完成")
             } finally {
                 singleCaptureJob = null
                 singleCapturing = false
@@ -2930,14 +3093,15 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private suspend fun doCapture(loadPreview: Boolean): Boolean {
+        val sonyShot = sonyConnected
         previewLoadJob?.cancel()
         previewLoadJob = null
         if (liveRunning || liveJob != null) {
-            log("拍摄前暂停实时预览，避免尼康返回 DeviceBusy")
+            log("拍摄前暂停实时预览，避免机身忙")
             stopLiveViewInternal()
             delay(300)
         }
-        val phone = saveToPhone
+        val phone = phoneTarget
         val target = if (phone) PtpCameraLink.StorageTarget.PHONE else PtpCameraLink.StorageTarget.CAMERA_SD
         val expSec = shutterInput.trim().toDoubleOrNull()?.coerceIn(0.0, PtpCameraLink.MAX_BULB_EXPOSURE_SEC) ?: 1.0
         val willUseBulb = PtpCameraLink.needsBulbMode(expSec, shutterMaxSec)
@@ -2989,6 +3153,20 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             bulbProgressText = ""
             bulbProgressFraction = 0f
             if (connected && !burstRunning) statusText = "已连接"
+        }
+        if (sonyShot) {
+            val message = when (r.code) {
+                PtpCameraLink.RC_OK -> "索尼快门指令已完成，请在机身确认存卡"
+                PtpCameraLink.RC_TRANSACTION_CANCELLED -> "已停止索尼拍摄任务"
+                PtpCameraLink.RC_ACCESS_DENIED -> if (!ptp.sonyCardOnly) SonyRemote.STORE_HINT
+                    else "相机拒绝操作，请检查 M 档、快门及存储卡"
+                PtpCameraLink.RC_INVALID_PARAMETER -> "快门设置与机身不一致，请刷新或重新设置后拍摄"
+                PtpCameraLink.RC_DEVICE_PROP_NOT_SUPPORTED -> "未读到索尼拍摄参数，请稍后刷新并检查机身模式"
+                else -> "索尼快门操作未确认（0x%04X），请检查机身状态".format(r.code)
+            }
+            log(message)
+            if (!r.ok) toast(message)
+            return r.ok
         }
         if (r.ok) {
             log("快门完成（目标：${if (phone) "手机" else "相机 SD 卡"}）")

@@ -1,0 +1,242 @@
+package com.beichen.guider.link
+
+import com.beichen.guider.link.PtpCameraLink.Response
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import org.junit.Assert.*
+import org.junit.Test
+
+/** 模拟 USB 事务。数据为合成的协议样本，不代表已在对应实体机上通过。 */
+class SonyRemoteTest {
+    private val ops = setOf(0x9201, 0x9202, 0x9205, 0x9207, 0x9209, 0x1008, 0x1009)
+
+    private fun packed(block: ByteBuffer.() -> Unit): ByteArray {
+        val b = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
+        b.block()
+        return b.array().copyOf(b.position())
+    }
+
+    private fun capabilities(version: Int = 300) = packed {
+        putShort(version.toShort())
+        putInt(3).putShort(0xd20d.toShort()).putShort(0xd21e.toShort()).putShort(0xd25a.toShort())
+        putInt(2).putShort(0xd2c1.toShort()).putShort(0xd2c2.toShort())
+    }
+
+    private val oneSecond = (10 shl 16) or 10
+    private val twoSeconds = (20 shl 16) or 10
+    private var shutter = oneSecond
+    private var iso = 400
+    private var store = 16
+    private var elapsed = 0L
+    private var writable = true
+    private val calls = mutableListOf<Triple<Int, List<Int>, Int?>>()
+    private fun properties() = packed {
+        putInt(6).putInt(0)
+        fun header(code: Int, type: Int) {
+            putShort(code.toShort()).putShort(type.toShort()).put(1).put(if (writable) 1 else 2)
+        }
+        header(0xd001, 0xffff)
+        put(0).put(2).putShort(65).putShort(0).put(0)
+        header(0xd002, 0x4004)
+        putInt(0).putInt(2).putShort(1).putShort(2).put(0)
+        header(0xd20d, 6)
+        putInt(0).putInt(shutter).put(2).putShort(3).putInt(0).putInt(oneSecond).putInt(twoSeconds)
+        header(0xd21e, 6)
+        putInt(100).putInt(iso).put(2).putShort(3).putInt(100).putInt(400).putInt(800)
+        putShort(2).putInt(400).putInt(800)
+        header(0xd218, 2)
+        put(100).put(85).put(1).put(0).put(100).put(1)
+        header(0xd222, 4)
+        putShort(1).putShort(store.toShort()).put(0)
+    }
+
+    private fun ok(bytes: ByteArray? = null) = Response(0x2001, intArrayOf(), bytes)
+    private fun body(
+        operations: Set<Int> = ops,
+        override: (Int, IntArray, Int?) -> Response? = { _, _, _ -> null },
+    ) = SonyRemote(operations, { op, args, data ->
+        val v = data?.let { PtpCameraLink.decodePropValue(when (it.size) { 1 -> 2; 2 -> 4; else -> 6 }, it) }
+        calls += Triple(op, args.toList(), v)
+        override(op, args, v) ?: when (op) {
+            0x9201 -> ok()
+            0x9202 -> ok(capabilities())
+            0x9209 -> ok(properties())
+            0x9205 -> {
+                if (args.single() == 0xd20d) shutter = v!!
+                if (args.single() == 0xd21e) iso = v!!
+                ok()
+            }
+            0x9207 -> {
+                assertEquals(2, data!!.size)
+                ok()
+            }
+            else -> error("意外操作码 ${op.toString(16)}")
+        }
+    }, { elapsed += it * 1_000_000 }, { elapsed })
+
+    @Test fun alpha7ivNegotiatesV3BeforeEnablingControls() {
+        val info = PtpCameraLink.DeviceInfo("Sony Corporation", "ILCE-7M4", operations = ops)
+        assertTrue(info.isSony)
+        assertFalse(info.isNikon)
+        assertTrue(info.supportLiveView)
+        assertFalse(info.supportNikonCapture)
+        val remote = body()
+        assertNull(remote.open())
+        assertEquals(300, remote.version)
+        assertEquals(listOf(0x9201, 0x9201, 0x9202, 0x9201, 0x9205), calls.map { it.first })
+        assertEquals(listOf(listOf(1,0,0), listOf(2,0,0), listOf(300,1), listOf(3,0,0), listOf(0xd25a)),
+            calls.map { it.second })
+        assertEquals(1, calls.last().third)
+    }
+
+    @Test fun mtpIsNotReportedAsRemoteAndNoHandshakeSent() {
+        val mtp = setOf(0x1009, 0x9201, 0x9202)
+        assertFalse(PtpCameraLink.DeviceInfo(vendorExtensionId = 17, operations = mtp).supportLiveView)
+        assertTrue(body(mtp).open()!!.contains("PC Remote"))
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test fun olderBodyFallsBackWithoutSendingV3ShutterWrites() {
+        val remote = body { op, args, _ ->
+            if (op != 0x9202) null else if (args.first() == 300) SonyRemote.result(0x201d)
+            else ok(capabilities(200))
+        }
+        assertNull(remote.open())
+        assertEquals(200, remote.version)
+        assertFalse(remote.setShutter(2.0, false))
+        assertTrue(calls.none { it.first == 0x9205 && it.second == listOf(0xd20d) })
+    }
+
+    @Test fun failedThirdHandshakeDoesNotSetPriority() {
+        val remote = body { op, args, _ ->
+            if (op == 0x9201 && args.first() == 3) SonyRemote.result(0x200f) else null
+        }
+        assertTrue(remote.open()!!.contains("200F"))
+        assertFalse(calls.any { it.first == 0x9205 })
+    }
+
+    @Test fun busyThenEmptyCapabilitiesAreRetriedButMalformedDataTimesOut() {
+        var i = 0
+        val remote = body { op, _, _ ->
+            if (op != 0x9202) null else when (++i) {
+                1 -> SonyRemote.result(0x2019)
+                2 -> ok(byteArrayOf())
+                else -> null
+            }
+        }
+        assertNull(remote.open())
+        assertEquals(3, i)
+        val malformed = body { op, _, _ -> if (op == 0x9202) ok(capabilities().copyOf(7)) else null }
+        assertNotNull(malformed.open())
+    }
+
+    @Test fun newBodySecondaryEnumAndVariableWidthFieldsStayAligned() {
+        val remote = body()
+        assertNull(remote.open())
+        assertTrue(remote.refresh())
+        assertEquals(listOf(400, 800), remote.isoValues)
+        assertEquals(85, remote.properties[0xd218]?.value)
+        assertTrue(remote.cardOnly)
+        assertEquals(2.0, remote.shutterRange.maxSec!!, 0.0001)
+        assertTrue(remote.shutterRange.supportsBulb)
+        assertEquals(1.0 / 8000, SonyRemote.seconds(0x10000 or 8000)!!, 0.000001)
+        assertNull(SonyRemote.seconds(0))
+        val raw = properties()
+        for (length in raw.indices) assertNull(SonyRemote.parseProperties(raw.copyOf(length)))
+    }
+
+    @Test fun writesUseCameraEnumerationAndRequireReadback() {
+        val remote = body()
+        assertNull(remote.open())
+        assertTrue(remote.setShutter(2.0, false))
+        assertEquals(twoSeconds, shutter)
+        assertTrue(remote.setIso(800))
+        assertEquals(800, iso)
+        assertFalse(remote.setIso(100))
+        writable = false
+        assertFalse(remote.setIso(400))
+        writable = true
+        val ignored = body { op, _, _ -> if (op == 0x9205) ok() else null }
+        assertNull(ignored.open())
+        assertFalse(ignored.setIso(400))
+    }
+
+    @Test fun previewUsesVirtualObjectAndSkipsFalseJpegHeader() {
+        val jpeg = byteArrayOf(-1, -40, 42, -1, -39)
+        val remote = body { op, args, _ ->
+            if (op == 0x1008 || op == 0x1009) {
+                assertEquals(0xffffc002.toInt(), args.single())
+                if (op == 0x1008) ok() else ok(PtpCameraLink.uint32(6) + byteArrayOf(-1, -40) + jpeg)
+            } else null
+        }
+        assertNull(remote.open())
+        assertArrayEquals(jpeg, remote.liveFrame().data)
+        assertEquals(listOf(0x1008, 0x1009), calls.takeLast(2).map { it.first })
+    }
+
+    @Test fun timedReleaseAndBulbCancellationAlwaysReleaseBothButtons() {
+        val remote = body()
+        assertNull(remote.open())
+        assertTrue(remote.capture(1.0, false, { _, _ -> }, {}, { false }).ok)
+        val buttons = listOf(0xd2c1 to 2, 0xd2c2 to 2, 0xd2c2 to 1, 0xd2c1 to 1)
+        assertEquals(buttons, calls.takeLast(4).map { it.second.single() to it.third })
+        var cancel = false
+        var closed = false
+        val r = remote.capture(60.0, true, { _, _ -> cancel = true }, { closed = true }, { cancel })
+        assertEquals(0, shutter)
+        assertEquals(0x201f, r.code)
+        assertTrue(closed)
+        assertEquals(buttons, calls.takeLast(4).map { it.second.single() to it.third })
+    }
+
+    @Test fun refusesPcOnlyStorageBeforePressingShutter() {
+        store = 1
+        val remote = body()
+        assertNull(remote.open())
+        assertFalse(remote.capture(1.0, false, { _, _ -> }, {}, { false }).ok)
+        assertTrue(calls.none { it.first == 0x9207 })
+    }
+
+    @Test fun rejectedFullPressStillReleasesInReverseOrder() {
+        val remote = body { op, args, v ->
+            if (op == 0x9207 && args.single() == 0xd2c2 && v == 2) SonyRemote.result(0x2019) else null
+        }
+        assertNull(remote.open())
+        assertEquals(0x2019, remote.press(true) { fail() }.code)
+        assertEquals(listOf(0xd2c2, 0xd2c1), calls.takeLast(2).map { it.second.single() })
+        assertTrue(calls.takeLast(2).all { it.third == 1 })
+    }
+
+    @Test fun unreadableBulkPropertiesFallBackOnlyToAdvertisedDescriptors() {
+        val remote = body(ops + 0x9203) { op, args, _ ->
+            when (op) {
+                0x9209 -> ok(byteArrayOf(1, 2))
+                0x9203 -> ok(packed {
+                    putShort(args.single().toShort()).putShort(6).put(1).put(1)
+                    putInt(0).putInt(if (args.single() == 0xd20d) oneSecond else 400).put(0)
+                })
+                else -> null
+            }
+        }
+        assertNull(remote.open())
+        assertTrue(remote.refresh())
+        assertEquals(400, remote.iso?.value)
+        assertEquals(listOf(0xd20d, 0xd21e), calls.filter { it.first == 0x9203 }.map { it.second.single() })
+    }
+
+    @Test fun cancellingDuringHalfPressDoesNotTakeAPhoto() {
+        val remote = body()
+        assertNull(remote.open())
+        val r = remote.press(true, cancelled = { true }) { fail() }
+        assertEquals(0x201f, r.code)
+        assertEquals(listOf(2, 1), calls.filter { it.first == 0x9207 }.map { it.third })
+        assertFalse(calls.any { it.second == listOf(0xd2c2) })
+    }
+
+    @Test fun externalShutterChangeIsNotSilentlyIgnored() {
+        val remote = body()
+        assertNull(remote.open())
+        assertEquals(0x201d, remote.capture(2.0, false, { _, _ -> }, {}, { false }).code)
+        assertTrue(calls.none { it.first == 0x9207 })
+    }
+}

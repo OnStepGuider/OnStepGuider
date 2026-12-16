@@ -19,7 +19,7 @@ import kotlin.math.roundToInt
 /**
  * PTP (Picture Transfer Protocol) over Android USB Host.
  *
- * 面向尼康（D610 等）及标准 PTP 单反的稳健实现：
+ * 面向尼康（D610 等）、索尼 Alpha（USB PC Remote）及标准 PTP 相机：
  * - 严格按 PTP/USB 规范处理事务号（OpenSession TID=0）、ZLP 包边界与残余缓冲清理；
  * - 超时绝不盲目 CLEAR_FEATURE(ENDPOINT_HALT)：先经 EP0 GET_STATUS 确认端点确已 STALL 再清，避免破坏 USB DATA0/DATA1 翻转位；
  * - 针对尼康 0xD10B（DT_UINT8 1 字节）、0xD100（分子<<16|分母，支持 >1s 长曝光）、0x500D（0.1ms 单位）、
@@ -139,10 +139,10 @@ class PtpCameraLink(private val ctx: Context) {
         const val RC_NIKON_SHUTTER_SPEED_BULB = 0xA008
 
         const val VID_NIKON = 0x04B0
+        const val VID_SONY = SonyRemote.VID
         private val KNOWN_CAMERA_VIDS = setOf(
             0x04B0, // Nikon
             0x04A9, // Canon
-            0x054C, // Sony
             0x04CB, // Fujifilm
             0x07B4, // Olympus / OM System
             0x04DA, // Panasonic
@@ -490,7 +490,10 @@ class PtpCameraLink(private val ctx: Context) {
                         }
                     }
                 }
-                if (hasBulkIn && hasBulkOut && hasIntIn) hasPtpTriplet = true
+                if (hasBulkIn && hasBulkOut && hasIntIn) {
+                    if (dev.vendorId == VID_SONY && intf.interfaceClass == 255) return true
+                    hasPtpTriplet = true
+                }
             }
             if (hasStillImage) return true
             if (hasNonCamera) return false
@@ -510,13 +513,16 @@ class PtpCameraLink(private val ctx: Context) {
         val operations: Set<Int> = emptySet(),
         val events: Set<Int> = emptySet(),
     ) {
-        val isNikon: Boolean get() = vendorExtensionId == 6L ||
-            manufacturer.contains("NIKON", ignoreCase = true)
-        val supportLiveView: Boolean get() = OC_NIKON_START_LIVE_VIEW in operations
-        val supportNikonCapture: Boolean get() = OC_NIKON_CAPTURE in operations ||
+        val isSony: Boolean get() = vendorExtensionId == 0x11L ||
+            manufacturer.contains("SONY", ignoreCase = true)
+        val isNikon: Boolean get() = !isSony && (vendorExtensionId == 6L ||
+            manufacturer.contains("NIKON", ignoreCase = true))
+        val supportLiveView: Boolean get() = if (isSony) SonyRemote.supported(operations) &&
+            OC_GET_OBJECT in operations else isNikon && OC_NIKON_START_LIVE_VIEW in operations
+        val supportNikonCapture: Boolean get() = isNikon && (OC_NIKON_CAPTURE in operations ||
             OC_NIKON_AF_CAPTURE_SDRAM in operations ||
-            OC_NIKON_CAPTURE_REC_MEDIA in operations
-        val supportNikonBulbTerminate: Boolean get() = OC_NIKON_TERMINATE_CAPTURE in operations
+            OC_NIKON_CAPTURE_REC_MEDIA in operations)
+        val supportNikonBulbTerminate: Boolean get() = isNikon && OC_NIKON_TERMINATE_CAPTURE in operations
         val supportOpenCaptureTerminate: Boolean get() = OC_TERMINATE_OPEN_CAPTURE in operations
     }
 
@@ -602,6 +608,11 @@ class PtpCameraLink(private val ctx: Context) {
     private var sessionId: Int = 0
     private val transactionId = AtomicInteger(1)
     private var deviceInfo: DeviceInfo? = null
+    @Volatile private var sony: SonyRemote? = null
+    val isSonyCamera: Boolean get() = sony != null
+    val sonyDescription: String? get() = sony?.description
+    val sonyCardOnly: Boolean get() = sony?.cardOnly == true
+    val sonyShutterSeconds: Double? get() = sony?.shutter?.value?.let(SonyRemote::seconds)
     private var lastError: String = ""
     private var lastBulkError: String = ""
     private var lastReadInfo: String = ""
@@ -620,6 +631,16 @@ class PtpCameraLink(private val ctx: Context) {
     private val propDescFailed = HashSet<Int>()
     private val propDescInfo = LinkedHashMap<Int, String>()
     private var lastWriteInfo: String = ""
+    @Volatile private var apertureInfo: String = ""
+    private val nikonAperture = NikonAperture(
+        describe = { getDevicePropDesc(DPC_FNUMBER, forceRefresh = true) },
+        read = { getDevicePropValue(DPC_FNUMBER) },
+        write = { raw ->
+            val r = transaction(OC_SET_DEVICE_PROP_VALUE, intArrayOf(DPC_FNUMBER), dataOut = raw)
+            note("1016-fnumber", r)
+            r.code
+        },
+    )
     private val recentObjectHandles = ArrayList<Int>()
     private var haltRecoveries: Int = 0
     private var consecutiveIoErrors: Int = 0
@@ -631,7 +652,8 @@ class PtpCameraLink(private val ctx: Context) {
     val isConnected: Boolean get() = connection != null && sessionId != 0
     val info: DeviceInfo? get() = deviceInfo
     val connectedDevice: UsbDevice? get() = device
-    val isNikonCamera: Boolean get() = device?.vendorId == VID_NIKON || deviceInfo?.isNikon == true
+    val isNikonCamera: Boolean get() = device?.vendorId != VID_SONY &&
+        (device?.vendorId == VID_NIKON || deviceInfo?.isNikon == true)
     val isCaptureActive: Boolean get() = captureActive.get()
     fun lastError(): String = lastError
     fun lastWriteInfo(): String = lastWriteInfo
@@ -694,6 +716,7 @@ class PtpCameraLink(private val ctx: Context) {
                 }
             }
             val ptpClass = intf.interfaceClass == USB_CLASS_STILL_IMAGE
+            if (dev.vendorId == VID_SONY && !ptpClass && (intf.interfaceClass != 255 || it == null)) continue
             if ((ptpClass || picked == null) && o != null && inEp != null) {
                 picked = intf; out = o; input = inEp; intr = it
                 if (ptpClass) break
@@ -720,6 +743,8 @@ class PtpCameraLink(private val ctx: Context) {
         recordingMediaSwitchedToSdram = false
         bulbEnumSupported = false
         getEventSupported = true
+        lastError = ""
+        synchronized(handshakeLog) { handshakeLog.clear() }
         device = dev
         sessionId = 0
         nikonControlMode = 0
@@ -746,7 +771,25 @@ class PtpCameraLink(private val ctx: Context) {
             deviceInfo = infoResult?.let { parseDeviceInfo(it) }
             infoReadOk = deviceInfo != null
 
-            if (isNikonCamera) {
+            if (dev.vendorId == VID_SONY || deviceInfo?.isSony == true) {
+                val remote = SonyRemote(deviceInfo?.operations.orEmpty(), exchange = { op, args, payload ->
+                    synchronized(this) {
+                        // 旧曝光任务不得把释放指令发给重新接入的另一台相机。
+                        if (connection !== conn) SonyRemote.result(RC_SESSION_NOT_OPEN)
+                        else transaction(op, args, dataOut = payload, expectDataIn = payload == null,
+                            timeoutMs = 3500).also {
+                            if (op == SonyRemote.CONNECT || op == SonyRemote.EXT_INFO || payload != null)
+                                note("Sony ${codeHex(op)} ${args.firstOrNull()?.let(::codeHex)}", it)
+                        }
+                    }
+                })
+                val failure = remote.open()
+                if (failure != null || !isConnected) {
+                    disconnect(graceful = true)
+                    return (failure ?: "索尼 USB 连接已断开").also { lastError = it }
+                }
+                sony = remote
+            } else if (isNikonCamera) {
                 // 4) 尼康进入电脑控制模式（0x90C2(1)）
                 val ops = deviceInfo?.operations.orEmpty()
                 if (ops.isEmpty() || OC_NIKON_CHANGE_CAMERA_MODE in ops) {
@@ -819,6 +862,7 @@ class PtpCameraLink(private val ctx: Context) {
     /** 断开连接；[graceful]=false 时直接关闭本地句柄，避免在死连接上卡住 10 秒。 */
     @Synchronized
     fun disconnect(graceful: Boolean = true) {
+        if (graceful) runCatching { sony?.releaseIfHeld() }
         if (graceful && sessionId != 0 && connection != null && consecutiveIoErrors == 0) {
             if (recordingMediaSwitchedToSdram && isNikonCamera) {
                 runCatching { setNikonRecordingMedia(toSdram = false) }
@@ -838,6 +882,7 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     private fun closeLocalResources() {
+        sony = null
         sessionId = 0
         nikonControlMode = 0
         infoReadOk = false
@@ -853,6 +898,7 @@ class PtpCameraLink(private val ctx: Context) {
         synchronized(propDescInfo) { propDescInfo.clear() }
         recentObjectHandles.clear()
         lastWriteInfo = ""
+        apertureInfo = ""
         haltRecoveries = 0
         consecutiveIoErrors = 0
         recordingMediaSwitchedToSdram = false
@@ -1357,6 +1403,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun getVendorPropCodes(): IntArray {
+        if (!isNikonCamera) return intArrayOf()
         val r = transaction(OC_NIKON_GET_VENDOR_PROPS, expectDataIn = true, timeoutMs = 5000)
         note("90CA-vendorProps", r)
         if (!r.ok || r.data == null || r.data.isEmpty()) return intArrayOf()
@@ -1484,6 +1531,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun shutterRangeSeconds(): ShutterRange {
+        sony?.let { return it.shutterRange }
         cachedShutterRange?.let { return it }
         val candidates = ArrayList<Double>()
         val source = "相机属性"
@@ -1529,6 +1577,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun isoValues(): List<Int> {
+        sony?.let { return it.isoValues }
         cachedIsoValues?.let { return it }
         val out = LinkedHashSet<Int>()
         val std = runCatching { getDevicePropDesc(DPC_EXPOSURE_INDEX, 3000) }.getOrNull()
@@ -1592,7 +1641,7 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     private fun maxTimedShutterSec(): Double =
-        cachedShutterRange?.maxSec?.takeIf { it > 0 } ?: DEFAULT_MAX_TIMED_SHUTTER_SEC
+        (sony?.shutterRange ?: cachedShutterRange)?.maxSec?.takeIf { it > 0 } ?: DEFAULT_MAX_TIMED_SHUTTER_SEC
 
     /**
      * 安全写属性：
@@ -1630,6 +1679,7 @@ class PtpCameraLink(private val ctx: Context) {
     /** 查询机身当前快门是否已处于 Bulb (0xFFFFFFFF) */
     @Synchronized
     fun isCurrentShutterBulb(): Boolean {
+        sony?.let { return it.refresh() && it.shutter?.value == 0 }
         if (!isConnected) return false
         if (isNikonCamera) {
             val raw = getDevicePropValue(DP_NIKON_SHUTTER)
@@ -1668,6 +1718,7 @@ class PtpCameraLink(private val ctx: Context) {
      */
     @Synchronized
     fun setBulbShutter(): Boolean {
+        sony?.let { return !isCaptureActive && it.setShutter(0.0, bulb = true) }
         if (!isConnected) return false
         ensureNikonPc()
         if (isNikonCamera && writeBulbProp(DP_NIKON_SHUTTER)) return true
@@ -1676,6 +1727,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun setShutterSeconds(sec: Double): Boolean {
+        sony?.let { return !isCaptureActive && it.setShutter(sec, needsBulbMode(sec, maxTimedShutterSec())) }
         if (!isConnected) return false
         ensureNikonPc()
         // 超过机身常规快门上限（通常 30s）：自动切换机身快门至 Bulb (0xFFFFFFFF)，拍摄时由 captureBulb 精准定时收尾
@@ -1693,8 +1745,34 @@ class PtpCameraLink(private val ctx: Context) {
         }
     }
 
+    private fun apertureBlocked(): String? = when {
+        !isConnected || !isNikonCamera -> "请先连接尼康相机"
+        isCaptureActive -> "曝光中，请结束后再调光圈"
+        else -> null
+    }
+
+    @Synchronized
+    internal fun apertureOptions(): NikonAperture.Options {
+        apertureBlocked()?.let { return NikonAperture.Options(null, emptyList(), it) }
+        ensureNikonPc()
+        val options = nikonAperture.options()
+        apertureInfo = "0x5007 当前=${options.current} 档位数=${options.values.size} ${options.hint}"
+        return options
+    }
+
+    @Synchronized
+    internal fun setAperture(target: Int): NikonAperture.Result {
+        apertureBlocked()?.let { return NikonAperture.Result(null, it, it) }
+        ensureNikonPc()
+        val result = nikonAperture.set(target)
+        apertureInfo = "${result.detail} · ${result.message}"
+        lastWriteInfo = apertureInfo
+        return result
+    }
+
     @Synchronized
     fun setIso(iso: Int): Boolean {
+        sony?.let { return !isCaptureActive && it.setIso(iso) }
         ensureNikonPc()
         if (writePropSmart(DPC_EXPOSURE_INDEX, iso) { v -> abs(v - iso).toDouble() }) return true
         if (isNikonCamera && DP_NIKON_ISO in vendorPropCodes) {
@@ -1705,6 +1783,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun setManualExposure(): Boolean {
+        if (isSonyCamera) return false // 机身模式转盘切换
         if (!isNikonCamera) return false
         val code = if (DP_NIKON_EXPOSURE_PROGRAM in vendorPropCodes)
             DP_NIKON_EXPOSURE_PROGRAM else DPC_EXPOSURE_PROGRAM_MODE
@@ -1733,6 +1812,9 @@ class PtpCameraLink(private val ctx: Context) {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
         val needBulb = needsBulbMode(exposureSec, maxTimedShutterSec()) ||
             (isNikonCamera && isCurrentShutterBulb())
+        sony?.let {
+            return captureSony(it, target, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
+        }
         if (needBulb) {
             return captureBulb(
                 target = target,
@@ -1751,6 +1833,22 @@ class PtpCameraLink(private val ctx: Context) {
                 waitCaptureComplete(exposureSec, isCancelled)
             }
             triggerResp
+        } finally {
+            captureActive.set(false)
+        }
+    }
+
+    private fun captureSony(
+        remote: SonyRemote, target: StorageTarget, duration: Double, bulb: Boolean,
+        progress: (Double, Double) -> Unit, closing: () -> Unit, cancelled: () -> Boolean,
+    ): Response {
+        if (target != StorageTarget.CAMERA_SD) return SonyRemote.result(RC_OPERATION_NOT_SUPPORTED)
+        if (!duration.isFinite() || duration <= 0) return SonyRemote.result(RC_INVALID_PARAMETER)
+        if (!captureActive.compareAndSet(false, true)) return SonyRemote.result(RC_DEVICE_BUSY)
+        return try {
+            remote.capture(duration.coerceAtMost(MAX_BULB_EXPOSURE_SEC), bulb, progress, closing) {
+                sony !== remote || cancelled()
+            }
         } finally {
             captureActive.set(false)
         }
@@ -1822,6 +1920,7 @@ class PtpCameraLink(private val ctx: Context) {
         isCancelled: () -> Boolean = { false },
     ): Response {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        sony?.let { return captureSony(it, target, durationSec, true, onProgress, onClosing, isCancelled) }
         if (!captureActive.compareAndSet(false, true)) {
             return Response(RC_DEVICE_BUSY, intArrayOf(), null)
         }
@@ -2262,10 +2361,13 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     @Synchronized
-    fun getDeviceReady(): Response = transaction(OC_NIKON_GET_DEVICE_READY)
+    fun getDeviceReady(): Response = if (isNikonCamera) transaction(OC_NIKON_GET_DEVICE_READY)
+        else Response(RC_OPERATION_NOT_SUPPORTED, intArrayOf(), null)
 
     @Synchronized
     fun autoFocus(): Response {
+        if (isSonyCamera && isCaptureActive) return SonyRemote.result(RC_DEVICE_BUSY)
+        sony?.let { return it.press(full = false) { Thread.sleep(600) } }
         ensureNikonPc()
         return transaction(OC_NIKON_AF_DRIVE, timeoutMs = 8000)
     }
@@ -2290,6 +2392,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun startLiveView(): Response {
+        sony?.let { return SonyRemote.result(if (it.previewSupported) RC_OK else RC_OPERATION_NOT_SUPPORTED) }
         ensureNikonPc()
         val r = transaction(OC_NIKON_START_LIVE_VIEW, timeoutMs = 5000)
         if (r.ok && isNikonCamera) waitDeviceReady(3000L)
@@ -2299,6 +2402,7 @@ class PtpCameraLink(private val ctx: Context) {
     @Synchronized
     fun endLiveView(): Response {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        if (isSonyCamera) return SonyRemote.result(RC_OK)
         val r = transaction(OC_NIKON_END_LIVE_VIEW, timeoutMs = 3000)
         if (r.ok && isNikonCamera) waitDeviceReady(2000L)
         return r
@@ -2307,6 +2411,11 @@ class PtpCameraLink(private val ctx: Context) {
     /** 取一帧实时取景数据，保留响应码供上层区分 DeviceBusy/NotReady 与 USB 掉线 */
     @Synchronized
     fun getLiveViewFrameResult(): LiveViewFrameResult {
+        sony?.let {
+            val r = it.liveFrame()
+            val code = if (r.code == 0x2009 || r.code == RC_ACCESS_DENIED) RC_DEVICE_BUSY else r.code
+            return LiveViewFrameResult(code, if (r.ok) r.data else null)
+        }
         val r = transaction(OC_NIKON_GET_LIVE_VIEW_IMG, expectDataIn = true, timeoutMs = 5000)
         return LiveViewFrameResult(r.code, if (r.ok) r.data else null)
     }
@@ -2316,6 +2425,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun pollEvents(): ByteArray? {
+        if (!isNikonCamera) return null
         val r = transaction(OC_NIKON_GET_EVENT, expectDataIn = true)
         return if (r.ok) r.data else null
     }
@@ -2324,6 +2434,19 @@ class PtpCameraLink(private val ctx: Context) {
     fun cameraStatus(): CameraStatus {
         if (!isConnected) {
             return CameraStatus(false, "", info, 0, "—", "—", "—", lastError.ifBlank { "未连接" })
+        }
+        sony?.let { remote ->
+            val ok = remote.refresh()
+            val props = if (ok) remote.properties else emptyMap()
+            val raw = props[SonyRemote.SHUTTER]?.value
+            val iso = if (ok) remote.iso?.value?.and(SonyRemote.ISO_MASK) else null
+            val battery = (props[SonyRemote.BATTERY] ?: props[DPC_BATTERY_LEVEL])?.value
+            return CameraStatus(isConnected, info?.model.orEmpty(), info,
+                battery?.takeIf { it in 0..100 } ?: 0,
+                if (raw == 0) "Bulb" else raw?.let(SonyRemote::seconds)?.let(::formatShutterSeconds) ?: "—",
+                props[DPC_FNUMBER]?.value?.let { fnumberText(uint16(it)) } ?: "—",
+                if (iso == SonyRemote.ISO_MASK) "自动" else iso?.toString() ?: "—",
+                if (ok) remote.description else "索尼已连接，参数未返回，请稍后刷新")
         }
         ensureNikonPc()
         val batteryRaw = getDevicePropValue(DPC_BATTERY_LEVEL)
@@ -2392,6 +2515,11 @@ class PtpCameraLink(private val ctx: Context) {
             ))
         }
         run("1001-deviceinfo") { transaction(OC_GET_DEVICE_INFO, expectDataIn = true, timeoutMs = 2000) }
+        sony?.let { remote ->
+            out.add(remote.description + " · 读取参数 " + if (remote.refresh()) "成功" else "失败")
+            out.add("属性数 ${remote.properties.size} · 快门控制 ${remote.canTrigger} · 仅存卡 ${remote.cardOnly}")
+            return out
+        }
         run("1004-storageids") { transaction(OC_GET_STORAGE_IDS, expectDataIn = true, timeoutMs = 2000) }
         run("90C8-ready") { transaction(OC_NIKON_GET_DEVICE_READY, timeoutMs = 2000) }
         run("1007-objecthandles") {
@@ -2443,8 +2571,9 @@ class PtpCameraLink(private val ctx: Context) {
             appendLine("型号：${it.model}")
             appendLine("固件：${it.deviceVersion}")
             appendLine("序列号：${it.serialNumber}")
-            appendLine("VendorExtensionID：${it.vendorExtensionId}  (${if (it.isNikon) "尼康" else "其他"})")
-            appendLine(
+            appendLine("VendorExtensionID：${it.vendorExtensionId}  (${sonyDescription ?: if (it.isNikon) "尼康" else "其他"})")
+            if (isSonyCamera) appendLine("索尼实时取景：${sony?.previewSupported} · 快门控制：${sony?.canTrigger}")
+            else appendLine(
                 "支持操作：${it.operations.size} 项，实时取景：${if (it.supportLiveView) "支持" else "不支持"}，" +
                     "USB B门终止(920C/1018)：${if (it.supportNikonBulbTerminate || it.supportOpenCaptureTerminate) "支持" else "未声明"}"
             )
@@ -2455,7 +2584,8 @@ class PtpCameraLink(private val ctx: Context) {
         appendLine("最近读容器：$lastReadInfo")
         appendLine("最近 bulk 原始返回：$lastBulkError")
         appendLine("端点 halt 恢复次数：$haltRecoveries · 连续 IO 错误：$consecutiveIoErrors")
-        if (lastWriteInfo.isNotBlank()) appendLine("最近一次写入：$lastWriteInfo")
+        if (apertureInfo.isNotBlank()) appendLine("光圈：$apertureInfo")
+        if (lastWriteInfo.isNotBlank() && lastWriteInfo != apertureInfo) appendLine("最近一次写入：$lastWriteInfo")
         val descs = synchronized(propDescInfo) { propDescInfo.toList() }
         if (descs.isNotEmpty()) {
             appendLine("--- 属性描述（dt / ro / 枚举数）---")

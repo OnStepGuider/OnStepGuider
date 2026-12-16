@@ -92,7 +92,7 @@
             android:label="@string/title_connect"
             android:screenOrientation="sensorLandscape" />
 
-        <!-- 单反相机控制（USB OTG + PTP，尼康 D610） -->
+        <!-- 单反 / 微单相机控制（USB OTG + PTP，包括尼康与索尼 PC Remote） -->
         <activity
             android:name=".ui.DslrControlActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"

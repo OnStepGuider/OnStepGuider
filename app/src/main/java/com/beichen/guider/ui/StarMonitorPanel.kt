@@ -173,7 +173,7 @@ class StarMonitorPanel(
             job?.cancel()
             job = null
         }
-        dialog.show()
+        dialog.showWithMountStop()
     }
 
     /** 把一帧监测数据铺到面板上 */
@@ -357,7 +357,7 @@ class StarMonitorPanel(
                 onParamsChanged()
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showWithMountStop()
     }
 
     private fun askNumber(
@@ -394,6 +394,6 @@ class StarMonitorPanel(
                 onParamsChanged()
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showWithMountStop()
     }
 }

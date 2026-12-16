@@ -84,7 +84,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.hardware.usb.UsbDevice
-import androidx.compose.ui.window.Dialog
+import com.beichen.guider.ui.components.ConsoleDialog as Dialog
 import com.beichen.guider.camera.CameraModes
 import com.beichen.guider.camera.ExtCam
 import com.beichen.guider.camera.UsbScan
@@ -124,6 +124,8 @@ import com.beichen.guider.ui.theme.swatchNameForArgb
  * 主控台 Compose 状态桥：连接 MainActivity 的原生硬件引擎与现代 Compose 抽屉/弹窗层。
  */
 class MainOverlayState {
+    var introOpen by mutableStateOf(false)
+    internal var intro by mutableStateOf(GuideIntro())
     var toolsOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
     var cameraSourceOpen by mutableStateOf(false)
@@ -218,6 +220,8 @@ data class MainOverlayCallbacks(
     val onShowRateHelp: () -> Unit,
     val onSaveSettings: (MainOverlayState) -> Unit,
     val onToggleDemoQuick: (Boolean) -> Unit,
+    val onGuideIntro: () -> Unit = {},
+    val onIntroAction: (demo: Boolean) -> Unit = {},
     val onOpenSettingsFromTools: () -> Unit = {},
     val onOpenAppearanceFromTools: () -> Unit = {},
     val onChangeOrientationQuick: (Int) -> Unit = {},
@@ -638,13 +642,14 @@ fun MainConsoleOverlayHost(
 ) {
     BeichenTheme {
         BackHandler(
-            enabled = state.toolsOpen || state.settingsOpen || state.trackMenuOpen ||
+            enabled = state.introOpen || state.toolsOpen || state.settingsOpen || state.trackMenuOpen ||
                 state.algoPickerForRa != null || state.decModePickerOpen
         ) {
             when {
                 state.algoPickerForRa != null -> state.algoPickerForRa = null
                 state.decModePickerOpen -> state.decModePickerOpen = false
                 else -> {
+                    state.introOpen = false
                     state.toolsOpen = false
                     state.settingsOpen = false
                     state.trackMenuOpen = false
@@ -659,6 +664,15 @@ fun MainConsoleOverlayHost(
                         .fillMaxSize()
                         .background(Color(0x36A80814))
                 )
+            }
+
+            BeichenSideSheet(
+                visible = state.introOpen,
+                title = "新手引导 · 首次导星",
+                width = 430.dp,
+                onDismiss = { state.introOpen = false },
+            ) {
+                GuideIntroBody(state.intro, onAction = { cb.onIntroAction(false) }, onDemo = { cb.onIntroAction(true) })
             }
 
             // 工具抽屉
@@ -885,12 +899,8 @@ private fun MainToolsSheetBody(
                 },
             )
         }
-        BeichenSegmentedControl(
-            items = listOf("强制横屏"),
-            selectedIndex = 0,
-            onSelect = { state.orientationMode = 2 },
-            height = 34.dp,
-        )
+        BeichenButton("新手引导", onClick = cb.onGuideIntro, modifier = Modifier.fillMaxWidth(),
+            variant = BeichenButtonVariant.Tonal, height = 38.dp)
 
         HorizonThemeQuickCard(
             onOpenFullTheme = {

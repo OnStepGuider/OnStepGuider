@@ -200,6 +200,13 @@ class MountControlFragment : Fragment(), BeichenTabPage {
             if (value) startGotoWatch() else gotoWatchJob?.cancel().also { gotoWatchJob = null }
         }
     private var manualGotoAtMs = 0L
+    private var manualCommand: Job? = null
+
+    internal fun cancelPendingGoto() {
+        manualCommand?.cancel()
+        manualGotoAtMs = 0L
+        manualGotoActive = false
+    }
     private var gotoWatchJob: Job? = null
     private var parked by mutableStateOf(false)
     private var gvn by mutableStateOf("—")
@@ -1014,7 +1021,8 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 toast3s("高度角超出赤道仪内部限位（$minAlt° ~ $maxAlt°）")
                 return
             }
-            scope.launch {
+            if (manualCommand?.isActive == true) return
+            manualCommand = scope.launch {
                 runCatching {
                     if (!setTargetOrToast(MountCmd.setTargetAlt(a), "高度角")) return@launch
                     if (!setTargetOrToast(MountCmd.setTargetAz(z), "方位角")) return@launch
@@ -1024,12 +1032,13 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                     manualGotoActive = true
                     toast3s("GOTO已经开始")
                     log("GOTO：地平坐标 Alt %+.1f° Az %.1f° (:MA)（发往固件 ${MountCmd.setTargetAz(z)}）".format(a, z))
-                }.onFailure { toast("GOTO 指令失败：${it.message}") }
+                }.onFailure { if (it !is kotlinx.coroutines.CancellationException) toast("GOTO 指令失败：${it.message}") }
             }
         }
 
         // 停止 GOTO：OnStep :Q 全停，立即熄灭「GOTO中」闪烁状态。
         fun stopGoto() {
+            (activity as? MainActivity)?.let { it.stopMount(); return }
             if (!guard()) return
             scope.launch {
                 runCatching { Core.client.safeCmd(":Q", 1200) }

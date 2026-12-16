@@ -1,6 +1,7 @@
 package com.beichen.guider.ui
 
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** 横屏顶栏扣掉安全边距后的宽度，单位 dp。保留工具、设置、夜视与停止键。 */
 internal data class ConsoleBarLayout(val compact: Boolean, val linkWidth: Int, val trackWidth: Int)
@@ -63,4 +64,37 @@ fun cycleHudLevelOnTap(current: GuiderHudLevel): GuiderHudLevel = when (current)
     GuiderHudLevel.COLLAPSED -> GuiderHudLevel.HALF
     GuiderHudLevel.HALF -> GuiderHudLevel.FULL
     GuiderHudLevel.FULL -> GuiderHudLevel.COLLAPSED
+}
+
+/** 横屏滑轨使用相对全展位置的真实像素，收起时仍保留把手。 */
+internal data class HudStops(val fullWidth: Int, val compactWidth: Int) {
+    init { require(compactWidth in 1 until fullWidth) }
+
+    val half = (fullWidth - compactWidth).toFloat()
+    val end = fullWidth.toFloat()
+
+    fun position(level: GuiderHudLevel) = when (level) {
+        GuiderHudLevel.FULL -> 0f
+        GuiderHudLevel.HALF -> half
+        GuiderHudLevel.COLLAPSED -> end
+    }
+
+    fun drag(start: Float, delta: Float) = (start + delta).coerceIn(0f, end)
+
+    /** 慢拖取最近停靠点。快速甩动预估 100ms 的惯性，方向反转时以松手速度为准。 */
+    fun settle(offset: Float, velocity: Float, flingThreshold: Float): GuiderHudLevel {
+        val projected = if (abs(velocity) >= flingThreshold) offset + velocity * 0.10f else offset
+        return when {
+            projected < half / 2 -> GuiderHudLevel.FULL
+            projected < (half + end) / 2 -> GuiderHudLevel.HALF
+            else -> GuiderHudLevel.COLLAPSED
+        }
+    }
+
+    fun durationMs(remaining: Float, velocity: Float): Long {
+        val distance = abs(remaining)
+        val normal = 120f + 130f * (distance / end).coerceAtMost(1f)
+        val duration = if (remaining * velocity > 0) minOf(normal, 2500f * distance / abs(velocity)) else normal
+        return duration.coerceAtLeast(90f).roundToInt().toLong()
+    }
 }

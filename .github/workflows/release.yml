@@ -48,7 +48,11 @@ jobs:
           fi
 
           VERSION_NAME="${TAG_NAME#v}"
+          # 兼容既有 CI 编号，同时保证安装包可从上一版本升级。
+          SOURCE_CODE="$(awk '/^[[:space:]]*versionCode = propVersionCode/ {print $NF; exit}' app/build.gradle.kts)"
+          [[ "$SOURCE_CODE" =~ ^[0-9]+$ ]] || { echo "Invalid Gradle versionCode"; exit 1; }
           VERSION_CODE=$((94 + GITHUB_RUN_NUMBER))
+          if (( VERSION_CODE < SOURCE_CODE )); then VERSION_CODE=$SOURCE_CODE; fi
 
           if [[ "$VERSION_NAME" == *-* || "$VERSION_NAME" == 0.* ]]; then
             IS_PRERELEASE="true"

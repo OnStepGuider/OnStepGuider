@@ -11,6 +11,7 @@ internal class SonyRemote(
     private val exchange: (Int, IntArray, ByteArray?) -> Response,
     private val pause: (Long) -> Unit = { Thread.sleep(it) },
     private val now: () -> Long = System::nanoTime,
+    private val receiver: SonyPhotoReceiver? = null,
 ) {
     companion object {
         const val VID = 0x054C
@@ -26,11 +27,12 @@ internal class SonyRemote(
         const val ISO2 = 0xD226
         const val BATTERY = 0xD218
         const val STORE = 0xD222
+        const val MEMORY = 0xD215
+        const val PHOTO = -16383 // 0xFFFFC001，必须等 D215 就绪，不能用取景句柄。
         const val PRIORITY = 0xD25A
         const val HALF = 0xD2C1
         const val FULL = 0xD2C2
-        const val MODE_HINT = "请在索尼相机上选择 USB 遥控拍摄（PC Remote），退出回放后重新连接"
-        const val STORE_HINT = "请在索尼遥控拍摄设置中将静态影像保存目的地设为「仅拍摄装置」，并插入存储卡"
+        const val MODE_HINT = "请在索尼相机上选择 USB「电脑遥控」或「遥控拍摄」（PC Remote），退出回放后重新连接"
         const val ISO_MASK = 0xFFFFFF
 
         fun supported(ops: Set<Int>) = CONNECT in ops && EXT_INFO in ops &&
@@ -92,9 +94,11 @@ internal class SonyRemote(
                     require(n <= b.remaining())
                     return List(n) { b.value(type) }.filterNotNull()
                 }
-                val choices = when (b.u8()) {
+                val form = b.u8()
+                var range = emptyList<Int>()
+                val choices = when (form) {
                     0 -> emptyList()
-                    1 -> { repeat(3) { b.value(type) }; emptyList() }
+                    1 -> { range = List(3) { b.value(type) }.filterNotNull(); emptyList() }
                     2 -> {
                         val all = options()
                         if (b.remaining() >= 2 && (b.getShort(b.position()).toInt() and 0xffff) < 512)
@@ -103,14 +107,18 @@ internal class SonyRemote(
                     else -> error("Sony 属性格式未知")
                 }
                 if (current != null) {
-                    props[code] = Property(code, type, current, enabled == 1 && access == 1, choices)
+                    props[code] = Property(code, type, current, enabled == 1 && access == 1, choices,
+                        enabled == 1, form, range)
                 }
             }
             props.toMap()
         }.getOrNull()
     }
 
-    data class Property(val code: Int, val type: Int, val value: Int, val writable: Boolean, val choices: List<Int>)
+    data class Property(
+        val code: Int, val type: Int, val value: Int, val writable: Boolean, val choices: List<Int>,
+        val enabled: Boolean = writable, val form: Int = 0, val range: List<Int> = emptyList(),
+    )
     var version = 0
         private set
     private var codes = emptySet<Int>()
@@ -121,7 +129,27 @@ internal class SonyRemote(
     val canTrigger get() = CONTROL in operations || CONTROL in codes
     val shutter get() = properties[SHUTTER]
     val iso get() = properties[ISO2] ?: properties[ISO]
-    val cardOnly get() = properties[STORE]?.value == 0x10
+    enum class Destination(val label: String, val hint: String) {
+        CARD("SD", "照片由机身存卡，请检查存储卡"),
+        PHONE("手机", "电脑遥控模式下由手机接收原片，请等保存完成再拔线"),
+        BOTH("双存", "机身存卡并回传手机，回传格式由机身决定"),
+        UNKNOWN("待确认", "未确认保存方式，请刷新参数或查看诊断"),
+    }
+
+    val destination: Destination get() = when (properties[STORE]?.value) {
+        0x10 -> Destination.CARD
+        0x01 -> Destination.PHONE
+        0x11 -> Destination.BOTH
+        // A7 II 等旧机没有 D222，按主机接收能力判断，不假定有存卡菜单。
+        null -> if (STORE !in codes && memory != null) Destination.PHONE else Destination.UNKNOWN
+        else -> Destination.UNKNOWN
+    }
+    private val memory get() = properties[MEMORY]?.takeIf { it.type == PtpCameraLink.DT_UINT16 }?.value
+    @Volatile var transferMessage: String? = null
+        private set
+    @Volatile var lastPhoto: SonyPhoto? = null
+        private set
+    val storageSummary get() = "保存=${destination.label} D222=${properties[STORE]?.value?.let { "0x%04X".format(it) } ?: "未返回"} D215=${memory?.let { "0x%04X".format(it) } ?: "未返回"}"
     private var readyAt = 0L
     @Volatile private var holding = false
     val shutterRange: PtpCameraLink.ShutterRange get() {
@@ -188,16 +216,25 @@ internal class SonyRemote(
         }
         if (r.code == PtpCameraLink.RC_OPERATION_NOT_SUPPORTED) return refreshIndividually()
         if (!r.ok) return false
-        properties = r.data?.let { parseProperties(it) } ?: return refreshIndividually()
+        val batch = r.data?.let { parseProperties(it) } ?: return refreshIndividually()
+        // 部分机身声明了存储属性，但批量读取时缺项。仅补读这些缺项。
+        if ((STORE in codes && STORE !in batch || MEMORY in codes && MEMORY !in batch ||
+                PtpCameraLink.DPC_FNUMBER in codes && PtpCameraLink.DPC_FNUMBER !in batch) &&
+            (PROP_DESC in operations || PROP_DESC in codes)) {
+            return refreshIndividually(batch)
+        }
+        properties = batch
         return true
     }
 
     // 部分机身没有批量接口，或新增了未知格式的描述符。只逐项读取已声明的属性。
-    private fun refreshIndividually(): Boolean {
+    private fun refreshIndividually(batch: Map<Int, Property>? = null): Boolean {
         if (PROP_DESC !in operations && PROP_DESC !in codes) return false
-        val result = mutableMapOf<Int, Property>()
-        for (code in listOf(SHUTTER, ISO2, ISO, BATTERY, PtpCameraLink.DPC_FNUMBER, STORE)) {
-            if (code !in codes) continue
+        val result = batch.orEmpty().toMutableMap()
+        val requested = if (batch != null) listOf(STORE, MEMORY, PtpCameraLink.DPC_FNUMBER)
+            else listOf(SHUTTER, ISO2, ISO, BATTERY, PtpCameraLink.DPC_FNUMBER, STORE, MEMORY)
+        for (code in requested) {
+            if (code !in codes || code in result) continue
             val r = exchange(PROP_DESC, intArrayOf(code), null)
             if (r.code == PtpCameraLink.RC_LOCAL_IO || r.code == PtpCameraLink.RC_SESSION_NOT_OPEN) return false
             if (!r.ok || r.data == null) continue
@@ -217,6 +254,71 @@ internal class SonyRemote(
             if (refresh() && properties[prop.code]?.value == raw) return true
         }
         return false
+    }
+
+    private val apertureCode get() = PtpCameraLink.DPC_FNUMBER
+    val aperture get() = properties[apertureCode]?.takeIf {
+        it.type == PtpCameraLink.DT_UINT16 && it.value in 50..12800
+    }
+    val apertureSummary get() = properties[apertureCode]?.let {
+        "0x5007 当前=${it.value} 类型=${it.type} enabled=${it.enabled} writable=${it.writable} 档位=${it.choices.size} 范围=${it.range}"
+    } ?: "未返回 0x5007"
+
+    // SDIO 3 读取的是 UINT16 百分之一 f 数，0x9205 的光圈参数却是 UINT32。
+    private val directAperture = CameraAperture(
+        describe = {
+            val p = if (refresh()) aperture else null
+            p?.let {
+                val current = PtpCameraLink.uint16(it.value)
+                val blocked = !it.writable || (SET !in operations && SET !in codes) ||
+                    (it.form == 2 && it.choices.isEmpty()) || (it.form == 1 && it.range.size != 3)
+                PtpCameraLink.PropDesc(apertureCode, it.type, blocked, current, current,
+                    it.choices.map(PtpCameraLink::uint16),
+                    it.range.getOrNull(0)?.let(PtpCameraLink::uint16),
+                    it.range.getOrNull(1)?.let(PtpCameraLink::uint16),
+                    it.range.getOrNull(2)?.let(PtpCameraLink::uint16), allowManual = it.form == 0)
+            }
+        },
+        read = { if (refresh()) aperture?.value?.let(PtpCameraLink::uint16) else null },
+        write = { raw ->
+            exchange(SET, intArrayOf(apertureCode), PtpCameraLink.uint32(PtpCameraLink.toUInt16(raw))).code
+        },
+        pause = pause,
+    )
+
+    fun apertureOptions(): CameraAperture.Options {
+        if (version >= 300) return directAperture.options()
+        val p = if (refresh()) aperture else null
+        if (p == null) return CameraAperture.Options(null, emptyList(), CameraAperture.NO_LENS)
+        // 旧协议的 GetSet=0 仍可能允许拨轮操作，不能把它当作直接写入能力。
+        if (!p.enabled || !canTrigger || (p.form == 2 && p.choices.filter { it in 50..12800 }.all { it == p.value }))
+            return CameraAperture.Options(p.value, emptyList(), "光圈不可调，${CameraAperture.MODE_HINT}")
+        return CameraAperture.Options(p.value, emptyList(), relative = true)
+    }
+
+    fun setAperture(target: Int): CameraAperture.Result {
+        if (version >= 300) return directAperture.set(target)
+        return CameraAperture.Result(aperture?.value, "当前机身仅支持逐档调节", "SDIO 2")
+    }
+
+    // 每次按键只走一档，忙或回读延迟时绝不重发相对位移。
+    fun stepAperture(direction: Int): CameraAperture.Result {
+        val state = apertureOptions()
+        val before = state.current
+        val trace = "0x5007 原值=$before 步进=$direction"
+        if (!state.relative || before == null || (direction != -1 && direction != 1))
+            return CameraAperture.Result(before, state.hint.ifEmpty { "当前机身不支持逐档调节" }, trace)
+        val r = exchange(CONTROL, intArrayOf(apertureCode), byteArrayOf(direction.toByte()))
+        if (!r.ok) return CameraAperture.Result(before, "光圈调节被拒绝，请检查 A/M 档和镜头",
+            "$trace 响应=0x%04X".format(r.code))
+        repeat(8) {
+            pause(125)
+            val after = if (refresh()) aperture?.value else null
+            if (after == null) return CameraAperture.Result(null, "未能确认光圈，请刷新", "$trace 回读失败")
+            if (after != before) return CameraAperture.Result(after, "当前光圈 ${CameraAperture.label(after)}",
+                "$trace 回读=$after")
+        }
+        return CameraAperture.Result(before, "光圈未变化，可能已到镜头限位或当前模式不可调", "$trace 回读=$before")
     }
 
     fun setIso(value: Int): Boolean {
@@ -258,11 +360,26 @@ internal class SonyRemote(
         duration: Double, bulb: Boolean, progress: (Double, Double) -> Unit,
         closing: () -> Unit, cancelled: () -> Boolean,
     ): Response {
+        transferMessage = null
         // 部分 Alpha 机身刚完成 USB 握手还不能立即触发快门。
         while (now() < readyAt && !cancelled()) pause(100)
         if (cancelled()) return result(PtpCameraLink.RC_TRANSACTION_CANCELLED)
         if (!refresh()) return result(PtpCameraLink.RC_DEVICE_PROP_NOT_SUPPORTED)
-        if (!cardOnly) return result(PtpCameraLink.RC_ACCESS_DENIED)
+        val receive = destination != Destination.CARD
+        if (receive) {
+            if (destination == Destination.UNKNOWN || memory == null)
+                return transferFailure("无法确认索尼回传状态，未触发快门。请刷新后查看诊断")
+            if (receiver == null || PtpCameraLink.OC_GET_OBJECT_INFO !in operations ||
+                PtpCameraLink.OC_GET_OBJECT !in operations)
+                return transferFailure("当前连接不支持照片回传，请检查 USB 电脑遥控模式")
+            if (!receiver.canSave()) return transferFailure("手机无法保存原片，请检查剩余空间")
+            if (memory != 0) {
+                if (!photoReady()) return transferFailure("机身正在处理上一张照片，请稍后重试")
+                val previous = receivePhotos()
+                if (!previous.ok) return previous
+                return transferFailure("已接收之前的照片，本次未触发快门，请重新拍摄")
+            }
+        }
         if (bulb && shutter?.value != 0 && !setShutter(0.0, true)) return result(PtpCameraLink.RC_ACCESS_DENIED)
         val raw = shutter?.value ?: return result(PtpCameraLink.RC_DEVICE_PROP_NOT_SUPPORTED)
         if ((raw == 0) != bulb) return result(PtpCameraLink.RC_INVALID_PARAMETER)
@@ -270,7 +387,9 @@ internal class SonyRemote(
         if (!bulb && abs(duration - exposure) > exposure * 0.12) return result(PtpCameraLink.RC_INVALID_PARAMETER)
         if (cancelled()) return result(PtpCameraLink.RC_TRANSACTION_CANCELLED)
         val start = now()
+        var triggered = false
         val r = press(full = true, cancelled = cancelled) {
+            triggered = true
             if (bulb) {
                 val opened = now()
                 while (!cancelled()) {
@@ -282,11 +401,54 @@ internal class SonyRemote(
                 closing()
             } else pause(120)
         }
-        if (!r.ok) return r
+        if (!r.ok && !triggered) return r
         // 单张按机身实际快门等待，不将遥控按键的回包当作写卡完成事件。
         val until = if (bulb) now() else start + (exposure * 1e9).toLong()
-        while (!cancelled() && now() < until + 500_000_000L) pause(100)
+        while ((receive || !cancelled()) && now() < until + 500_000_000L) pause(100)
+        // 释放快门后即使用户停止连拍也要接收已经拍下的文件。
+        if (receive) {
+            val saved = receivePhotos()
+            if (!saved.ok) return saved
+            if (!r.ok) transferMessage = "原片已接收，但机身未确认释放快门，请检查机身"
+        }
         return if (cancelled()) result(PtpCameraLink.RC_TRANSACTION_CANCELLED) else r
+    }
+
+    private fun transferFailure(reason: String): Response {
+        transferMessage = reason
+        return result(PtpCameraLink.RC_GENERAL_ERROR)
+    }
+
+    private fun photoReady() = memory in 0x8001..0x80ff
+
+    private fun receivePhotos(): Response {
+        val sink = receiver ?: return transferFailure("手机接收未就绪")
+        var count = 0
+        var preview: SonyPhoto? = null
+        val deadline = now() + 35_000_000_000L
+        var idleSince = 0L
+        do {
+            if (!refresh() || memory == null) return transferFailure("未读到照片回传状态，请保持连接并刷新")
+            if (photoReady()) {
+                // 0x0001 仍在处理。仅对明确就绪的对象读取元数据及原始文件。
+                val info = exchange(PtpCameraLink.OC_GET_OBJECT_INFO, intArrayOf(PHOTO), null)
+                if (!info.ok || info.data == null) return transferFailure("读取原片信息失败，请保持连接并重试")
+                val file = sink.receive(info.data) ?: return transferFailure("手机接收原片失败，请检查空间和 USB 连接")
+                if (preview == null || file.jpeg) preview = file
+                lastPhoto = preview
+                count++
+                idleSince = 0L
+                if (count >= 8) return transferFailure("已接收 8 个文件，请将机身设为单张拍摄")
+            } else if (count > 0 && memory == 0) {
+                if (idleSince == 0L) idleSince = now()
+                if (now() - idleSince >= 400_000_000L) {
+                    transferMessage = "已接收 $count 个文件 · ${preview?.path}"
+                    return result(PtpCameraLink.RC_OK)
+                }
+            } else idleSince = 0L
+            pause(150)
+        } while (now() < deadline)
+        return transferFailure("等待原片超时，已接收 $count 个文件，请检查对焦与长曝光降噪")
     }
 
     private fun button(code: Int, down: Boolean) =

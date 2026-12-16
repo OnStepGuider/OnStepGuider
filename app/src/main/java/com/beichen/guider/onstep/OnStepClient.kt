@@ -132,6 +132,21 @@ class OnStepClient {
 
     fun isReady(): Boolean = demoMode || (link != null && connected)
 
+    /** 松手、画面消失或按住超过 3 秒均发送 FQ。停止命令不得发给重连后的另一台设备。 */
+    internal suspend fun holdFocuser(positive: Boolean) {
+        if (!isReady()) return
+        val original = link
+        val demo = demoMode
+        try {
+            fire(if (positive) MountCmd.FOCUS_IN else MountCmd.FOCUS_OUT)
+            kotlinx.coroutines.delay(3000)
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                if (link === original && demoMode == demo && isReady()) fire(MountCmd.FOCUS_STOP)
+            }
+        }
+    }
+
     private fun handleBytes(data: ByteArray) {
         synchronized(rx) {
             // 蓝牙/USB 串口常常夹带 CR/LF，OnStep 明确忽略它们；先剔掉，别把 "1\r\n" 当半截回包

@@ -457,7 +457,8 @@ class PtpCameraLink(private val ctx: Context) {
                     enums = (0 until minOf(n, 256)).map { cur.value(dataType) }
                 }
             }
-            return PropDesc(prop, dataType, getSet == 0x00, defaultRaw, currentRaw, enums, rmin, rmax, rstep)
+            return PropDesc(prop, dataType, getSet == 0x00, defaultRaw, currentRaw, enums, rmin, rmax, rstep,
+                allowManual = formFlag == 0 && getSet == 1)
         }
 
         fun isLikelyPtpDevice(dev: UsbDevice): Boolean {
@@ -549,6 +550,7 @@ class PtpCameraLink(private val ctx: Context) {
         val rangeMin: ByteArray? = null,
         val rangeMax: ByteArray? = null,
         val rangeStep: ByteArray? = null,
+        val allowManual: Boolean = false,
     )
 
     /** 人类可读的相机状态 */
@@ -611,7 +613,9 @@ class PtpCameraLink(private val ctx: Context) {
     @Volatile private var sony: SonyRemote? = null
     val isSonyCamera: Boolean get() = sony != null
     val sonyDescription: String? get() = sony?.description
-    val sonyCardOnly: Boolean get() = sony?.cardOnly == true
+    internal val sonyDestination get() = sony?.destination ?: SonyRemote.Destination.UNKNOWN
+    internal val sonyLastPhoto get() = sony?.lastPhoto
+    internal val sonyTransferMessage get() = sony?.transferMessage
     val sonyShutterSeconds: Double? get() = sony?.shutter?.value?.let(SonyRemote::seconds)
     private var lastError: String = ""
     private var lastBulkError: String = ""
@@ -632,8 +636,17 @@ class PtpCameraLink(private val ctx: Context) {
     private val propDescInfo = LinkedHashMap<Int, String>()
     private var lastWriteInfo: String = ""
     @Volatile private var apertureInfo: String = ""
-    private val nikonAperture = NikonAperture(
-        describe = { getDevicePropDesc(DPC_FNUMBER, forceRefresh = true) },
+    private val ptpAperture = CameraAperture(
+        describe = {
+            val desc = getDevicePropDesc(DPC_FNUMBER, forceRefresh = true)
+            val ops = deviceInfo?.operations.orEmpty()
+            // 只有明确支持标准写操作、缺少描述符接口且读到有效数值时才允许手动输入。
+            if (desc == null && OC_GET_DEVICE_PROP_DESC !in ops && OC_SET_DEVICE_PROP_VALUE in ops) {
+                getDevicePropValue(DPC_FNUMBER)?.takeIf { it.size == 2 }?.let {
+                    PropDesc(DPC_FNUMBER, DT_UINT16, false, it, it, allowManual = true)
+                }
+            } else desc
+        },
         read = { getDevicePropValue(DPC_FNUMBER) },
         write = { raw ->
             val r = transaction(OC_SET_DEVICE_PROP_VALUE, intArrayOf(DPC_FNUMBER), dataOut = raw)
@@ -772,7 +785,17 @@ class PtpCameraLink(private val ctx: Context) {
             infoReadOk = deviceInfo != null
 
             if (dev.vendorId == VID_SONY || deviceInfo?.isSony == true) {
-                val remote = SonyRemote(deviceInfo?.operations.orEmpty(), exchange = { op, args, payload ->
+                val storage = SonyPhoneStorage(ctx.applicationContext) { output, size ->
+                    synchronized(this) {
+                        if (connection !== conn) false
+                        else transaction(OC_GET_OBJECT, intArrayOf(SonyRemote.PHOTO), expectDataIn = true,
+                            timeoutMs = 15000, objectOutput = output, objectSize = size).let {
+                            note("Sony 原片", it)
+                            it.ok && it.data != null
+                        }
+                    }
+                }
+                val remote = SonyRemote(deviceInfo?.operations.orEmpty(), receiver = storage, exchange = { op, args, payload ->
                     synchronized(this) {
                         // 旧曝光任务不得把释放指令发给重新接入的另一台相机。
                         if (connection !== conn) SonyRemote.result(RC_SESSION_NOT_OPEN)
@@ -1126,7 +1149,8 @@ class PtpCameraLink(private val ctx: Context) {
         return buf.copyOf(n)
     }
 
-    private fun readContainer(timeout: Int, tidForCancel: Int): Response? {
+    private fun readContainer(timeout: Int, tidForCancel: Int,
+        objectOutput: java.io.OutputStream? = null, objectSize: Int = 0): Response? {
         val acc = ByteArrayOutputStream()
         var zeros = 0
         while (acc.size() < 12) {
@@ -1147,6 +1171,27 @@ class PtpCameraLink(private val ctx: Context) {
         val type = bb.short.toInt() and 0xFFFF
         val code = bb.short.toInt() and 0xFFFF
         val tid = bb.int
+        if (objectOutput != null && type == CT_DATA && (tid == tidForCancel || tid == 0)) {
+            if (code != OC_GET_OBJECT) {
+                lastBulkError = "原片传输操作码不匹配"
+                if (connection != null) ptpCancelTransaction(tidForCancel)
+                return null
+            }
+            // RAW 可超过普通容器的 32MB 上限。只有本次请求的原片允许按 ObjectInfo 长度流式写出。
+            val leftover = try {
+                streamSonyObject(head, length, objectSize, objectOutput) { readPacket(timeout) }
+            } catch (e: java.io.IOException) {
+                lastBulkError = "原片写入失败：${e.message}"
+                null
+            }
+            if (leftover == null) {
+                if (connection != null) ptpCancelTransaction(tidForCancel)
+                return null
+            }
+            pendingIn = leftover
+            lastReadInfo = "Sony 原片 len=$objectSize tid=$tid"
+            return Response(code, intArrayOf(), ByteArray(0), tid, type)
+        }
         if (length < 12 || length > 32 * 1024 * 1024 ||
             (type != CT_RESPONSE && type != CT_DATA && type != CT_EVENT)
         ) {
@@ -1197,6 +1242,8 @@ class PtpCameraLink(private val ctx: Context) {
         expectDataIn: Boolean = false,
         timeoutMs: Int = TIMEOUT_CMD,
         forcedTid: Int? = null,
+        objectOutput: java.io.OutputStream? = null,
+        objectSize: Int = 0,
     ): Response {
         if (connection == null) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
         val tid = forcedTid ?: transactionId.getAndIncrement().let { if (it <= 0) 1 else it }
@@ -1237,7 +1284,7 @@ class PtpCameraLink(private val ctx: Context) {
         var dataContainer: Response? = null
         if (expectDataIn) {
             for (i in 0 until 4) {
-                val c = readContainer(dataTimeout, tid)
+                val c = readContainer(dataTimeout, tid, objectOutput, objectSize)
                 if (c == null) {
                     if (connection != null) recordIoFailure("读数据阶段失败：$lastBulkError", deviceGone = false)
                     return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
@@ -1746,25 +1793,27 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     private fun apertureBlocked(): String? = when {
-        !isConnected || !isNikonCamera -> "请先连接尼康相机"
+        !isConnected -> "请先连接相机"
         isCaptureActive -> "曝光中，请结束后再调光圈"
         else -> null
     }
 
     @Synchronized
-    internal fun apertureOptions(): NikonAperture.Options {
-        apertureBlocked()?.let { return NikonAperture.Options(null, emptyList(), it) }
-        ensureNikonPc()
-        val options = nikonAperture.options()
+    internal fun apertureOptions(): CameraAperture.Options {
+        apertureBlocked()?.let { return CameraAperture.Options(null, emptyList(), it) }
+        if (isNikonCamera) ensureNikonPc()
+        val options = sony?.apertureOptions() ?: ptpAperture.options()
         apertureInfo = "0x5007 当前=${options.current} 档位数=${options.values.size} ${options.hint}"
         return options
     }
 
     @Synchronized
-    internal fun setAperture(target: Int): NikonAperture.Result {
-        apertureBlocked()?.let { return NikonAperture.Result(null, it, it) }
-        ensureNikonPc()
-        val result = nikonAperture.set(target)
+    internal fun setAperture(target: Int, relative: Boolean = false): CameraAperture.Result {
+        apertureBlocked()?.let { return CameraAperture.Result(null, it, it) }
+        if (isNikonCamera) ensureNikonPc()
+        val result = if (relative) {
+            sony?.stepAperture(target) ?: CameraAperture.Result(null, "请重新读取光圈", "当前相机不支持步进")
+        } else sony?.setAperture(target) ?: ptpAperture.set(target)
         apertureInfo = "${result.detail} · ${result.message}"
         lastWriteInfo = apertureInfo
         return result
@@ -1813,7 +1862,7 @@ class PtpCameraLink(private val ctx: Context) {
         val needBulb = needsBulbMode(exposureSec, maxTimedShutterSec()) ||
             (isNikonCamera && isCurrentShutterBulb())
         sony?.let {
-            return captureSony(it, target, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
+            return captureSony(it, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
         }
         if (needBulb) {
             return captureBulb(
@@ -1839,10 +1888,10 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     private fun captureSony(
-        remote: SonyRemote, target: StorageTarget, duration: Double, bulb: Boolean,
+        remote: SonyRemote, duration: Double, bulb: Boolean,
         progress: (Double, Double) -> Unit, closing: () -> Unit, cancelled: () -> Boolean,
     ): Response {
-        if (target != StorageTarget.CAMERA_SD) return SonyRemote.result(RC_OPERATION_NOT_SUPPORTED)
+        // Sony 以机身实时返回的保存方式为准，不能像尼康一样用拍摄参数改变目的地。
         if (!duration.isFinite() || duration <= 0) return SonyRemote.result(RC_INVALID_PARAMETER)
         if (!captureActive.compareAndSet(false, true)) return SonyRemote.result(RC_DEVICE_BUSY)
         return try {
@@ -1920,7 +1969,7 @@ class PtpCameraLink(private val ctx: Context) {
         isCancelled: () -> Boolean = { false },
     ): Response {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
-        sony?.let { return captureSony(it, target, durationSec, true, onProgress, onClosing, isCancelled) }
+        sony?.let { return captureSony(it, durationSec, true, onProgress, onClosing, isCancelled) }
         if (!captureActive.compareAndSet(false, true)) {
             return Response(RC_DEVICE_BUSY, intArrayOf(), null)
         }
@@ -2366,8 +2415,9 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun autoFocus(): Response {
-        if (isSonyCamera && isCaptureActive) return SonyRemote.result(RC_DEVICE_BUSY)
+        if (isCaptureActive) return SonyRemote.result(RC_DEVICE_BUSY)
         sony?.let { return it.press(full = false) { Thread.sleep(600) } }
+        if (!isNikonCamera) return Response(RC_OPERATION_NOT_SUPPORTED, intArrayOf(), null)
         ensureNikonPc()
         return transaction(OC_NIKON_AF_DRIVE, timeoutMs = 8000)
     }
@@ -2444,7 +2494,7 @@ class PtpCameraLink(private val ctx: Context) {
             return CameraStatus(isConnected, info?.model.orEmpty(), info,
                 battery?.takeIf { it in 0..100 } ?: 0,
                 if (raw == 0) "Bulb" else raw?.let(SonyRemote::seconds)?.let(::formatShutterSeconds) ?: "—",
-                props[DPC_FNUMBER]?.value?.let { fnumberText(uint16(it)) } ?: "—",
+                if (ok) remote.aperture?.value?.let(CameraAperture::label) ?: "—" else "—",
                 if (iso == SonyRemote.ISO_MASK) "自动" else iso?.toString() ?: "—",
                 if (ok) remote.description else "索尼已连接，参数未返回，请稍后刷新")
         }
@@ -2467,7 +2517,7 @@ class PtpCameraLink(private val ctx: Context) {
         val apertureRaw = if (isNikonCamera) {
             getDevicePropValue(DPC_FNUMBER)
         } else {
-            getDeviceProp(DPC_FNUMBER)?.currentRaw
+            getDevicePropDesc(DPC_FNUMBER, forceRefresh = true)?.currentRaw ?: getDevicePropValue(DPC_FNUMBER)
         }
         val isoRaw = if (isNikonCamera) {
             getDevicePropValue(DPC_EXPOSURE_INDEX)
@@ -2517,7 +2567,7 @@ class PtpCameraLink(private val ctx: Context) {
         run("1001-deviceinfo") { transaction(OC_GET_DEVICE_INFO, expectDataIn = true, timeoutMs = 2000) }
         sony?.let { remote ->
             out.add(remote.description + " · 读取参数 " + if (remote.refresh()) "成功" else "失败")
-            out.add("属性数 ${remote.properties.size} · 快门控制 ${remote.canTrigger} · 仅存卡 ${remote.cardOnly}")
+            out.add("属性数 ${remote.properties.size} · 快门控制 ${remote.canTrigger} · ${remote.storageSummary}")
             return out
         }
         run("1004-storageids") { transaction(OC_GET_STORAGE_IDS, expectDataIn = true, timeoutMs = 2000) }
@@ -2572,6 +2622,8 @@ class PtpCameraLink(private val ctx: Context) {
             appendLine("固件：${it.deviceVersion}")
             appendLine("序列号：${it.serialNumber}")
             appendLine("VendorExtensionID：${it.vendorExtensionId}  (${sonyDescription ?: if (it.isNikon) "尼康" else "其他"})")
+            sony?.let { appendLine("索尼存储：${it.storageSummary} · ${it.transferMessage.orEmpty()}") }
+            sony?.let { appendLine("索尼光圈：${it.apertureSummary}") }
             if (isSonyCamera) appendLine("索尼实时取景：${sony?.previewSupported} · 快门控制：${sony?.canTrigger}")
             else appendLine(
                 "支持操作：${it.operations.size} 项，实时取景：${if (it.supportLiveView) "支持" else "不支持"}，" +

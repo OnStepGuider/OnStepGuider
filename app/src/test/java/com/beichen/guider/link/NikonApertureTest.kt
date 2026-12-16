@@ -25,13 +25,13 @@ class NikonApertureTest {
     private fun controller(
         read: () -> ByteArray? = { current },
         write: (ByteArray) -> Int = { current = it; Ptp.RC_OK },
-    ) = NikonAperture({ desc }, read, { writes += it; write(it) }, pause = {})
+    ) = CameraAperture({ desc }, read, { writes += it; write(it) }, pause = {})
 
     @Test fun z5DescriptorAndLittleEndianFNumber() {
         val camera = controller()
         assertEquals(stops, camera.options().values)
         assertEquals(630, camera.options().current)
-        assertEquals("f/6.3", NikonAperture.label(630))
+        assertEquals("f/6.3", CameraAperture.label(630))
         val result = camera.set(800)
         assertEquals(800, result.actual)
         assertTrue(result.detail.contains("回读=800"))
@@ -75,6 +75,27 @@ class NikonApertureTest {
     @Test fun currentValueDoesNotTriggerWrite() {
         assertEquals(630, controller().set(630).actual)
         assertTrue(writes.isEmpty())
+    }
+
+    @Test fun standardPtpManualInputRequiresWritableValueAndValidLens() {
+        val camera = controller()
+        desc = descriptor.copy(enumValues = emptyList(), allowManual = true)
+        assertEquals(800, camera.set(800).actual)
+        desc = desc!!.copy(currentRaw = Ptp.uint16(0))
+        assertNull(camera.set(560).actual)
+        desc = descriptor.copy(enumValues = emptyList(), allowManual = false)
+        camera.set(560)
+        assertEquals(1, writes.size)
+    }
+
+    @Test fun broadRangesPreserveStepAndExcludeSentinels() {
+        desc = descriptor.copy(enumValues = emptyList(), rangeMin = Ptp.uint16(0),
+            rangeMax = Ptp.uint16(65535), rangeStep = Ptp.uint16(5))
+        val camera = controller()
+        assertTrue(800 in camera.options().manual!!)
+        for (invalid in listOf(0, 41, 802, 65535)) camera.set(invalid)
+        assertTrue(writes.isEmpty())
+        assertEquals(800, camera.set(800).actual)
     }
 
     @Test fun successfulTransportButUnchangedLensIsReported() {

@@ -4,37 +4,49 @@ import com.beichen.guider.link.PtpCameraLink.Companion as Ptp
 import com.beichen.guider.link.PtpCameraLink.PropDesc
 
 /** 照片光圈 0x5007。保留机身给出的百分之一档数值，显示时才格式化。 */
-internal class NikonAperture(
+internal class CameraAperture(
     private val describe: () -> PropDesc?,
     private val read: () -> ByteArray?,
     private val write: (ByteArray) -> Int,
     private val pause: (Long) -> Unit = { Thread.sleep(it) },
 ) {
     companion object {
-        private const val MODE_HINT = "请切换至照片 A 或 M 档，并检查镜头是否支持电子光圈"
+        const val NO_LENS = "未读到电子光圈。望远镜通常为固定光圈，手动镜头请使用光圈环"
+        const val MODE_HINT = "请检查照片 A/M 档及电子光圈。望远镜或手动镜头可直接使用对焦工具"
         private fun decode(raw: ByteArray?) = raw?.takeIf { it.size == 2 }
             ?.let(Ptp::toUInt16)?.takeIf { it in 50..12800 }
 
         fun label(raw: Int) = Ptp.fnumberText(Ptp.uint16(raw))
     }
 
-    data class Options(val current: Int?, val values: List<Int>, val hint: String = "")
+    data class Options(
+        val current: Int?, val values: List<Int>, val hint: String = "",
+        val relative: Boolean = false, val manual: IntProgression? = null,
+    )
     data class Result(val actual: Int?, val message: String, val detail: String, val retryAfterLive: Boolean = false)
 
     fun options(): Options {
         val d = describe()
         if (d == null || d.code != Ptp.DPC_FNUMBER || d.dataType != Ptp.DT_UINT16)
-            return Options(null, emptyList(), "未读到镜头光圈档位，请检查镜头连接及拍摄模式")
-        val current = decode(d.currentRaw)
+            return Options(null, emptyList(), NO_LENS)
+        val current = decode(d.currentRaw) ?: return Options(null, emptyList(), NO_LENS)
         if (d.readOnly) return Options(current, emptyList(), "光圈只读，$MODE_HINT")
         val values = if (d.enumValues.isNotEmpty()) {
             d.enumValues.mapNotNull(::decode).distinct().sorted()
         } else {
-            val min = decode(d.rangeMin)
-            val max = decode(d.rangeMax)
+            val min = d.rangeMin?.takeIf { it.size == 2 }?.let(Ptp::toUInt16)
+            val max = d.rangeMax?.takeIf { it.size == 2 }?.let(Ptp::toUInt16)
             val step = d.rangeStep?.takeIf { it.size == 2 }?.let(Ptp::toUInt16) ?: 0
-            if (min != null && max != null && min <= max && step > 0 && (max - min) / step < 256)
-                (min..max step step).toList() else emptyList()
+            if (d.allowManual && d.rangeMin == null && d.rangeMax == null && d.rangeStep == null)
+                return Options(current, emptyList(), manual = 50..12800)
+            if (min != null && max != null && min <= max && step > 0) {
+                // 部分机身返回 0..65535 的完整 UINT16 范围。保留基准和步长，排除无效 F 值。
+                val start = min + ((50 - min).coerceAtLeast(0) + step - 1) / step * step
+                val range = start..minOf(max, 12800) step step
+                if (range.isEmpty()) return Options(current, emptyList(), MODE_HINT)
+                if ((max - min) / step >= 256) return Options(current, emptyList(), manual = range)
+                range.toList()
+            } else emptyList()
         }
         if (values.isEmpty() || (values.size == 1 && values.first() == current))
             return Options(current, emptyList(), "镜头未提供可调光圈，$MODE_HINT")
@@ -48,7 +60,8 @@ internal class NikonAperture(
         fun result(actual: Int?, message: String, retry: Boolean = false) =
             Result(actual, message, trace.joinToString(" / "), retry)
         if (state.hint.isNotEmpty()) return result(state.current, state.hint)
-        if (target !in state.values) return result(state.current, "当前镜头光圈档位已变化，请重新选择")
+        if (target !in state.values && state.manual?.contains(target) != true)
+            return result(state.current, "当前光圈档位已变化或不可用，请重新选择")
         if (state.current == target) return result(target, "当前光圈 ${label(target)}")
 
         val raw = Ptp.uint16(target)

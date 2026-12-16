@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const source = name => fs.readFileSync(path.join(__dirname, "../../main/assets/stellarium", name), "utf8");
 
 function skyFixture(width, height) {
-  const blocks = [], hits = [], timers = [];
+  const blocks = [], hits = [], timers = [], clears = [];
   const compass = { style: {}, setAttribute(key, value) { this[key] = value; } };
   const engine = {
     core: {}, _labels_set_blocker: (slot, ...rect) => { blocks[slot] = rect; },
@@ -16,7 +16,8 @@ function skyFixture(width, height) {
   const context = {
     innerWidth: width, innerHeight: height, mockEngine: engine,
     document: { getElementById: id => id === "compass-model" ? compass : null },
-    AndroidSky: { onTargetSelected: json => hits.push(JSON.parse(json).name) },
+    AndroidSky: { onTargetSelected: json => hits.push(JSON.parse(json).name),
+      onSelectionCleared: reason => clears.push(reason) },
     setTimeout: fn => timers.push(fn)
   };
   context.window = context;
@@ -24,8 +25,43 @@ function skyFixture(width, height) {
   vm.runInNewContext(source("beichen-app.js")
     .replace("var engine = null;", "var engine = window.mockEngine;")
     .replace("var ready = false;", "var ready = true;"), context);
-  return { sky: context.BeichenSky, blocks, compass, hits, timers, engine };
+  return { sky: context.BeichenSky, blocks, compass, hits, timers, engine, clears };
 }
+
+test("a blank tap clears a sticky engine selection and cancels delayed selection", () => {
+  const { sky, engine, clears, hits, timers } = skyFixture(800, 360);
+  sky.selectByName("M31");
+  engine.D2R = Math.PI / 180;
+  engine.s2c = () => [0, 0, -1];
+  engine.core.selection = { getInfo: () => [0, 0, -1], designations: () => ["Vega"] };
+  sky.pick(400, 180);
+  assert.equal(hits.length, 2);
+  sky.pick(100, 50);
+  assert.deepEqual(clears, ["tap"]);
+  assert.ok(!engine.core.selection);
+  sky.resolveObj = id => ({ id });
+  timers.shift()();
+  assert.ok(!engine.core.selection);
+  assert.equal(hits.length, 2);
+});
+
+test("only short stationary single touches can toggle the sky controls", () => {
+  const listeners = {}, taps = [];
+  const { install } = require("../../main/assets/stellarium/sky-tap.js");
+  let time = 0;
+  install({ addEventListener: (name, fn) => { listeners[name] = fn; } },
+    (x, y) => taps.push([x, y]), () => time, callback => callback());
+  const p = { clientX: 60, clientY: 30 };
+  const start = () => listeners.touchstart({ touches: [p] });
+  const end = () => listeners.touchend({ touches: [], changedTouches: [p] });
+  start(); listeners.touchmove({ touches: [{ clientX: 90, clientY: 30 }] }); end();
+  start(); listeners.touchstart({ touches: [p, p] }); end();
+  start(); listeners.touchcancel(); end();
+  start(); time = 600; end();
+  assert.deepEqual(taps, []);
+  start(); end();
+  assert.deepEqual(taps, [[60, 30]]);
+});
 
 test("site sync uses signed degrees and the device instant, including after a second sync", () => {
   const { sky, engine } = skyFixture(800, 480);

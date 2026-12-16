@@ -91,7 +91,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenThemeState
@@ -1049,6 +1048,7 @@ fun BeichenSideSheet(
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.weight(1f),
                                     )
+                                    MountStop(Modifier.padding(end = 6.dp))
                                     headerActions()
                                     Spacer(Modifier.width(6.dp))
                                     IconChipButton(
@@ -1110,6 +1110,7 @@ fun BeichenSideSheet(
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.weight(1f),
                                     )
+                                    MountStop(Modifier.padding(end = 6.dp))
                                     headerActions()
                                     Spacer(Modifier.width(6.dp))
                                     IconChipButton(
@@ -1150,7 +1151,7 @@ fun BeichenConfirmDialog(
     onDismiss: () -> Unit,
 ) {
     val c = Beichen.colors
-    Dialog(onDismissRequest = onDismiss) {
+    ConsoleDialog(onDismissRequest = onDismiss) {
         Surface(
             modifier = Modifier.widthIn(min = 280.dp, max = 420.dp),
             shape = RoundedCornerShape(18.dp),
@@ -1212,7 +1213,7 @@ fun BeichenKeypadDialog(
     val c = Beichen.colors
     var buf by remember(initialValue) { mutableStateOf(initialValue) }
 
-    Dialog(
+    androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
@@ -1221,9 +1222,12 @@ fun BeichenKeypadDialog(
             val inset = if (compact) 8.dp else 14.dp
             val gap = if (compact) 4.dp else 8.dp
             val titleHeight = 26.dp
-            val displayHeight = if (compact) 38.dp else 44.dp
+            val displayHeight = if (compact) 40.dp else 44.dp
             val keyHeight = ((maxHeight - inset * 2 - titleHeight - displayHeight - gap * 5) / 4)
                 .coerceIn(0.dp, 44.dp)
+            val keyFont = with(androidx.compose.ui.platform.LocalDensity.current) {
+                minOf(14f, (keyHeight * 0.68f).toSp().value).sp
+            }
             Surface(
                 modifier = Modifier
                     .padding(horizontal = 12.dp)
@@ -1247,31 +1251,35 @@ fun BeichenKeypadDialog(
                         modifier = Modifier.heightIn(max = titleHeight),
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(displayHeight),
-                        shape = RoundedCornerShape(12.dp),
-                        color = c.surfaceInput,
-                        border = BorderStroke(1.dp, c.borderAccent),
-                    ) {
-                        Box(
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MountStop()
+                        Surface(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.CenterEnd,
+                                .weight(1f)
+                                .height(displayHeight),
+                            shape = RoundedCornerShape(12.dp),
+                            color = c.surfaceInput,
+                            border = BorderStroke(1.dp, c.borderAccent),
                         ) {
-                            Text(
-                                text = buf.ifEmpty { "0" },
-                                color = c.textPrimary,
-                                style = TextStyle(
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFeatureSettings = "tnum",
-                                ),
-                                modifier = Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true),
-                                maxLines = 1,
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 12.dp),
+                                contentAlignment = Alignment.CenterEnd,
+                            ) {
+                                Text(
+                                    text = buf.ifEmpty { "0" },
+                                    color = c.textPrimary,
+                                    style = TextStyle(
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    modifier = Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true),
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
 
@@ -1305,8 +1313,8 @@ fun BeichenKeypadDialog(
                                         Text(
                                             text = label,
                                             color = if (isConfirm) c.onAccent else c.textPrimary,
-                                            fontSize = 14.sp,
-                                            lineHeight = 17.sp,
+                                            fontSize = keyFont,
+                                            lineHeight = keyFont * 1.18f,
                                             maxLines = 1,
                                             fontWeight = FontWeight.SemiBold,
                                         )

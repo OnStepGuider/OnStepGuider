@@ -27,11 +27,13 @@ class SonyRemoteTest {
     private var shutter = oneSecond
     private var iso = 400
     private var store = 16
+    private var memory: Int? = null
+    private var receiver: SonyPhotoReceiver? = null
     private var elapsed = 0L
     private var writable = true
     private val calls = mutableListOf<Triple<Int, List<Int>, Int?>>()
     private fun properties() = packed {
-        putInt(6).putInt(0)
+        putInt(5 + (if (store >= 0) 1 else 0) + (if (memory != null) 1 else 0)).putInt(0)
         fun header(code: Int, type: Int) {
             putShort(code.toShort()).putShort(type.toShort()).put(1).put(if (writable) 1 else 2)
         }
@@ -46,8 +48,14 @@ class SonyRemoteTest {
         putShort(2).putInt(400).putInt(800)
         header(0xd218, 2)
         put(100).put(85).put(1).put(0).put(100).put(1)
-        header(0xd222, 4)
-        putShort(1).putShort(store.toShort()).put(0)
+        if (store >= 0) {
+            header(0xd222, 4)
+            putShort(1).putShort(store.toShort()).put(0)
+        }
+        memory?.let {
+            header(0xd215, 4)
+            putShort(0).putShort(it.toShort()).put(0)
+        }
     }
 
     private fun ok(bytes: ByteArray? = null) = Response(0x2001, intArrayOf(), bytes)
@@ -72,7 +80,189 @@ class SonyRemoteTest {
             }
             else -> error("意外操作码 ${op.toString(16)}")
         }
-    }, { elapsed += it * 1_000_000 }, { elapsed })
+    }, { elapsed += it * 1_000_000 }, { elapsed }, receiver)
+
+    private var received = 0
+    private fun receivingCamera(
+        destination: Int = -1, space: Boolean = true, ready: Boolean = true, fail: Boolean = false,
+    ): SonyRemote {
+        store = destination
+        memory = 0
+        receiver = object : SonyPhotoReceiver {
+            override fun canSave() = space
+            override fun receive(info: ByteArray): SonyPhoto? {
+                if (fail) return null
+                received++
+                memory = if (received == 1) 0x8001 else 0
+                return SonyPhoto("file$received", "uri$received", received == 2)
+            }
+        }
+        var processing = 0
+        val remote = body { op, args, v ->
+            when {
+                op == 0x9202 -> ok(capabilities(200))
+                op == 0x9207 && args.single() == SonyRemote.FULL && v == 2 -> {
+                    memory = 1
+                    ok()
+                }
+                op == 0x9209 && memory == 1 && ++processing >= 3 && ready -> {
+                    memory = 0x8002
+                    ok(properties())
+                }
+                op == 0x1008 -> {
+                    assertEquals(SonyRemote.PHOTO, args.single())
+                    assertTrue((memory ?: 0) > 0x8000)
+                    ok(ByteArray(60))
+                }
+                else -> null
+            }
+        }
+        assertNull(remote.open())
+        return remote
+    }
+
+    private fun shoot(remote: SonyRemote) = remote.capture(1.0, false, { _, _ -> }, {}, { false })
+
+    private var fNumber = 280
+    private var fAccess = 1
+    private var fEnabled = 1
+    private var fStops: List<Int>? = listOf(280, 320, 400)
+    private val fWrites = mutableListOf<Pair<Int, List<Byte>>>()
+
+    private fun apertureBody(sdio: Int, apply: Boolean = true): SonyRemote {
+        val remote = SonyRemote(ops, { op, args, data ->
+            when (op) {
+                SonyRemote.EXT_INFO -> ok(capabilities(sdio))
+                SonyRemote.CONNECT -> ok()
+                SonyRemote.PROPS -> ok(packed {
+                    putInt(1).putInt(0)
+                    putShort(0x5007).putShort(4).put(fAccess.toByte()).put(fEnabled.toByte())
+                    putShort(280).putShort(fNumber.toShort())
+                    val stops = fStops
+                    if (stops == null) put(0) else {
+                        put(2).putShort(stops.size.toShort())
+                        stops.forEach { putShort(it.toShort()) }
+                    }
+                })
+                else -> {
+                    if (args.single() == 0x5007) {
+                        fWrites += op to data!!.toList()
+                        if (apply) fNumber = if (op == SonyRemote.SET) PtpCameraLink.toUInt32(data)
+                            else fNumber + 40 * data.single()
+                    } else assertEquals(SonyRemote.PRIORITY, args.single())
+                    ok()
+                }
+            }
+        }, { elapsed += it * 1_000_000 }, { elapsed })
+        assertNull(remote.open())
+        return remote
+    }
+
+    @Test fun sony3ApertureReadsU16ButWritesU32AndConfirms() {
+        val remote = apertureBody(300)
+        assertEquals(fStops, remote.apertureOptions().values)
+        assertEquals(400, remote.setAperture(400).actual)
+        assertEquals(SonyRemote.SET, fWrites.single().first)
+        assertArrayEquals(byteArrayOf(0x90.toByte(), 1, 0, 0), fWrites.single().second.toByteArray())
+    }
+
+    @Test fun disabledMissingOrChangedApertureNeverWrites() {
+        val remote = apertureBody(300)
+        assertTrue(400 in remote.apertureOptions().values)
+        fStops = listOf(280, 320)
+        remote.setAperture(400)
+        fAccess = 0
+        remote.setAperture(320)
+        fAccess = 1
+        fEnabled = 2
+        remote.setAperture(320)
+        fEnabled = 1
+        fNumber = 0
+        assertEquals(CameraAperture.NO_LENS, remote.apertureOptions().hint)
+        remote.setAperture(320)
+        fNumber = 0xffff
+        remote.setAperture(320)
+        assertTrue(fWrites.isEmpty())
+    }
+
+    @Test fun sony2LegacyDialMovesOneStepEvenWithDirectAccessOff() {
+        fAccess = 0
+        fStops = null
+        val remote = apertureBody(200)
+        assertTrue(remote.apertureOptions().relative)
+        assertEquals(320, remote.stepAperture(1).actual)
+        assertEquals(280, remote.stepAperture(-1).actual)
+        remote.stepAperture(2)
+        fEnabled = 2
+        remote.stepAperture(1)
+        assertEquals(listOf(0x9207 to listOf(1.toByte()), 0x9207 to listOf((-1).toByte())), fWrites)
+    }
+
+    @Test fun sony2StalledDialDoesNotResendRelativeMove() {
+        val result = apertureBody(200, apply = false).stepAperture(1)
+        assertEquals(280, result.actual)
+        assertTrue(result.message.contains("未变化"))
+        assertEquals(1, fWrites.size)
+    }
+
+    @Test fun unenumeratedWritableSony3AllowsManualApertureAndChecksReadback() {
+        fStops = null
+        val remote = apertureBody(300, apply = false)
+        assertTrue(560 in remote.apertureOptions().manual!!)
+        remote.setAperture(65535)
+        assertTrue(remote.setAperture(560).message.contains("未生效"))
+        assertEquals(1, fWrites.size)
+    }
+
+    @Test fun a7iiWithoutStoreReceivesOnlyReadyImagesAndKeepsJpegPreview() {
+        val camera = receivingCamera()
+        assertTrue(shoot(camera).ok)
+        assertEquals(SonyRemote.Destination.PHONE, camera.destination)
+        assertEquals(2, received)
+        assertTrue(camera.lastPhoto!!.jpeg)
+        assertEquals(1, calls.count { it.first == 0x9207 && it.second.single() == 0xd2c2 && it.third == 2 })
+    }
+
+    @Test fun pcAndDualSaveBothUseTheReceiver() {
+        for (mode in listOf(1, 17)) {
+            received = 0
+            val camera = receivingCamera(mode)
+            assertTrue(shoot(camera).ok)
+            assertEquals(2, received)
+        }
+    }
+
+    @Test fun missingDestinationAndMemoryDoesNotTriggerOrSuggestCardMenu() {
+        store = -1
+        val camera = body()
+        assertNull(camera.open())
+        assertFalse(shoot(camera).ok)
+        assertEquals(SonyRemote.Destination.UNKNOWN, camera.destination)
+        assertTrue(camera.transferMessage!!.contains("未触发"))
+        assertTrue(calls.none { it.first == 0x9207 })
+    }
+
+    @Test fun pendingImagesAreRecoveredWithoutTakingAnotherPhoto() {
+        val camera = receivingCamera()
+        memory = 0x8002
+        assertFalse(shoot(camera).ok)
+        assertEquals(2, received)
+        assertTrue(calls.none { it.first == 0x9207 })
+    }
+
+    @Test fun noSpaceBlocksTriggerAndProcessingNeverReadsObject() {
+        assertFalse(shoot(receivingCamera(space = false)).ok)
+        assertTrue(calls.none { it.first == 0x9207 })
+        assertFalse(shoot(receivingCamera(ready = false)).ok)
+        assertTrue(calls.none { it.first == 0x1008 })
+    }
+
+    @Test fun storageFailureIsNotReportedAsCaptureSuccess() {
+        val camera = receivingCamera(fail = true)
+        assertFalse(shoot(camera).ok)
+        assertNull(camera.lastPhoto)
+        assertTrue(camera.transferMessage!!.contains("接收原片失败"))
+    }
 
     @Test fun alpha7ivNegotiatesV3BeforeEnablingControls() {
         val info = PtpCameraLink.DeviceInfo("Sony Corporation", "ILCE-7M4", operations = ops)
@@ -136,7 +326,7 @@ class SonyRemoteTest {
         assertTrue(remote.refresh())
         assertEquals(listOf(400, 800), remote.isoValues)
         assertEquals(85, remote.properties[0xd218]?.value)
-        assertTrue(remote.cardOnly)
+        assertEquals(SonyRemote.Destination.CARD, remote.destination)
         assertEquals(2.0, remote.shutterRange.maxSec!!, 0.0001)
         assertTrue(remote.shutterRange.supportsBulb)
         assertEquals(1.0 / 8000, SonyRemote.seconds(0x10000 or 8000)!!, 0.000001)
@@ -189,7 +379,7 @@ class SonyRemoteTest {
         assertEquals(buttons, calls.takeLast(4).map { it.second.single() to it.third })
     }
 
-    @Test fun refusesPcOnlyStorageBeforePressingShutter() {
+    @Test fun refusesPcOnlyStorageWithoutReceiverBeforePressingShutter() {
         store = 1
         val remote = body()
         assertNull(remote.open())
@@ -205,6 +395,36 @@ class SonyRemoteTest {
         assertEquals(0x2019, remote.press(true) { fail() }.code)
         assertEquals(listOf(0xd2c2, 0xd2c1), calls.takeLast(2).map { it.second.single() })
         assertTrue(calls.takeLast(2).all { it.third == 1 })
+    }
+
+    @Test fun partialBatchReadsAdvertisedStoreAndNeverGuessesIfUnavailable() {
+        store = -1
+        memory = 0
+        var readable = true
+        val remote = body(ops + SonyRemote.PROP_DESC) { op, args, _ ->
+            when (op) {
+                SonyRemote.EXT_INFO -> ok(packed {
+                    putShort(300).putInt(2).putShort(SonyRemote.STORE.toShort()).putShort(SonyRemote.MEMORY.toShort())
+                })
+                SonyRemote.PROP_DESC -> {
+                    assertEquals(SonyRemote.STORE, args.single())
+                    if (readable) ok(packed {
+                        putShort(SonyRemote.STORE.toShort()).putShort(4).put(1).put(1)
+                        putShort(1).putShort(16).put(0)
+                    }) else SonyRemote.result(PtpCameraLink.RC_DEVICE_PROP_NOT_SUPPORTED)
+                }
+                else -> null
+            }
+        }
+        assertNull(remote.open())
+        assertTrue(remote.refresh())
+        assertEquals(SonyRemote.Destination.CARD, remote.destination)
+        assertEquals(400, remote.iso?.value)
+        readable = false
+        assertTrue(remote.refresh())
+        assertEquals(SonyRemote.Destination.UNKNOWN, remote.destination)
+        assertFalse(shoot(remote).ok)
+        assertFalse(calls.any { it.first == SonyRemote.CONTROL })
     }
 
     @Test fun unreadableBulkPropertiesFallBackOnlyToAdvertisedDescriptors() {

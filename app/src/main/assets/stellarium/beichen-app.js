@@ -642,7 +642,8 @@
         var dot = (tx * jn[0] + ty * jn[1] + tz * jn[2]) / jl;
         if (dot > bestDot) { bestDot = dot; best = o; }
       }
-      var maxAngle = viewFovyRad(w, h) * 0.05;
+      // 按屏幕像素约束兜底半径，避免平板上的空白点被远处的亮星吸附。
+      var maxAngle = viewFovyRad(w, h) * Math.min(0.04, 12 / h);
       if (!best || Math.acos(Math.max(-1, Math.min(1, bestDot))) > maxAngle) return false;
       engine.core.selection = best;
       return true;
@@ -655,12 +656,16 @@
    */
   function onCanvasTap(px, py) {
     if (finite(px) && finite(py) && messierEnabled && messierHitAt(px, py)) return;
-    if (selectedTarget()) {
+    // 引擎有时在点空白后仍保留上一次选中。仅在落点附近复用这个目标。
+    var target = selectedTarget();
+    var point = target && viewToScreen(jnowToView(target.raHours, target.decDegrees));
+    if (target && (!point || Math.hypot(point.x - px, point.y - py) <= 28)) {
       publishSelectionFromEngine(true);
     } else if (fallbackPickAt(px, py) && selectedTarget()) {
       publishSelectionFromEngine(true);
     } else {
-      notify("onSelectionCleared", "");
+      window.BeichenSky.clearSelection();
+      notify("onSelectionCleared", "tap");
     }
   }
 
@@ -1498,9 +1503,7 @@
 
     /** 短按拾取（Kotlin 容器点击 / JS sky-tap 均可调用）。引擎已自动选中时直接读，否则坐标兜底。 */
     pick: function (px, py) {
-      if (selectedTarget()) publishSelectionFromEngine(true);
-      else if (fallbackPickAt(px, py) && selectedTarget()) publishSelectionFromEngine(true);
-      else notify("onSelectionCleared", "");
+      onCanvasTap(px, py);
       return true;
     },
 

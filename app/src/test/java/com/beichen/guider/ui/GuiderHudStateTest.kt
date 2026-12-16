@@ -6,6 +6,49 @@ import org.junit.Test
 class GuiderHudStateTest {
 
     @Test
+    fun `drag tracks the entire width in either direction and clamps at the handle`() {
+        val stops = HudStops(320, 240)
+        assertEquals(230f, stops.drag(0f, 230f))
+        assertEquals(60f, stops.drag(320f, -260f))
+        assertEquals(0f, stops.drag(80f, -100f))
+        assertEquals(320f, stops.drag(160f, 250f))
+    }
+
+    @Test
+    fun `slow releases snap to nearest measured anchor across densities`() {
+        for (scale in 1..4) {
+            val stops = HudStops(300 * scale, 220 * scale)
+            for (level in GuiderHudLevel.values()) {
+                assertEquals(level, stops.settle(stops.position(level), 0f, 360f * scale))
+            }
+            assertEquals(GuiderHudLevel.FULL, stops.settle(39f * scale, 300f * scale, 360f * scale))
+            assertEquals(GuiderHudLevel.HALF, stops.settle(41f * scale, 0f, 360f * scale))
+            assertEquals(GuiderHudLevel.HALF, stops.settle(189f * scale, 0f, 360f * scale))
+            assertEquals(GuiderHudLevel.COLLAPSED, stops.settle(191f * scale, 0f, 360f * scale))
+        }
+    }
+
+    @Test
+    fun `fling respects final direction and can skip the middle anchor`() {
+        val stops = HudStops(300, 220)
+        assertEquals(GuiderHudLevel.HALF, stops.settle(20f, 600f, 360f))
+        assertEquals(GuiderHudLevel.COLLAPSED, stops.settle(30f, 1800f, 360f))
+        assertEquals(GuiderHudLevel.FULL, stops.settle(240f, -2200f, 360f))
+        assertEquals(GuiderHudLevel.HALF, stops.settle(210f, -650f, 360f))
+    }
+
+    @Test
+    fun `interrupted motion starts at displayed offset and has bounded duration`() {
+        val stops = HudStops(300, 220)
+        val interrupted = 174.8f
+        assertEquals(interrupted, stops.drag(interrupted, 0f))
+        assertEquals(144.8f, stops.drag(interrupted, -30f))
+        assertEquals(90L, stops.durationMs(5f, 1500f))
+        assertEquals(250L, stops.durationMs(-300f, 0f))
+        assertEquals(stops.durationMs(70f, 0f), stops.durationMs(70f, -3000f))
+    }
+
+    @Test
     fun `compact top bar reserves space for all four tabs and stop`() {
         for (width in 464..820) {
             for (scale in listOf(1f, 1.3f, 1.6f, 2f)) {

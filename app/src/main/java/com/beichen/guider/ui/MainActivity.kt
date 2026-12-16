@@ -145,6 +145,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private var dpadPortraitOpen = false
+    private var compactPadUntil = 0
     private val dpadAutoHideRunnable = Runnable {
         if (isPortraitMode()) {
             dpadPortraitOpen = false
@@ -160,8 +161,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun syncDpadVisibility() {
         val portrait = isPortraitMode()
         if (!portrait) {
-            b.padBox.visibility = View.VISIBLE
-            b.btnDpadToggle.visibility = View.GONE
+            val compact = b.rightCol.translationX < compactPadUntil
+            b.padBox.visibility = if (compact) View.GONE else View.VISIBLE
+            b.btnDpadToggle.visibility = if (compact) View.VISIBLE else View.GONE
             b.padBox.removeCallbacks(dpadAutoHideRunnable)
         } else {
             b.padBox.visibility = if (dpadPortraitOpen) View.VISIBLE else View.GONE
@@ -178,92 +180,26 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var safeInsetBottom = 0
     private var safeInsetLeft = 0
     private var safeInsetRight = 0
+    private var backGestureRight = 0
     private var guiderHudLevel: GuiderHudLevel = GuiderHudLevel.FULL
 
-    private fun setGuiderHudLevel(next: GuiderHudLevel, animate: Boolean = true) {
-        if (next == guiderHudLevel) return
-        if (animate) {
-            runCatching {
-                val tr = android.transition.AutoTransition().apply {
-                    duration = 210L
-                    interpolator = FastOutSlowInInterpolator()
-                }
-                android.transition.TransitionManager.beginDelayedTransition(b.mainBody, tr)
-            }
+    private val hudGesture by lazy {
+        GuiderHudGesture(b, onOffset = ::slideGuiderHud) { level ->
+            guiderHudLevel = level
+            if (isPortraitMode()) applyOrientationLayout() else refreshHudHandleText()
         }
-        guiderHudLevel = next
-        applyOrientationLayout()
     }
 
-    /** 绑定导星悬浮 HUD 的三态二级收放手势（竖屏上下滑 / 横屏左右划 / 点击把手循环） */
-    @android.annotation.SuppressLint("ClickableViewAccessibility")
-    private fun setupGuiderHudGestures() {
-        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop.toFloat()
-
-        fun attachDrag(view: View, allowTapCycle: Boolean) {
-            var downRawX = 0f
-            var downRawY = 0f
-            var dragging = false
-            view.setOnTouchListener { _, ev ->
-                val portrait = isPortraitMode()
-                when (ev.actionMasked) {
-                    android.view.MotionEvent.ACTION_DOWN -> {
-                        downRawX = ev.rawX
-                        downRawY = ev.rawY
-                        dragging = false
-                        b.rightCol.animate().cancel()
-                        true
-                    }
-                    android.view.MotionEvent.ACTION_MOVE -> {
-                        val dx = ev.rawX - downRawX
-                        val dy = ev.rawY - downRawY
-                        val primary = if (portrait) dy else dx
-                        val cross = if (portrait) dx else dy
-                        if (!dragging && abs(primary) > slop && abs(primary) >= abs(cross) * 0.85f) {
-                            dragging = true
-                        }
-                        if (dragging) {
-                            if (portrait) {
-                                b.rightCol.translationY = dy.coerceIn(-dp(56).toFloat(), dp(150).toFloat())
-                            } else {
-                                b.rightCol.translationX = dx.coerceIn(-dp(56).toFloat(), dp(170).toFloat())
-                            }
-                        }
-                        true
-                    }
-                    android.view.MotionEvent.ACTION_UP,
-                    android.view.MotionEvent.ACTION_CANCEL -> {
-                        val dx = ev.rawX - downRawX
-                        val dy = ev.rawY - downRawY
-                        val collapseDelta = if (portrait) dy else dx
-                        b.rightCol.animate()
-                            .translationX(0f)
-                            .translationY(0f)
-                            .setDuration(170L)
-                            .setInterpolator(FastOutSlowInInterpolator())
-                            .start()
-                        if (dragging) {
-                            val next = resolveNextHudLevel(
-                                current = guiderHudLevel,
-                                collapseDeltaPx = collapseDelta,
-                                stepThresholdPx = dp(42).toFloat(),
-                                bigThresholdPx = dp(135).toFloat(),
-                            )
-                            setGuiderHudLevel(next, animate = true)
-                        } else if (allowTapCycle && ev.actionMasked == android.view.MotionEvent.ACTION_UP) {
-                            setGuiderHudLevel(cycleHudLevelOnTap(guiderHudLevel), animate = true)
-                        }
-                        dragging = false
-                        true
-                    }
-                    else -> false
-                }
-            }
+    private fun slideGuiderHud(x: Float) {
+        b.rightCol.translationX = x
+        b.hudContent.slideTo(x)
+        b.padBox.translationX = x
+        b.btnDpadToggle.translationX = x
+        if (compactPadUntil > 0 && (x < compactPadUntil) != (b.btnDpadToggle.visibility == View.VISIBLE)) {
+            syncDpadVisibility()
         }
-
-        attachDrag(b.hudHandlePortrait, allowTapCycle = true)
-        attachDrag(b.hudHandleLand, allowTapCycle = true)
-        attachDrag(b.graphPanel, allowTapCycle = false)
+        chipResetView?.translationX = x
+        b.tvCameraHint.translationX = x * 0.5f
     }
 
     private fun refreshHudHandleText() {
@@ -273,10 +209,17 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             GuiderHudLevel.HALF -> "仅 RMS · ⇅"
             GuiderHudLevel.FULL -> "▾ 收起"
         }
-        b.tvHudHintL.text = when (guiderHudLevel) {
-            GuiderHudLevel.COLLAPSED -> "◂"
-            GuiderHudLevel.HALF -> "◂▸"
-            GuiderHudLevel.FULL -> "▸"
+        val arrow = when (guiderHudLevel) {
+            GuiderHudLevel.COLLAPSED -> "‹"
+            GuiderHudLevel.HALF -> "↔"
+            GuiderHudLevel.FULL -> "›"
+        }
+        if (b.tvHudHintL.text == arrow && b.hudHandleLand.contentDescription != null) return
+        b.tvHudHintL.text = arrow
+        b.hudHandleLand.contentDescription = when (guiderHudLevel) {
+            GuiderHudLevel.COLLAPSED -> "展开导星曲线"
+            GuiderHudLevel.HALF -> "展开完整导星面板"
+            GuiderHudLevel.FULL -> "收起导星面板"
         }
     }
 
@@ -298,6 +241,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             safeInsetBottom = maxOf(sys.bottom, cut.bottom)
             safeInsetLeft = maxOf(sys.left, cut.left)
             safeInsetRight = maxOf(sys.right, cut.right)
+            backGestureRight = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemGestures()).right
             b.pageStage.post { applyOrientationLayout() }
             insets
         }
@@ -332,7 +276,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         // maxOf(左,右) 再把同一个值对称套到两侧，挖孔侧留白的同时另一侧被同等挤占，
         // 这正是「左侧空一块 + 右侧 STOP/HUD 被裁掉」的根因。
         val safeL = if (portrait) minH else maxOf(safeInsetLeft, minH)
-        val safeR = if (portrait) minH else maxOf(safeInsetRight, minH)
+        val safeR = if (portrait) minH else maxOf(safeInsetRight, minH, backGestureRight + dp(6))
         val topSafe = if (portrait) safeInsetTop + dp(6) else maxOf(dp(8), safeInsetTop)
         val botSafe = if (portrait) safeInsetBottom + dp(10) else maxOf(dp(10), safeInsetBottom)
 
@@ -417,14 +361,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val landHudFullW = (dm.widthPixels * 0.37f).toInt().coerceIn(dp(268), dp(356))
             .coerceAtMost((dm.widthPixels - safeL - safeR - dp(258)).coerceAtLeast(dp(222)))
         val landHudHalfW = (dm.widthPixels * 0.27f).toInt().coerceIn(dp(210), dp(260))
+            .coerceAtMost(landHudFullW - dp(40))
+        val stops = if (portrait) null else HudStops(landHudFullW, landHudHalfW)
 
         // 三态二级收放可见性（全收起 / 半展仅 RMS / 全展）
-        val showContent = guiderHudLevel != GuiderHudLevel.COLLAPSED
-        val showOnlyRms = guiderHudLevel == GuiderHudLevel.HALF
+        // 横屏保留全展尺寸，移动时不触发整页重排。竖屏按实际可见内容计算高度。
+        val showContent = !portrait || guiderHudLevel != GuiderHudLevel.COLLAPSED
+        val showOnlyRms = portrait && guiderHudLevel == GuiderHudLevel.HALF
+        b.hudContent.configure(stops, prefs.showGraph)
         b.hudHandlePortrait.visibility = if (portrait) View.VISIBLE else View.GONE
         b.hudHandleLand.visibility = if (!portrait) View.VISIBLE else View.GONE
-        b.hudContent.visibility = if (showContent) View.VISIBLE else View.GONE
-        if (showContent) {
+        if (portrait) {
+            b.hudContent.visibility = if (showContent) View.VISIBLE else View.GONE
             b.graphPanel.visibility = if (showOnlyRms || prefs.showGraph) View.VISIBLE else View.GONE
             b.algoStrip.visibility = if (showOnlyRms) View.GONE else View.VISIBLE
             b.bottomSection.visibility = if (showOnlyRms) View.GONE else View.VISIBLE
@@ -437,12 +385,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val rightLp = b.rightCol.layoutParams as android.widget.FrameLayout.LayoutParams
         val hudSideH = if (portrait) dp(12) else safeR
         val portraitHudBottom = botSafe + dockH + dp(8)
-        val activeLandContentW = when (guiderHudLevel) {
-            GuiderHudLevel.COLLAPSED -> 0
-            GuiderHudLevel.HALF -> landHudHalfW
-            GuiderHudLevel.FULL -> landHudFullW
+        // 把手向内扩展，保留最外侧的系统返回区。只放大触摸区域，胶囊仍保持细窄。
+        val handleWidth = if (dpW < 600f) 56 else 76
+        b.hudHandleLand.layoutParams = b.hudHandleLand.layoutParams.apply {
+            width = dp(handleWidth)
+            height = dp(156)
         }
-        val activeLandTotalW = dp(30) + activeLandContentW
+        val activeLandTotalW = dp(handleWidth) + landHudFullW
 
         if (portrait) {
             rightLp.gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
@@ -450,14 +399,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             rightLp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             rightLp.setMargins(hudSideH, 0, hudSideH, portraitHudBottom)
         } else {
-            rightLp.gravity = if (showContent) {
-                android.view.Gravity.END or android.view.Gravity.TOP
-            } else {
-                android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL
-            }
+            rightLp.gravity = android.view.Gravity.END or android.view.Gravity.TOP
             rightLp.width = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-            rightLp.height = if (showContent) android.view.ViewGroup.LayoutParams.MATCH_PARENT else android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-            rightLp.setMargins(0, if (showContent) contentTopPad else 0, maxOf(safeInsetRight, minH), if (showContent) botSafe else 0)
+            rightLp.height = android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            rightLp.setMargins(0, contentTopPad, safeR, botSafe)
         }
         rightLp.marginEnd = hudSideH
         b.rightCol.layoutParams = rightLp
@@ -467,8 +412,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 width = LinearLayout.LayoutParams.MATCH_PARENT
                 height = LinearLayout.LayoutParams.WRAP_CONTENT
             } else {
-                width = activeLandContentW
-                height = if (showOnlyRms) dp(148) else LinearLayout.LayoutParams.MATCH_PARENT
+                width = landHudFullW
+                height = LinearLayout.LayoutParams.MATCH_PARENT
             }
             b.hudContent.layoutParams = this
         }
@@ -555,6 +500,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             if (portrait) chipSide else activeLandTotalW + safeR + dp(10)
         // 方向键占用 110dp。窄屏把相机控制竖排，避免第三个按钮压到南向键。
         val sideControls = !portrait && previewWidth / dm.density < 350 + 115 * fontScale
+        // 空间不够时先收为方向键入口，点击后让出曲线区，不让西向键盖住选星。
+        compactPadUntil = if (portrait) 0 else (dp(194) - previewWidth).coerceAtLeast(0)
         val chipHeight = dp((16 + 14 * fontScale).toInt().coerceIn(30, 38))
         val resetWidth = dp(if (sideControls) 89 else 115)
         val resetVisible = chipResetView?.visibility == View.VISIBLE
@@ -592,7 +539,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 val p = child.layoutParams as LinearLayout.LayoutParams
                 p.height = chipHeight
                 p.topMargin = if (sideControls && i > 0) dp(3) else 0
-                val room = previewWidth - dp(110 + 14)
+                val room = previewWidth - if (compactPadUntil > 0) dp(84) else dp(110 + 14)
                 p.width = if (sideControls) room.coerceIn(dp(64), dp(116))
                     else LinearLayout.LayoutParams.WRAP_CONTENT
                 child.layoutParams = p
@@ -640,6 +587,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             b.tvCameraHint.layoutParams = lp
         }
 
+        hudGesture.configure(stops)
         syncDpadVisibility()
     }
 
@@ -889,7 +837,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.overlay.onStarTap = { x, y -> engine.selectStarAt(x, y) }
         b.overlay.onTransformChanged = { applyViewTransform() }
         b.tvStarLine.setOnClickListener { showStarMonitor() }
-        setupGuiderHudGestures()
+        hudGesture.bind()
         applyNativeTheme(BeichenThemeState.currentPalette())
         if (showFirstLaunchTribute) {
             prefs.tributeSplashShown = true
@@ -1196,6 +1144,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val s = overlayState
         var closed = false
         if (s.toolsOpen) { s.toolsOpen = false; closed = true }
+        if (s.introOpen) { s.introOpen = false; closed = true }
         if (s.settingsOpen) { s.settingsOpen = false; closed = true }
         if (s.cameraSourceOpen) { s.cameraSourceOpen = false; closed = true }
         if (s.trackMenuOpen) { s.trackMenuOpen = false; closed = true }
@@ -1407,6 +1356,56 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun updateCameraHint() {
         val fresh = FrameHub.isCameraFresh() || cam?.isRunning == true
         b.tvCameraHint.visibility = if (fresh) View.GONE else View.VISIBLE
+        refreshGuideIntro()
+    }
+
+    private fun currentIntro(): GuideIntro {
+        val camera = FrameHub.isCameraFresh()
+        return GuideIntro(
+            camera, Core.client.isReady(), if (camera) engine.monitor?.detected ?: 0 else 0,
+            camera && engine.lockPosition() != null && !engine.starLost,
+            engine.calibrated, prefs.demoMode, engine.state,
+        )
+    }
+
+    private var renderedEntry: GuideEntry? = null
+
+    private fun refreshGuideIntro() {
+        if (!::engine.isInitialized) return
+        val status = currentIntro()
+        if (overlayState.introOpen) overlayState.intro = status
+        renderedEntry = status.entry
+        renderedEntry?.let { if (b.btnGuide.text != it.label) b.btnGuide.text = it.label }
+    }
+
+    private fun openGuideIntro() {
+        overlayState.toolsOpen = false
+        overlayState.intro = currentIntro()
+        overlayState.introOpen = true
+    }
+
+    private fun followGuideIntro(demo: Boolean) {
+        val status = currentIntro()
+        if (status.step != overlayState.intro.step || (demo && !status.canTryDemo)) {
+            overlayState.intro = status
+            return
+        }
+        overlayState.introOpen = false
+        if (activeTab != BeichenTab.GUIDER) selectTab(BeichenTab.GUIDER)
+        hudGesture.expand()
+        if (demo) {
+            prefs.demoMode = true
+            overlayState.demoMode = true
+            applyDemoMode()
+            toast("已进入演示模式，使用模拟星空和赤道仪")
+            return
+        }
+        when (status.step) {
+            GuideStep.CAMERA -> showUsbScan()
+            GuideStep.MOUNT -> startActivity(Intent(this, ConnectActivity::class.java))
+            GuideStep.STAR -> if (status.stars > 0) engine.autoSelectStar()
+            GuideStep.START, GuideStep.ACTIVE -> Unit
+        }
     }
 
     // ------------------------------------------------------------------ 画面来源（系统相机通道）
@@ -1689,28 +1688,30 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             val maxExpSec = (astroCaps.maxExposureUs / 1_000_000.0).coerceAtMost(30.0)
             AlertDialog.Builder(this)
                 .setTitle("天文相机参数（${astroCaps.vendor.shortTag} ${astroCaps.modelName}）")
-                .setView(android.widget.LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(20), dp(10), dp(20), 0)
-                    addView(TextView(this@MainActivity).apply {
-                        text = "真实硬件曝光（秒，%.2f–%.1f）".format(minExpSec, maxExpSec)
-                        textSize = 12f
-                        setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
-                    })
-                    addView(expInput)
-                    addView(TextView(this@MainActivity).apply {
-                        text = "硬件增益 Gain（${astroCaps.minGain}–${astroCaps.maxGain}）"
-                        textSize = 12f
-                        setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
-                        setPadding(0, dp(10), 0, 0)
-                    })
-                    addView(gainInput)
-                    addView(TextView(this@MainActivity).apply {
-                        text = "当前传感器：${astroCaps.sensorWidth}×${astroCaps.sensorHeight} · 像元 %.2fµm · %s"
-                            .format(astroCaps.pixelSizeUm, if (astroCaps.isColor) "彩色(自动2×2消拜耳)" else "黑白单色")
-                        textSize = 10.5f
-                        setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
-                        setPadding(0, dp(8), 0, 0)
+                .setView(ScrollView(this).apply {
+                    addView(android.widget.LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(20), dp(10), dp(20), 0)
+                        addView(TextView(this@MainActivity).apply {
+                            text = "真实硬件曝光（秒，%.2f–%.1f）".format(minExpSec, maxExpSec)
+                            textSize = 12f
+                            setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                        })
+                        addView(expInput)
+                        addView(TextView(this@MainActivity).apply {
+                            text = "硬件增益 Gain（${astroCaps.minGain}–${astroCaps.maxGain}）"
+                            textSize = 12f
+                            setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                            setPadding(0, dp(10), 0, 0)
+                        })
+                        addView(gainInput)
+                        addView(TextView(this@MainActivity).apply {
+                            text = "当前传感器：${astroCaps.sensorWidth}×${astroCaps.sensorHeight} · 像元 %.2fµm · %s"
+                                .format(astroCaps.pixelSizeUm, if (astroCaps.isColor) "彩色(自动2×2消拜耳)" else "黑白单色")
+                            textSize = 10.5f
+                            setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                            setPadding(0, dp(8), 0, 0)
+                        })
                     })
                 })
                 .setPositiveButton("立即生效") { _, _ ->
@@ -1730,47 +1731,16 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     appendLog("天文相机参数更新：曝光 %.2f 秒，增益 $g".format(sec))
                 }
                 .setNegativeButton("取消", null)
-                .show()
+                .showWithMountStop()
             return
         }
-        val input = EditText(this).apply {
-            setText(if (abs(curSec - curSec.toInt()) < 0.05) "%.0f".format(curSec) else "%.1f".format(curSec))
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-            setTextColor(getColor(com.beichen.guider.R.color.text_primary))
-        }
-        val st = FrameHub.stats()
-        val fps = if (st.fps > 0.1) st.fps else 30.0
-        val body = buildString {
-            append("你的相机是 USB 免驱 UVC（走 AUSBC / libuvc），这套驱动没有曝光接口 —— ")
-            append("只有 brightness/gain/gamma/contrast 那几个，传感器曝光由相机自己的 AE 决定。\n\n")
-            append("这里的「曝光」是取帧节奏：画面和导星帧都按这个间隔换一张，")
-            append("相机实际是什么就是什么，不做任何跨帧累积（旧版的「叠加」已经整个删掉——")
-            append("星点在窗口里一动，叠加就会把星点叠成拖影/鬼影，这是它鸡肋的根源）。\n\n")
-            append("当前设置：%.1f 秒（%.0f 毫秒）".format(curSec, curSec * 1000))
-            if (st.fps > 0.1) append("；相机实测 %.1f fps".format(fps))
-            append("\n\n要画面更亮的星：调相机的 gain（工具→相机来源里那个增益），或者把曝光间隔加长，")
-            append("让每帧有更长时间攒光——但不能靠叠加，叠加必然会出鬼影。")
-        }
-        AlertDialog.Builder(this)
-            .setTitle("相机取帧间隔")
-            .setView(android.widget.LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(20), dp(8), dp(20), 0)
-                addView(TextView(this@MainActivity).apply {
-                    text = "间隔（秒），0.1–30"
-                    textSize = 12f
-                    setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
-                })
-                addView(input)
-                addView(TextView(this@MainActivity).apply {
-                    text = body
-                    textSize = 10.5f
-                    setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
-                    setPadding(0, dp(6), 0, 0)
-                })
-            })
-            .setPositiveButton("保存") { _, _ ->
-                val sec = (input.text.toString().toDoubleOrNull() ?: curSec).coerceIn(0.1, 30.0)
+        showNumberPad(ConsoleNumber(
+            "取帧间隔（0.1–30 秒）", curSec.toString().removeSuffix(".0"), signed = false, decimal = true,
+        ) { value ->
+            val sec = value.toDoubleOrNull()?.takeIf { it in 0.1..30.0 }
+            if (sec == null) {
+                toast("间隔应为 0.1–30 秒，已保留原设置")
+            } else {
                 val ms = (sec * 1000).toInt()
                 prefs.exposureMs = ms
                 FrameHub.configureGap(ms)
@@ -1778,8 +1748,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 updateGuideInfo()
                 appendLog("取帧间隔改为 %.1f 秒（单帧直出，不叠加）".format(sec))
             }
-            .setNegativeButton("取消", null)
-            .show()
+        })
     }
 
     // ------------------------------------------------------------------ 演示模式
@@ -2199,7 +2168,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 applyResolutionNow(sz?.first ?: 0, sz?.second ?: 0)
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showWithMountStop()
     }
 
     /** 从画面胶囊直接改分辨率：写偏好 + 立即下发 + 校准指纹校验 + 刷新胶囊 */
@@ -2282,7 +2251,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 prefs.camHeight = 0
                 applyCamSize()
             }
-            .show()
+            .showWithMountStop()
     }
 
     // ------------------------------------------------------------------ 连接后：时间/坐标一致性检查与一键定位同步
@@ -2411,7 +2380,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 startSiteSync()
             }
         }
-        dlg.show()
+        dlg.showWithMountStop()
     }
 
     /** 一键定位同步入口：先确保定位权限，再下发手机时间/坐标/UTC 偏移 */
@@ -2464,7 +2433,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setTitle(if (result.anyMismatch) "同步完成（存在差异）" else "同步完成（一致）")
             .setMessage(msg)
             .setPositiveButton("知道了", null)
-            .show()
+            .showWithMountStop()
     }
 
     /**
@@ -2528,7 +2497,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             solarWarningDialogShowing = false
             onClosed()
         }
-        dlg.show()
+        dlg.showWithMountStop()
     }
 
     private fun uvcFragment(): UvcFragment? =
@@ -2637,7 +2606,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.scatterPanel.visibility = if (prefs.showScatter) View.VISIBLE else View.GONE
         b.panelsRow.visibility =
             if (prefs.showStarImage || prefs.showScatter) View.VISIBLE else View.GONE
-        b.graphPanel.visibility = if (prefs.showGraph) View.VISIBLE else View.GONE
         b.overlay.showBullseye = prefs.showBullseye
         applyOrientationLayout()
     }
@@ -2680,11 +2648,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     appendLog("已停止导星：赤道仪仍在恒星时跟踪（正常；要停转用 工具→停止跟踪）")
                 }
                 else -> {
-                    if (!Core.client.isReady()) {
-                        toast("先连接赤道仪"); return@setOnClickListener
+                    val status = currentIntro()
+                    // 状态刚切换时不把对旧按钮的点击解释成启动导星。
+                    if (renderedEntry != status.entry) {
+                        refreshGuideIntro()
+                        return@setOnClickListener
                     }
-                    if (!FrameHub.isCameraFresh()) {
-                        toast("没有相机画面，先接入 UVC 摄像头"); return@setOnClickListener
+                    when (status.entry) {
+                        GuideEntry.INTRO -> return@setOnClickListener openGuideIntro()
+                        GuideEntry.CAMERA -> return@setOnClickListener showUsbScan()
+                        GuideEntry.MOUNT -> return@setOnClickListener startActivity(Intent(this, ConnectActivity::class.java))
+                        GuideEntry.START -> Unit
+                        null -> return@setOnClickListener
                     }
                     b.traceView.clear()
                     b.scatterView.clear()
@@ -2727,8 +2702,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.tvLog.setOnClickListener(showLinkSummary)
         b.tvLogPortrait.setOnClickListener(showLinkSummary)
         b.btnDpadToggle.setOnClickListener {
-            dpadPortraitOpen = true
-            syncDpadVisibility()
+            if (isPortraitMode()) {
+                dpadPortraitOpen = true
+                syncDpadVisibility()
+            } else hudGesture.collapse()
         }
     }
 
@@ -2809,7 +2786,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 rebuildAlgoStrip()
                 appendLog("$axis 限长恢复默认 2500ms")
             }
-            .show()
+            .showWithMountStop()
     }
 
     private fun showParamHelp(axis: String, algo: Int, idx: Int, spec: AlgoParam) {
@@ -2827,7 +2804,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 rebuildAlgoStrip()
                 appendLog("$axis ${algoNames[algo]} ${spec.label} 恢复默认 ${spec.format(spec.default)}")
             }
-            .show()
+            .showWithMountStop()
     }
 
     private fun renderAggr(v: TextView, get: () -> Double) {
@@ -2852,7 +2829,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setTitle("$axis 修正强度")
             .setMessage(txt + "\n\n每次点 − / + 改变 5%。")
             .setPositiveButton("好", null)
-            .show()
+            .showWithMountStop()
     }
 
     // ------------------------------------------------------------------ 方向键 / 移动档位
@@ -2915,11 +2892,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.tvStarLine.background = roundedBox(pillGlass, hudBorder, 999f)
         b.btnDpadToggle.background = roundedBox(pillGlass, hudBorder, 999f)
         b.hudHandlePortrait.background = roundedBox(pillGlass, hudBorder, 999f)
-        b.hudHandleLand.background = roundedBox(pillGlass, hudBorder, 999f)
+        // 40dp 的可拖区域，视觉宽度保持 24dp。
+        val inset = dp(if (resources.configuration.screenWidthDp < 600) 15 else 25)
+        b.hudHandleLand.background = android.graphics.drawable.InsetDrawable(
+            roundedBox(pillGlass, hudBorder, 999f), inset, dp(26), inset, dp(26),
+        )
         b.hudHandlePillP.background = roundedBox(p.textSecondary.copy(alpha = 0.7f).toAndroidInt(), 0, 999f, 0f)
         b.hudHandlePillL.background = roundedBox(p.textSecondary.copy(alpha = 0.7f).toAndroidInt(), 0, 999f, 0f)
         b.tvHudHintP.setTextColor(textSec)
-        b.tvHudHintL.setTextColor(textSec)
+        b.tvHudHintL.setTextColor(p.accent.toAndroidInt())
         b.tvCameraHint.background = roundedBox(hudGlass, hudBorder, 12f)
         b.tvState.background = roundedBox(p.surfaceElevated.copy(alpha = 0.65f).toAndroidInt(), borderSubtle, 10f)
         listOfNotNull(chipCamBadge, chipAutoStar, chipExpo, chipGain, chipUvcRes, chipResetView).forEach { chipView ->
@@ -3085,6 +3066,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     override fun onStop() {
+        hudGesture.reset()
         activityStarted = false
         syncMainStatusPoll()
         super.onStop()
@@ -3314,15 +3296,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         bindPadButton(b.btnPadS, 's')
         bindPadButton(b.btnPadW, 'w')
         bindPadButton(b.btnPadE, 'e')
-        b.btnPadStop.setOnClickListener {
-            lifecycleScope.launch {
-                Core.client.fire(OnStepCmd.STOP_ALL)
-                appendLog("停 GOTO（:Q#：停 GOTO/导星脉冲；跟踪继续，要停转按「停止追踪」）")
-                // 别等轮询，先按本地判断把闪烁收掉
-                mountGoto = false
-                setGotoBlink(false)
-            }
-        }
+        b.btnPadStop.setOnClickListener { stopMount() }
         b.btnTrackHold.setOnClickListener {
             if (prefs.padLocked) {
                 // 锁定态严禁打开追踪菜单，防误触把追踪关掉或切错速率
@@ -3407,7 +3381,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 sendGear(which)
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showWithMountStop()
     }
 
     private fun sendGear(select: Int) {
@@ -3502,7 +3476,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     )
             )
             .setPositiveButton("好", null)
-            .show()
+            .showWithMountStop()
     }
 
     /**
@@ -3528,7 +3502,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             )
             .setPositiveButton("继续") { _, _ -> action() }
             .setNegativeButton("取消", null)
-            .show()
+            .showWithMountStop()
     }
 
     /**
@@ -3662,7 +3636,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 b.tvState.setTextColor(p.accent.toAndroidInt())
             }
             GuideState.STAR_LOST -> {
-                b.btnGuide.text = "开始导星"
+                b.btnGuide.text = "停止导星"
                 b.tvState.text = "被导星丢失"
                 b.tvState.setTextColor(p.danger.toAndroidInt())
             }
@@ -3705,6 +3679,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun updateButtons() {
+        refreshGuideIntro()
         b.btnGuide.isEnabled = true
         // 连上之后「连接」按钮整块变绿，不用再眯着眼去看右上角那个小标签
         val ready = Core.client.isReady()
@@ -3837,7 +3812,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setView(root)
             .setNegativeButton("关闭", null)
             .create()
-        cmdDialog?.show()
+        cmdDialog?.showWithMountStop()
     }
 
     /**
@@ -3878,6 +3853,26 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     // ------------------------------------------------------------------ 工具：校准数据 / 导星助手 / OTG 扫描
+
+    internal fun stopMount() {
+        (tabFragment(BeichenTab.DSLR) as? DslrControlFragment)?.stopFocuser()
+        (tabFragment(BeichenTab.SKYCHART) as? StelSkyFragment)?.cancelPendingGoto()
+        (tabFragment(BeichenTab.MOUNT) as? MountControlFragment)?.cancelPendingGoto()
+        if (!Core.client.isReady()) {
+            toast("赤道仪未连接，未发送 STOP")
+            return
+        }
+        toast("已请求停止 GOTO 和导星脉冲，跟踪保持不变")
+        lifecycleScope.launch {
+            Core.client.fire(OnStepCmd.STOP_ALL)
+            appendLog("请求停 GOTO（:Q#：停 GOTO/导星脉冲；跟踪继续，要停转按「停止追踪」）")
+            mountGoto = false
+            setGotoBlink(false)
+        }
+    }
+
+    private var consoleNumber by mutableStateOf<ConsoleNumber?>(null)
+    internal fun showNumberPad(number: ConsoleNumber) { consoleNumber = number }
 
     private fun installComposeConsoleOverlays() {
         b.btnNightCompose.setContent { MainNightModeChip() }
@@ -3978,6 +3973,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     applyDemoMode()
                 }
             },
+            onGuideIntro = ::openGuideIntro,
+            onIntroAction = ::followGuideIntro,
             onOpenSettingsFromTools = { showSettings(0) },
             onOpenAppearanceFromTools = { showSettings(3) },
             onChangeOrientationQuick = { mode ->
@@ -4084,7 +4081,19 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         val algoCallbacks = buildAlgoCallbacks()
         val overlayView = androidx.compose.ui.platform.ComposeView(this).apply {
-            setContent { MainConsoleOverlayHost(overlayState, callbacks, prefs = prefs, algoCb = algoCallbacks) }
+            setContent {
+                MainConsoleOverlayHost(overlayState, callbacks, prefs = prefs, algoCb = algoCallbacks)
+                consoleNumber?.let { request ->
+                    com.beichen.guider.ui.theme.BeichenTheme {
+                        com.beichen.guider.ui.components.BeichenKeypadDialog(
+                            title = request.title, initialValue = request.initial,
+                            allowSign = request.signed, allowDecimal = request.decimal,
+                            onConfirm = { consoleNumber = null; request.save(it) },
+                            onDismiss = { consoleNumber = null },
+                        )
+                    }
+                }
+            }
         }
         addContentView(
             overlayView,
@@ -4281,7 +4290,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 dlg.dismiss()
             }
         }
-        dlg.show()
+        dlg.showWithMountStop()
     }
 
     /** 切到另一套设备：光学参数 + 该设备的校准一起换过来 */
@@ -4402,7 +4411,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                             reload(dlg)
                         }
                         .setNegativeButton("取消", null)
-                        .show()
+                        .showWithMountStop()
                 }
             })
             box.addView(bar)
@@ -4414,7 +4423,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 ).apply { bottomMargin = dp(8) }
             )
         }
-        dlg.show()
+        dlg.showWithMountStop()
     }
 
     /** 星点侦测面板：主星读数 + SNR/HFD 曲线 + 星点表 + 检测参数 */
@@ -4465,7 +4474,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     "也会连累这类弹窗，请给地平线上打开这个开关。"
             )
             .setPositiveButton("知道了", null)
-            .show()
+            .showWithMountStop()
     }
 
     private fun copyToClipboard(text: String) {
@@ -4485,7 +4494,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         "现在的换算方式：" + engine.msPerPxText()
                 )
                 .setPositiveButton("知道了", null)
-                .show()
+                .showWithMountStop()
             return
         }
 
@@ -4538,7 +4547,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 engine.clearCalibration()
                 appendLog("校准数据已清除")
             }
-            .show()
+            .showWithMountStop()
     }
 
     private fun showAssistantChoice() {
@@ -4563,7 +4572,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setPositiveButton("60 秒（推荐）") { _, _ -> runAssistant(60) }
             .setNeutralButton("30 秒（快测）") { _, _ -> runAssistant(30) }
             .setNegativeButton("120 秒（更准）") { _, _ -> runAssistant(120) }
-            .show()
+            .showWithMountStop()
     }
 
     private fun runAssistant(seconds: Int) {
@@ -4610,7 +4619,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     .format(r.raMinMove, r.decMinMove, r.raAggr, r.decAggr, r.backlashMs))
             }
             .setNegativeButton("只看看", null)
-            .show()
+            .showWithMountStop()
     }
 
     // ------------------------------------------------------------------ 参数
@@ -4797,7 +4806,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         holder.value = which
                         text = options[which]
                     }
-                    .show()
+                    .showWithMountStop()
             }
         }
         parent.addView(btn)

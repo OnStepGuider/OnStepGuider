@@ -211,6 +211,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     // evaluateJavascript 回调可能晚于下一次输入；用序号丢弃过期结果，避免"木"的空结果覆盖"木星"。
     private var searchSeq = 0
     private var selected by mutableStateOf<SkyHit?>(null)
+    private var skyQuiet by mutableStateOf(false)
     private var gotoBusy = false
     // 赤道仪物理转动中（:D 查询）。gotoBusy 只在发命令那一瞬为 true，
     // 真正的 GOTO  slew 会持续数秒；按钮"GOTO 中…"用这个状态驱动。
@@ -280,7 +281,9 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         when {
             siteSetupOpen -> { dismissSiteSetup(); return true }
             searchOpen -> { searchOpen = false; return true }
+            settingsOpen -> { settingsOpen = false; return true }
             selected != null -> { clearSkySelection(); return true }
+            skyQuiet -> { skyQuiet = false; return true }
         }
         return false
     }
@@ -690,8 +693,13 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         }
 
         @JavascriptInterface
-        fun onSelectionCleared(ignored: String) {
-            requireActivity().runOnUiThread { selected = null }
+        fun onSelectionCleared(source: String) {
+            activity?.runOnUiThread {
+                if (source == "tap" && !settingsOpen && !searchOpen && !siteSetupOpen && pendingDangerousGoto == null) {
+                    skyQuiet = selected != null || !skyQuiet
+                }
+                selected = null
+            }
         }
 
         @JavascriptInterface
@@ -717,10 +725,6 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             }
         }
 
-        @JavascriptInterface
-        fun onSkyClick(payload: String) {
-            // 点击画布空白处由用户再次搜索，不主动改选中，避免误触
-        }
     }
 
     /**
@@ -950,9 +954,11 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         executeGoto(hit)
     }
 
+    private var gotoJob: Job? = null
     /** 真正下发 GOTO 命令，并把 :MS 返回码翻译成可执行的中文提示。 */
     private fun executeGoto(hit: SkyHit) {
-        lifecycleScope.launch {
+        if (gotoJob?.isActive == true) return
+        gotoJob = lifecycleScope.launch {
             gotoBusy = true
             try {
                 // 【单位修复】SkyHit.ra 来自星图搜索/选中，单位是「小时」；
@@ -1025,15 +1031,13 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         throw e
     } catch (e: Exception) { null }
 
-    /** 停止 GOTO：OnStep :Q 全停，并立即清除"GOTO 中…"状态。 */
-    private fun stopGoto() {
-        lifecycleScope.launch {
-            val ack = safeCmd(":Q", 1200)
-            gotoCmdAtMs = 0L
-            slewing = false
-            gotoBusy = false
-            showToast(if (ack != null) "已停止 GOTO / 赤道仪转动" else "已发出停止指令（赤道仪无应答）")
-        }
+    internal fun cancelPendingGoto() {
+        gotoJob?.cancel()
+        toastText = ""
+        pendingDangerousGoto = null
+        gotoCmdAtMs = 0L
+        slewing = false
+        gotoBusy = false
     }
 
     private fun showToast(msg: String) {
@@ -1099,6 +1103,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             val panelTop = if (stacked && compact) (88 + 34 * scale).dp else (92 + 17 * scale).dp
             val tightCard = maxHeight - (if (stacked) panelTop else 68.dp) < (76 + 110 * scale).dp
             val stopping = slewing || gotoBusy
+            val quiet = skyQuiet && engineReady && !stopping && !settingsOpen && selected == null
             val imeHeight = with(LocalDensity.current) { WindowInsets.ime.getBottom(this).toDp() }
             val imeVisible = imeHeight > 0.dp
             val showToolbar = !searchOpen && !(settingsOpen && imeVisible)
@@ -1120,7 +1125,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             )
 
             // 顶部状态条：未就绪时点按可重新加载；下方显示 JS 侧诊断（真机排查用）
-            if (showToolbar) Column(
+            if (showToolbar && !quiet) Column(
                 Modifier
                     .align(Alignment.TopStart)
                     .padding(start = 12.dp, top = if (stacked) 64.dp else 12.dp,
@@ -1160,7 +1165,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     },
                     modifier = Modifier.background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
                 ) { Icon(Icons.Rounded.Search, "搜索", tint = c.accent) }
-                IconButton(
+                if (!quiet || followMount) IconButton(
                     onClick = {
                         followMount = !followMount
                         if (followMount && followPhone) {
@@ -1175,7 +1180,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         RoundedCornerShape(10.dp)
                     ).size(44.dp)
                 ) { Icon(Icons.Rounded.MyLocation, "跟随赤道仪", tint = if (followMount) c.accent else c.textSecondary) }
-                IconButton(
+                if (!quiet || followPhone) IconButton(
                     onClick = { togglePhoneFollow() },
                     modifier = Modifier.background(
                         if (followPhone) c.accentSoft else c.surfaceElevated,
@@ -1194,7 +1199,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             }
 
             // 夜视开关
-            if (showToolbar) Row(
+            if (showToolbar && !quiet) Row(
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = 64.dp, end = 12.dp)
@@ -1238,7 +1243,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         .align(Alignment.TopEnd)
                         .imePadding()
                         .padding(top = if (imeVisible) 4.dp else panelTop, end = 12.dp,
-                            bottom = if (stopping) 80.dp else 8.dp)
+                            bottom = 64.dp)
                         .reserveSkyArea(3)
                         .width(210.dp)
                         .heightIn(max = 320.dp)
@@ -1300,7 +1305,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 Column(
                     Modifier
                         .align(Alignment.BottomStart)
-                        .padding(start = 12.dp, bottom = if (stopping && maxWidth < maxHeight) 84.dp else 12.dp,
+                        .padding(start = 12.dp, bottom = if (maxWidth < maxHeight) 64.dp else 12.dp,
                             top = if (stacked) panelTop else 68.dp)
                         .widthIn(max = cardWidth)
                         .reserveSkyArea(4)
@@ -1357,7 +1362,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         .windowInsetsPadding(WindowInsets.displayCutout)
                         .imePadding()
                         .padding(horizontal = 8.dp, vertical = if (short) 0.dp else 4.dp)
-                        .padding(end = if (stopping) (80 + 96 * scale).dp else 0.dp)
+                        .padding(end = if (maxWidth >= 440.dp || short) (28 + 56 * scale).dp else 0.dp,
+                            bottom = if (maxWidth < 440.dp && !short) 60.dp else 0.dp)
                         .reserveSkyArea(5)
                         .fillMaxWidth()
                         .background(c.surfaceElevated, RoundedCornerShape(12.dp))
@@ -1422,27 +1428,10 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(start = if (selected != null) cardWidth + 24.dp else 12.dp,
-                            end = 12.dp, bottom = if (stopping) 80.dp else 12.dp)
+                            end = 12.dp, bottom = 64.dp)
                         .reserveSkyArea(7)
                         .background(c.surfaceElevated.copy(alpha = 0.92f), RoundedCornerShape(8.dp))
                         .padding(horizontal = 14.dp, vertical = 10.dp)
-                )
-            }
-
-            // 停止 GOTO：赤道仪转动中（或在发指令）时显示在右下角，一键 :Q 全停。
-            if (slewing || gotoBusy) {
-                Text(
-                    "■ 停止 GOTO",
-                    color = Color.White,
-                    fontSize = 14.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .imePadding()
-                        .padding(12.dp)
-                        .reserveSkyArea(6)
-                        .background(c.danger, RoundedCornerShape(10.dp))
-                        .clickable { stopGoto() }
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
                 )
             }
 
@@ -1454,6 +1443,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     Modifier
                         .fillMaxSize()
                         .background(Color(0xDD000000))
+                        .padding(bottom = 56.dp)
                         .clickable { },
                     contentAlignment = Alignment.Center
                 ) {
@@ -1522,6 +1512,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     Modifier
                         .fillMaxSize()
                         .background(Color(0xCC000000))
+                        .padding(bottom = 56.dp)
                         .clickable { },
                     contentAlignment = Alignment.Center
                 ) {
@@ -1588,6 +1579,13 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     }
                 }
             }
+            // 位于星图所有面板上层，键盘弹出时仍可直接触及。
+            com.beichen.guider.ui.components.MountStop(
+                Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout)
+                    .imePadding().padding(end = 10.dp, bottom = if (imeVisible) 4.dp else 10.dp)
+                    .reserveSkyArea(6),
+                moving = stopping,
+            )
         }
     }
 

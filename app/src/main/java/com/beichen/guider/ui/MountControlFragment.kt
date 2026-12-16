@@ -78,6 +78,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -934,19 +935,19 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     /**
      * 手动坐标 GOTO 卡片（取代原来占地方的「大号已连接/未连接」英雄卡片）。
      * - 顶部：一行紧凑的连接状态 + 右侧连接/断开按钮（保留直连能力，不再用硕大徽标占屏）。
-     * - 主体：两个独立坐标系分组，每个分组各带一个「指向」按钮：
-     *   赤道坐标（目标赤经 + 目标赤纬）走 :Sr/:Sd + :MS；
-     *   地平坐标（目标高度角 + 目标方位角）走 :Sa/:Sz + :MA（AltAz 赤道仪）。
-     *   不再给每个输入框单配按钮，也移除底部协议说明小字。
+     * - 主体：仅保留地平坐标分组（目标高度角 + 目标方位角）走 :Sa/:Sz + :MA。
+     *   按用户要求已删除赤道坐标（赤经/赤纬）功能。
+     *   高度角/方位角输入实时校验：方位角 0~360，高度角参考赤道仪内部限位（:Gh/:Go）。
      */
     @Composable
     private fun MountManualGotoCard(compact: Boolean) {
         val c = Beichen.colors
         val scope = rememberCoroutineScope()
-        var raText by remember { mutableStateOf("0") }
-        var decText by remember { mutableStateOf("0") }
         var altText by remember { mutableStateOf("0") }
         var azText by remember { mutableStateOf("0") }
+        // 赤道仪内部限位：最低高度角(:Gh) / 最高高度角(:Go)，连接后异步读取
+        var minAlt by remember { mutableStateOf(0.0) }
+        var maxAlt by remember { mutableStateOf(90.0) }
 
         // 设置类命令固件会回一个裸 "1"（成功）/"0"（拒绝）。
         // 之前这里用 fire() 只写不读，回包滞留串口缓冲区会把后续 :GR/:GD 粘脏，
@@ -981,28 +982,21 @@ class MountControlFragment : Fragment(), BeichenTabPage {
             return false
         }
 
-        // 赤道坐标：RA(小时)+Dec(度)，先 :Sr/:Sd 等应答，再 :MS
-        fun gotoEquatorial() {
-            if (!guard()) return
-            val h = raText.toDoubleOrNull()
-            val d = decText.toDoubleOrNull()
-            if (h == null || d == null) { toast("赤经与赤纬都要填有效数字"); return }
-            scope.launch {
-                runCatching {
-                    if (!setTargetOrToast(MountCmd.setTargetRa(h), "赤经")) return@launch
-                    if (!setTargetOrToast(MountCmd.setTargetDec(d), "赤纬")) return@launch
-                    if (!startGotoOrToast(MountCmd.GOTO, false)) return@launch
-                    log("指向：赤道坐标 RA ${MountCmd.raString(h)} Dec ${MountCmd.decString(d)} (:MS)")
-                }.onFailure { toast("指向指令失败：${it.message}") }
-            }
-        }
-
         // 地平坐标：:Sa + :Sz 等应答，再 :MA（仅地平式赤道仪支持）
         fun gotoHorizontal() {
             if (!guard()) return
             val a = altText.toDoubleOrNull()
             val z = azText.toDoubleOrNull()
             if (a == null || z == null) { toast("高度角与方位角都要填有效数字"); return }
+            // 输入兜底校验（输入时已实时拦截，这里再守一道，防止粘贴/恢复状态绕过）
+            if (z < 0.0 || z > 360.0) {
+                toast3s("仅限 0–360°，你也不想让望远镜转成直升机吧")
+                return
+            }
+            if (a < minAlt || a > maxAlt) {
+                toast3s("高度角超出赤道仪内部限位（$minAlt° ~ $maxAlt°）")
+                return
+            }
             scope.launch {
                 runCatching {
                     if (!setTargetOrToast(MountCmd.setTargetAlt(a), "高度角")) return@launch
@@ -1046,27 +1040,14 @@ class MountControlFragment : Fragment(), BeichenTabPage {
 
                 Text("手动坐标", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
 
-                // 赤道坐标系：RA + Dec 两个输入，共用一个「指向」
-                Surface(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)),
-                    shape = RoundedCornerShape(12.dp),
-                    color = c.surfaceInput,
-                ) {
-                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ManualCoordField("目标赤经（h）", raText) { raText = it }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(Modifier.weight(1f)) { ManualCoordField("目标赤纬（°）", decText) { decText = it } }
-                            BeichenButton(
-                                text = "指向",
-                                onClick = { gotoEquatorial() },
-                                variant = BeichenButtonVariant.Tonal,
-                                modifier = Modifier.height(44.dp),
-                            )
-                        }
-                    }
+                // 连接后读取赤道仪内部高度限位：:Gh 最低 / :Go 最高
+                LaunchedEffect(connected) {
+                    if (!connected) return@LaunchedEffect
+                    val lo = runCatching { Core.client.safeCmd(MountCmd.GET_HORIZON, 1500)?.trim()?.toDoubleOrNull() }.getOrNull()
+                    val hi = runCatching { Core.client.safeCmd(MountCmd.GET_OVERHEAD, 1500)?.trim()?.toDoubleOrNull() }.getOrNull()
+                    if (lo != null) minAlt = lo
+                    if (hi != null) maxAlt = hi
+                    log("高度角限位读取：最低 ${lo ?: minAlt}° 最高 ${hi ?: maxAlt}°")
                 }
 
                 // 地平坐标系：Alt + Az 两个输入，共用一个「指向」
@@ -1076,12 +1057,28 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                     color = c.surfaceInput,
                 ) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ManualCoordField("目标高度角（°）", altText) { altText = it }
+                        // 高度角实时校验：参考赤道仪内部限位 :Gh ~ :Go
+                        ManualCoordField("目标高度角（°）", altText) { v ->
+                            altText = v
+                            val a = v.toDoubleOrNull()
+                            if (a != null && (a < minAlt || a > maxAlt)) {
+                                toast3s("高度角仅限 $minAlt° ~ $maxAlt°（赤道仪内部限位）")
+                            }
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(Modifier.weight(1f)) { ManualCoordField("目标方位角（°）", azText) { azText = it } }
+                            // 方位角实时校验：只允许 0~360，越界弹「直升机」提示
+                            Box(Modifier.weight(1f)) {
+                                ManualCoordField("目标方位角（°）", azText) { v ->
+                                    azText = v
+                                    val z = v.toDoubleOrNull()
+                                    if (z != null && (z < 0.0 || z > 360.0)) {
+                                        toast3s("仅限 0–360°，你也不想让望远镜转成直升机吧")
+                                    }
+                                }
+                            }
                             BeichenButton(
                                 text = "指向",
                                 onClick = { gotoHorizontal() },
@@ -2840,6 +2837,27 @@ class MountControlFragment : Fragment(), BeichenTabPage {
 
     private fun toast(s: String) {
         context?.let { Toast.makeText(it, s, Toast.LENGTH_SHORT).show() }
+    }
+
+    // 实时输入校验用的提示：精确 3 秒后消失；相同文案在显示期间去重，避免边输入边刷屏
+    private val toastHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var lastToastText: String? = null
+    private var toastCleanup: Runnable? = null
+
+    private fun toast3s(s: String) {
+        val ctx = context ?: return
+        if (s == lastToastText) return
+        lastToastText = s
+        toastCleanup?.let { toastHandler.removeCallbacks(it) }
+        val t = Toast.makeText(ctx, s, Toast.LENGTH_LONG)
+        t.show()
+        val cleanup = Runnable {
+            t.cancel()
+            lastToastText = null
+            toastCleanup = null
+        }
+        toastCleanup = cleanup
+        toastHandler.postDelayed(cleanup, 3000L)
     }
 
     companion object {

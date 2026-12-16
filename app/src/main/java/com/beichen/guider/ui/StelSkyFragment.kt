@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -984,6 +985,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     @Composable
     private fun StelSkyScreen() {
         val c = Beichen.colors
+        // GOTO 太阳危险确认窗为全局锁定：返回键不可取消，只能点「取消 / 我已知晓，风险自负」
+        BackHandler(enabled = pendingDangerousGoto != null) { /* 吞掉返回键 */ }
         Box(Modifier.fillMaxSize().background(Color(0xFF000000))) {
             AndroidView(
                 factory = { buildSkyView() },

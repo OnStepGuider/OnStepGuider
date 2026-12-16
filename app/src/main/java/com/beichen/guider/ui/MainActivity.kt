@@ -743,10 +743,17 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         // 只读状态、不做任何动作：连上之后赤道仪该不该转，由用户按「追踪」键决定
                         reportTracking()
                     }
-                    // 连上后核对赤道仪内部时间/坐标与手机是否一致（按项告警 + 一键定位同步）
-                    onMountConnectedSiteCheck()
+                    // 最高优先级：一连上赤道仪就弹「太阳观测安全声明」（锁定窗，只能点两个按钮），
+                    // 用户确认/取消后再进入时间坐标核对；每次连接只弹一次。
+                    if (!solarWarnShownForConnection && !prefs.demoMode && !Core.client.demoMode) {
+                        solarWarnShownForConnection = true
+                        showSolarSafetyWarning { onMountConnectedSiteCheck() }
+                    } else {
+                        onMountConnectedSiteCheck()
+                    }
                 } else {
                     siteCheckShownForConnection = false
+                    solarWarnShownForConnection = false
                     b.tvLinkStatus.text = "未连接"
                     b.tvLinkStatus.setTextColor(BeichenThemeState.currentPalette().textSecondary.toAndroidInt())
                     if (msg != null) appendLog("断开：$msg")
@@ -1126,6 +1133,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun installBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                // 0) 太阳观测安全声明为全局锁定窗：只能点「取消/我已知晓」，返回键一律吞掉
+                if (solarWarningDialogShowing) return
                 // 1) 优先关闭主控台抽屉/弹窗
                 if (closeMainOverlaysIfOpen()) return
                 // 2) 其次关闭当前嵌入页内部浮层（指令日志抽屉 / 星图搜索与图层抽屉 / 选中目标卡）
@@ -2118,6 +2127,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     // ------------------------------------------------------------------ 连接后：时间/坐标一致性检查与一键定位同步
     /** 本次连接是否已经弹过站点检查窗（避免重连反复打断用户） */
     private var siteCheckShownForConnection = false
+    /** 本次连接是否已经弹过太阳观测安全声明（最高优先级，一连赤道仪就弹） */
+    private var solarWarnShownForConnection = false
+    /** 太阳观测声明弹窗是否正在显示（全局锁定：返回键不可关闭） */
+    private var solarWarningDialogShowing = false
     /** 定位权限申请下来后是否要继续做一键同步 */
     private var siteSyncAfterPermission = false
 
@@ -2286,27 +2299,20 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             append("【时间】").append(result.timeNote).append("\n")
             append("【坐标】").append(result.coordNote)
         }
-        val syncDlg = AlertDialog.Builder(this)
+        AlertDialog.Builder(this)
             .setTitle(if (result.anyMismatch) "同步完成（存在差异）" else "同步完成（一致）")
             .setMessage(msg)
             .setPositiveButton("知道了", null)
-            .create()
-        // 校准（时间+地理）完成后串行弹出太阳观测安全声明，避免两个弹窗叠加
-        syncDlg.setOnShowListener {
-            syncDlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                syncDlg.dismiss()
-                showSolarSafetyWarning()
-            }
-        }
-        syncDlg.show()
+            .show()
     }
 
     /**
-     * 校准完成后串行的太阳观测安全声明：
+     * 太阳观测安全声明（最高优先级：一连上赤道仪就弹）：
      * 标题「警告」二字黄色；正文「永久失明」「不可逆损毁」红色加粗；
      * 底部「取消」与「我已知晓，将严格遵守」两个按钮。
+     * 全局锁定：不可点外部/按返回键取消，只能点这两个按钮；关闭后执行 [onClosed]。
      */
-    private fun showSolarSafetyWarning() {
+    private fun showSolarSafetyWarning(onClosed: () -> Unit = {}) {
         val p = BeichenThemeState.currentPalette()
         val yellow = getColor(com.beichen.guider.R.color.warn)
         val red = p.danger.toAndroidInt()
@@ -2349,12 +2355,20 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         val box = ScrollView(this).apply { addView(tv) }
 
-        AlertDialog.Builder(this)
+        val dlg = AlertDialog.Builder(this)
             .setTitle(title)
             .setView(box)
+            // 全局锁定：点外部、按返回键都不能取消，只能点下面两个按钮
+            .setCancelable(false)
             .setNegativeButton("取消", null)
             .setPositiveButton("我已知晓，将严格遵守", null)
-            .show()
+            .create()
+        solarWarningDialogShowing = true
+        dlg.setOnDismissListener {
+            solarWarningDialogShowing = false
+            onClosed()
+        }
+        dlg.show()
     }
 
     private fun uvcFragment(): UvcFragment? =

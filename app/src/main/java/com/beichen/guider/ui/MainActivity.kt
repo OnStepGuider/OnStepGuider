@@ -315,12 +315,20 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         val skyFull = activeTab == BeichenTab.SKYCHART
         b.topBar.visibility = if (skyFull) View.GONE else View.VISIBLE
-        b.tvBrandName.visibility = if (portrait || dpW < 820f) View.GONE else View.VISIBLE
+        // 左上角版本号：运行时读取构建配置 versionName（如 V1.0.0），横竖屏常驻显示。
+        // 以后每次发版只需改 app/build.gradle.kts 的 versionName/versionCode 一处，
+        // 这里会自动跟着变，从机制上杜绝「下一版还显示旧版本号」的问题。
+        b.tvBrandName.text = "V" + (runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "")
+        b.tvBrandName.visibility = View.VISIBLE
         b.navGroupLand.visibility = if (portrait) View.GONE else View.VISIBLE
         b.portraitDock.visibility = if (!skyFull && portrait) View.VISIBLE else View.GONE
 
         val minH = if (dpW < 350f) dp(12) else dp(16)
-        val safeH = if (portrait) minH else maxOf(safeInsetLeft, safeInsetRight, minH)
+        // 左右安全边距必须各取各的值：挖孔/系统栏常常只在一侧，旧代码用
+        // maxOf(左,右) 再把同一个值对称套到两侧，挖孔侧留白的同时另一侧被同等挤占，
+        // 这正是「左侧空一块 + 右侧 STOP/HUD 被裁掉」的根因。
+        val safeL = if (portrait) minH else maxOf(safeInsetLeft, minH)
+        val safeR = if (portrait) minH else maxOf(safeInsetRight, minH)
         val topSafe = if (portrait) safeInsetTop + dp(6) else maxOf(dp(8), safeInsetTop)
         val botSafe = if (portrait) safeInsetBottom + dp(10) else maxOf(dp(10), safeInsetBottom)
 
@@ -329,20 +337,20 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val topBarH = dp(38)
         val dockH = if (isShortPortrait) dp(52) else dp(56)
 
-        // 悬浮顶栏安全边距
+        // 悬浮顶栏安全边距（左右各自避让）
         (b.topBar.layoutParams as android.widget.FrameLayout.LayoutParams).apply {
             topMargin = topSafe
-            leftMargin = safeH
-            rightMargin = safeH
+            leftMargin = safeL
+            rightMargin = safeR
             height = topBarH
             b.topBar.layoutParams = this
         }
 
-        // 悬浮竖屏底栏安全边距
+        // 悬浮竖屏底栏安全边距（左右各自避让）
         (b.portraitDock.layoutParams as android.widget.FrameLayout.LayoutParams).apply {
             height = dockH
-            leftMargin = safeH
-            rightMargin = safeH
+            leftMargin = safeL
+            rightMargin = safeR
             bottomMargin = botSafe
             b.portraitDock.layoutParams = this
         }
@@ -350,7 +358,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         // 赤道仪页内容避让悬浮顶栏与底栏；导星、单反与星图保持 0 padding 真正铺满四周
         val contentTopPad = topSafe + topBarH + dp(8)
         val contentBotPad = if (portrait) botSafe + dockH + dp(8) else botSafe
-        b.pageMountHost.setPadding(safeH, contentTopPad, safeH, contentBotPad)
+        b.pageMountHost.setPadding(safeL, contentTopPad, safeR, contentBotPad)
         b.pageDslrHost.setPadding(0, 0, 0, 0)
         b.pageSkyHost.setPadding(0, 0, 0, 0)
         b.mainBody.setPadding(0, 0, 0, 0)
@@ -405,7 +413,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.rightCol.orientation = if (portrait) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         b.rightCol.gravity = if (portrait) android.view.Gravity.CENTER_HORIZONTAL else android.view.Gravity.CENTER_VERTICAL
         val rightLp = b.rightCol.layoutParams as android.widget.FrameLayout.LayoutParams
-        val hudSideH = if (portrait) dp(12) else safeH
+        val hudSideH = if (portrait) dp(12) else safeR
         val portraitHudBottom = botSafe + dockH + dp(8)
         val activeLandContentW = when (guiderHudLevel) {
             GuiderHudLevel.COLLAPSED -> 0
@@ -427,7 +435,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
             rightLp.width = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             rightLp.height = if (showContent) android.view.ViewGroup.LayoutParams.MATCH_PARENT else android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-            rightLp.setMargins(0, if (showContent) contentTopPad else 0, safeH, if (showContent) botSafe else 0)
+            rightLp.setMargins(0, if (showContent) contentTopPad else 0, maxOf(safeInsetRight, minH), if (showContent) botSafe else 0)
         }
         b.rightCol.layoutParams = rightLp
 
@@ -515,7 +523,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 dp(38) + sq + guideBtnH + dp(24)
         }
         val portraitChipsBottom = portraitHudBottom + estPortraitHudH + dp(8)
-        val chipSide = if (portrait) dp(12) else safeH
+        val chipSide = if (portrait) dp(12) else safeL
         val chipTop = contentTopPad
 
         chipCamBadge?.let { v ->
@@ -533,7 +541,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         chipResetView?.let { v ->
             (v.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
                 lp.topMargin = chipTop
-                lp.rightMargin = if (portrait) chipSide else activeLandTotalW + safeH + dp(10)
+                lp.rightMargin = if (portrait) chipSide else activeLandTotalW + safeR + dp(10)
                 v.layoutParams = lp
             }
         }
@@ -544,7 +552,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 v.layoutParams = lp
             }
         }
-        val dpadRight = if (portrait) chipSide else activeLandTotalW + safeH + dp(10)
+        val dpadRight = if (portrait) chipSide else activeLandTotalW + safeR + dp(10)
         val dpadBottom = if (portrait) portraitChipsBottom else botSafe + dp(4)
         (b.btnDpadToggle.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
             lp.rightMargin = dpadRight
@@ -567,7 +575,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 lp.gravity = android.view.Gravity.CENTER
                 lp.topMargin = 0
                 lp.rightMargin = 0
-                b.tvCameraHint.translationX = -(activeLandTotalW + safeH) / 2f
+                b.tvCameraHint.translationX = -(activeLandTotalW + safeR) / 2f
             }
             b.tvCameraHint.layoutParams = lp
         }

@@ -1,6 +1,11 @@
 # 地平线上（OnStepGuider）
 
-> 当前处于 **0.x 预发布阶段（Pre-release）**，版本号遵循语义化规范 `0.x.y-pre.z`（正式版 `1.0.0` 发布前均为 `0.x`）。
+> 当前为 **V1.0 正式版（Stable，`1.0.0`）**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
+
+> **发版版本号约定（务必遵守）**：每次发版必须递增版本号，绝不能下一版还显示旧号。
+> 唯一版本号来源是 `app/build.gradle.kts` 里的 `versionName`（语义化 `MAJOR.MINOR.PATCH`）与
+> `versionCode`（每次发版 +1）。App 顶栏左上角的 `Vx.y.z` 标记在运行时读取 `versionName` 自动显示，
+> 无需改界面代码。发版流程：① 改这两处版本号 → ② 重新构建 APK → ③ 核对左上角标记已更新。
 
 面向 **OnStep / OnStepX** 赤道仪与深空天文摄影的原生 Android 一体化控制应用（Kotlin + Jetpack Compose）。
 

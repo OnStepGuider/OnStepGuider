@@ -15,6 +15,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -87,6 +91,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -186,6 +191,19 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     private var connected by mutableStateOf(false)
     private var tracking by mutableStateOf(false)
     private var slewing by mutableStateOf(false)
+    // 手动坐标 GOTO：按下后立即点亮（不等 :GU 轮询），驱动「GOTO中」闪烁按钮与停止按钮。
+    // 由 :D 实时检测转动到位后清除；manualGotoAtMs 供 demo/固件无应答时兜底。
+    // 用受控 setter 统一启停唯一的监视 Job，避免横竖屏两套布局短暂并存时产生两个 :D 轮询。
+    private var _manualGotoActive by mutableStateOf(false)
+    private var manualGotoActive: Boolean
+        get() = _manualGotoActive
+        set(value) {
+            if (_manualGotoActive == value) return
+            _manualGotoActive = value
+            if (value) startGotoWatch() else gotoWatchJob?.cancel().also { gotoWatchJob = null }
+        }
+    private var manualGotoAtMs = 0L
+    private var gotoWatchJob: Job? = null
     private var parked by mutableStateOf(false)
     private var gvn by mutableStateOf("—")
     private var errCode by mutableIntStateOf(0)
@@ -562,6 +580,9 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 tracking = false
                 slewing = false
                 parked = false
+                // 断线时熄灭手动 GOTO 状态并停掉 :D 监视，避免按钮一直亮「GOTO中」
+                manualGotoAtMs = 0L
+                manualGotoActive = false
                 connectHint = ""
                 mountLatReadout = "N/A"
                 mountLonReadout = "N/A"
@@ -1001,8 +1022,24 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                     if (!setTargetOrToast(MountCmd.setTargetAlt(a), "高度角")) return@launch
                     if (!setTargetOrToast(MountCmd.setTargetAz(z), "方位角")) return@launch
                     if (!startGotoOrToast(MountCmd.GOTO_ALTAZ, true)) return@launch
-                    log("指向：地平坐标 Alt %+.1f° Az %.1f° (:MA)（发往固件 ${MountCmd.setTargetAz(z)}）".format(a, z))
-                }.onFailure { toast("指向指令失败：${it.message}") }
+                    // GOTO 真正启动：先记时间戳再点亮闪烁状态，不等 2.5s 的 :GU 轮询
+                    manualGotoAtMs = System.currentTimeMillis()
+                    manualGotoActive = true
+                    toast3s("GOTO已经开始")
+                    log("GOTO：地平坐标 Alt %+.1f° Az %.1f° (:MA)（发往固件 ${MountCmd.setTargetAz(z)}）".format(a, z))
+                }.onFailure { toast("GOTO 指令失败：${it.message}") }
+            }
+        }
+
+        // 停止 GOTO：OnStep :Q 全停，立即熄灭「GOTO中」闪烁状态。
+        fun stopGoto() {
+            if (!guard()) return
+            scope.launch {
+                runCatching { Core.client.safeCmd(":Q", 1200) }
+                manualGotoActive = false
+                manualGotoAtMs = 0L
+                toast3s("已停止 GOTO / 赤道仪转动")
+                log("停止 GOTO：:Q")
             }
         }
 
@@ -1049,7 +1086,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                     log("高度角限位读取：最低 ${lo ?: minAlt}° 最高 ${hi ?: maxAlt}°")
                 }
 
-                // 地平坐标系：Alt + Az 两个输入，共用一个「指向」
+                // 地平坐标系：Alt + Az 两个输入，共用一个「GOTO」
                 Surface(
                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)),
                     shape = RoundedCornerShape(12.dp),
@@ -1078,11 +1115,26 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                                     }
                                 }
                             }
+                            // GOTO 按钮：进行中显示「GOTO中」并闪烁，禁止重复下发
+                            val blink = rememberInfiniteTransition(label = "manualGotoBlink").animateFloat(
+                                initialValue = 1f, targetValue = 0.35f,
+                                animationSpec = infiniteRepeatable(tween(500), RepeatMode.Reverse),
+                                label = "manualGotoAlpha"
+                            )
                             BeichenButton(
-                                text = "指向",
-                                onClick = { gotoHorizontal() },
-                                variant = BeichenButtonVariant.Tonal,
-                                modifier = Modifier.height(44.dp),
+                                text = if (manualGotoActive) "GOTO中" else "GOTO",
+                                onClick = { if (!manualGotoActive) gotoHorizontal() },
+                                variant = if (manualGotoActive) BeichenButtonVariant.Danger else BeichenButtonVariant.Tonal,
+                                modifier = Modifier.height(44.dp).alpha(if (manualGotoActive) blink.value else 1f),
+                            )
+                        }
+                        // 停止 GOTO：仅在进行中出现，一键 :Q 全停
+                        if (manualGotoActive) {
+                            BeichenButton(
+                                text = "■ 停止 GOTO",
+                                onClick = { stopGoto() },
+                                variant = BeichenButtonVariant.Danger,
+                                modifier = Modifier.fillMaxWidth().height(40.dp),
                             )
                         }
                     }
@@ -2661,6 +2713,26 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         lifecycleScope.launch {
             runCatching { Core.client.fire(cmd) }
             if (msg != null) log(msg)
+        }
+    }
+
+    /** 手动坐标 GOTO 监视：用 :D（IS_MOVING）实时判转动，到位后熄灭「GOTO中」。
+     *  单一 Job 由 manualGotoActive setter 启停；demo/固件无应答时用 1.5s 兜底。 */
+    private fun startGotoWatch() {
+        gotoWatchJob?.cancel()
+        gotoWatchJob = lifecycleScope.launch {
+            while (isActive && _manualGotoActive) {
+                delay(400)
+                val d = runCatching { Core.client.safeCmd(":D", 400)?.trim()?.trimEnd('#') }.getOrNull()
+                val moving = !d.isNullOrEmpty() && d != "0" &&
+                    !d.equals("N", true) && !d.equals("n", true)
+                if (!moving && System.currentTimeMillis() - manualGotoAtMs > 1500L) {
+                    manualGotoActive = false
+                    manualGotoAtMs = 0L
+                    log("GOTO 到位，熄灭「GOTO中」")
+                    break
+                }
+            }
         }
     }
 

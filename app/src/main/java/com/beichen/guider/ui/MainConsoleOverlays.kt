@@ -920,12 +920,9 @@ private fun MainToolsSheetBody(
             )
         }
         BeichenSegmentedControl(
-            items = listOf("跟随系统", "锁定竖屏", "锁定横屏"),
-            selectedIndex = state.orientationMode.coerceIn(0, 2),
-            onSelect = {
-                state.orientationMode = it
-                cb.onChangeOrientationQuick(it)
-            },
+            items = listOf("强制横屏"),
+            selectedIndex = 0,
+            onSelect = { state.orientationMode = 2 },
             height = 34.dp,
         )
 
@@ -1466,9 +1463,9 @@ private fun MainSettingsSheetBody(
 
                             SectionHeader(title = "显示与方向")
                             BeichenSegmentedControl(
-                                items = listOf("跟随系统", "锁定竖屏", "锁定横屏"),
-                                selectedIndex = state.orientationMode.coerceIn(0, 2),
-                                onSelect = { state.orientationMode = it },
+                                items = listOf("强制横屏（本版本固定）"),
+                                selectedIndex = 0,
+                                onSelect = { state.orientationMode = 2 },
                                 height = 34.dp,
                             )
                             BeichenSwitchRow(

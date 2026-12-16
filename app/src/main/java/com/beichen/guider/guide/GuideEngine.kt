@@ -458,6 +458,12 @@ class GuideEngine(
         FrameHub.consumerActive = false
         starLost = false
         calibStatus = ""
+        // 回执能力探测结果只在「本次连接/这台赤道仪」内有效，不能跨会话残留：
+        // 否则某台赤道仪被判为静默执行(mode=2)后，换一台会回执的赤道仪仍走 mode==2 分支
+        // 死等 ms+2500ms、不再按回执校正，链路判断和脉冲节奏全按上一台设备的结论走。
+        // stop() 是所有导星/校准会话的统一出口（startGuiding/startCalibration/手动停止/
+        // onDestroy 都会调），在这里清零即可覆盖断线重连与换赤道仪场景。
+        pulseAckMode = 0
         setState(GuideState.IDLE)
     }
 
@@ -889,8 +895,13 @@ class GuideEngine(
         return cur
     }
 
-    /** 这台固件到底回不回 `:MG` 的回执；探明一次就记住，避免每次都多发一条 :GU */
-    private var pulseAckMode: Int = 0   // 0=未知 1=会回 2=不回（静默执行）
+    /**
+     * 这台固件到底回不回 `:MG` 的回执；探明一次就记住，避免每次都多发一条 :GU。
+     * 0=未知 1=会回 2=不回（静默执行）。
+     * 该值只对应「当前这台赤道仪/本次连接」：stop() 会把它清零，
+     * 所以重新导星（含断线重连、换赤道仪）时一定重新探测，不会沿用上一台设备的结论。
+     */
+    private var pulseAckMode: Int = 0
 
     /**
      * 发一个导星脉冲。

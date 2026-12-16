@@ -976,14 +976,13 @@ fun Activity.applyOrientationPreference(
     mode: Int = Prefs(this).orientationMode,
     forceLock: Boolean = false,
 ) {
+    // 本版本起：全应用强制横屏，取消竖屏模式。
+    // 平时用 SENSOR_LANDSCAPE（左右两个横屏方向都能用）；
+    // 导星/校准中 forceLock 时用 LOCKED 锁住当前横屏朝向，防止平放到托盘上误翻转。
     val target = if (forceLock) {
         ActivityInfo.SCREEN_ORIENTATION_LOCKED
     } else {
-        when (mode) {
-            1 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            else -> ActivityInfo.SCREEN_ORIENTATION_USER
-        }
+        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     }
     if (requestedOrientation != target) {
         requestedOrientation = target

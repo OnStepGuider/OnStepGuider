@@ -1400,7 +1400,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val gain = chip("增益 ${prefs.astroGain}") { showExposureDialog() }.apply {
             visibility = if (useAstroCam) View.VISIBLE else View.GONE
         }
-        val uvcRes = chip("分辨率") { showSettings(0) }.apply {
+        val uvcRes = chip("分辨率") { showResolutionQuickPicker() }.apply {
             visibility = if (useUvc) View.VISIBLE else View.GONE
         }
         bar.addView(auto)
@@ -2058,6 +2058,57 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         FrameHub.resetStats()
         val autoTag = if (want.first <= 0) "（自动）" else ""
         appendLog("相机分辨率 → ${target.first}×${target.second}${autoTag}，预览正在重开")
+    }
+
+    /**
+     * 画面左下角「640×480」分辨率胶囊：点一下直接选分辨率，选中即生效。
+     * 复用参数页同一套 applyCamSize()，不再需要先进设置页找「UVC 相机分辨率」。
+     */
+    private fun showResolutionQuickPicker() {
+        val f = uvcFragment()
+        if (f == null) {
+            toast("相机还没连接，先接上 UVC 相机")
+            return
+        }
+        val sizes = runCatching { f.supportedSizes() }.getOrDefault(emptyList())
+        val options = mutableListOf<Pair<Int, Int>?>(null) // null = 自动（≤640×480）
+        options.addAll(sizes)
+        val labels = options.map { sz ->
+            if (sz == null) {
+                val autoPick = CameraModes.pickAuto(sizes)
+                "自动（优先 ≤640×480，当前 ${autoPick?.let { "${it.first}×${it.second}" } ?: "未知"}）"
+            } else CameraModes.label(sz)
+        }.toTypedArray()
+        val cur = prefs.camWidth to prefs.camHeight
+        val checked = options.indexOfFirst { sz -> sz != null && sz == cur }.let { if (it >= 0) it else 0 }
+        AlertDialog.Builder(this)
+            .setTitle("相机分辨率（选中即生效）")
+            .setSingleChoiceItems(labels, checked) { d, which ->
+                d.dismiss()
+                val sz = options[which]
+                applyResolutionNow(sz?.first ?: 0, sz?.second ?: 0)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 从画面胶囊直接改分辨率：写偏好 + 立即下发 + 校准指纹校验 + 刷新胶囊 */
+    private fun applyResolutionNow(w: Int, h: Int) {
+        val old = prefs.camWidth to prefs.camHeight
+        val newCam = w to h
+        if (prefs.calibrationRecord.isNotEmpty() &&
+            prefs.calibrationRecord.substringBefore(',') != prefs.calibrationFingerprint()
+        ) {
+            prefs.calibrationRecord = ""
+            engine.clearCalibration()
+            appendLog("相机分辨率改过，上次校准已作废，下次导星会重新校准")
+        }
+        sizeSyncTries = 0
+        prefs.camWidth = w
+        prefs.camHeight = h
+        if (old != newCam) applyCamSize() else appendLog("相机分辨率未变（${w}×${h}）")
+        refreshExpoChip()
+        DeviceStore.syncCurrent(this, prefs)
     }
 
     /** 相机诊断：实测到帧率 / 间隔 / 尺寸 + 判定 + 一键改回自动分辨率 */
@@ -3234,7 +3285,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun showGearChooser() {
-        val items = (0..7).map { idx ->
+        val items = (0..9).map { idx ->
             val base = moveGearLabel(idx)
             if (idx <= 2) "$base（同时改脉冲导星速率）" else base
         }.toTypedArray()

@@ -444,8 +444,8 @@ class Prefs(context: Context) {
      * 默认 4（4×），适合找星时微调构图。
      */
     var moveGearSelect: Int
-        get() = sp.getInt("move_gear", 4).coerceIn(0, 7)
-        set(v) = sp.edit().putInt("move_gear", v.coerceIn(0, 7)).apply()
+        get() = sp.getInt("move_gear", 4).coerceIn(0, 9)
+        set(v) = sp.edit().putInt("move_gear", v.coerceIn(0, 9)).apply()
 
     /** 手动移动档位的倍率文本，例如「4×」 */
     fun moveGearText(): String = moveGearLabel(moveGearSelect)
@@ -533,6 +533,8 @@ class Prefs(context: Context) {
  * :R 档号 → 倍率文本。
  * 档号语义出固件 Guide.command.cpp:165（`:Rn# Set guide rate to n, n=0..9`），
  * 与 Guide.cpp:246-266 的 rateSelectToRate()：0=0.25× 1=0.5× 2=1× 3=2× 4=4× 5=8× 6=20× 7=48×。
+ * 8=1/2MAX（半速）、9=MAX（全速）：这两个档位由固件按最大回转速率换算，不受 rateSelectToRate 的倍率表约束
+ * （Guide.command.cpp 中 n=8/9 走 MaxRate/2 与 MaxRate）。
  */
 fun moveGearLabel(select: Int): String = when (select) {
     0 -> "0.25×"
@@ -542,5 +544,8 @@ fun moveGearLabel(select: Int): String = when (select) {
     4 -> "4×"
     5 -> "8×"
     6 -> "20×"
-    else -> "48×"
+    7 -> "48×"
+    8 -> "1/2MAX"
+    9 -> "MAX"
+    else -> "4×"
 }

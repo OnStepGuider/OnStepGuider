@@ -80,7 +80,8 @@ class ScatterView @JvmOverloads constructor(
         val h = height.toFloat()
         val cx = w / 2f
         val cy = h / 2f
-        val radius = min(w, h) / 2f - 12f
+        val d = resources.displayMetrics.density
+        val radius = min(w, h) / 2f - 10f * d
 
         canvas.drawLine(0f, cy, w, cy, axisPaint)
         canvas.drawLine(cx, 0f, cx, h, axisPaint)
@@ -91,7 +92,6 @@ class ScatterView @JvmOverloads constructor(
         val range = peak * 1.1f
         val pxPerUnit = radius / range
 
-        val d = resources.displayMetrics.density
         textPaint.textSize = 8.5f * d
         ringTextPaint.textSize = 7.5f * d
 
@@ -136,15 +136,17 @@ class ScatterView @JvmOverloads constructor(
         val pad = 4f * d
         val topY = 10f * d
         val botY = h - 4f * d
-        if (w < 130f * d) {
-            canvas.drawText("R %.2f D %.2f".format(rmsRa, rmsDec), pad, topY, textPaint)
-            canvas.drawText("总 %.2f".format(rmsTot), pad, botY, textPaint)
-            val rng = "±%.1fpx".format(range)
-            canvas.drawText(rng, w - pad - textPaint.measureText(rng), botY, textPaint)
-        } else {
-            canvas.drawText("RA %.2f  DEC %.2f  总 %.2f px".format(rmsRa, rmsDec, rmsTot), pad, topY, textPaint)
-            val rng = "±%.1f px".format(range)
-            canvas.drawText(rng, w - pad - textPaint.measureText(rng), topY, textPaint)
+        val available = w - 2 * pad
+        fun drawLine(text: String, y: Float) {
+            textPaint.textSize = 8.5f * d
+            val tw = textPaint.measureText(text)
+            if (tw > available) textPaint.textSize *= available / tw
+            canvas.drawText(text, (w - textPaint.measureText(text)) / 2, y, textPaint)
         }
+        val axes = if (compact) "R %.2f D %.2f" else "RA %.2f  DEC %.2f"
+        val total = "总 %.2f".format(rmsTot)
+        val summary = "$total  ±%.1fpx".format(range)
+        drawLine(if (textPaint.measureText(summary) <= available) summary else "$total px", botY)
+        drawLine(axes.format(rmsRa, rmsDec), topY)
     }
 }

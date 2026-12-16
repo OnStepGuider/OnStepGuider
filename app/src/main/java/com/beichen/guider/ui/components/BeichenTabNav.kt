@@ -122,6 +122,8 @@ fun BeichenLandscapeTabBar(
     glass: Boolean = false,
     compact: Boolean = false,
     modifier: Modifier = Modifier,
+    iconsOnly: Boolean = false,
+    iconPadding: Int = 8,
 ) {
     BeichenTheme {
         val c = Beichen.colors
@@ -148,7 +150,7 @@ fun BeichenLandscapeTabBar(
                         border = if (selected) BorderStroke(0.8.dp, c.borderAccent.copy(alpha = 0.45f)) else null,
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = if (compact) 8.dp else 10.dp),
+                            modifier = Modifier.padding(horizontal = if (compact) iconPadding.dp else 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -158,11 +160,12 @@ fun BeichenLandscapeTabBar(
                                 tint = if (selected) c.accent else c.textSecondary,
                                 modifier = Modifier.size(14.dp),
                             )
-                            if (!compact || selected) {
+                            if (!iconsOnly && (!compact || selected)) {
                                 Text(
                                     text = tab.label,
                                     color = if (selected) c.accent else c.textSecondary,
                                     fontSize = 11.sp,
+                                    lineHeight = 14.sp,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                     maxLines = 1,
                                 )

@@ -503,7 +503,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     .fillMaxSize()
                     .padding(start = hPad, end = hPad, top = topPad, bottom = botPad),
             ) {
-                val twoPane = isTwoPaneLayout(maxWidth, maxHeight)
+                // 主界面横屏已为顶栏留白，不能再用竖屏的 336dp 高底部面板覆盖取景区。
+                val twoPane = (embedded && !isPortraitScreen) || isTwoPaneLayout(maxWidth, maxHeight)
                 val compactTab = maxWidth < 760.dp
                 Column(
                     modifier = Modifier.fillMaxSize(),
@@ -734,12 +735,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
                 )
-            } else {
-                // 未开启预览时的居中引导（竖屏略上移以避让底部半透明控台）
+            } else if (!isLandscape) {
+                // 横屏提示由实际取景区域居中，避免压住右侧参数面板。
                 Column(
                     modifier = Modifier.padding(
-                        bottom = if (isLandscape) 0.dp else 210.dp,
-                        end = if (isLandscape) 120.dp else 0.dp,
+                        bottom = 210.dp,
                     ),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -904,11 +904,19 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             }
 
             // 2. 中央全透明通透取景视区（仅在顶部/底部放极简角标与 B 门进度条）
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
             ) {
+                if (previewBitmap == null && maxWidth >= 104.dp && !bulbExposing) {
+                    Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.Rounded.PlayArrow, "开启相机预览", tint = c.textSecondary,
+                            modifier = Modifier.size(36.dp))
+                        Text(if (connected) "开启相机预览" else previewHint, color = c.textSecondary,
+                            fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1013,6 +1021,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                                     text = if (willUseBulb) "自定·B" else "自定义",
                                     color = c.accent,
                                     fontSize = 10.sp,
+                                    lineHeight = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                             }
@@ -1056,6 +1065,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                                     text = "自定义",
                                     color = c.accent,
                                     fontSize = 10.sp,
+                                    lineHeight = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                             }
@@ -1086,8 +1096,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             // 4. 无框悬浮专业参数类别列（对齐示意图右侧 WB / AF / EV / S / ISO 悬浮列）
             Column(
                 modifier = Modifier
-                    .width(66.dp)
+                    .width((48 + 24 * androidx.compose.ui.platform.LocalDensity.current.fontScale).dp)
                     .fillMaxHeight()
+                    .verticalScroll(rememberScrollState())
                     .padding(vertical = 2.dp),
                 verticalArrangement = Arrangement.SpaceEvenly,
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1265,6 +1276,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     text = label,
                     color = if (active) c.accent else c.textMuted,
                     fontSize = 9.5.sp,
+                    lineHeight = 12.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
@@ -1273,6 +1285,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     color = if (active) c.accent else c.textPrimary,
                     style = TextStyle(
                         fontSize = 13.sp,
+                        lineHeight = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         fontFeatureSettings = "tnum",
                     ),

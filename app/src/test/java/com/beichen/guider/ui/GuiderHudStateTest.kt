@@ -6,6 +6,27 @@ import org.junit.Test
 class GuiderHudStateTest {
 
     @Test
+    fun `compact top bar reserves space for all four tabs and stop`() {
+        for (width in 464..820) {
+            for (scale in listOf(1f, 1.3f, 1.6f, 2f)) {
+                val bar = consoleBarLayout(width, scale)
+                if (!bar.compact) continue
+                val tabs = width - 239 - bar.linkWidth - bar.trackWidth
+                org.junit.Assert.assertTrue("width=$width scale=$scale", tabs >= 4 * 28)
+            }
+        }
+        assertEquals(false, consoleBarLayout(882, 1f).compact)
+    }
+
+    @Test
+    fun `short camera hint stays between star readout and direction keys`() {
+        assertEquals(0, cameraHintHeight(-1))
+        assertEquals(0, cameraHintHeight(23))
+        assertEquals(25, cameraHintHeight(25))
+        assertEquals(34, cameraHintHeight(100))
+    }
+
+    @Test
     fun `small drag below step threshold keeps current level`() {
         for (level in GuiderHudLevel.values()) {
             assertEquals(level, resolveNextHudLevel(level, collapseDeltaPx = 0f, stepThresholdPx = 42f))

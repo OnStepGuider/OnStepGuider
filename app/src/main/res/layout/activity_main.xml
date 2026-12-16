@@ -45,13 +45,20 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent" />
 
-                <ImageView
-                    android:id="@+id/liveFrame"
+                <!-- 采集用的 TextureView 保持挂载。固定黑底覆盖原始预览，只有内部导星帧随手势变换。 -->
+                <FrameLayout
+                    android:id="@+id/liveFrameLayer"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:background="@android:color/transparent"
-                    android:scaleType="fitCenter"
-                    android:visibility="gone" />
+                    android:background="@android:color/black"
+                    android:visibility="gone">
+
+                    <ImageView
+                        android:id="@+id/liveFrame"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:scaleType="fitCenter" />
+                </FrameLayout>
 
                 <com.beichen.guider.guide.OverlayView
                     android:id="@+id/overlay"
@@ -287,7 +294,10 @@
 
                         <TextView
                             android:id="@+id/tvRms"
-                            android:layout_width="wrap_content"
+                            android:layout_width="0dp"
+                            android:layout_weight="1"
+                            android:maxLines="1"
+                            android:ellipsize="end"
                             android:layout_height="wrap_content"
                             android:fontFeatureSettings="tnum"
                             android:text="RMS —"
@@ -298,7 +308,9 @@
                         <TextView
                             android:id="@+id/tvState"
                             android:layout_width="wrap_content"
-                            android:layout_height="20dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="20dp"
+                            android:maxLines="1"
                             android:layout_marginStart="8dp"
                             android:background="@drawable/bg_chip"
                             android:gravity="center"
@@ -309,20 +321,18 @@
                             android:textSize="10sp"
                             android:textStyle="bold" />
 
-                        <TextView
-                            android:id="@+id/tvErr"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_marginStart="6dp"
-                            android:layout_weight="1"
-                            android:ellipsize="end"
-                            android:fontFeatureSettings="tnum"
-                            android:gravity="end"
-                            android:maxLines="1"
-                            android:text="RA —  DEC —"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="11sp" />
                     </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/tvErr"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:fontFeatureSettings="tnum"
+                        android:maxLines="1"
+                        android:text="RA —  DEC —"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
 
                     <com.beichen.guider.guide.GuideTraceView
                         android:id="@+id/traceView"
@@ -566,21 +576,18 @@
                 app:tint="@color/text_secondary" />
         </LinearLayout>
 
-        <View
-            android:layout_width="0dp"
-            android:layout_height="1dp"
-            android:layout_weight="1" />
-
         <LinearLayout
             android:id="@+id/navGroupLand"
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
+            android:layout_weight="1"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
             <androidx.compose.ui.platform.ComposeView
                 android:id="@+id/landTabBar"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
+                android:layout_weight="1"
                 android:layout_height="34dp" />
 
             <View

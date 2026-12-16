@@ -45,8 +45,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -89,7 +87,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -1093,8 +1090,8 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                     color = c.surfaceInput,
                 ) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        // 高度角实时校验：参考赤道仪内部限位 :Gh ~ :Go
-                        ManualCoordField("目标高度角（°）", altText) { v ->
+                        // 确认输入时检查赤道仪内部限位 :Gh ~ :Go
+                        ManualCoordField("目标高度角（°）", altText, allowSign = true) { v ->
                             altText = v
                             val a = v.toDoubleOrNull()
                             if (a != null && (a < minAlt || a > maxAlt)) {
@@ -1105,9 +1102,9 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            // 方位角实时校验：只允许 0~360，越界弹「直升机」提示
+                            // 方位角只允许 0~360
                             Box(Modifier.weight(1f)) {
-                                ManualCoordField("目标方位角（°）", azText) { v ->
+                                ManualCoordField("目标方位角（°）", azText, allowSign = false) { v ->
                                     azText = v
                                     val z = v.toDoubleOrNull()
                                     if (z != null && (z < 0.0 || z > 360.0)) {
@@ -1146,9 +1143,10 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     /** 手动坐标输入框：左侧固定标签、右侧输入区（与用户给的示意图一致）。
      *  标签和输入值水平排列，不再有浮动 label 压住文字的问题。 */
     @Composable
-    private fun ManualCoordField(label: String, value: String, onValueChange: (String) -> Unit) {
+    private fun ManualCoordField(label: String, value: String, allowSign: Boolean, onValueChange: (String) -> Unit) {
         val c = Beichen.colors
         Surface(
+            onClick = { openKeypad(label, value, allowSign = allowSign, onSave = onValueChange) },
             color = c.surfaceElevated.copy(alpha = 0.55f),
             shape = RoundedCornerShape(10.dp),
             border = BorderStroke(1.dp, c.textSecondary.copy(alpha = 0.25f)),
@@ -1167,20 +1165,15 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                     modifier = Modifier.widthIn(min = 96.dp),
                 )
                 Spacer(Modifier.width(8.dp))
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    BasicTextField(
-                        value = value,
-                        onValueChange = onValueChange,
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        textStyle = TextStyle(
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = c.textPrimary,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                Text(
+                    text = value,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }

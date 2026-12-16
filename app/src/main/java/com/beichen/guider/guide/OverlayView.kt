@@ -214,6 +214,16 @@ class OverlayView @JvmOverloads constructor(
             }
         }
 
+    private val readout = RectF()
+
+    /** 由宿主提供星点信息条下方的可用区域，不改变相机和触摸的坐标变换。 */
+    fun setReadoutArea(left: Int, top: Int, availableWidth: Int) {
+        readout.set(left.toFloat(), top.toFloat(), (left + availableWidth).toFloat(),
+            top + 18f * resources.displayMetrics.density)
+        labelPaint.textSize = 10f * resources.displayMetrics.density
+        lostPaint.textSize = 12f * resources.displayMetrics.density
+    }
+
     private val lostPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FFFF5555")
         textSize = 30f
@@ -298,11 +308,16 @@ class OverlayView @JvmOverloads constructor(
         }
 
         val scaleTxt = if (transform.scale > 1.001f) "　×%.1f".format(transform.scale) else ""
-        canvas.drawText("检出 ${stars.size} 颗$scaleTxt", 12f, 28f, labelPaint)
+        val info = "检出 ${stars.size} 颗$scaleTxt"
+        val baseline = readout.bottom - labelPaint.descent()
+        canvas.drawText(info, readout.left, baseline, labelPaint)
 
         if (lost) {
             canvas.drawRect(content, lostFramePaint)
-            canvas.drawText("被导星丢失", content.centerX() - 90f, 70f, lostPaint)
+            val lostX = readout.right - lostPaint.measureText("被导星丢失")
+            if (lostX > readout.left + labelPaint.measureText(info) + 8f) {
+                canvas.drawText("被导星丢失", lostX, baseline, lostPaint)
+            }
         }
     }
 

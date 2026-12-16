@@ -25,6 +25,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -41,6 +43,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -179,7 +182,7 @@ fun BeichenTopBar(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(if (isPortrait) 48.dp else 40.dp)
+            .heightIn(min = if (isPortrait) 48.dp else 40.dp)
             .padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -201,6 +204,7 @@ fun BeichenTopBar(
                     text = title,
                     color = c.textPrimary,
                     fontSize = if (isPortrait) 16.sp else 14.5.sp,
+                    lineHeight = if (isPortrait) 19.sp else 18.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -230,6 +234,7 @@ fun BeichenTopBar(
                         text = statusText,
                         color = c.textSecondary,
                         fontSize = 10.5.sp,
+                        lineHeight = 13.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -464,6 +469,7 @@ fun BeichenButton(
                 text = text,
                 color = fgColor.copy(alpha = alpha),
                 fontSize = fontSize,
+                lineHeight = fontSize * 1.22f,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -653,6 +659,7 @@ fun BeichenSegmentedControl(
                                 text = label,
                                 color = fg,
                                 fontSize = 12.sp,
+                                lineHeight = 15.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -729,6 +736,7 @@ fun BeichenSegmentedControl(
                             text = label,
                             color = fg,
                             fontSize = 11.sp,
+                            lineHeight = 13.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -979,7 +987,10 @@ fun BeichenSideSheet(
                     onClick = onDismiss,
                 ),
         ) {
-            val isPortraitSheet = !isTwoPaneLayout(maxWidth, maxHeight)
+            val isPortraitSheet = maxWidth <= maxHeight
+            val largeType = androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.15f
+            val sheetWidth = if (largeType) minOf(maxWidth * 0.86f, maxOf(width, 460.dp))
+                else minOf(maxWidth * 0.75f, width)
             if (isPortraitSheet) {
                 val sheetFraction = if (expandedPortrait) 0.88f else 0.58f
                 Box(
@@ -1073,8 +1084,7 @@ fun BeichenSideSheet(
                         Surface(
                             modifier = Modifier
                                 .fillMaxHeight()
-                                .widthIn(min = 300.dp, max = width)
-                                .fillMaxWidth(0.55f)
+                                .width(sheetWidth)
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
@@ -1206,135 +1216,175 @@ fun BeichenKeypadDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Surface(
-            modifier = Modifier
-                .widthIn(min = 280.dp, max = 340.dp)
-                .padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(18.dp),
-            color = c.surface,
-            border = BorderStroke(0.8.dp, c.border),
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+        BoxWithConstraints(contentAlignment = Alignment.Center) {
+            val compact = maxHeight < 340.dp
+            val inset = if (compact) 8.dp else 14.dp
+            val gap = if (compact) 4.dp else 8.dp
+            val titleHeight = 26.dp
+            val displayHeight = if (compact) 38.dp else 44.dp
+            val keyHeight = ((maxHeight - inset * 2 - titleHeight - displayHeight - gap * 5) / 4)
+                .coerceIn(0.dp, 44.dp)
+            Surface(
+                modifier = Modifier
+                    .padding(horizontal = 12.dp)
+                    .widthIn(max = 360.dp)
+                    .fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = c.surface,
+                border = BorderStroke(0.8.dp, c.border),
             ) {
-                Text(
-                    text = title,
-                    color = c.textSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    color = c.surfaceInput,
-                    border = BorderStroke(1.dp, c.borderAccent),
+                Column(
+                    modifier = Modifier.padding(inset),
+                    verticalArrangement = Arrangement.spacedBy(gap),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 12.dp),
-                        contentAlignment = Alignment.CenterEnd,
-                    ) {
-                        Text(
-                            text = buf.ifEmpty { "0" },
-                            color = c.textPrimary,
-                            style = TextStyle(
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            maxLines = 1,
-                        )
-                    }
-                }
-
-                fun append(ch: String) {
-                    if (buf.length < 16) buf += ch
-                }
-
-                @Composable
-                fun KeyRow(vararg items: Pair<String, () -> Unit>) {
-                    Row(
+                    Text(
+                        text = title,
+                        color = c.textSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.heightIn(max = titleHeight),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(42.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            .height(displayHeight),
+                        shape = RoundedCornerShape(12.dp),
+                        color = c.surfaceInput,
+                        border = BorderStroke(1.dp, c.borderAccent),
                     ) {
-                        items.forEach { (label, act) ->
-                            val isConfirm = label == "确定"
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable(onClick = act),
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (isConfirm) c.accentFill else c.surfaceElevated,
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        color = if (isConfirm) c.onAccent else c.textPrimary,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.CenterEnd,
+                        ) {
+                            Text(
+                                text = buf.ifEmpty { "0" },
+                                color = c.textPrimary,
+                                style = TextStyle(
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                modifier = Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
+                    fun append(ch: String) {
+                        if (allowDecimal && ch.first().isDigit() && (buf == "0" || buf == "-0")) {
+                            buf = buf.dropLast(1)
+                        }
+                        if (buf.length + ch.length <= 16) buf += ch
+                    }
+
+                    @Composable
+                    fun KeyRow(vararg items: Pair<String, () -> Unit>) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(keyHeight),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items.forEach { (label, act) ->
+                                val isConfirm = label == "确定"
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable(onClick = act),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (isConfirm) c.accentFill else c.surfaceElevated,
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = label,
+                                            color = if (isConfirm) c.onAccent else c.textPrimary,
+                                            fontSize = 14.sp,
+                                            lineHeight = 17.sp,
+                                            maxLines = 1,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                KeyRow(
-                    "7" to { append("7") },
-                    "8" to { append("8") },
-                    "9" to { append("9") },
-                    "⌫" to { if (buf.isNotEmpty()) buf = buf.dropLast(1) },
-                )
-                KeyRow(
-                    "4" to { append("4") },
-                    "5" to { append("5") },
-                    "6" to { append("6") },
-                    "清空" to { buf = "" },
-                )
-                KeyRow(
-                    "1" to { append("1") },
-                    "2" to { append("2") },
-                    "3" to { append("3") },
-                    (extraSymbol ?: if (allowSign) "±" else "+") to {
-                        when {
-                            extraSymbol != null -> append(extraSymbol)
-                            allowSign -> buf = if (buf.startsWith("-")) buf.drop(1) else "-$buf"
-                            else -> Unit
-                        }
-                    },
-                )
-                KeyRow(
-                    "0" to { append("0") },
-                    (if (allowDecimal) "." else "00") to {
-                        if (allowDecimal) {
-                            if (!buf.contains(".")) append(".")
-                        } else {
-                            append("00")
-                        }
-                    },
-                    "取消" to onDismiss,
-                    "确定" to {
-                        val out = if (buf == "-" || buf.isEmpty()) "0" else buf
-                        onConfirm(out)
-                        onDismiss()
-                    },
-                )
+                    KeyRow(
+                        "7" to { append("7") },
+                        "8" to { append("8") },
+                        "9" to { append("9") },
+                        "⌫" to { if (buf.isNotEmpty()) buf = buf.dropLast(1) },
+                    )
+                    KeyRow(
+                        "4" to { append("4") },
+                        "5" to { append("5") },
+                        "6" to { append("6") },
+                        "清空" to { buf = "" },
+                    )
+                    KeyRow(
+                        "1" to { append("1") },
+                        "2" to { append("2") },
+                        "3" to { append("3") },
+                        (extraSymbol ?: if (allowSign) "±" else "还原") to {
+                            when {
+                                extraSymbol != null -> append(extraSymbol)
+                                allowSign -> buf = if (buf.startsWith("-")) buf.drop(1) else "-$buf"
+                                else -> buf = initialValue
+                            }
+                        },
+                    )
+                    KeyRow(
+                        "0" to { append("0") },
+                        (if (allowDecimal) "." else "00") to {
+                            if (allowDecimal) {
+                                if (!buf.contains(".")) append(".")
+                            } else {
+                                append("00")
+                            }
+                        },
+                        "取消" to onDismiss,
+                        "确定" to {
+                            val out = if (buf == "-" || buf.isEmpty()) "0" else buf
+                            onConfirm(out)
+                            onDismiss()
+                        },
+                    )
+                }
             }
         }
     }
 }
 
-/**
- * 点击弹出内置数字键盘的数值显示框（横屏表单不弹系统输入法）。
- */
+@Composable
+fun KeypadInput(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    allowSign: Boolean = true,
+    allowDecimal: Boolean = true,
+    extraSymbol: String? = null,
+    onOpen: () -> Unit = {},
+    onConfirm: (String) -> Unit,
+) {
+    var editing by remember { mutableStateOf(false) }
+    KeypadValueField(label, value, { onOpen(); editing = true }, modifier)
+    if (editing) {
+        BeichenKeypadDialog(
+            title = label, initialValue = value,
+            allowSign = allowSign, allowDecimal = allowDecimal, extraSymbol = extraSymbol,
+            onConfirm = onConfirm, onDismiss = { editing = false }
+        )
+    }
+}
+
+/** 由外层管理键盘弹窗时使用的数值显示框。 */
 @Composable
 fun KeypadValueField(
     label: String,

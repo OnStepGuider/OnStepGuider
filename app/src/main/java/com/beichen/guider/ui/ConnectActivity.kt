@@ -44,15 +44,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
@@ -71,6 +72,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -79,13 +82,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.beichen.guider.link.BleUartLink
@@ -100,6 +105,8 @@ import com.beichen.guider.ui.components.BeichenCard
 import com.beichen.guider.ui.components.BeichenScreenCanvas
 import com.beichen.guider.ui.components.BeichenSegmentedControl
 import com.beichen.guider.ui.components.BeichenTextField
+import com.beichen.guider.ui.components.KeypadInput
+import com.beichen.guider.ui.components.KeypadValueField
 import com.beichen.guider.ui.components.BeichenTopBar
 import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.SectionHeader
@@ -275,7 +282,7 @@ class ConnectActivity : AppCompatActivity() {
                 ) {
                     val twoPane = isTwoPaneLayout(maxWidth, maxHeight)
                     if (!twoPane) {
-                        ConnectPortraitBody(compactH = maxHeight < 620.dp)
+                        ConnectPortraitBody(compactH = maxHeight < 620.dp, showSummary = maxHeight >= 320.dp)
                     } else {
                         ConnectLandscapeBody(compactW = maxWidth < 700.dp)
                     }
@@ -373,7 +380,7 @@ class ConnectActivity : AppCompatActivity() {
     }
 
     @Composable
-    private fun ConnectPortraitBody(compactH: Boolean = false) {
+    private fun ConnectPortraitBody(compactH: Boolean, showSummary: Boolean) {
         val c = Beichen.colors
         val shortTransports = listOf("WiFi", "USB", "SPP", "BLE")
         val mountConnected = connectedLabel.isNotEmpty()
@@ -390,8 +397,8 @@ class ConnectActivity : AppCompatActivity() {
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(gap),
             ) {
-                // ① TRITON 风格状态 Hero 卡（纯展示状态，主操作在底部吸底按钮，互不重复）
-                BeichenCard(
+                // 短屏的顶栏已有连接状态，优先露出通信参数与连接按钮。
+                if (showSummary) BeichenCard(
                     modifier = Modifier.fillMaxWidth(),
                     padding = PaddingValues(cardPad),
                 ) {
@@ -527,25 +534,38 @@ class ConnectActivity : AppCompatActivity() {
 
     @Composable
     private fun WifiForm() {
+        var editHost by remember { mutableStateOf(false) }
+        if (editHost) {
+            // 独立连接页保留粘贴和主机名输入，在键盘上方单独编辑地址。
+            Dialog(
+                onDismissRequest = { editHost = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                val focus = remember { FocusRequester() }
+                var draft by remember { mutableStateOf(hostInput) }
+                Row(
+                    modifier = Modifier.imePadding().padding(8.dp).widthIn(max = 480.dp)
+                        .background(Beichen.colors.surface, RoundedCornerShape(12.dp)).padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    BeichenTextField(
+                        draft, { draft = it }, Modifier.weight(1f).focusRequester(focus),
+                        placeholder = "IP 或主机名", monospace = true
+                    )
+                    BeichenButton("取消", onClick = { editHost = false }, variant = BeichenButtonVariant.Tonal)
+                    BeichenButton("确定", onClick = { hostInput = draft.trim(); editHost = false },
+                        variant = BeichenButtonVariant.Primary)
+                }
+                LaunchedEffect(Unit) { focus.requestFocus() }
+            }
+        }
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                BeichenTextField(
-                    value = hostInput,
-                    onValueChange = { hostInput = it },
-                    label = "赤道仪 IP",
-                    placeholder = "192.168.0.1",
-                    monospace = true,
-                    modifier = Modifier.weight(0.68f),
-                )
-                BeichenTextField(
-                    value = portInput,
-                    onValueChange = { portInput = it.filter(Char::isDigit) },
-                    label = "端口",
-                    placeholder = "9999",
-                    monospace = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(0.32f),
-                )
+                KeypadValueField("赤道仪 IP", hostInput, { editHost = true }, Modifier.weight(0.68f))
+                KeypadInput("端口", portInput, Modifier.weight(0.32f),
+                    allowSign = false, allowDecimal = false
+                ) { portInput = it }
             }
 
             Row(

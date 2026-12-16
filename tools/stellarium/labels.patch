@@ -1,0 +1,189 @@
+--- a/src/modules/labels.c
++++ b/src/modules/labels.c
+@@ -120,35 +120,48 @@
+     return sqrt(dx * dx + dy * dy);
+ }
+ 
+-/*
+- * Compute the overlap between a label and any other label on screen.
+- * We define the overlap as the minimum length in X or Y of the
+- * overlapping rectangle area of the label.
+- */
+-static double test_label_overlaps(const label_t *label)
++// Normalized rectangles occupied by the host UI, in top-left coordinates.
++#define MAX_LABEL_BLOCKERS 12
++static double blockers[MAX_LABEL_BLOCKERS][4];
++
++EMSCRIPTEN_KEEPALIVE
++void labels_set_blocker(int slot, double left, double top,
++                        double right, double bottom)
+ {
+-    label_t *other;
+-    double ret = 0, overlap;
+-    double inter[4];
++    if (slot < 0 || slot >= MAX_LABEL_BLOCKERS) return;
++    vec4_set(blockers[slot], left, top, right, bottom);
++}
+ 
+-    if (!(label->effects & TEXT_FLOAT)) return 0.0;
++// Labels are visited in descending priority. Only accepted placements from
++// this frame reserve space. Include room for glyph outlines and shadows.
++static bool label_fits(const label_t *label, const double win[2])
++{
++    const label_t *other;
++    const double *b = label->bounds;
++    double r[4] = {b[0] - 4, b[1] - 3, b[2] + 4, b[3] + 3};
++    double inter[4];
++    if (r[0] < 0 || r[1] < 0 || r[2] > win[0] || r[3] > win[1])
++        return false;
++    for (int i = 0; i < MAX_LABEL_BLOCKERS; i++) {
++        const double *v = blockers[i];
++        if (v[2] <= v[0] || v[3] <= v[1]) continue;
++        if (r[0] < v[2] * win[0] && r[2] > v[0] * win[0] &&
++            r[1] < v[3] * win[1] && r[3] > v[1] * win[1]) return false;
++    }
+     DL_FOREACH(g_labels->labels, other) {
+-        if (other->priority < label->priority) continue;
+-        if (other == label) continue;
+-        if (other->fader.target == false) continue;
+-        if (!bounds_intersection(label->bounds, other->bounds, inter))
+-            continue;
+-        overlap = fmin(inter[2] - inter[0], inter[3] - inter[1]);
+-        if (overlap > ret)
+-            ret = overlap;
++        if (other == label) break;
++        if (other->fader.target &&
++            bounds_intersection(r, other->bounds, inter)) return false;
+     }
+-    return ret;
++    return true;
+ }
+ 
+ static int label_cmp(void *a_, void *b_)
+ {
+     const label_t *a = a_;
+     const label_t *b = b_;
++    if (a->priority != b->priority)
++        return a->priority > b->priority ? -1 : 1;
+     if (a->at_inf && b->at_inf) return 0;
+     return -cmp(vec3_norm2(a->pos), vec3_norm2(b->pos));
+ }
+@@ -163,14 +176,16 @@
+ {
+     label_t *label;
+     double pos[2];
+-    const double max_overlap = 8;
++    const double *win = painter_->proj->window_size;
+     painter_t painter = *painter_;
+ 
+-    // Order labels to render them from far to near.
++    // Place the selection first, then brighter objects, then fainter ones.
+     DL_SORT(g_labels->labels, label_cmp);
+     DL_FOREACH(g_labels->labels, label) {
+ 
+-        if (g_labels->hidden_obj && label->obj == g_labels->hidden_obj)
++        label->fader.target = false;
++        if (!label->active ||
++            (g_labels->hidden_obj && label->obj == g_labels->hidden_obj))
+             continue;
+ 
+         vec4_copy(label->color, painter.color);
+@@ -184,14 +199,26 @@
+         label_apply_radius_offset(label, pos);
+         paint_text_bounds(&painter, label->render_text, pos, label->align,
+                           label->effects, label->size, label->bounds);
+-        label->fader.target = label->active &&
+-                                (test_label_overlaps(label) <= max_overlap);
+-
+         if (label->frame != -1 &&
+-                core_is_point_occulted(label->pos, label->at_inf,
+-                                       painter.obs, label->obj)) {
+-            label->fader.target = false;
++            core_is_point_occulted(label->pos, label->at_inf,
++                                   painter.obs, label->obj)) continue;
++
++        // Near an edge or a panel, try the opposite side of the selected
++        // object, then a compact position above its centre at high zoom.
++        if (!label_fits(label, win)) {
++            if (!label->obj || label->obj != core->selection) continue;
++            double h = label->bounds[3] - label->bounds[1];
++            const double y = label->win_pos[1];
++            double alternatives[] = {y + label->radius + h, y - 18, y + 18 + h};
++            for (int i = 0; i < 3; i++) {
++                pos[1] = alternatives[i];
++                paint_text_bounds(&painter, label->render_text, pos, label->align,
++                                  label->effects, label->size, label->bounds);
++                if (label_fits(label, win)) break;
++            }
++            if (!label_fits(label, win)) continue;
+         }
++        label->fader.target = true;
+         paint_text(&painter, label->render_text, pos, NULL,
+                    label->align, label->effects, label->size,
+                    label->angle);
+@@ -225,6 +252,7 @@
+                    int effects, double priority, const obj_t *obj)
+ {
+     if (!align) align = ALIGN_CENTER | ALIGN_BOTTOM;
++    if (obj && obj == core->selection) effects |= TEXT_BACKPLATE;
+     if (!(effects & TEXT_FLOAT)) priority = 1024.0; // Use FLT_MAX ?
+     assert(priority <= 1024.0);
+     assert(color);
+@@ -256,7 +284,7 @@
+     label->angle = angle;
+     label->align = align;
+     label->effects = effects;
+-    label->priority = priority;
++    label->priority = (effects & TEXT_BACKPLATE) ? 1025.0 : priority;
+     label->fader.target = true;
+     label->active = true;
+ }
+@@ -285,7 +313,7 @@
+     double dist;
+ 
+     DL_FOREACH(g_labels->labels, label) {
+-        if (!label->obj || !label->active || label->fader.value == 0)
++        if (!label->obj || !label->fader.target || label->fader.value == 0)
+             continue;
+         dist = bounds_dist_point(label->bounds, pos);
+         if (dist <= max_dist) {
+--- a/src/modules/constellations.c
++++ b/src/modules/constellations.c
+@@ -857,7 +857,7 @@
+     labels_add_3d(label, FRAME_ICRF,
+                   con->lines.cap, true, 0, FONT_SIZE_BASE,
+                   names_color, 0, ALIGN_CENTER | ALIGN_MIDDLE,
+-                  TEXT_UPPERCASE | TEXT_SPACED | (selected ? TEXT_BOLD : 0) |
++                  TEXT_UPPERCASE | TEXT_SPACED | (selected ? TEXT_BOLD : TEXT_FLOAT) |
+                   TEXT_MULTILINES,
+                   0, &con->obj);
+ 
+--- a/src/painter.h
++++ b/src/painter.h
+@@ -61,6 +61,7 @@
+     TEXT_SPACED    = 1 << 6,
+     TEXT_SEMI_SPACED = 1 << 7,
+     TEXT_MULTILINES  = 1 << 8,
++    TEXT_BACKPLATE   = 1 << 9,
+ };
+ 
+ enum {
+--- a/src/render_gl.c
++++ b/src/render_gl.c
+@@ -1424,6 +1424,16 @@
+                  (item->text.align & (NVG_ALIGN_LEFT | NVG_ALIGN_RIGHT |
+                                       NVG_ALIGN_CENTER)));
+ 
++    // Keep the selected name legible even across a bright star or grid.
++    if (item->text.effects & TEXT_BACKPLATE) {
++        nvgSave(rend->vg);
++        nvgBeginPath(rend->vg);
++        nvgRoundedRect(rend->vg, bounds[0] - 3, bounds[1] - 1, w + 6,
++                       bounds[3] - bounds[1] + 2, 3);
++        nvgFillColor(rend->vg, nvgRGBA(4, 9, 16, item->color[3] * 195));
++        nvgFill(rend->vg);
++        nvgRestore(rend->vg);
++    }
+     // Render in multi-line using the previously computed line width
+     nvgTextMetrics(rend->vg, NULL, &descender, NULL);
+     // Re-add the "descender" extra offset that was applied on the bounding

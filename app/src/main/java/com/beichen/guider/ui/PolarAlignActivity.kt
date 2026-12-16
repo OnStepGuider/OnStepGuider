@@ -76,6 +76,7 @@ import com.beichen.guider.polar.PolarAlignSolver
 import com.beichen.guider.polar.StarCatalogManager
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
+import com.beichen.guider.ui.components.KeypadInput
 import com.beichen.guider.ui.components.SectionHeader
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
@@ -212,7 +213,7 @@ private fun PolarAlignScreen(
     val pointing by pointingFlow.collectAsState()
 
     var raText by remember { mutableStateOf("120.0") }
-    var decText by remember { mutableStateOf("+55.0") }
+    var decText by remember { mutableStateOf("55.0") }
     var spacingText by remember { mutableStateOf("15") }
     var exposureText by remember { mutableStateOf((controller.exposureMs / 1000.0).toString()) }
     var toleranceText by remember { mutableStateOf(controller.toleranceArcMin.toString()) }
@@ -317,13 +318,13 @@ private fun PolarAlignScreen(
 
         SectionHeader(title = "起始天区（靠近天极、高度 ≥15°）")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            NumberField("RA（°）", raText, Modifier.weight(1f)) { raText = it }
-            NumberField("Dec（°）", decText, Modifier.weight(1f)) { decText = it }
-            NumberField("间隔（°）", spacingText, Modifier.weight(1f)) { spacingText = it }
+            KeypadInput("RA（°）", raText, Modifier.weight(1f)) { raText = it }
+            KeypadInput("Dec（°）", decText, Modifier.weight(1f)) { decText = it }
+            KeypadInput("间隔（°）", spacingText, Modifier.weight(1f)) { spacingText = it }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            NumberField("曝光（秒）", exposureText, Modifier.weight(1f)) { exposureText = it }
-            NumberField("容差（′，0=手动）", toleranceText, Modifier.weight(1f)) { toleranceText = it }
+            KeypadInput("曝光（秒）", exposureText, Modifier.weight(1f)) { exposureText = it }
+            KeypadInput("容差（′，0=手动）", toleranceText, Modifier.weight(1f)) { toleranceText = it }
         }
         // 靛空台/NINA：真极 vs 折射极。东八区中纬低高度角差异可达 ~1′。
         controller.correctForRefraction = !refractedPole
@@ -382,8 +383,8 @@ private fun PolarAlignScreen(
 
         SectionHeader(title = "自由选天区（按方位角/高度角 Goto）")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            NumberField("方位角 Az（°）", azText, Modifier.weight(1f)) { azText = it }
-            NumberField("高度角 Alt（°）", altText, Modifier.weight(1f)) { altText = it }
+            KeypadInput("方位角 Az（°）", azText, Modifier.weight(1f)) { azText = it }
+            KeypadInput("高度角 Alt（°）", altText, Modifier.weight(1f)) { altText = it }
         }
         BeichenButton(
             text = "Goto 到该天区",
@@ -954,8 +955,8 @@ private fun DemoAdjustCard(controller: PolarAlignController) {
         Text("输入新的注入误差点「应用」，观察误差是否跟随变化", fontSize = 12.sp, color = c.textMuted)
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            NumberField("高度误差（′）", alt, Modifier.weight(1f)) { alt = it }
-            NumberField("方位误差（′）", az, Modifier.weight(1f)) { az = it }
+            KeypadInput("高度误差（′）", alt, Modifier.weight(1f)) { alt = it }
+            KeypadInput("方位误差（′）", az, Modifier.weight(1f)) { az = it }
         }
         Spacer(Modifier.height(8.dp))
         BeichenButton(
@@ -982,24 +983,4 @@ private fun applyExposure(context: Context, secondsText: String, onMs: (Int) -> 
     // 天文相机走真实硬件曝光；UVC/手机相机只按上面的出帧间隔节流（其 SDK 无曝光接口）
     Thread { runCatching { Core.astroCam?.updateExposureMs(ms) } }.start()
     onMs(ms)
-}
-
-@Composable
-private fun NumberField(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier,
-    onChange: (String) -> Unit,
-) {
-    val c = Beichen.colors
-    Column(modifier) {
-        Text(label, fontSize = 12.sp, color = c.textMuted)
-        OutlinedTextField(
-            value = value,
-            onValueChange = onChange,
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            modifier = Modifier.fillMaxWidth(),
-        )
-    }
 }

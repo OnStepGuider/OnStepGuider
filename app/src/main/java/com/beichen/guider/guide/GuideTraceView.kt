@@ -101,7 +101,9 @@ class GuideTraceView @JvmOverloads constructor(
         if (xErr.size < 2) {
             val hint = "等待导星采样"
             val tw = textPaint.measureText(hint)
-            canvas.drawText(hint, (w - tw) / 2f, mid - 6f * d, textPaint)
+            val baseline = if (h < 36f * d) mid - (textPaint.ascent() + textPaint.descent()) / 2f
+                else mid - 6f * d
+            canvas.drawText(hint, (w - tw) / 2f, baseline, textPaint)
             return
         }
 

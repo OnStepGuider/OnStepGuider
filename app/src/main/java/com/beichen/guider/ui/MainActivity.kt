@@ -315,15 +315,19 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         val skyFull = activeTab == BeichenTab.SKYCHART
         b.topBar.visibility = if (skyFull) View.GONE else View.VISIBLE
-        // 左上角版本号：运行时读取构建配置 versionName（如 V1.0.0），横竖屏常驻显示。
+        // 横屏不足时先让出版本和品牌位置，保留连接、追踪、四个标签和 STOP。
         // 以后每次发版只需改 app/build.gradle.kts 的 versionName/versionCode 一处，
         // 这里会自动跟着变，从机制上杜绝「下一版还显示旧版本号」的问题。
         b.tvBrandName.text = "V" + (runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "")
-        b.tvBrandName.visibility = View.VISIBLE
+        val fontScale = resources.configuration.fontScale
         b.navGroupLand.visibility = if (portrait) View.GONE else View.VISIBLE
         b.portraitDock.visibility = if (!skyFull && portrait) View.VISIBLE else View.GONE
 
-        val minH = if (dpW < 350f) dp(12) else dp(16)
+        val minH = when {
+            !portrait && dpW < 560f -> dp(8)
+            dpW < 350f -> dp(12)
+            else -> dp(16)
+        }
         // 左右安全边距必须各取各的值：挖孔/系统栏常常只在一侧，旧代码用
         // maxOf(左,右) 再把同一个值对称套到两侧，挖孔侧留白的同时另一侧被同等挤占，
         // 这正是「左侧空一块 + 右侧 STOP/HUD 被裁掉」的根因。
@@ -363,11 +367,25 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.pageSkyHost.setPadding(0, 0, 0, 0)
         b.mainBody.setPadding(0, 0, 0, 0)
 
+        val barWidth = (dm.widthPixels - safeL - safeR) / dm.density
+        val bar = consoleBarLayout(barWidth.toInt(), fontScale)
+        val tightBar = !portrait && bar.compact
+        b.tvBrandName.visibility = if (tightBar) View.GONE else View.VISIBLE
+        b.ivBrandIcon.visibility = b.tvBrandName.visibility
         b.tvLinkStatus.maxWidth = when {
             portrait && dpW < 345f -> dp(82)
             portrait -> dp(104)
-            dpW < 680f -> dp(96)
-            else -> dp(120)
+            else -> dp(bar.linkWidth)
+        }
+        val pillPad = dp(if (tightBar) 4 else 9)
+        b.tvLinkStatus.setPaddingRelative(pillPad, 0, pillPad, 0)
+        b.btnTrackHold.setPaddingRelative(pillPad, 0, if (tightBar) pillPad else dp(7), 0)
+        b.btnTrackHold.maxWidth = dp(if (tightBar) bar.trackWidth else 112)
+        val stopPad = dp(if (tightBar) 6 else 12)
+        b.btnPadStop.text = if (tightBar) "STOP" else "■ STOP"
+        b.btnPadStop.setPaddingRelative(stopPad, 0, stopPad, 0)
+        b.btnPadStop.layoutParams = b.btnPadStop.layoutParams.apply {
+            width = dp(if (tightBar) 62 else (33 + 35 * fontScale).toInt())
         }
 
         // 导星相机视窗：恒定铺满整个屏幕四周（绝不留边距）
@@ -394,6 +412,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             else -> dp(112)
         }
         val landHudFullW = (dm.widthPixels * 0.37f).toInt().coerceIn(dp(268), dp(356))
+            .coerceAtMost((dm.widthPixels - safeL - safeR - dp(258)).coerceAtLeast(dp(222)))
         val landHudHalfW = (dm.widthPixels * 0.27f).toInt().coerceIn(dp(210), dp(260))
 
         // 三态二级收放可见性（全收起 / 半展仅 RMS / 全展）
@@ -437,6 +456,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             rightLp.height = if (showContent) android.view.ViewGroup.LayoutParams.MATCH_PARENT else android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             rightLp.setMargins(0, if (showContent) contentTopPad else 0, maxOf(safeInsetRight, minH), if (showContent) botSafe else 0)
         }
+        rightLp.marginEnd = hudSideH
         b.rightCol.layoutParams = rightLp
 
         (b.hudContent.layoutParams as LinearLayout.LayoutParams).apply {
@@ -465,9 +485,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.tvRms.textSize = when {
             isShortPortrait -> 17f
             portrait -> 20f
+            fontScale >= 1.3f -> 14f
             isCompactLand -> 17f
             else -> 19f
         }
+        val graphPad = dp(if (!portrait && dpH < 300) 3 else 8)
+        b.graphPanel.setPaddingRelative(b.graphPanel.paddingStart, graphPad, b.graphPanel.paddingEnd, graphPad)
 
         b.bottomSection.orientation = if (portrait) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         val botLp = b.bottomSection.layoutParams as LinearLayout.LayoutParams
@@ -510,7 +533,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.thumbZone.layoutParams = thumbLp
 
         val barLp = b.toolbarRow.layoutParams as LinearLayout.LayoutParams
-        barLp.height = if (portrait) guideBtnH else (sq - dp(20)).coerceAtLeast(dp(38))
+        barLp.height = if (portrait) guideBtnH else sq - dp(22)
         barLp.topMargin = if (portrait) 0 else dp(4)
         b.toolbarRow.layoutParams = barLp
 
@@ -525,27 +548,52 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val portraitChipsBottom = portraitHudBottom + estPortraitHudH + dp(8)
         val chipSide = if (portrait) dp(12) else safeL
         val chipTop = contentTopPad
+        val previewWidth = dm.widthPixels - chipSide -
+            if (portrait) chipSide else activeLandTotalW + safeR + dp(10)
+        // 方向键占用 110dp。窄屏把相机控制竖排，避免第三个按钮压到南向键。
+        val sideControls = !portrait && previewWidth / dm.density < 350 + 115 * fontScale
+        val chipHeight = dp((16 + 14 * fontScale).toInt().coerceIn(30, 38))
+        val resetWidth = dp(if (sideControls) 89 else 115)
+        val resetVisible = chipResetView?.visibility == View.VISIBLE
+        val badgeWidth = if (resetVisible) previewWidth - resetWidth - dp(4) else previewWidth
+        b.tvStarLine.maxWidth = previewWidth.coerceAtMost(dp(300))
+        b.overlay.setReadoutArea(chipSide, chipTop + chipHeight + dp(32), previewWidth)
 
         chipCamBadge?.let { v ->
+            v.maxWidth = badgeWidth.coerceAtLeast(dp(60))
             (v.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
                 lp.topMargin = chipTop
+                lp.height = chipHeight
                 lp.leftMargin = chipSide
                 v.layoutParams = lp
             }
         }
         (b.tvStarLine.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
-            lp.topMargin = chipTop + dp(34)
-            lp.leftMargin = chipSide
+            lp.topMargin = chipTop + chipHeight + dp(4)
+            lp.marginStart = chipSide
             b.tvStarLine.layoutParams = lp
         }
         chipResetView?.let { v ->
             (v.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
                 lp.topMargin = chipTop
+                lp.width = resetWidth
+                lp.height = chipHeight
                 lp.rightMargin = if (portrait) chipSide else activeLandTotalW + safeR + dp(10)
                 v.layoutParams = lp
             }
         }
         chipBar?.let { v ->
+            v.orientation = if (sideControls) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            for (i in 0 until v.childCount) {
+                val child = v.getChildAt(i) as TextView
+                val p = child.layoutParams as LinearLayout.LayoutParams
+                p.height = chipHeight
+                p.topMargin = if (sideControls && i > 0) dp(3) else 0
+                val room = previewWidth - dp(110 + 14)
+                p.width = if (sideControls) room.coerceIn(dp(64), dp(116))
+                    else LinearLayout.LayoutParams.WRAP_CONTENT
+                child.layoutParams = p
+            }
             (v.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
                 lp.leftMargin = chipSide
                 lp.bottomMargin = if (portrait) portraitChipsBottom else botSafe + dp(4)
@@ -555,27 +603,36 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val dpadRight = if (portrait) chipSide else activeLandTotalW + safeR + dp(10)
         val dpadBottom = if (portrait) portraitChipsBottom else botSafe + dp(4)
         (b.btnDpadToggle.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
-            lp.rightMargin = dpadRight
+            lp.marginEnd = dpadRight
             lp.bottomMargin = dpadBottom
             b.btnDpadToggle.layoutParams = lp
         }
         (b.padBox.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
-            lp.rightMargin = dpadRight
+            lp.marginEnd = dpadRight
             lp.bottomMargin = dpadBottom
             b.padBox.layoutParams = lp
         }
         (b.tvCameraHint.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
             if (portrait) {
                 lp.gravity = android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL
+                lp.width = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                lp.height = dp(34)
+                lp.leftMargin = 0
                 val openSkyH = (dm.heightPixels - chipTop - portraitChipsBottom).coerceAtLeast(dp(120))
                 lp.topMargin = chipTop + openSkyH / 2 - dp(17)
                 lp.rightMargin = 0
                 b.tvCameraHint.translationX = 0f
             } else {
-                lp.gravity = android.view.Gravity.CENTER
-                lp.topMargin = 0
-                lp.rightMargin = 0
-                b.tvCameraHint.translationX = -(activeLandTotalW + safeR) / 2f
+                lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                val hintW = minOf(previewWidth, dp((36 + 72 * fontScale).toInt()))
+                lp.width = hintW
+                lp.leftMargin = chipSide + (previewWidth - hintW) / 2
+                val top = chipTop + chipHeight + dp(32)
+                val bottom = dm.heightPixels - dpadBottom - dp(110 + 4)
+                lp.height = dp(cameraHintHeight(((bottom - top) / dm.density).toInt()))
+                lp.topMargin = ((dm.heightPixels - lp.height) / 2)
+                    .coerceAtMost(bottom - lp.height).coerceAtLeast(top)
+                b.tvCameraHint.translationX = 0f
             }
             b.tvCameraHint.layoutParams = lp
         }
@@ -607,6 +664,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         BeichenThemeState.init(this)
         BeichenThemeState.addListener(themeListener)
         b = ActivityMainBinding.inflate(layoutInflater)
+        b.btnGuide.setPaddingRelative(dp(4), 0, dp(4), 0)
+        b.btnGuide.fitSingleLine(14)
+        b.btnPadStop.fitSingleLine(11)
+        b.btnTrackHold.setSingleLine(false)
+        b.btnTrackHold.fitSingleLine(11)
+        b.tvLinkStatus.setSingleLine(false)
+        b.tvLinkStatus.fitSingleLine(11)
+        b.tvLog.fitSingleLine(10)
+        b.tvCameraHint.fitSingleLine(12)
         setContentView(b.root)
         b.previewBox.clipToOutline = true
         prefs = Prefs(this)
@@ -1366,6 +1432,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     useUvc = false
                     b.uvcHost.visibility = View.GONE
                     b.cameraHost.visibility = View.VISIBLE
+                    // 外接 Camera2 自动重连可能直接走 cam.open，恢复手动断开时移除的回调。
+                    if (!prefs.demoMode && FrameHub.onNewFrame == null) installLivePreview()
                 }
                 syncActiveCameraProfile()
                 updateCameraHint()
@@ -1459,11 +1527,26 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         applyNativeTheme(BeichenThemeState.currentPalette())
     }
 
+    private fun TextView.fitSingleLine(maxSp: Int) {
+        maxLines = 1
+        includeFontPadding = false
+        ellipsize = android.text.TextUtils.TruncateAt.END
+        // 上限按系统字号换算，下限按实际空间收缩，避免 200% 下最小字号仍大于按钮。
+        val px = android.util.TypedValue.applyDimension(
+            android.util.TypedValue.COMPLEX_UNIT_SP, maxSp.toFloat(), resources.displayMetrics
+        ).toInt()
+        androidx.core.widget.TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+            this, minOf(dp(10), px - 1), px, 1, android.util.TypedValue.COMPLEX_UNIT_PX
+        )
+    }
+
     private fun chip(text: String, onClick: () -> Unit): TextView = TextView(this).apply {
         this.text = text
         textSize = 12f
         setTextColor(getColor(com.beichen.guider.R.color.text_primary))
-        setPadding(dp(9), dp(5), dp(9), dp(5))
+        setPadding(dp(6), 0, dp(6), 0)
+        gravity = android.view.Gravity.CENTER
+        fitSingleLine(12)
         background = getDrawable(com.beichen.guider.R.drawable.bg_chip)
         alpha = 0.92f
         setOnClickListener { onClick() }
@@ -1542,7 +1625,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         runCatching { FrameHub.reset() }
         runCatching { engine.clearStars() }
         runCatching { b.overlay.clearLock() }
-        b.liveFrame.visibility = View.GONE
+        clearLivePreview()
         b.uvcHost.visibility = View.GONE
         b.cameraHost.visibility = View.GONE
         syncActiveCameraProfile()
@@ -1569,7 +1652,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             v.translationX = t.tx
             v.translationY = t.ty
         }
-        chipResetView?.visibility = if (t.isIdentity) View.GONE else View.VISIBLE
+        chipResetView?.let { reset ->
+            val mode = if (t.isIdentity) View.GONE else View.VISIBLE
+            if (reset.visibility != mode) {
+                reset.visibility = mode
+                applyOrientationLayout()
+            }
+        }
     }
 
     private fun resetViewTransform() {
@@ -1698,8 +1787,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 画帧的线程：1920×1080 一帧转灰度要几十毫秒，不能塞在相机回调线程里 */
     private val frameRenderExec = java.util.concurrent.Executors.newSingleThreadExecutor()
-    private var liveBmp: android.graphics.Bitmap? = null
-    private var liveLastMs = 0L
+    private var livePreviewGeneration = 0L
+
+    private fun clearLivePreview() {
+        livePreviewGeneration++
+        FrameHub.onNewFrame = null
+        b.liveFrameLayer.visibility = View.GONE
+        b.liveFrame.setImageDrawable(null)
+    }
 
     /**
      * 把 AUSBC 的实时预览盖掉，改画 FrameHub 真正交出去的那一帧。
@@ -1709,21 +1804,22 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
      * FrameHub 每 250ms 出一帧（单帧直出），显示层再按 exposureMs 节流一次。
      */
     private fun installLivePreview() {
-        if (prefs.demoMode) {
-            FrameHub.onNewFrame = null
-            b.liveFrame.visibility = View.GONE
-            return
+        clearLivePreview()
+        if (prefs.demoMode) return
+        val generation = livePreviewGeneration
+        var lastMs = 0L
+        FrameHub.onNewFrame = { f ->
+            // 原厂相机已经按硬件曝光出帧；其余相机按设置的间隔更新显示。
+            val gap = if (useAstroCam) 50L else prefs.exposureMs.toLong()
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastMs == 0L || now - lastMs >= gap) {
+                lastMs = now
+                renderLiveFrame(f, generation)
+            }
         }
-        FrameHub.onNewFrame = { f -> renderLiveFrame(f) }
     }
 
-    private fun renderLiveFrame(f: FrameHub.Frame) {
-        // 天文导星相机（ZWO / Player One / ToupTek）本身按硬件 exposureMs 曝光出帧，无需二次节流；
-        // UVC 走 4fps 连续流，仍按 exposureMs 节流显示。
-        val gap = if (useAstroCam) 50L else prefs.exposureMs.toLong()
-        val now = System.currentTimeMillis()
-        if (now - liveLastMs < gap) return
-        liveLastMs = now
+    private fun renderLiveFrame(f: FrameHub.Frame, generation: Long) {
         frameRenderExec.execute {
             val bmp = try {
                 com.beichen.guider.camera.FrameRender.toBitmap(f)
@@ -1731,9 +1827,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 return@execute
             }
             runOnUiThread {
+                // 切换来源或断开后，上一轮异步转换的图像不可重新盖到新画面上。
+                if (generation != livePreviewGeneration || isDestroyed) return@runOnUiThread
                 b.liveFrame.setImageBitmap(bmp)
-                if (b.liveFrame.visibility != View.VISIBLE) {
-                    b.liveFrame.visibility = View.VISIBLE
+                if (b.liveFrameLayer.visibility != View.VISIBLE) {
+                    b.liveFrameLayer.visibility = View.VISIBLE
                     b.tvCameraHint.visibility = View.GONE
                 }
             }
@@ -1756,8 +1854,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             b.uvcHost.visibility = View.GONE
             b.tvCameraHint.visibility = View.GONE
             // 演示模式用 DemoHarness 自己画的位图，不接管 FrameHub 的帧回调
-            FrameHub.onNewFrame = null
-            b.liveFrame.visibility = View.GONE
+            clearLivePreview()
 
             val iv = demoImage ?: android.widget.ImageView(this).apply {
                 scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
@@ -2799,7 +2896,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.btnDpadToggle.setTextColor(accent)
 
         b.previewBox.setBackgroundColor(0xFF050608.toInt())
-        b.liveFrame.setBackgroundColor(android.graphics.Color.TRANSPARENT)
 
         // 悬浮于全屏导星画面之上的半透明曜石遥测面板（~50% 通透质感）
         val hudGlass = p.surface.copy(alpha = 0.50f).toAndroidInt()
@@ -3539,12 +3635,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 b.tvState.setTextColor(p.textSecondary.toAndroidInt())
             }
             GuideState.ACQUIRING -> {
-                b.btnGuide.text = "停止（锁定中）"
+                b.btnGuide.text = "停止锁定"
                 b.tvState.text = "锁定星点…"
                 b.tvState.setTextColor(p.accent.toAndroidInt())
             }
             GuideState.CALIBRATING -> {
-                b.btnGuide.text = "停止（自动校准中）"
+                b.btnGuide.text = "停止校准"
                 b.tvState.text = "校准中"
                 b.tvState.setTextColor(p.accent.toAndroidInt())
                 b.tvRms.text = engine.calibStatus.ifEmpty { "校准：准备…" }
@@ -3556,7 +3652,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 b.tvState.setTextColor(p.accent.toAndroidInt())
             }
             GuideState.ASSISTANT -> {
-                b.btnGuide.text = "停止（助手测量）"
+                b.btnGuide.text = "停止测量"
                 b.tvState.text = "助手测量中…"
                 b.tvState.setTextColor(p.accent.toAndroidInt())
             }
@@ -3781,13 +3877,21 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun installComposeConsoleOverlays() {
         b.btnNightCompose.setContent { MainNightModeChip() }
         b.landTabBar.setContent {
-            val w = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
-            BeichenLandscapeTabBar(
-                active = activeTab,
-                glass = activeTab == BeichenTab.GUIDER || activeTab == BeichenTab.DSLR,
-                compact = w < 760,
-                onSelect = { tab -> selectTab(tab) },
-            )
+            // 只使用左右固定控件测量后真正剩下的宽度，连接名或字号改变也能重排。
+            androidx.compose.foundation.layout.BoxWithConstraints(
+                contentAlignment = androidx.compose.ui.Alignment.CenterEnd,
+            ) {
+                val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+                val width = maxWidth.value
+                BeichenLandscapeTabBar(
+                    active = activeTab,
+                    glass = activeTab == BeichenTab.GUIDER || activeTab == BeichenTab.DSLR,
+                    compact = width < 174 + 105 * scale,
+                    iconsOnly = width < 142 + 36 * scale,
+                    iconPadding = ((width - 72) / 8).toInt().coerceIn(0, 8),
+                    onSelect = { tab -> selectTab(tab) },
+                )
+            }
         }
         b.portraitDock.setContent {
             BeichenPortraitDock(

@@ -1,9 +1,8 @@
 /*
  * 地平线上 · 星图中文词条表（原生 Stellarium Web Engine 翻译层）
  * ------------------------------------------------------------------
- * 引擎通过 translateFn(domain, text) 把待绘制的星名、星座名、深空天体名、行星与方位交给本词表，
- * 返回的中文由引擎原生 WebGL 字体（通过 stel.setFont 加载的思源黑体子集）直接 60fps 渲染，
- * 100% 跟随天体运动、无偏移、无外挂 SVG 掉帧。
+ * 引擎按 HIP 或深空星表第一标识绘制原生标签。搜索与信息卡也加载同一份
+ * western/index.json，内置词典用于翻译、别名扩展及星表加载失败时的回退。
  *
  * 覆盖：
  *   1. 太阳系天体（太阳、月球、八大行星、冥王星、主要卫星与小天体）
@@ -127,7 +126,7 @@
     "Zubeneschamali|氐宿四", "Zubenelgenubi|氐宿一", "Vindemiatrix|东次将",
     "Porrima|东上相", "Algieba|轩辕十二", "Zosma|西上相", "Chertan|西次相",
     "Pherkad|北极一", "Thuban|右枢", "Rastaban|天棓三", "Altais|天厨一",
-    "Albireo|辇道增七", "Fawaris|天津二", "Tarazed|河鼓三", "Alshain|河鼓二",
+    "Albireo|辇道增七", "Fawaris|天津二", "Tarazed|河鼓三", "Alshain|河鼓一",
     "Algenib|壁宿一", "Sheratan|娄宿二", "Menkar|天囷一", "Mira|蒭藁增二",
     "Baten Kaitos|天仓四", "Megrez|天权", "Cor Caroli|常陈一", "Chara|常陈四",
     "Rasalgethi|帝座", "Kornephoros|河中", "Cebalrai|宗正一", "Sadalmelik|危宿一",
@@ -207,7 +206,7 @@
   var catalog = Object.create(null);
   var byName = Object.create(null);
   function normalizeId(text) {
-    return text.trim().replace(/^(messier|m|ngc|ic)\s*0*(\d+)$/i, function (_, prefix, num) {
+    return text.trim().replace(/^(messier|m|ngc|ic|hip|c)\s*0*(\d+)$/i, function (_, prefix, num) {
       return (prefix.toLowerCase() === "messier" ? "M" : prefix.toUpperCase()) + " " + num;
     });
   }
@@ -443,11 +442,19 @@
     "vulpeculae": "狐狸座", "vul": "狐狸座"
   };
 
+  // 本地 .eph 星表采用 SIMBAD 三字母写法，如 "* alf Lyr"、"* mu.02 Cha"。
+  var BAYER_ABBR = {
+    alf: "α", bet: "β", gam: "γ", del: "δ", eps: "ε", zet: "ζ",
+    eta: "η", the: "θ", iot: "ι", kap: "κ", lam: "λ", mu: "μ",
+    nu: "ν", ksi: "ξ", omi: "ο", pi: "π", rho: "ρ", sig: "σ",
+    tau: "τ", ups: "υ", phi: "φ", chi: "χ", psi: "ψ", ome: "ω"
+  };
+
   function translateBayer(t) {
     // 形如 "Zeta Ursae Majoris" / "α Ori" / "α1 Cen" / "β2 Cyg"
-    var m = /^([A-Za-zα-ω]+)([0-9]?)\s+(.+)$/.exec(t);
+    var m = /^([A-Za-zα-ω]+)\.?0?(\d*)\s+(.+)$/.exec(t.replace(/^\*\s*/, ""));
     if (!m) return null;
-    var greek = GREEK[m[1].toLowerCase()];
+    var greek = GREEK[m[1].toLowerCase()] || BAYER_ABBR[m[1].toLowerCase()];
     if (!greek) return null;
     var gen = m[3].trim().toLowerCase().replace(/\s+/g, " ");
     var constellation = GENITIVE[gen];
@@ -456,7 +463,7 @@
   }
 
   // ---- 中文 -> 拉丁反向索引：供搜索把中文名还原成引擎可识别的 designation ----
-  var REVERSE = {};
+  var REVERSE = Object.create(null);
   for (var rk in D) {
     if (!Object.prototype.hasOwnProperty.call(D, rk)) continue;
     var zh = D[rk];
@@ -465,6 +472,9 @@
     var shortZh = zh.replace(/\s+M\d+$/, "");
     if (shortZh !== zh && byName[shortZh]) REVERSE[shortZh] = byName[shortZh][0];
   }
+  REVERSE["河鼓二"] = "Altair";
+  REVERSE["织女一"] = "Vega";
+  REVERSE["勾陈一"] = "Polaris";
   var GREEK_REV = {};
   for (var gk in GREEK) {
     if (/^[a-z]+$/.test(gk)) GREEK_REV[GREEK[gk]] = gk;
@@ -488,10 +498,81 @@
     return t;
   }
 
+  var records = Object.create(null);
+  var indexed = [];
+  var suggestions = null;
+
+  function nameKey(text) {
+    var clean = String(text).trim().replace(/^NAME\s+/i, "");
+    // 大小写可区分变星与拜耳编号（如船尾座 X 和船尾座 x）。
+    if (/^\* |座 [A-Za-z]/.test(clean)) return clean;
+    return normalizeId(clean).toLowerCase();
+  }
+
+  function lookup(text) {
+    if (!text) return null;
+    var key = nameKey(text);
+    if (key in records) return records[key];
+    var bayer = translateBayer(String(text));
+    if (bayer && nameKey(bayer) in records) return records[nameKey(bayer)];
+    var shortId = toLatin(text);
+    if (catalog[shortId]) return records[nameKey(catalog[shortId][0])];
+    return shortId !== text ? records[nameKey(shortId)] : undefined;
+  }
+
+  function loadNames(names) {
+    var byKey = Object.create(null);
+    var list = [];
+    Object.keys(names).forEach(function (id) {
+      var row = names[id][0];
+      if (!row.icrf) return;
+      var record = { id: id, name: row.native, aliases: row.aliases || [], icrf: row.icrf };
+      list.push(record);
+      var keys = [id, record.name].concat(record.aliases);
+      record.aliases.forEach(function (alias) {
+        var bayer = translateBayer(alias);
+        if (bayer) keys.push(bayer);
+      });
+      keys.forEach(function (alias) {
+        var key = nameKey(alias);
+        // 多个目标共有的名称只用于联想，不能拿第一个目标的坐标直接定位。
+        if (key in byKey && byKey[key] !== record) byKey[key] = null;
+        else byKey[key] = record;
+      });
+    });
+    // 原生标签和主标识优先于其他星表行的同名别称。
+    list.forEach(function (r) { byKey[nameKey(r.name)] = r; });
+    list.forEach(function (r) { byKey[nameKey(r.id)] = r; });
+    records = byKey;
+    indexed = list;
+    suggestions = null;
+  }
+
+  function entries() {
+    if (suggestions) return suggestions;
+    suggestions = [];
+    function addEntry(zh, id, aliases) {
+      var keys = [id].concat(aliases).map(function (s) {
+        return nameKey(s).toLowerCase().replace(/\s+/g, "");
+      });
+      suggestions.push({ zh: zh, latin: id, keys: keys });
+    }
+    indexed.forEach(function (r) { addEntry(r.name, r.id, r.aliases); });
+    Object.keys(REVERSE).forEach(function (zh) {
+      var id = REVERSE[zh];
+      if (lookup(zh)) return;
+      addEntry(zh, id, catalog[id] ? [catalog[id][1]] : []);
+    });
+    return suggestions;
+  }
+
   window.BeichenZH = {
     translate: function (domain, text) {
       if (!text) return text;
       var t = String(text);
+      if (/[一-鿿]/.test(t)) return t;
+      var record = records[nameKey(t)];
+      if (record) return record.name;
       var m = /^NAME\s+(.+)$/i.exec(t);
       if (m) t = m[1];
       t = normalizeId(t);
@@ -508,16 +589,9 @@
       var row = catalog[toLatin(text)];
       return row && { id: row[0], alias: row[1], name: D[row[0]], raDeg: row[3], decDeg: row[4] };
     },
-    entries: function () {
-      var a = [];
-      for (var zh in REVERSE) {
-        if (Object.prototype.hasOwnProperty.call(REVERSE, zh)) {
-          var id = REVERSE[zh];
-          a.push({ zh: zh, latin: id, alias: catalog[id] && catalog[id][1] });
-        }
-      }
-      return a;
-    },
+    lookup: lookup,
+    loadNames: loadNames,
+    entries: entries,
     untranslated: function () { return Object.keys(untranslated); },
     size: function () { return Object.keys(D).length; }
   };

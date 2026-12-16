@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -311,78 +312,43 @@ fun MainAlgoSummaryChip(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(32.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onOpenAlgo),
             shape = RoundedCornerShape(12.dp),
             color = c.surface.copy(alpha = 0.52f),
             border = BorderStroke(0.8.dp, c.border),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(androidx.compose.foundation.shape.CircleShape)
-                            .background(c.raColor)
-                    )
-                    Text(
-                        text = "RA ${axisSummary("RA")}",
-                        color = c.textSecondary,
-                        style = TextStyle(
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+                val stacked = maxWidth < (66 + 265 * scale).dp
+                val action = if (maxWidth < (150 * scale).dp) "›" else "调参 ›"
+                @Composable
+                fun axis(name: String, modifier: Modifier = Modifier) {
+                    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(6.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                            .background(if (name == "RA") c.raColor else c.decColor))
+                        Spacer(Modifier.width(4.dp))
+                        Text("$name ${axisSummary(name)}", color = c.textSecondary,
+                            style = TextStyle(fontSize = 10.5.sp, lineHeight = 14.sp,
+                                fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(12.dp)
-                        .background(c.border)
-                )
-                Row(
+                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = if (stacked) 3.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(androidx.compose.foundation.shape.CircleShape)
-                            .background(c.decColor)
-                    )
-                    Text(
-                        text = "DEC ${axisSummary("DEC")}",
-                        color = c.textSecondary,
-                        style = TextStyle(
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (stacked) {
+                        Column(Modifier.weight(1f)) {
+                            axis("RA")
+                            axis("DEC")
+                        }
+                    } else {
+                        axis("RA", Modifier.weight(1f))
+                        axis("DEC", Modifier.weight(1f))
+                    }
+                    Text(action, color = c.accent, fontSize = 10.5.sp,
+                        lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 }
-                Text(
-                    text = "调参 ›",
-                    color = c.accent,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
             }
         }
     }

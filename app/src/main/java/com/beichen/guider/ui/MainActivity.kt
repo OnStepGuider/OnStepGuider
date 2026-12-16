@@ -2309,8 +2309,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /**
      * 太阳观测安全声明（最高优先级：一连上赤道仪就弹）：
      * 标题「警告」二字黄色；正文「永久失明」「不可逆损毁」红色加粗；
-     * 底部「取消」与「我已知晓，将严格遵守」两个按钮。
-     * 全局锁定：不可点外部/按返回键取消，只能点这两个按钮；关闭后执行 [onClosed]。
+     * 底部仅保留「我已知晓，将严格遵守」一个按钮（已删除「取消」）。
+     * 全局锁定：不可点外部/按返回键取消，只能点该确认按钮；关闭后执行 [onClosed]。
      */
     private fun showSolarSafetyWarning(onClosed: () -> Unit = {}) {
         val p = BeichenThemeState.currentPalette()
@@ -2358,9 +2358,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val dlg = AlertDialog.Builder(this)
             .setTitle(title)
             .setView(box)
-            // 全局锁定：点外部、按返回键都不能取消，只能点下面两个按钮
+            // 全局锁定：点外部、按返回键都不能取消，只能点「我已知晓」确认
             .setCancelable(false)
-            .setNegativeButton("取消", null)
             .setPositiveButton("我已知晓，将严格遵守", null)
             .create()
         solarWarningDialogShowing = true
@@ -2383,13 +2382,16 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_SITE_LOCATION) {
-            val granted = grantResults.isNotEmpty() &&
-                grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
-            if (granted && siteSyncAfterPermission) {
-                siteSyncAfterPermission = false
-                appendLog("定位权限已允许，继续一键定位同步")
-                lifecycleScope.launch { performSiteSync() }
-            } else if (!granted) {
+            // 不再只信 grantResults[0]：Android 12+ 同时申请 FINE+COARSE、国产 ROM、
+            // 「仅本次允许」等场景下回调数组可能不准，直接用 checkSelfPermission 重查真实状态。
+            val granted = hasSiteLocationPermission()
+            if (granted) {
+                appendLog("定位权限已授予（实际校验），继续一键定位同步")
+                if (siteSyncAfterPermission) {
+                    siteSyncAfterPermission = false
+                    lifecycleScope.launch { performSiteSync() }
+                }
+            } else {
                 siteSyncAfterPermission = false
                 toast("未授权定位，无法读取手机坐标")
             }

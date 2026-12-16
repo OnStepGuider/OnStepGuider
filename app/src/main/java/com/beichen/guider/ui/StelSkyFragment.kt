@@ -62,7 +62,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -1327,19 +1326,15 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                                     .padding(horizontal = 18.dp, vertical = 12.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Button(
-                                    onClick = { pendingDangerousGoto = null },
-                                    modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.buttonColors(containerColor = c.surfaceElevated)
-                                ) { Text("取消", color = c.textSecondary, fontSize = 12.sp) }
+                                // 已删除「取消」按钮：全局锁定窗只能点「我已知晓，风险自负」
                                 Button(
                                     onClick = {
                                         val t = target
                                         pendingDangerousGoto = null
                                         executeGoto(t)
                                     },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("我已知晓，风险自负", fontSize = 11.sp, maxLines = 2) }
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("我已知晓，风险自负", fontSize = 12.sp, maxLines = 2) }
                             }
                         }
                     }

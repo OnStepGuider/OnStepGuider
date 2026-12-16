@@ -38,8 +38,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -230,7 +228,6 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     private var portInput by mutableStateOf("9999")
     private var connecting by mutableStateOf(false)
     private var connectHint by mutableStateOf("")
-    private var infoPage by mutableIntStateOf(0) // 0=设备信息 6 卡 / 1=天球指向 6 卡
     private var mountLatReadout by mutableStateOf("N/A")
     private var mountLonReadout by mutableStateOf("N/A")
     private var mountDateReadout by mutableStateOf("N/A")
@@ -243,6 +240,8 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     private var settingsSheetOpen by mutableStateOf(false)
     private var keypadReq by mutableStateOf<KeypadRequest?>(null)
     private var confirmReq by mutableStateOf<ConfirmRequest?>(null)
+    // GOTO 速度卡片就地展开的调节面板
+    private var speedDialogOpen by mutableStateOf(false)
 
     private val deadCmds = HashMap<String, Int>()
     private var pollJob: Job? = null
@@ -1134,14 +1133,14 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    /** 设备信息标题行 + 2×3 现代大水印状态卡片（HorizontalPager 原生跟手左右滑 + 底部指示条点击切换） */
+    /** 实时天球指向：2×3 现代大水印状态卡片。
+     *  设备信息 6 卡（经度/纬度/日期/时间/停放/跟踪）已按用户要求删除，不再占用主页面。
+     *  GOTO 速度卡片点击展开直接的速度调节面板；回零位卡片点击直接下发 :hC#。
+     */
     @Composable
     private fun MountDeviceInfoSection(compact: Boolean) {
         val c = Beichen.colors
         val cardH = if (compact) 82.dp else 90.dp
-        val pagerState = rememberPagerState(initialPage = infoPage, pageCount = { 2 })
-        val scope = rememberCoroutineScope()
-        infoPage = pagerState.currentPage
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -1150,7 +1149,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = if (pagerState.currentPage == 0) "设备信息" else "实时天球指向",
+                    text = "实时天球指向",
                     color = c.textPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1178,159 +1177,96 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 )
             }
 
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier.fillMaxWidth(),
-                pageSpacing = 12.dp,
-            ) { page ->
-                if (page == 0) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            WatermarkStatusCard(
-                                title = "经度",
-                                value = if (connected && mountLonReadout != "N/A") mountLonReadout else "N/A",
-                                watermarkText = if (lonEast) "E" else "W",
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
-                            )
-                            WatermarkStatusCard(
-                                title = "纬度",
-                                value = if (connected && mountLatReadout != "N/A") mountLatReadout else "N/A",
-                                watermarkText = if (latNorth) "N" else "S",
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            WatermarkStatusCard(
-                                title = "日期",
-                                value = if (connected && mountDateReadout != "N/A") mountDateReadout else "N/A",
-                                watermarkIcon = Icons.Rounded.CalendarToday,
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
-                            )
-                            WatermarkStatusCard(
-                                title = "时间",
-                                value = if (connected && mountTimeReadout != "N/A") mountTimeReadout else "N/A",
-                                watermarkIcon = Icons.Rounded.Schedule,
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            WatermarkStatusCard(
-                                title = "停放",
-                                value = when {
-                                    !connected -> "N/A"
-                                    parked -> "已停放"
-                                    else -> "未停放"
-                                },
-                                watermarkText = "P",
-                                highlighted = connected && parked,
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { openAdvancedSettings(NavTab.HOME_PARK) },
-                            )
-                            WatermarkStatusCard(
-                                title = "跟踪",
-                                value = when {
-                                    !connected -> "N/A"
-                                    slewing -> "GOTO 中"
-                                    tracking -> "$trackingRateText 跟踪"
-                                    else -> "已停止"
-                                },
-                                watermarkIcon = Icons.Rounded.PlayArrow,
-                                highlighted = connected && tracking,
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { toggleTrackingQuick() },
-                            )
-                        }
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            WatermarkStatusCard(
-                                title = "赤经 RA",
-                                value = if (connected && raText != "—") raText else "N/A",
-                                watermarkText = "RA",
-                                highlighted = connected && raText != "—",
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { refreshAllManually() },
-                            )
-                            WatermarkStatusCard(
-                                title = "赤纬 DEC",
-                                value = if (connected && decText != "—") decText else "N/A",
-                                watermarkText = "DE",
-                                highlighted = connected && decText != "—",
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { refreshAllManually() },
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            WatermarkStatusCard(
-                                title = "高度 ALT",
-                                value = if (connected && altText != "—") altText else "N/A",
-                                watermarkText = "AL",
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { refreshAllManually() },
-                            )
-                            WatermarkStatusCard(
-                                title = "方位 AZ",
-                                value = if (connected && azText != "—") azText else "N/A",
-                                watermarkText = "AZ",
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { refreshAllManually() },
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            WatermarkStatusCard(
-                                title = "GOTO 速度",
-                                value = if (connected && speedPreset in 1..5) presetName(speedPreset) else "N/A",
-                                watermarkIcon = Icons.Rounded.Speed,
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { openAdvancedSettings(NavTab.SITE_STATUS) },
-                            )
-                            WatermarkStatusCard(
-                                title = "限位 / 配件",
-                                value = "天顶 ${overheadInput}° · 调焦 $focusPos",
-                                watermarkIcon = Icons.Rounded.Tune,
-                                height = cardH,
-                                modifier = Modifier.weight(1f),
-                                onClick = { openAdvancedSettings(NavTab.MERIDIAN_LIMITS) },
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 底部两格页码指示条（对齐参考图：支持点击在「设备信息 / 实时天球指向」间平滑切换）
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                listOf(0, 1).forEach { idx ->
-                    val active = pagerState.currentPage == idx
-                    Box(
-                        modifier = Modifier
-                            .width(if (active) 22.dp else 10.dp)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) c.accent else c.textMuted.copy(alpha = 0.45f))
-                            .clickable { scope.launch { pagerState.animateScrollToPage(idx) } }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    WatermarkStatusCard(
+                        title = "赤经 RA",
+                        value = if (connected && raText != "—") raText else "N/A",
+                        watermarkText = "RA",
+                        highlighted = connected && raText != "—",
+                        height = cardH,
+                        modifier = Modifier.weight(1f),
+                        onClick = { refreshAllManually() },
                     )
+                    WatermarkStatusCard(
+                        title = "赤纬 DEC",
+                        value = if (connected && decText != "—") decText else "N/A",
+                        watermarkText = "DE",
+                        highlighted = connected && decText != "—",
+                        height = cardH,
+                        modifier = Modifier.weight(1f),
+                        onClick = { refreshAllManually() },
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    WatermarkStatusCard(
+                        title = "高度 ALT",
+                        value = if (connected && altText != "—") altText else "N/A",
+                        watermarkText = "AL",
+                        height = cardH,
+                        modifier = Modifier.weight(1f),
+                        onClick = { refreshAllManually() },
+                    )
+                    WatermarkStatusCard(
+                        title = "方位 AZ",
+                        value = if (connected && azText != "—") azText else "N/A",
+                        watermarkText = "AZ",
+                        height = cardH,
+                        modifier = Modifier.weight(1f),
+                        onClick = { refreshAllManually() },
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // GOTO 速度：点击展开直接的速度调节面板，不再跳转高级设置
+                    WatermarkStatusCard(
+                        title = "GOTO 速度",
+                        value = if (connected && speedPreset in 1..5) presetName(speedPreset) else "N/A",
+                        watermarkIcon = Icons.Rounded.Speed,
+                        height = cardH,
+                        modifier = Modifier.weight(1f),
+                        onClick = { speedDialogOpen = true },
+                    )
+                    // 回零位：点击直接下发 :hC#（机械 Home），不再跳转高级设置
+                    WatermarkStatusCard(
+                        title = "回零位",
+                        value = if (connected) "回机械 Home" else "N/A",
+                        watermarkIcon = Icons.Rounded.Home,
+                        height = cardH,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            confirm(
+                                title = "移动到零位",
+                                message = "赤道仪将转回机械 Home 位置，请确认线缆无缠绕后继续。",
+                                danger = true,
+                            ) { fire(MountCmd.GOTO_HOME, "已执行：移动到零位") }
+                        },
+                    )
+                }
+
+                // GOTO 速度直达调节面板（就地展开，不跳高级设置）
+                if (speedDialogOpen) {
+                    BeichenCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        padding = PaddingValues(14.dp),
+                    ) {
+                        SectionHeader(
+                            title = "GOTO 速度",
+                            trailing = {
+                                Text(
+                                    text = speedNote,
+                                    color = c.textMuted,
+                                    style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                                )
+                            },
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        BeichenSegmentedControl(
+                            items = listOf("最快", "较快", "默认", "较慢", "最慢"),
+                            selectedIndex = (speedPreset - 1).coerceIn(-1, 4),
+                            onSelect = { idx -> setSpeed((idx + 1).toString()) },
+                            height = 38.dp,
+                        )
+                    }
                 }
             }
         }

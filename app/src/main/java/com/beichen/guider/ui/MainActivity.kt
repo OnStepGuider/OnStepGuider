@@ -341,11 +341,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val topBarH = dp(38)
         val dockH = if (isShortPortrait) dp(52) else dp(56)
 
-        // 悬浮顶栏安全边距（左右各自避让）
+        // 悬浮顶栏安全边距：顶栏在屏幕顶部，挖孔位于横屏左右侧边，二者不重叠。
+        // 若按左右挖孔 inset 让顶栏整体内缩，左侧会空一大截、右侧 STOP 被挤出屏幕，
+        // 所以顶栏左右一律用固定边距，只避让顶部安全区。
         (b.topBar.layoutParams as android.widget.FrameLayout.LayoutParams).apply {
             topMargin = topSafe
-            leftMargin = safeL
-            rightMargin = safeR
+            leftMargin = minH
+            rightMargin = minH
             height = topBarH
             b.topBar.layoutParams = this
         }
@@ -359,15 +361,16 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             b.portraitDock.layoutParams = this
         }
 
-        // 赤道仪页内容避让悬浮顶栏与底栏；导星、单反与星图保持 0 padding 真正铺满四周
+        // 赤道仪页内容只避让悬浮顶栏与底栏（上下），左右用固定边距：
+        // 挖孔在横屏左右侧边，若用 safeL/safeR 会让整块内容右移、左侧空一大截。
         val contentTopPad = topSafe + topBarH + dp(8)
         val contentBotPad = if (portrait) botSafe + dockH + dp(8) else botSafe
-        b.pageMountHost.setPadding(safeL, contentTopPad, safeR, contentBotPad)
+        b.pageMountHost.setPadding(minH, contentTopPad, minH, contentBotPad)
         b.pageDslrHost.setPadding(0, 0, 0, 0)
         b.pageSkyHost.setPadding(0, 0, 0, 0)
         b.mainBody.setPadding(0, 0, 0, 0)
 
-        val barWidth = (dm.widthPixels - safeL - safeR) / dm.density
+        val barWidth = (dm.widthPixels - 2 * minH) / dm.density
         val bar = consoleBarLayout(barWidth.toInt(), fontScale)
         val tightBar = !portrait && bar.compact
         b.tvBrandName.visibility = if (tightBar) View.GONE else View.VISIBLE
@@ -381,11 +384,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.tvLinkStatus.setPaddingRelative(pillPad, 0, pillPad, 0)
         b.btnTrackHold.setPaddingRelative(pillPad, 0, if (tightBar) pillPad else dp(7), 0)
         b.btnTrackHold.maxWidth = dp(if (tightBar) bar.trackWidth else 112)
-        val stopPad = dp(if (tightBar) 6 else 12)
+        val stopPad = dp(if (portrait) 12 else 6)
         b.btnPadStop.text = if (tightBar) "STOP" else "■ STOP"
         b.btnPadStop.setPaddingRelative(stopPad, 0, stopPad, 0)
         b.btnPadStop.layoutParams = b.btnPadStop.layoutParams.apply {
-            width = dp(if (tightBar) 62 else (33 + 35 * fontScale).toInt())
+            width = if (tightBar) dp(62) else 2 * stopPad + dp((9 + 35 * fontScale).toInt())
         }
 
         // 导星相机视窗：恒定铺满整个屏幕四周（绝不留边距）
@@ -1857,7 +1860,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             clearLivePreview()
 
             val iv = demoImage ?: android.widget.ImageView(this).apply {
-                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                // CENTER_CROP：等比放大铺满屏幕，避免 4:3 演示星场在宽屏左右留黑边；
+                // 与 ViewTransform.fit() 的 CENTER_CROP 映射一致，准星圈不错位。
+                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
                 setBackgroundColor(android.graphics.Color.BLACK)
             }.also {
                 b.previewBox.addView(it, 0, android.view.ViewGroup.LayoutParams(-1, -1))

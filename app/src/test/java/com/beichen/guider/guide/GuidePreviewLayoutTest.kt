@@ -29,7 +29,26 @@ class GuidePreviewLayoutTest {
             assertEquals(layout, "match_parent", layer.getAttribute("android:layout_width"))
             assertEquals(layout, "match_parent", layer.getAttribute("android:layout_height"))
             assertEquals(layout, layer, frame.parentNode)
-            assertEquals(layout, "fitCenter", frame.getAttribute("android:scaleType"))
+            assertEquals(layout, "centerCrop", frame.getAttribute("android:scaleType"))
+        }
+    }
+
+    @Test
+    fun panningCroppedPreviewNeverExposesTheBackingLayer() {
+        for ((w, h) in listOf(1920 to 864, 864 to 1920)) {
+            val view = ViewTransform().apply {
+                setFrame(640, 480)
+                setViewport(w, h)
+            }
+            view.pan(5000f, 5000f)
+            assertTrue(view.isIdentity)
+            view.applyZoom(2f, w / 2f, h / 2f)
+            view.pan(-10000f, -10000f)
+            assertEquals(-w.toFloat(), view.tx, 0.01f)
+            assertEquals(-h.toFloat(), view.ty, 0.01f)
+            view.pan(10000f, 10000f)
+            assertEquals(0f, view.tx, 0.01f)
+            assertEquals(0f, view.ty, 0.01f)
         }
     }
 
@@ -37,7 +56,10 @@ class GuidePreviewLayoutTest {
     fun guideCoordinatesRoundTripAcrossRotationsAndZoom() {
         val view = ViewTransform().apply { setFrame(640, 480) }
         view.setViewport(1920, 864)
-        assertEquals(384f, view.fit().left, 0.01f)
+        assertEquals(0f, view.fit().left, 0.01f)
+        assertEquals(-288f, view.fit().top, 0.01f)
+        assertEquals(96.0, view.toFrameY(0f), 0.01)
+        assertEquals(384.0, view.toFrameY(864f), 0.01)
         view.applyZoom(2f, 960f, 432f)
         view.pan(140f, -80f)
         for ((w, h) in listOf(864 to 1920, 1200 to 900, 1920 to 864)) {

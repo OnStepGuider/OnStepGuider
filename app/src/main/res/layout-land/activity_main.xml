@@ -53,7 +53,7 @@
                         android:id="@+id/liveFrame"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:scaleType="fitCenter" />
+                        android:scaleType="centerCrop" />
                 </FrameLayout>
 
                 <com.beichen.guider.guide.OverlayView
@@ -616,11 +616,11 @@
             android:id="@+id/btnPadStop"
             android:layout_width="wrap_content"
             android:layout_height="34dp"
-            android:layout_marginStart="8dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_stop_pill"
             android:gravity="center"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
             android:text="■ STOP"
             android:textColor="@color/danger"
             android:textSize="11sp"

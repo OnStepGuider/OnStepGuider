@@ -946,7 +946,15 @@ fun Activity.configureAstroWindow(
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         window.isNavigationBarContrastEnforced = false
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    // 挖孔屏横屏时挖孔位于左右「长边」。SHORT_EDGES 只准延伸到上下短边，
+    // 左右长边的挖孔区会被系统强制留黑——这正是挖孔屏左侧那条擦不掉的黑带。
+    // ALWAYS(API30+) 允许内容延伸到所有挖孔边，画面/UI 才能真正铺满全屏。
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES

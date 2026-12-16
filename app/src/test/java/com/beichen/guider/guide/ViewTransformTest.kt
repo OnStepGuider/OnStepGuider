@@ -26,17 +26,21 @@ class ViewTransformTest {
     }
 
     @Test
-    fun letterboxedFrameMapsInsideBlackBars() {
-        // 640×480 (4:3) 放进 960×540 (16:9)：高度满，宽度只有 720，左右各留 120
+    fun croppedFrameFillsViewportWithoutBlackBars() {
+        // 640×480 (4:3) 铺进 960×540 (16:9)：CENTER_CROP 宽度满屏、高度放大裁掉上下。
+        // 缩放比取 max(960/640=1.5, 540/480=1.125)=1.5，画面 960×720，left=0、top=-90。
         val t = ViewTransform().apply {
             setViewport(960, 540)
             setFrame(640, 480)
         }
         val f = t.fit()
-        assertEquals(120f, f.left, 1e-3f)
-        assertEquals(720f, f.w, 1e-3f)
-        assertEquals(120f, t.toViewX(0.0), 1e-3f)
-        assertEquals(840f, t.toViewX(640.0), 1e-3f)
+        assertEquals(0f, f.left, 1e-3f)
+        assertEquals(-90f, f.top, 1e-3f)
+        assertEquals(960f, f.w, 1e-3f)
+        assertEquals(720f, f.h, 1e-3f)
+        // 左右两端刚好贴住视口，不再有黑边
+        assertEquals(0f, t.toViewX(0.0), 1e-3f)
+        assertEquals(960f, t.toViewX(640.0), 1e-3f)
     }
 
     @Test

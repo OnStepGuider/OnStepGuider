@@ -369,6 +369,11 @@
       lastPhoneLookMs = now;
       lastAppliedAz = v.azimuthDeg;
       lastAppliedAlt = v.altitudeDeg;
+      // 【手机跟随图标跟手修复】视角刚被 lookAt 改变，赤道仪指向在屏幕上的投影位置
+      // 也随之改变，必须立刻同步望远镜图标。此前图标只靠 Kotlin setMount 的 1.2s
+      // 轮询驱动，表现为"星图流畅但图标 1 秒跳一次"。publishMountOverlay 内部已有
+      // 16ms 节流 + DOM 写入去重（位置没变就不碰 DOM），每帧调用开销可忽略。
+      publishMountOverlay(false);
       return true;
     } catch (e) { return false; }
   }
@@ -1110,12 +1115,14 @@
                   publishCompass(false);
                   // 跟随（手机/赤道仪）时视线连续转动：选中框与梅西耶圈此时既看不清、
                   // 又要在每帧做多次跨 WASM 变换，跳过它们，把性能留给星图本身。
-                  // 望远镜图标必须保留跟随，否则用户看不到赤道仪指向落在哪。
                   if (!followPhone && !followMount) {
                     publishSelectionFromEngine(false);
                     publishMessier(false);
                   }
-                  if (!followPhone) publishMountOverlay(false);
+                  // 望远镜图标必须始终跟随（含手机姿态跟随），否则用户看不到赤道仪指向
+                  // 落在哪、或图标退化成只靠 1.2s 轮询驱动而"1 秒跳一次"。
+                  // 函数内部 16ms 节流 + DOM 去重，跟随时每帧调用也不会拖慢星图。
+                  publishMountOverlay(false);
                 });
               });
             } catch (e) {}

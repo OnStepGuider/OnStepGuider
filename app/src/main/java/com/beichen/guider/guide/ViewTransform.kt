@@ -1,18 +1,19 @@
 package com.beichen.guider.guide
 
 import kotlin.math.abs
-import kotlin.math.min
+import kotlin.math.max
 
 /**
  * 相机画面的「缩放 + 平移」变换（双指缩放、双指拖动）。
  *
  * 坐标系约定：
- *  - 每帧按等比缩放居中放在控件里（FIT_CENTER），得到 fit 矩形（未缩放时的画面矩形）；
+ *  - 每帧按等比放大铺满控件（CENTER_CROP），得到 fit 矩形（未缩放时的画面矩形，
+ *    left/top 为负表示画面溢出被裁掉的部分）；这样宽屏下画面铺满四周，不留黑边；
  *  - 屏幕上一点 = (fit.left + fx*fit.w/frameW) * scale + tx，y 同理；
  *    这跟「把 ImageView 的 pivot 设成 (0,0)、再 setScale/translation」完全一致，
  *    所以叠加层和画面视图用的是同一套数字，缩放到哪，星点圈就画到哪。
  *  - 缩放以双指焦点为中心（焦点下的像素不动）；
- *  - 平移有边界：画面比视口小的方向自动居中，比视口大时不许拖出黑边。
+ *  - 平移有边界：CENTER_CROP 下画面始终不小于视口，不许拖出黑边。
  *
  * 纯几何、不依赖 Android，方便单测（ViewTransformTest）。
  */
@@ -37,7 +38,7 @@ class ViewTransform {
     val maxScale = 10f
     val minScale = 1f
 
-    /** 未缩放时的等比居中矩形（控件坐标） */
+    /** 未缩放时的等比铺满矩形（控件坐标；left/top 可为负，表示溢出被裁掉的部分） */
     data class Fit(val left: Float, val top: Float, val w: Float, val h: Float)
 
     fun setViewport(w: Int, h: Int) {
@@ -60,7 +61,9 @@ class ViewTransform {
     fun fit(): Fit {
         if (viewW <= 0 || viewH <= 0) return Fit(0f, 0f, 0f, 0f)
         if (frameW <= 0 || frameH <= 0) return Fit(0f, 0f, viewW.toFloat(), viewH.toFloat())
-        val s = min(viewW.toFloat() / frameW, viewH.toFloat() / frameH)
+        // CENTER_CROP：取较大缩放比，画面等比放大到铺满控件，多出的部分居中裁掉。
+        // left/top 因此可能是负数（画面边缘落在控件之外），这正是「铺满、无黑边」的映射。
+        val s = max(viewW.toFloat() / frameW, viewH.toFloat() / frameH)
         val w = frameW * s
         val h = frameH * s
         return Fit((viewW - w) / 2f, (viewH - h) / 2f, w, h)

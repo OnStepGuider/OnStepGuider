@@ -13,11 +13,12 @@ import android.view.ViewConfiguration
 import com.beichen.guider.ui.theme.BeichenColors
 import com.beichen.guider.ui.theme.toAndroidInt
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
 
 /**
  * 相机画面上的叠加层：中心十字、检出的星点、当前锁定的导星目标。
- * 相机画面是等比缩放 + 居中留边的，所以这里按同样的规则做坐标映射，
+ * 相机画面是等比放大铺满（CENTER_CROP）的，所以这里按同样的规则做坐标映射，
  * 保证圈住的星点和画面上看到的一致；画面被双指缩放/拖动后，映射跟着 [ViewTransform] 一起变。
  *
  * 触摸分工（和 PHD2 一样：单指点是点星，双指是让画面看得更清）：
@@ -320,12 +321,12 @@ class OverlayView @JvmOverloads constructor(
         }
     }
 
-    /** 等比缩放后的有效画面区域（和 FIT_CENTER 的居中留边一致） */
+    /** 等比放大铺满后的有效画面区域（和 CENTER_CROP 一致；left/top 可为负） */
     private fun contentRect(): RectF {
         val vw = width.toFloat()
         val vh = height.toFloat()
         if (frameW <= 0 || frameH <= 0) return RectF(0f, 0f, vw, vh)
-        val scale = min(vw / frameW, vh / frameH)
+        val scale = max(vw / frameW, vh / frameH)
         val w = frameW * scale
         val h = frameH * scale
         val left = (vw - w) / 2f

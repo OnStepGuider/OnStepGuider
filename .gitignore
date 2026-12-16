@@ -20,3 +20,6 @@
 
 # 图标生成中间原图（不入库）
 /generated-images/
+
+# WorkBuddy 会话数据文件（不入库）
+/*.miora

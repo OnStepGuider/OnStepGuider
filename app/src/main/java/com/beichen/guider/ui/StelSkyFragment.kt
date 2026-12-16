@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.os.Bundle
 import android.util.Log
+import java.util.concurrent.atomic.AtomicReference
 import android.widget.FrameLayout
 import android.view.LayoutInflater
 import android.view.View
@@ -20,12 +21,18 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,6 +53,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -62,6 +70,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -72,8 +81,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.onstep.MountCmd
 import com.beichen.guider.sky.HipsTileCache
 import com.beichen.guider.sky.SkyMath
+import com.beichen.guider.sky.PhoneAttitudeSource
 import com.beichen.guider.ui.components.BeichenTabPage
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
@@ -112,6 +123,15 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private val hipsCache: HipsTileCache by lazy {
         val ctx = requireContext().applicationContext
         HipsTileCache.create(java.io.File(ctx.filesDir, HipsTileCache.CACHE_DIR_NAME))
+    }
+    /** 手机姿态跟随的旋转矢量传感器源。 */
+    private val phoneAttitude: PhoneAttitudeSource by lazy {
+        PhoneAttitudeSource(requireContext().applicationContext)
+    }
+    /** 传感器回调只写最新值；星图 JS 自己按帧来取，避免 20Hz 跨桥调用 WebView。 */
+    private val latestPhoneAttitude = AtomicReference<Triple<Double, Double, Long>?>(null)
+    private val phoneAttitudeCallback: (Double, Double, Long) -> Unit = { az, alt, utcMs ->
+        latestPhoneAttitude.set(Triple(az, alt, utcMs))
     }
 
     // ---- 引擎状态 ----
@@ -155,17 +175,19 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     // ---- HUD 交互 ----
     private var followMount by mutableStateOf(false)
+    private var followPhone by mutableStateOf(false)
+    // 手机跟随刷新率固定为省电档（最流畅）——开关已按用户要求移除。
+    private var phoneAttitudeAvailable by mutableStateOf(true)
     private var nightVision by mutableStateOf(false)
     private var settingsOpen by mutableStateOf(false)
-    // 用户要求：打开 APP 时这些叠加层全部默认关闭。
+    // 用户指定默认：赤道坐标系/子午圈/地景/深空影像开，星座连线/大气层/地平坐标关。
     private var showConstellationLines by mutableStateOf(false)
     private var showAtmosphere by mutableStateOf(false)
-    private var showEquatorialGrid by mutableStateOf(false)
+    private var showEquatorialGrid by mutableStateOf(true)
     private var showHorizontalGrid by mutableStateOf(false)
-    private var showMeridian by mutableStateOf(false)
-    private var showLandscape by mutableStateOf(false)
-    private var showMessier by mutableStateOf(false)
-    private var showDss by mutableStateOf(false)
+    private var showMeridian by mutableStateOf(true)
+    private var showLandscape by mutableStateOf(true)
+    private var showDss by mutableStateOf(true)
     private var searchOpen by mutableStateOf(false)
     private var searchQuery by mutableStateOf("")
     private var searchResults by mutableStateOf<List<SkyHit>>(emptyList())
@@ -173,7 +195,15 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private var searchSeq = 0
     private var selected by mutableStateOf<SkyHit?>(null)
     private var gotoBusy = false
+    // 赤道仪物理转动中（:D 查询）。gotoBusy 只在发命令那一瞬为 true，
+    // 真正的 GOTO  slew 会持续数秒；按钮"GOTO 中…"用这个状态驱动。
+    private var slewing by mutableStateOf(false)
+    private var gotoCmdAtMs = 0L   // 上次下发 GOTO 的时刻，供 demo 模式下 :D 不可用时兜底
     private var toastText by mutableStateOf("")
+    // GOTO 太阳等危险目标：先弹二次确认，用户确认风险后才真正下发。
+    private var pendingDangerousGoto by mutableStateOf<SkyHit?>(null)
+    // 用户自定义的望远镜名称（显示在星图望远镜图标下方，与图标一体）。
+    private var telescopeName by mutableStateOf("望远镜")
 
     private var tabVisible = false
     private var hostStarted = false
@@ -203,11 +233,21 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         super.onStart()
         hostStarted = true
         syncPolling()
+        // 回到前台时若手机跟随仍处于开启状态，恢复传感器（onStop 时已注销）。
+        if (followPhone && phoneAttitude.available) {
+            latestPhoneAttitude.set(null)
+            evalSky("BeichenSky.setPhoneFollow(true);")
+            val ok = phoneAttitude.start(latDeg, lonDeg, phoneAttitudeCallback)
+            Log.i(TAG, "onStart restore phone follow: $ok (${phoneAttitude.sensorLabel})")
+        }
     }
 
     override fun onStop() {
         hostStarted = false
         syncPolling()
+        // 退到后台注销传感器省电；followPhone 状态保留，回前台自动恢复。
+        phoneAttitude.stop()
+        latestPhoneAttitude.set(null)
         super.onStop()
     }
 
@@ -227,6 +267,24 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         return false
     }
 
+    /** 关闭星图界面：收起内部弹窗、停掉跟随与传感器，切回导星主页。 */
+    private fun closeSkyChart() {
+        siteSetupOpen = false
+        searchOpen = false
+        settingsOpen = false
+        selected = null
+        pendingDangerousGoto = null
+        if (followPhone) stopPhoneFollowInternal()
+        if (followMount) {
+            followMount = false
+            evalSky("BeichenSky.setFollowMount(false);")
+        }
+        val activity = requireActivity()
+        if (activity is MainActivity) {
+            activity.selectTab(com.beichen.guider.ui.components.BeichenTab.GUIDER, animate = true)
+        }
+    }
+
     private fun effectiveVisible() = tabVisible || !embedded
 
     /** 仅可调试包打开 WebView 远程调试与详细日志，正式包保持安静。 */
@@ -240,11 +298,24 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         pollJob = null
         if (!hostStarted || !effectiveVisible()) return
         pollJob = lifecycleScope.launch {
+            var loopCount = 0
             while (isActive) {
+                // GOTO 发指令的瞬间跳过读位置，避免与 :Sr/:Sd/:MS 插队；其余时刻都要刷新，
+                // 这样跟随赤道仪开启时，GOTO 转动过程中星图能实时跟着望远镜转。
                 if (!gotoBusy) refreshMount()
-                // 自动模式下持续把设备当前时间推送给星图，保证星空随时间流动。
-                if (timeAuto && engineReady) evalSky("BeichenSky.setTime(${System.currentTimeMillis()});")
-                delay(1200)
+                // 时间推送：setTime 会让引擎重算全部天体位置，是较重的操作。
+                // 跟随赤道仪时轮询约 150ms 一轮，若每轮都推会明显拖慢渲染；
+                // 星空在几秒内肉眼几乎无变化，跟随时降到约 2 秒一次即可，视觉零差异。
+                val timeGapLoops = if (followMount) 13 else 1
+                if (timeAuto && engineReady && loopCount % timeGapLoops == 0) {
+                    evalSky("BeichenSky.setTime(${System.currentTimeMillis()});")
+                }
+                loopCount++
+                // 【GOTO 跟随流畅度】跟随赤道仪时提高到约 150ms 一轮高频采样：
+                // JS 侧 setMount 用 lookAt(v, 0.26s) 在采样间隔内做逐帧插值，
+                // 把离散的位置跳变变成连续平滑运动，接近手滑动星图的流畅感。
+                // 未跟随时低频省电，只更新望远镜位置标记。
+                delay(if (followMount) 150L else 1200L)
             }
         }
     }
@@ -257,6 +328,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         lonDeg = p.getFloat(KEY_LON, 116.4074f).toDouble()
         timeAuto = p.getBoolean(KEY_TIME_AUTO, true)
         timeMillis = p.getLong(KEY_TIME_MILLIS, 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
+        telescopeName = p.getString(KEY_SCOPE_NAME, null)?.takeIf { it.isNotBlank() } ?: "望远镜"
         siteLatText = "%.5f".format(latDeg)
         siteLonText = "%.5f".format(lonDeg)
         siteDateText = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(timeMillis))
@@ -273,7 +345,15 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             .putBoolean(KEY_SETUP_DONE, true)
             .putBoolean(KEY_TIME_AUTO, timeAuto)
             .putLong(KEY_TIME_MILLIS, timeMillis)
+            .putString(KEY_SCOPE_NAME, telescopeName)
             .apply()
+    }
+
+    /** 用固定省电档配置下发给 JS 引擎（最流畅），引擎就绪时调用一次。 */
+    private fun applyFollowRate() {
+        // 引擎未就绪时 window.BeichenSky 尚未定义，直接调用会抛 ReferenceError；onReady 会补下发。
+        if (!engineReady) return
+        evalSky("BeichenSky.setPhoneFollowRate(${FOLLOW_RATE_MS[0]},${FOLLOW_RATE_DEG[0]});")
     }
 
     /** 一键同步：用设备最后已知定位 + 设备当前时间，并立即写入星图引擎。 */
@@ -342,10 +422,30 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             return
         }
         try {
-            Core.client.cmd(":GR", 900).trim().let { SkyMath.parseHms(it) }?.let { mountRa = it * 15.0 }
-            Core.client.cmd(":GD", 900).trim().let { SkyMath.parseDms(it) }?.let { mountDec = it }
-            if (followMount && mountRa.isFinite() && mountDec.isFinite()) {
+            // 【单位修复】:GR 返回 HH:MM:SS（小时），parseHms 也返回小时；
+            // JS 的 setMount(raHours, decDeg) 同样收小时。之前这里 ×15 变成度，
+            // 传给 JS 后又被当小时解析，赤经放大 15 倍，望远镜标记被投影到视场背后而永远不显示。
+            val raReply = Core.client.cmd(":GR", 900).trim().trimEnd('#')
+            val decReply = Core.client.cmd(":GD", 900).trim().trimEnd('#')
+            SkyMath.parseHms(raReply)?.let { mountRa = it }
+            SkyMath.parseDms(decReply)?.let { mountDec = it }
+            // 始终推送当前指向：JS 侧 setMount 会更新望远镜位置标记，
+            // 且仅在 followMount 开启时才 lookAt 转动视角。这样不跟随时也能看到望远镜在哪。
+            if (mountRa.isFinite() && mountDec.isFinite()) {
                 evalSky("BeichenSky.setMount($mountRa,$mountDec);")
+            }
+            // 用 :D（IS_MOVING）检测赤道仪是否仍在物理转动，驱动"GOTO 中…"按钮状态。
+            // OnStep :D 返回 '0'/'N'/'n' 表示停止，其余（如 '1'）表示正在移动。
+            val d = try { Core.client.cmd(":D", 500).trim().trimEnd('#') } catch (e: Exception) { "" }
+            val moving = d.isNotEmpty() && d != "0" && !d.equals("N", true) && !d.equals("n", true)
+            if (moving) {
+                if (!slewing) slewing = true
+            } else if (slewing) {
+                // demo 模式 :D 为空：用 2.5s 兜底，避免按钮一直亮"GOTO 中"
+                if (gotoCmdAtMs == 0L || System.currentTimeMillis() - gotoCmdAtMs > 2500L) {
+                    slewing = false
+                    gotoCmdAtMs = 0L
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -355,7 +455,12 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     private fun evalSky(script: String) {
-        webView?.evaluateJavascript(script, null)
+        val wv = webView ?: return
+        // 引擎可能正在 reload：Kotlin 的 engineReady 还是上次的值，但 JS 上下文已重建、
+        // window.BeichenSky 尚未挂载。对 BeichenSky 调用统一加 typeof 守卫，避免 ReferenceError。
+        val safe = if (script.startsWith("BeichenSky."))
+            "if(typeof BeichenSky!=='undefined'){$script}" else script
+        wv.evaluateJavascript(safe, null)
     }
 
     private fun applySite() {
@@ -369,6 +474,49 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         evalSky("BeichenSky.setAtmosphereVisible($showAtmosphere);")
         evalSky("BeichenSky.setLandscapeVisible($showLandscape);")
         evalSky("BeichenSky.setDssVisible($showDss);")
+    }
+
+    /** 开启手机姿态跟随：注册传感器，持续把设备指向推给星图引擎。 */
+    private fun startPhoneFollow() {
+        if (!phoneAttitude.available) {
+            phoneAttitudeAvailable = false
+            showToast("此设备没有方向传感器，无法使用手机跟随")
+            followPhone = false
+            evalSky("BeichenSky.setPhoneFollow(false);")
+            return
+        }
+        // 与赤道仪跟随互斥，避免两个视角源抢光轴。
+        if (followMount) {
+            followMount = false
+            evalSky("BeichenSky.setFollowMount(false);")
+        }
+        latestPhoneAttitude.set(null)
+        val started = phoneAttitude.start(latDeg, lonDeg, phoneAttitudeCallback)
+        if (!started) {
+            showToast("方向传感器启动失败")
+            followPhone = false
+            evalSky("BeichenSky.setPhoneFollow(false);")
+            return
+        }
+        followPhone = true
+        evalSky("BeichenSky.setPhoneFollow(true);")
+        showToast("手机跟随已开：转动手机，星图实时跟随；手动拖动星图会自动退出")
+    }
+
+    /** 关闭手机姿态跟随并注销传感器。 */
+    private fun stopPhoneFollowInternal() {
+        phoneAttitude.stop()
+        latestPhoneAttitude.set(null)
+        followPhone = false
+    }
+
+    fun togglePhoneFollow() {
+        if (followPhone) {
+            stopPhoneFollowInternal()
+            evalSky("BeichenSky.setPhoneFollow(false);")
+        } else {
+            startPhoneFollow()
+        }
     }
 
     // ---- JS 桥：引擎 -> Kotlin ----
@@ -385,7 +533,10 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 applySite()
                 evalSky("BeichenSky.setFov($fovDeg);")
                 evalSky("BeichenSky.setNightVision($nightVision);")
-                evalSky("BeichenSky.setMessierVisible($showMessier);")
+                evalSky("BeichenSky.setScopeName(${jsQuote(telescopeName)});")
+                applyFollowRate()
+                // 梅西耶圈已按用户要求移除开关，JS 侧默认关闭，这里再显式确保一次。
+                evalSky("BeichenSky.setMessierVisible(false);")
                 applySkyAppearance()
                 evalSky("BeichenSky.requestView();")
                 // 引擎加载较慢时用户可能已经输入了搜索词；ready 后补搜一次，
@@ -470,6 +621,23 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         fun onFollowMountChanged(value: String) {
             val on = value.equals("true", ignoreCase = true)
             requireActivity().runOnUiThread { followMount = on }
+        }
+
+        /** JS 渲染循环主动拉取最新姿态：az,alt,utcMs；没有新数据时返回空串。 */
+        @JavascriptInterface
+        fun getPhoneAttitude(): String {
+            val v = latestPhoneAttitude.get() ?: return ""
+            return "${v.first},${v.second},${v.third}"
+        }
+
+        /** JS 侧因用户拖动/传感器超时而自动停止手机跟随时，同步状态并注销传感器。 */
+        @JavascriptInterface
+        fun onPhoneFollowChanged(value: String) {
+            val on = value.equals("true", ignoreCase = true)
+            requireActivity().runOnUiThread {
+                if (followPhone && !on) stopPhoneFollowInternal()
+                followPhone = on
+            }
         }
 
         @JavascriptInterface
@@ -577,12 +745,13 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 path.endsWith(".webp") -> "image/webp"
                 path.endsWith(".jpg") -> "image/jpeg"
                 path.endsWith(".dat") || path.endsWith(".txt") || path.endsWith(".eph") || path.endsWith(".utf8") -> "text/plain"
+                path.endsWith(".ttf") -> "font/ttf"
                 else -> "application/octet-stream"
             }
             // 二进制资源不能带 charset，否则 WebAssembly.instantiateStreaming 可能拒绝
             // application/wasm; charset=utf-8 这类 Content-Type。
             val binary = mime == "application/wasm" || mime == "application/octet-stream" ||
-                mime.startsWith("image/")
+                mime.startsWith("image/") || mime.startsWith("font/")
             val encoding = if (binary) null else "utf-8"
             val headers = mapOf(
                 "Content-Length" to bytes.size.toString(),
@@ -599,6 +768,9 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     override fun onDestroyView() {
+        phoneAttitude.stop()
+        latestPhoneAttitude.set(null)
+        followPhone = false
         webView?.let { wv ->
             wv.parent?.let { (it as? ViewGroup)?.removeView(wv) }
             wv.destroy()
@@ -671,6 +843,12 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    /** 太阳是危险目标：必须二次确认，否则直视/成像会烧毁设备并永久失明。 */
+    private fun isDangerousSun(name: String): Boolean {
+        val n = name.trim().lowercase()
+        return n == "太阳" || n == "sun" || n == "sol" || n == "the sun"
+    }
+
     private fun requestGoto(hit: SkyHit) {
         // 无论赤道仪是否连接，点搜索结果都先把目标放到屏幕中央。
         centerOnSky(hit)
@@ -679,22 +857,80 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             showToast("已居中 ${hit.name}；连接赤道仪后可 GOTO")
             return
         }
+        // 危险目标（太阳）先弹二次确认，用户点「我已经了解风险」后才真正下发 GOTO。
+        if (isDangerousSun(hit.name)) {
+            pendingDangerousGoto = hit
+            return
+        }
+        executeGoto(hit)
+    }
+
+    /** 真正下发 GOTO 命令，并把 :MS 返回码翻译成可执行的中文提示。 */
+    private fun executeGoto(hit: SkyHit) {
         lifecycleScope.launch {
             gotoBusy = true
             try {
-                val raCmd = ":Sr" + SkyMath.raToHms(hit.ra)
+                // 【单位修复】SkyHit.ra 来自星图搜索/选中，单位是「小时」；
+                // SkyMath.raToHms() 的入参按 SkyMath 全局约定是「度」。之前直接传小时，
+                // 函数内部又 /15，导致发给赤道仪的赤经只有真实值的 1/15，
+                // 赤道仪因此把目标算到地平线下并返回 :MS=1。这里必须 ×15。
+                val raCmd = ":Sr" + SkyMath.raToHms(hit.ra * 15.0)
                 val decCmd = ":Sd" + SkyMath.decToDms(hit.dec)
                 val r1 = safeCmd(raCmd)
                 val r2 = safeCmd(decCmd)
+                Log.d(TAG, "GOTO ${hit.name}: raHours=${hit.ra}, decDeg=${hit.dec}, $raCmd -> $r1, $decCmd -> $r2")
                 if (r1 == "0" || r2 == "0") {
-                    showToast("固件拒绝坐标：RA=$r1 Dec=$r2")
+                    showToast("GOTO ${hit.name}：失败，原因：固件拒绝坐标输入（$raCmd / $decCmd）")
                     return@launch
                 }
                 val r3 = safeCmd(":MS", 2000)
-                showToast("GOTO ${hit.name}：$r3")
+                Log.d(TAG, "GOTO ${hit.name}: :MS -> $r3")
+                // GOTO 真正启动后点亮"GOTO 中…"状态，由 refreshMount 的 :D 检测在到位后清除。
+                if (MountCmd.gotoResult(r3 ?: "") == MountCmd.GotoResult.STARTED) {
+                    gotoCmdAtMs = System.currentTimeMillis()
+                    slewing = true
+                }
+                showToast(interpretGotoResult(hit, r3))
             } finally {
                 gotoBusy = false
             }
+        }
+    }
+
+    /**
+     * 把赤道仪 :MS 返回码翻译成用户能看懂的结果：
+     * 成功 / 失败+原因（目标在地平线下 / 超出高度角限制 / 未知）。
+     */
+    private fun interpretGotoResult(hit: SkyHit, raw: String?): String {
+        val name = hit.name
+        if (raw == null) return "GOTO $name：失败，原因：未知（赤道仪无应答）"
+        val result = MountCmd.gotoResult(raw)
+        val code = raw.trim().trimEnd('#')
+        return when (result) {
+            MountCmd.GotoResult.STARTED -> "GOTO $name：成功"
+            MountCmd.GotoResult.BELOW_HORIZON -> {
+                // 【关键修正】错误码 1 只表示「赤道仪认为目标低于地平限位」，
+                // 不能直接等同于「目标真的在地平线下」。先按星图站点/时间算一次实际高度：
+                // 只有实际高度 < 0 才报「目标在地平线下」；否则说明是赤道仪侧
+                // 时间/地点/限位设置不一致，给出可执行的排查提示。
+                val now = if (timeAuto) System.currentTimeMillis() else timeMillis
+                val alt = SkyMath.altAz(hit.ra * 15.0, hit.dec,
+                    SkyMath.localSiderealHours(now, lonDeg), latDeg).first
+                if (alt < 0.0) {
+                    "GOTO $name：失败，原因：目标在地平线下（${"%.1f".format(alt)}°）"
+                } else {
+                    "GOTO $name：失败，赤道仪拒绝（代码 1）；星图计算高度 ${"%.1f".format(alt)}° 在地平线上，" +
+                        "请检查赤道仪时间/地点与地平限位设置"
+                }
+            }
+            MountCmd.GotoResult.OVERHEAD, MountCmd.GotoResult.LIMIT_ERROR ->
+                "GOTO $name：失败，原因：目标超出高度角限制（代码 $code）"
+            MountCmd.GotoResult.GOTO_IN_PROGRESS -> "GOTO $name：失败，原因：赤道仪正在执行其它 GOTO（代码 $code）"
+            MountCmd.GotoResult.STANDBY -> "GOTO $name：失败，原因：赤道仪待机中（代码 $code）"
+            MountCmd.GotoResult.PARKED -> "GOTO $name：失败，原因：赤道仪已停放（代码 $code）"
+            MountCmd.GotoResult.HARDWARE_FAULT -> "GOTO $name：失败，原因：赤道仪硬件故障（代码 $code）"
+            MountCmd.GotoResult.ALREADY_MOVING -> "GOTO $name：失败，原因：赤道仪正在移动（代码 $code）"
+            else -> "GOTO $name：失败，原因：未知（返回码 $code）"
         }
     }
 
@@ -703,6 +939,17 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) { null }
+
+    /** 停止 GOTO：OnStep :Q 全停，并立即清除"GOTO 中…"状态。 */
+    private fun stopGoto() {
+        lifecycleScope.launch {
+            val ack = safeCmd(":Q", 1200)
+            gotoCmdAtMs = 0L
+            slewing = false
+            gotoBusy = false
+            showToast(if (ack != null) "已停止 GOTO / 赤道仪转动" else "已发出停止指令（赤道仪无应答）")
+        }
+    }
 
     private fun showToast(msg: String) {
         toastText = msg
@@ -783,7 +1030,12 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 IconButton(
                     onClick = {
                         followMount = !followMount
+                        if (followMount && followPhone) {
+                            stopPhoneFollowInternal()
+                            evalSky("BeichenSky.setPhoneFollow(false);")
+                        }
                         evalSky("BeichenSky.setFollowMount($followMount);")
+                        if (followMount && !connected) showToast("跟随赤道仪需先连接赤道仪；未连接时星图不会移动")
                     },
                     modifier = Modifier.background(
                         if (followMount) c.accentSoft else c.surfaceElevated,
@@ -791,9 +1043,21 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     ).size(44.dp)
                 ) { Icon(Icons.Rounded.MyLocation, "跟随赤道仪", tint = if (followMount) c.accent else c.textSecondary) }
                 IconButton(
+                    onClick = { togglePhoneFollow() },
+                    modifier = Modifier.background(
+                        if (followPhone) c.accentSoft else c.surfaceElevated,
+                        RoundedCornerShape(10.dp)
+                    ).size(44.dp)
+                ) { Icon(Icons.Rounded.Explore, "手机跟随（转手机星图跟着转）", tint = if (followPhone) c.accent else c.textSecondary) }
+                IconButton(
                     onClick = { settingsOpen = !settingsOpen },
                     modifier = Modifier.background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
                 ) { Icon(Icons.Rounded.Settings, "显示设置", tint = if (settingsOpen) c.accent else c.textSecondary) }
+                // 关闭星图：直接退出本界面，切回导星主页。
+                IconButton(
+                    onClick = { closeSkyChart() },
+                    modifier = Modifier.background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
+                ) { Icon(Icons.Rounded.Close, "关闭星图", tint = c.danger) }
             }
 
             // 夜视开关
@@ -863,10 +1127,6 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     ToggleRow("地景", showLandscape) {
                         showLandscape = it; applySkyAppearance()
                     }
-                    ToggleRow("梅西耶天体圈", showMessier) {
-                        showMessier = it
-                        evalSky("BeichenSky.setMessierVisible($showMessier);")
-                    }
                     ToggleRow("深空影像 DSS", showDss) {
                         showDss = it
                         evalSky("BeichenSky.setDssVisible($showDss);")
@@ -876,6 +1136,19 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         followMount = it
                         evalSky("BeichenSky.setFollowMount($followMount);")
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Text("望远镜名称（显示在图标下方）", color = c.textSecondary, fontSize = 11.sp)
+                    OutlinedTextField(
+                        value = telescopeName,
+                        onValueChange = {
+                            telescopeName = it.take(24)
+                            evalSky("BeichenSky.setScopeName(${jsQuote(telescopeName)});")
+                            saveSitePrefs()
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = c.textPrimary)
+                    )
                 }
             }
 
@@ -897,18 +1170,29 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     }
                     Text("${SkyMath.raToHms(hit.ra * 15.0)}  ${SkyMath.decPretty(hit.dec)}",
                         color = c.textSecondary, fontSize = 12.sp)
-                    val altAz = SkyMath.altAz(hit.ra, hit.dec,
-                        SkyMath.localSiderealHours(System.currentTimeMillis(), lonDeg), latDeg)
+                    // 【单位修复】hit.ra 是小时，SkyMath.altAz() 按全局约定收「度」，必须 ×15；
+                    // 之前直接传小时，卡片高度角/方位角全是错的（金星曾显示 -24°）。
+                    val altAz = SkyMath.altAz(hit.ra * 15.0, hit.dec,
+                        SkyMath.localSiderealHours(
+                            if (timeAuto) System.currentTimeMillis() else timeMillis, lonDeg), latDeg)
                     Text("高度 ${"%.0f".format(altAz.first)}°  方位 ${"%.0f".format(altAz.second)}°",
                         color = c.textSecondary, fontSize = 12.sp)
                     Spacer(Modifier.height(8.dp))
+                    // GOTO 进行中（:D 检测到赤道仪物理转动）：显示"GOTO 中…"并闪烁，禁止重复下发。
+                    val gotoRunning = gotoBusy || slewing
+                    val blink = rememberInfiniteTransition(label = "gotoBlink").animateFloat(
+                        initialValue = 1f, targetValue = 0.35f,
+                        animationSpec = infiniteRepeatable(tween(500), RepeatMode.Reverse),
+                        label = "gotoAlpha"
+                    )
                     Text(
-                        "GOTO 去这里",
-                        color = if (Core.client.isReady()) c.accent else c.textMuted,
+                        if (gotoRunning) "GOTO 中…" else "GOTO 去这里",
+                        color = if (gotoRunning) c.danger else if (Core.client.isReady()) c.accent else c.textMuted,
                         fontSize = 13.sp, fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .background(c.accentSoft, RoundedCornerShape(8.dp))
-                            .clickable { requestGoto(hit) }
+                            .alpha(if (gotoRunning) blink.value else 1f)
+                            .clickable(enabled = !gotoRunning) { requestGoto(hit) }
                             .padding(horizontal = 14.dp, vertical = 8.dp)
                     )
                 }
@@ -965,6 +1249,86 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         .background(c.surfaceElevated.copy(alpha = 0.92f), RoundedCornerShape(8.dp))
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                 )
+            }
+
+            // 停止 GOTO：赤道仪转动中（或在发指令）时显示在右下角，一键 :Q 全停。
+            if (slewing || gotoBusy) {
+                Text(
+                    "■ 停止 GOTO",
+                    color = Color.White,
+                    fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                        .background(c.danger, RoundedCornerShape(10.dp))
+                        .clickable { stopGoto() }
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                )
+            }
+
+            // GOTO 太阳等危险目标二次确认：明确告知会烧毁设备 & 永久失明，风险自负。
+            // 横屏屏幕高度很小，用 BoxWithConstraints 把弹窗高度限制在屏幕内，
+            // 文案区可滚动，确保底部两个按钮永远可见、不会被裁切。
+            pendingDangerousGoto?.let { target ->
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color(0xDD000000))
+                        .clickable { },
+                    contentAlignment = Alignment.Center
+                ) {
+                    BoxWithConstraints {
+                        val maxDialogH = maxHeight * 0.9f
+                        Column(
+                            Modifier
+                                .padding(16.dp)
+                                .widthIn(max = 460.dp)
+                                .fillMaxWidth()
+                                .heightIn(max = maxDialogH)
+                                .background(c.surfaceElevated, RoundedCornerShape(16.dp))
+                        ) {
+                            // 文案区：占满剩余空间并可滚动，按钮固定在底部不被裁。
+                            Column(
+                                Modifier
+                                    .weight(1f, fill = false)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 18.dp, vertical = 16.dp)
+                            ) {
+                                Text("⚠ 危险操作：GOTO 太阳", color = Color(0xFFFF8A80),
+                                    fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    "太阳是唯一会直接伤害设备与视力的天体。让望远镜对准太阳，" +
+                                        "会在瞬间烧毁相机传感器、目镜及光学器件；" +
+                                        "若通过目镜或取景器直视，将造成永久失明。\n\n" +
+                                        "只有安装合格的巴德膜/专用减光镜，并确认设备与人员都受到保护时，才可继续。" +
+                                        "请自行承担全部风险。",
+                                    color = c.textPrimary, fontSize = 12.sp, lineHeight = 17.sp
+                                )
+                            }
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Button(
+                                    onClick = { pendingDangerousGoto = null },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = c.surfaceElevated)
+                                ) { Text("取消", color = c.textSecondary, fontSize = 12.sp) }
+                                Button(
+                                    onClick = {
+                                        val t = target
+                                        pendingDangerousGoto = null
+                                        executeGoto(t)
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("我已知晓，风险自负，继续", fontSize = 11.sp, maxLines = 2) }
+                            }
+                        }
+                    }
+                }
             }
 
             // 首次打开星图：位置 / 时间同步弹窗。
@@ -1072,6 +1436,12 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         private const val KEY_SETUP_DONE = "setup_done"
         private const val KEY_TIME_AUTO = "time_auto"
         private const val KEY_TIME_MILLIS = "time_millis"
+        private const val KEY_SCOPE_NAME = "scope_name"
+
+        // 手机跟随固定跟手档：lookAt 最小间隔 16ms（每帧最多一次）、静止死区 0.05°。
+        // dpr=1 已根治渲染开销，不再靠牺牲频率换流畅，延迟压到最低。
+        val FOLLOW_RATE_MS = intArrayOf(16, 66, 34)
+        val FOLLOW_RATE_DEG = doubleArrayOf(0.05, 0.25, 0.10)
 
         fun newInstance(embedded: Boolean = true): StelSkyFragment = StelSkyFragment().apply {
             arguments = Bundle().apply { putBoolean(ARG_EMBEDDED, embedded) }

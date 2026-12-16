@@ -686,9 +686,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         )
         Core.engine = engine
 
-        // 首次启动先播放 4 秒全屏「假广告 · 真开源致敬」动效页（仅首启播放一次）；
+        // 每次启动都播放 5 秒全屏「假广告 · 真开源致敬」动效页（用户要求每次都有）。
+        // savedInstanceState != null 表示 Activity 因旋转等被系统重建，此时不重播，避免打断操作。
         // 播完后直接进入主界面，不再立刻强弹导星相机/设备向导（仅后续使用 UVC 相机时才按需引导）。
-        val showFirstLaunchTribute = !prefs.tributeSplashShown && savedInstanceState == null
+        val showFirstLaunchTribute = savedInstanceState == null
 
         // 开机把上次存盘的校准读回来（PHD2 的「自动使用上一次校准数据」）；设备变过就自动作废
         if (engine.restoreCalibration()) {

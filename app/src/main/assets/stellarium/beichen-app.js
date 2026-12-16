@@ -26,9 +26,31 @@
   var pendingObserver = null;
   var pendingTimeMillis = null;
   var pendingFov = null;          // 弧度
-  var mountVec = null;            // VIEW 前先存 JNOW [x,y,z]
+  var mountVec = null;            // OBSERVED 方向，供 lookAt/跟随赤道仪使用
+  var mountRaHours = NaN;         // 最近一次 :GR 读到的赤经（小时），供屏幕投影重新算 VIEW 向量
+  var mountDecDeg = NaN;          // 最近一次 :GD 读到的赤纬（度）
   var followMount = false;
+  // 【赤道仪跟随流畅度核心】串口只能 ~6Hz 读到赤道仪位置，若 lookAt(vec, 0) 瞬间跳变，
+  // 星图就会"跳一格停一下"形成顿挫。引擎 lookAt(v, duration) 带 duration 时会逐帧
+  // 平滑插值（靛空台 centerOnRaDec 用 0.6s 即此原理），把离散采样变成连续运动。
+  // duration 略大于读取周期，保证相邻动画首尾相接、无"到位后静止等待"的卡顿。
+  var MOUNT_FOLLOW_LOOK_S = 0.26;   // 跟随中每次位置更新的插值时长（秒）
+  var MOUNT_FOLLOW_LOCK_S = 0.45;   // 刚开启跟随时首次对准的插值时长（秒）
+  // 手机姿态跟随（AR 观星）：Android 推送设备指向的方位角/高度角，引擎 lookAt 到该 OBSERVED 方向。
+  var followPhone = false;
+  var pendingPhoneOrientation = null;  // {azimuthDeg, altitudeDeg, utcMs}
+  var userPointerActive = false;       // 用户正在拖星图时暂停姿态跟随
+  var PHONE_FIX_MAX_AGE_MS = 3000;     // 超过该时长没收到新姿态才自动停止跟随（给传感器/WebView 调度留余量）
+  var PHONE_LOOK_MIN_INTERVAL_MS = 66; // 跟随视角更新间隔，可由刷新率档位动态调整（默认 ~15Hz）
+  var PHONE_MIN_MOVE_DEG = 0.25;       // 小于该角度变化不重绘（消除静止时的无谓刷新）
+  var PHONE_POLL_INTERVAL_MS = 50;     // JS 拉取姿态的定时器间隔，可由刷新率档位动态调整
+  var phonePollTimerId = 0;            // setInterval 句柄，改档时重建定时器
+  var lastPhoneLookMs = 0;
+  var lastPhoneUtcMs = -1;
+  var lastAppliedAz = NaN;
+  var lastAppliedAlt = NaN;
   var lastViewPushMs = 0;
+  var lastCompassPushMs = 0;
   var lastSelectionKey = "";   // 选中去重，避免 change 回调刷屏
   var compassEnabled = true;
   var pendingAtmosphereVisible = false;
@@ -73,6 +95,7 @@
       buffer: c ? c.width + "x" + c.height : null,
       css: c ? c.clientWidth + "x" + c.clientHeight : null,
       engine: typeof window.StelWebEngine,
+      dpr: window.devicePixelRatio,
       stage: ready ? "ready" : "loading"
     };
     if (extra) { for (var k in extra) info[k] = extra[k]; }
@@ -279,7 +302,9 @@
       var dec = decDeg * engine.D2R;
       var jnow = engine.s2c(ra, dec);
       // 球面点必须用 w=1；w=0 会按纯向量变换，结果跑到对踵点。
-      var view = engine.convertFrame(engine.observer, "JNOW", "VIEW", [jnow[0], jnow[1], jnow[2], 1]);
+      // observer 必须与引擎当前 render loop 用的一致，否则站点/时间变化后投影错位。
+      var obs = (engine.core && engine.core.observer) || engine.observer;
+      var view = engine.convertFrame(obs, "JNOW", "VIEW", [jnow[0], jnow[1], jnow[2], 1]);
       return [view[0], view[1], view[2]];
     } catch (e) { return null; }
   }
@@ -302,21 +327,146 @@
     } catch (e) { return null; }
   }
 
-  /** 本引擎 VIEW 光轴实际指向 -Z（靛空台按 observer yaw/pitch 动态判断，写法保持一致）。 */
+  /** 本引擎 VIEW 光轴实际指向 -Z（靛空台按 observer yaw/pitch 动态判断，写法保持一致）。
+   *  【性能】这是坐标系固有属性（VIEW 光轴落在 +Z 还是 -Z），与 yaw/pitch 无关，
+   *  实测恒为 -1。之前每次 viewToScreen/northAngle/publishView 都重算一次跨 WASM 的
+   *  s2c+convertFrame（拖动星图时高频），现在只算一次并缓存，引擎 reload 时重置。 */
+  var cachedViewForwardSign = null;
   function viewForwardSign() {
+    if (cachedViewForwardSign !== null) return cachedViewForwardSign;
     if (!engine) return -1;
     try {
       var o = (engine.core && engine.core.observer) || engine.observer;
       var look = engine.s2c(o.yaw, o.pitch);
       var v = engine.convertFrame(o, "OBSERVED", "VIEW", look);
-      return (v && v[2] >= 0) ? 1 : -1;
+      cachedViewForwardSign = (v && v[2] >= 0) ? 1 : -1;
+      return cachedViewForwardSign;
     } catch (e) { return -1; }
+  }
+
+  /**
+   * 手机姿态跟随：把设备指向的方位角/高度角（OBSERVED 系）喂给引擎光轴。
+   * 性能关键：Kotlin 只把最新姿态存在一个字段里，JS 用自己的定时器来拉，
+   * 不再每 20Hz 调一次 evaluateJavascript；同一姿态只应用一次，微小抖动不重绘。
+   */
+  function applyPhoneOrientation() {
+    var v = pendingPhoneOrientation;
+    if (!followPhone || !v || !engine || userPointerActive) return false;
+    if (!isFinite(v.azimuthDeg) || !isFinite(v.altitudeDeg)) return false;
+    var now = Date.now();
+    var age = now - v.utcMs;
+    // 时钟/调度抖动时先忽略这一帧，等下一帧新数据；不要因为单帧延迟就把跟随整个关掉。
+    if (age < -5000 || age > PHONE_FIX_MAX_AGE_MS) return false;
+    if (now - lastPhoneLookMs < PHONE_LOOK_MIN_INTERVAL_MS) return false;
+    // 手机静止时传感器仍有噪声，变化太小就不重绘。
+    if (isFinite(lastAppliedAz) &&
+        Math.abs(v.azimuthDeg - lastAppliedAz) < PHONE_MIN_MOVE_DEG &&
+        Math.abs(v.altitudeDeg - lastAppliedAlt) < PHONE_MIN_MOVE_DEG) return false;
+    try {
+      // OBSERVED 系方向 = s2c(方位角, 高度角)；靛空台实测此路径不取负即为设备指向。
+      var look = engine.s2c(v.azimuthDeg * engine.D2R, v.altitudeDeg * engine.D2R);
+      engine.lookAt(look, 0);
+      lastPhoneLookMs = now;
+      lastAppliedAz = v.azimuthDeg;
+      lastAppliedAlt = v.altitudeDeg;
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /** 建立/重建姿态拉取定时器；刷新率改档时按新间隔重建。 */
+  function installPhonePollTimer() {
+    if (phonePollTimerId) {
+      try { window.clearInterval(phonePollTimerId); } catch (e) {}
+      phonePollTimerId = 0;
+    }
+    if (typeof window.setInterval !== "function") return;
+    phonePollTimerId = window.setInterval(function () {
+      pollPhoneAttitude();
+      if (followPhone && pendingPhoneOrientation &&
+          Date.now() - pendingPhoneOrientation.utcMs > PHONE_FIX_MAX_AGE_MS) {
+        stopPhoneFollow();
+      }
+    }, PHONE_POLL_INTERVAL_MS);
+  }
+
+  /** JS 定时器主动拉取最新姿态；没有新样本或跟随已关闭时立即返回，几乎零开销。 */
+  function pollPhoneAttitude() {
+    if (!followPhone || !engine || userPointerActive) return;
+    if (typeof AndroidSky === "undefined" || typeof AndroidSky.getPhoneAttitude !== "function") return;
+    var raw = "";
+    try { raw = AndroidSky.getPhoneAttitude(); } catch (e) { return; }
+    if (!raw) return;
+    var p = raw.split(",");
+    if (p.length < 3) return;
+    var az = Number(p[0]), alt = Number(p[1]), ts = Number(p[2]);
+    if (!isFinite(az) || !isFinite(alt) || !isFinite(ts) || ts === lastPhoneUtcMs) return;
+    lastPhoneUtcMs = ts;
+    pendingPhoneOrientation = {azimuthDeg: az, altitudeDeg: alt, utcMs: ts};
+    applyPhoneOrientation();
+  }
+
+  function stopPhoneFollow() {
+    if (!followPhone) return;
+    followPhone = false;
+    pendingPhoneOrientation = null;
+    lastPhoneLookMs = 0;
+    lastPhoneUtcMs = -1;
+    lastAppliedAz = NaN;
+    lastAppliedAlt = NaN;
+    notify("onPhoneFollowChanged", "false");
+  }
+
+  /** 用户拖动星图时暂停跟随，避免手指与传感器抢视角。 */
+  function installFollowPauseOnPan() {
+    if (!canvas) return;
+    var startX = 0, startY = 0, moved = false, pinch = false;
+    var thresholdPx = 16;
+    function down(x, y) { userPointerActive = true; moved = false; startX = x; startY = y; }
+    function move(x, y) {
+      if (!userPointerActive || moved) return;
+      var dx = x - startX, dy = y - startY;
+      if (dx * dx + dy * dy < thresholdPx * thresholdPx) return;
+      moved = true;
+      // 拖动后停止手机姿态跟随（与靛空台一致：用户主动接管视角）
+      if (followPhone) stopPhoneFollow();
+      if (followMount) {
+        followMount = false;
+        notify("onFollowMountChanged", "false");
+      }
+    }
+    function up(e) {
+      userPointerActive = !!(e && e.touches && e.touches.length);
+      if (!userPointerActive) pinch = false;
+    }
+    canvas.addEventListener("touchstart", function (e) {
+      if (e.touches.length > 1) { pinch = true; userPointerActive = true; return; }
+      if (e.touches.length === 1) down(e.touches[0].clientX, e.touches[0].clientY);
+    }, {passive: true});
+    canvas.addEventListener("touchmove", function (e) {
+      if (pinch || e.touches.length !== 1) return;
+      move(e.touches[0].clientX, e.touches[0].clientY);
+    }, {passive: true});
+    canvas.addEventListener("touchend", up, {passive: true});
+    canvas.addEventListener("touchcancel", up, {passive: true});
+    canvas.addEventListener("pointerdown", function (e) {
+      if (e.pointerType === "touch") return;
+      down(e.clientX, e.clientY);
+    });
+    canvas.addEventListener("pointermove", function (e) {
+      if (e.pointerType === "touch" || (e.buttons & 1) === 0) return;
+      move(e.clientX, e.clientY);
+    });
+    canvas.addEventListener("pointerup", function (e) { if (e.pointerType !== "touch") up(); });
+    canvas.addEventListener("pointercancel", function (e) { if (e.pointerType !== "touch") up(); });
   }
 
   function publishView(force) {
     if (!engine || !ready) return;
     var now = Date.now();
-    if (!force && now - lastViewPushMs < 200) return;
+    // 手机/赤道仪跟随时中心读数没必要 5Hz 刷新，降到 2Hz，减少跨桥通知与 Compose 重组。
+    // 用户手指拖动星图时（userPointerActive）中心读数同样看不清，降到 400ms 省一次 WASM + 重组。
+    var minGap = (followPhone || followMount) ? 500 : (userPointerActive ? 400 : 200);
+    if (!force && now - lastViewPushMs < minGap) return;
     lastViewPushMs = now;
     try {
       var fovDeg = finite(engine.core.fov) ? engine.core.fov * engine.R2D : 0;
@@ -444,15 +594,16 @@
     try {
       var w = canvas.clientWidth || canvas.width || 1;
       var h = canvas.clientHeight || canvas.height || 1;
-      var fov = finite(engine.core.fov) ? engine.core.fov : (45 * engine.D2R);
-      var halfY = Math.tan(fov / 2);
-      var halfX = halfY * (w / h);
-      var nx = (px - w / 2) / (w / 2) * halfX;
-      var ny = -(py - h / 2) / (h / 2) * halfY;
-      var vx = nx, vy = ny, vz = 1;
-      var len = Math.sqrt(vx * vx + vy * vy + vz * vz);
+      // 与引擎 PROJ_STEREOGRAPHIC / viewToScreen 匹配的逆投影：
+      // u=(ndcX)*t4*aspect, v=(ndcY)*t4；单位球解 x=2u/(1+u²+v²), y=2v/(...), z=(u²+v²-1)/(...)
+      var aspect = w / h;
+      var t4 = Math.tan(viewFovyRad(w, h) / 4);
+      var u = (2 * px / w - 1) * t4 * aspect;
+      var v = (1 - 2 * py / h) * t4;
+      var q = 1 + u * u + v * v;
+      var vx = 2 * u / q, vy = 2 * v / q, vz = (u * u + v * v - 1) / q;
       var target = engine.convertFrame(engine.observer, "VIEW", "JNOW",
-        [vx / len, vy / len, vz / len, 0]);
+        [vx, vy, vz, 0]);
       var tn = Math.sqrt(target[0] * target[0] + target[1] * target[1] + target[2] * target[2]);
       var tx = target[0] / tn, ty = target[1] / tn, tz = target[2] / tn;
       var core = engine.core;
@@ -491,29 +642,48 @@
     }
   }
 
-  // ---- 视场框/梅西耶圈默认关闭；方位罗盘默认开启 ----
-  var scopeEnabled = false;
+  // ---- 望远镜指向标记默认开启（用户要求星图内显示望远镜位置）；梅西耶圈默认关闭；方位罗盘默认开启 ----
+  var scopeEnabled = true;
+  var scopeName = "望远镜";         // 用户自定义的望远镜名称，显示在图标下方
   var lastScopeDrawMs = 0;
+  var lastScopeSX = NaN, lastScopeSY = NaN, lastScopeAng = NaN; // DOM 写入去重：拖动时每帧都调，位置没变就不碰 DOM
   var messierEnabled = false;
   var lastMessierDrawMs = 0;
   var messierNodes = [];      // {item, node, j:[x,y,z], sx, sy, visible}
   var messierMatrix = null;   // 每帧只算 3 次 convertFrame，替代 110 次逐天体变换
 
-  /** 把 VIEW 单位向量投影到画布 CSS 像素坐标。光轴是 ±Z（本引擎为 -Z），+X 右、+Y 上。 */
+  /** 引擎垂直视场角（弧度）。引擎 compute_fovs：横屏 aspect>=1 时 fovy=fov；
+   *  竖屏 fovy=4*atan(tan(fov/4)/aspect)。与 proj_stereographic_compute_fov 一致。 */
+  function viewFovyRad(w, h) {
+    var fov = finite(engine.core.fov) ? engine.core.fov : (45 * engine.D2R);
+    var aspect = w / h;
+    if (aspect < 1) return 4 * Math.atan(Math.tan(fov / 4) / aspect);
+    return fov;
+  }
+
+  /**
+   * 把 VIEW 向量投影到画布 CSS 像素坐标。与引擎默认 PROJ_STEREOGRAPHIC 完全一致。
+   * 【边缘对齐关键修复】之前误用 gnomonic 针孔公式 x/depth/tan(fov/2)，
+   * 而引擎实为立体投影 ndc = (x,y)/((1-z)*tan(fovy/4)*[aspect,1])。
+   * 两者中心附近几乎相同、越靠边缘偏差越大 → 边缘处望远镜图标与目标天体不重合。
+   * 光轴 VIEW -Z（中心 z=-1），对踵点 z=+1 发散。
+   */
   function viewToScreen(v) {
     if (!engine || !v) return null;
     var w = canvas ? (canvas.clientWidth || window.innerWidth || 1) : (window.innerWidth || 1);
     var h = canvas ? (canvas.clientHeight || window.innerHeight || 1) : (window.innerHeight || 1);
     if (!finite(v[0]) || !finite(v[1]) || !finite(v[2])) return null;
     try {
-      var fov = finite(engine.core.fov) ? engine.core.fov : (45 * engine.D2R);
-      var halfY = Math.tan(fov / 2);
-      var halfX = halfY * (w / h);
-      var depth = v[2] * viewForwardSign();
-      if (!(depth > 1e-6)) return null; // 目标在视场背后
-      var nx = v[0] / depth / halfX; // -1..1 映射到 0..w
-      var ny = v[1] / depth / halfY;
-      return { x: (nx + 1) * 0.5 * w, y: (1 - ny) * 0.5 * h };
+      var len = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+      if (len < 1e-9) return null;
+      var x = v[0] / len, y = v[1] / len, z = v[2] / len;
+      if (z >= 1) return null; // 立体投影发散点（视线正后方）
+      var aspect = w / h;
+      var t4 = Math.tan(viewFovyRad(w, h) / 4);
+      var d = 1 - z;
+      var ndcX = x / (d * t4 * aspect);
+      var ndcY = y / (d * t4);
+      return { x: (ndcX + 1) * 0.5 * w, y: (1 - ndcY) * 0.5 * h };
     } catch (e) { return null; }
   }
 
@@ -540,27 +710,81 @@
     } catch (e) { return 0; }
   }
 
+  // 旋转角带 250ms 缓存：它内部要做 2 次跨 WASM convertFrame，而图标朝向变化很慢，
+  // 拖动/跟随时没必要每帧重算。force 用于主动改位置/名称时立即刷新。
+  var lastNorthAngleMs = -1;
+  var cachedNorthAngle = 0;
+  function northAngleDegCached(force) {
+    var now = Date.now();
+    if (!force && lastNorthAngleMs >= 0 && now - lastNorthAngleMs < 250) return cachedNorthAngle;
+    lastNorthAngleMs = now;
+    var a = northAngleDeg();
+    if (finite(a)) cachedNorthAngle = a;
+    return cachedNorthAngle;
+  }
+
   function publishMountOverlay(force) {
     var g = document.getElementById("scope-model");
+    var nameEl = document.getElementById("scope-name");
     if (!g) return;
     var now = Date.now();
-    if (!force && now - lastScopeDrawMs < 60) return; // ~16fps，足够顺滑且不吃性能
+    // viewForwardSign 已缓存（省一次 WASM），单次现仅 1 次 convertFrame；节流放宽到 16ms（~60fps），
+    // 拖动时图标逐帧跟手，配合下方 DOM 写入去重，实际负载反而更低。
+    if (!force && now - lastScopeDrawMs < 16) return;
     lastScopeDrawMs = now;
-    if (!scopeEnabled || !engine || !ready) {
+    // 未连接赤道仪（mountVec 为 null）时隐藏望远镜标记——没有真实指向可显示。
+    if (!scopeEnabled || !engine || !ready || !mountVec) {
       g.style.display = "none";
+      if (nameEl) nameEl.style.display = "none";
       return;
     }
     try {
-      // 未连接赤道仪时固定在星图中心（VIEW 光轴 [0,0,1]），演示模式也能看到视场框。
-      var vec = mountVec || [0, 0, 1];
-      var p = viewToScreen(vec);
-      if (!p) { g.style.display = "none"; return; }
-      var ang = northAngleDeg();
-      g.style.display = "";
-      // translate 到指向像素，rotate 到北向角；viewBox 用像素坐标，框大小随视场缩放。
-      g.setAttribute("transform",
-        "translate(" + p.x.toFixed(1) + "," + p.y.toFixed(1) + ") rotate(" + ang.toFixed(1) + ")");
-    } catch (e) { g.style.display = "none"; }
+      var vw = canvas ? (canvas.clientWidth || window.innerWidth || 1) : (window.innerWidth || 1);
+      var vh = canvas ? (canvas.clientHeight || window.innerHeight || 1) : (window.innerHeight || 1);
+      var p, offScreen = false;
+      if (followMount) {
+        // 跟随赤道仪时，setMount 的 lookAt(mountVec) 已把望远镜指向设为视场光轴中心，
+        // 图标必然在屏幕正中——无需任何跨 WASM 的 convertFrame 投影，直接画中心。
+        // 用户手动拖动会触发 installFollowPauseOnPan 关掉 followMount，届时走下面的正常投影。
+        p = { x: vw / 2, y: vh / 2 };
+      } else {
+        // 【边缘对齐修复】必须用与引擎渲染星点、搜索居中完全相同的投影路径：
+        // jnowToView(ra,dec) = JNOW→VIEW，球面点 w=1。之前绕道 OBSERVED→VIEW(w=0)，
+        // 在视场中心附近差异小、越靠边缘偏差越大，导致边缘处图标与目标天体不重合。
+        var viewVec = jnowToView(mountRaHours, mountDecDeg);
+        p = viewToScreen(viewVec);
+        if (!p) { g.style.display = "none"; if (nameEl) nameEl.style.display = "none"; return; }
+      }
+      // 旋转角走 250ms 缓存：省掉每次 2 次跨 WASM convertFrame。
+      var ang = northAngleDegCached(force);
+      // 望远镜指向可能在当前视场外：贴边显示，避免用户误以为图标没画出来。
+      var sx, sy;
+      if (followMount) {
+        sx = p.x; sy = p.y;
+      } else {
+        sx = Math.max(26, Math.min(vw - 26, p.x));
+        sy = Math.max(30, Math.min(vh - 52, p.y));
+        offScreen = Math.abs(sx - p.x) > 0.5 || Math.abs(sy - p.y) > 0.5;
+      }
+      // 【DOM 去重】拖动时每帧都进到这里，但望远镜指向不动时屏幕位置/角度几乎不变，
+      // 反复 setAttribute 会触发浏览器样式重排，是"图标卡顿"的隐藏来源。变化小于阈值就跳过。
+      var moved = !finite(lastScopeSX) || Math.abs(sx - lastScopeSX) > 0.6 ||
+        Math.abs(sy - lastScopeSY) > 0.6 || Math.abs(ang - lastScopeAng) > 0.25;
+      if (moved) {
+        g.style.display = "";
+        g.setAttribute("opacity", offScreen ? "0.75" : "1");
+        // translate 到指向像素，rotate 到北向角；viewBox 用像素坐标，框大小随视场缩放。
+        g.setAttribute("transform",
+          "translate(" + sx.toFixed(1) + "," + sy.toFixed(1) + ") rotate(" + ang.toFixed(1) + ")");
+        // 名称是图标组的子元素，跟随同一锚点；反向旋转抵消图标旋转，文字始终水平可读。
+        if (nameEl) {
+          nameEl.textContent = scopeName || "望远镜";
+          nameEl.setAttribute("transform", "rotate(" + (-ang).toFixed(1) + ")");
+          nameEl.style.display = "";
+        }
+        lastScopeSX = sx; lastScopeSY = sy; lastScopeAng = ang;
+      }
+    } catch (e) { g.style.display = "none"; if (nameEl) nameEl.style.display = "none"; }
   }
 
   /**
@@ -572,6 +796,10 @@
     var g = document.getElementById("compass-model");
     if (!g) return;
     if (!compassEnabled) { g.style.display = "none"; return; }
+    // 罗盘 10Hz 足够，跟随时不必每个 change 都改 DOM。
+    var nowMs = Date.now();
+    if (!force && nowMs - lastCompassPushMs < 100) return;
+    lastCompassPushMs = nowMs;
     var w = canvas ? (canvas.clientWidth || window.innerWidth || 1) : (window.innerWidth || 1);
     var h = canvas ? (canvas.clientHeight || window.innerHeight || 1) : (window.innerHeight || 1);
     var yaw = 0;
@@ -688,7 +916,6 @@
     var obs = (engine.core && engine.core.observer) || engine.observer;
     var sign = viewForwardSign();
     var fov = finite(engine.core.fov) ? engine.core.fov : (45 * engine.D2R);
-    var halfY = Math.tan(fov / 2), halfX = halfY * (w / h);
     try {
       // JNOW 三个基向量在 VIEW 中的像；JNOW→VIEW 是纯旋转，故对任意向量线性。
       var ex = engine.convertFrame(obs, "JNOW", "VIEW", [1, 0, 0, 0]);
@@ -709,12 +936,9 @@
         var vx = jx * ex[0] + jy * ey[0] + jz * ez[0];
         var vy = jx * ex[1] + jy * ey[1] + jz * ez[1];
         var vz = jx * ex[2] + jy * ey[2] + jz * ez[2];
-        var depth = vz * sign;
-        var sx = NaN, sy = NaN;
-        if (depth > 1e-6) {
-          sx = (vx / depth / halfX + 1) * 0.5 * w;
-          sy = (1 - vy / depth / halfY) * 0.5 * h;
-        }
+        // 与引擎/望远镜图标统一用立体投影，边缘位置才与真实天体一致。
+        var p = viewToScreen([vx, vy, vz]);
+        var sx = p ? p.x : NaN, sy = p ? p.y : NaN;
         if (!finite(sx) || sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) {
           if (e.visible) { e.node.style.display = "none"; e.visible = false; e.sx = NaN; e.sy = NaN; }
           continue;
@@ -808,6 +1032,10 @@
       }
       setTimeout(syncCanvasSize, 60);
       setTimeout(syncCanvasSize, 400);
+      // 手机跟随统一在 JS 定时拉取：Kotlin 不再每帧调 WebView，跨桥开销归零。
+      // 顺带在每次拉取时做陈旧数据检查（传感器断开/切后台后自动停止）。
+      // 定时器间隔随刷新率档位动态调整（省电/流畅/跟手）。
+      installPhonePollTimer();
       reportDiag({ stage: "init" });
       if (!webglSupported()) {
         var noGl = "此设备 WebView 不支持 WebGL（请更新 Android System WebView/Chrome 或开启硬件加速）";
@@ -831,9 +1059,27 @@
           },
           onReady: function (stel) {
             engine = stel;
+            cachedViewForwardSign = null; // 引擎重建后坐标系符号需重新判定
             syncCanvasSize();
             setTimeout(syncCanvasSize, 50);
+            // 融合另一位开发者的汉化包：注册开源思源黑体中文子集 TTF，
+            // 让引擎 WebGL 原生渲染中文星名/星座名/深空天体名（保留内置 NotoSans 做拉丁回退）。
+            if (typeof stel.setFont === "function") {
+              try {
+                Promise.all([
+                  stel.setFont("regular", absUrl("./fonts/beichen-zh-regular.ttf")),
+                  stel.setFont("bold", absUrl("./fonts/beichen-zh-bold.ttf"))
+                ]).then(function () {
+                  reportDiag({ stage: "font-ready" });
+                }).catch(function (fe) {
+                  reportDiag({ stage: "font-err", error: String(fe) });
+                });
+              } catch (fe) { reportDiag({ stage: "font-err", error: String(fe) }); }
+            }
             reportDiag({ stage: "ready", gl: !!(canvas && (canvas.getContext("webgl") || canvas.getContext("experimental-webgl"))) });
+            // 2 秒后上报渲染循环稳定后的真实 buffer：dpr 锁定生效时 buffer 应 == CSS 尺寸，
+            // 且不再每帧膨胀；这是"最流畅"修复是否真正生效的直接证据。
+            setTimeout(function () { reportDiag({ stage: "steady" }); }, 2000);
             try { addDataSources(stel); } catch (e) {}
             applyObserver();
             applyTime();
@@ -843,6 +1089,8 @@
             applyLandscapeVisibility();
             // 靛空台①：修复引擎触摸状态机残留触点导致的拖动/缩放失效。
             try { installTouchRecovery(stel); } catch (e) {}
+            // 用户拖动/缩放星图时暂停姿态跟随，避免手指与传感器抢视角。
+            try { installFollowPauseOnPan(); } catch (e) {}
             // 靛空台②：短按检测走 sky-tap.js；引擎在 touchend 时自己设置 core.selection，
             // 这里延后读取选中并上报，不再手动算角距。
             try {
@@ -859,10 +1107,15 @@
                 requestAnimationFrame(function () {
                   overlayPending = false;
                   publishView(false);
-                  publishSelectionFromEngine(false);
-                  publishMountOverlay(false);
                   publishCompass(false);
-                  publishMessier(false);
+                  // 跟随（手机/赤道仪）时视线连续转动：选中框与梅西耶圈此时既看不清、
+                  // 又要在每帧做多次跨 WASM 变换，跳过它们，把性能留给星图本身。
+                  // 望远镜图标必须保留跟随，否则用户看不到赤道仪指向落在哪。
+                  if (!followPhone && !followMount) {
+                    publishSelectionFromEngine(false);
+                    publishMessier(false);
+                  }
+                  if (!followPhone) publishMountOverlay(false);
                 });
               });
             } catch (e) {}
@@ -931,26 +1184,94 @@
     setMount: function (raHours, decDeg) {
       var ra = Number(raHours), dec = Number(decDeg);
       // 断链时 Kotlin 会传 NaN：清空指向，视场框回落显示到星图中心
+      mountRaHours = ra;
+      mountDecDeg = dec;
       mountVec = (isFinite(ra) && isFinite(dec)) ? jnowToLook(ra, dec) : null;
       if (followMount && mountVec && engine) {
-        try { engine.lookAt(mountVec.slice(0, 3), 0); } catch (e) {}
+        // lookAt 会触发 change 回调刷新叠加层，这里不再 force 重算，避免每轮重复变换。
+        // 【流畅度关键】给一个平滑插值时长，让引擎在两次串口采样之间逐帧过渡，
+        // 而不是每次把视角"瞬移"到新位置（后者就是 4Hz 顿挫感的根源）。
+        try { engine.lookAt(mountVec.slice(0, 3), MOUNT_FOLLOW_LOOK_S); } catch (e) {}
+      } else {
+        // 非跟随：星图静止，没有 change 回调，需要主动 force 刷新望远镜图标位置。
+        publishMountOverlay(true);
       }
-      publishMountOverlay(true);
       return true;
     },
 
     setFollowMount: function (enabled) {
       followMount = !!enabled;
       if (followMount && mountVec && engine) {
-        try { engine.lookAt(mountVec.slice(0, 3), 0); } catch (e) {}
+        // 开启跟随时用较长的平滑过渡，避免视角"啪"一下跳到赤道仪位置。
+        try { engine.lookAt(mountVec.slice(0, 3), MOUNT_FOLLOW_LOCK_S); } catch (e) {}
       }
       notify("onFollowMountChanged", followMount ? "true" : "false");
       return true;
     },
 
-    /** 开关望远镜视场框叠加层（默认关闭）。 */
+    /** 开关手机姿态跟随（AR 观星）。开启后由 JS 定时器从 AndroidSky 拉取最新姿态。 */
+    setPhoneFollow: function (enabled) {
+      var on = !!enabled;
+      lastPhoneLookMs = 0;
+      lastPhoneUtcMs = -1;
+      lastAppliedAz = NaN;
+      lastAppliedAlt = NaN;
+      if (!on) {
+        followPhone = false;
+        pendingPhoneOrientation = null;
+        notify("onPhoneFollowChanged", "false");
+        return true;
+      }
+      // 之前拖动星图可能留下 userPointerActive=true，导致开启跟随被静默拒绝。
+      // 用户明确点开跟随时，以本次操作为准，强制清掉这个残留状态。
+      userPointerActive = false;
+      followPhone = true;
+      // 不主动拉第一帧：定时器会取到 Kotlin 侧的最新姿态。
+      return true;
+    },
+
+    /**
+     * 动态调整手机跟随刷新率，即时生效（跟随进行中也可用）。
+     * @param lookMinMs 两次 lookAt 的最小间隔 ms（越小越跟手、越耗性能）
+     * @param minMoveDeg 静止死区°，小于该变化不重绘
+     */
+    setPhoneFollowRate: function (lookMinMs, minMoveDeg) {
+      var ms = Number(lookMinMs), deg = Number(minMoveDeg);
+      if (isFinite(ms)) PHONE_LOOK_MIN_INTERVAL_MS = Math.max(16, Math.min(500, ms));
+      if (isFinite(deg)) PHONE_MIN_MOVE_DEG = Math.max(0, Math.min(5, deg));
+      // 拉取间隔对齐传感器实际采样率（约 45Hz = 22ms）：传感器本来就 22ms 才出一个新样本，
+      // 16ms 拉取有约 30% 是重复数据（会被时间戳过滤），纯浪费跨桥调用。
+      // 22ms 拉取既不漏掉任何新样本、跟手度不变，又能减少约三成的 WebView→Kotlin 跨桥开销。
+      // lookAt 间隔仍保持传入的 16ms，保证拿到新数据当帧就转。
+      PHONE_POLL_INTERVAL_MS = 22;
+      // 重置去重时间戳，避免切档后第一帧因间隔判断被吞掉。
+      lastPhoneLookMs = 0;
+      installPhonePollTimer();
+      return true;
+    },
+
+    /**
+     * 兼容旧调用：Android 直接推送一帧姿态。正常路径已改为 JS 拉取，
+     * 这里仍保留给外部脚本/诊断使用。
+     */
+    setPhoneOrientation: function (azimuthDeg, altitudeDeg, utcMs) {
+      var az = Number(azimuthDeg), alt = Number(altitudeDeg), ts = Number(utcMs);
+      if (!isFinite(az) || !isFinite(alt) || alt < -90 || alt > 90 || !isFinite(ts)) return false;
+      lastPhoneUtcMs = ts;
+      pendingPhoneOrientation = {azimuthDeg: az, altitudeDeg: alt, utcMs: ts};
+      return applyPhoneOrientation();
+    },
+
+    /** 开关望远镜视场框叠加层（默认开启）。 */
     setScopeVisible: function (enabled) {
       scopeEnabled = !!enabled;
+      publishMountOverlay(true);
+      return true;
+    },
+
+    /** 自定义望远镜名称，显示在图标下方（与图标同锚点，文字保持水平）。 */
+    setScopeName: function (name) {
+      scopeName = (name == null) ? "" : String(name).slice(0, 24);
       publishMountOverlay(true);
       return true;
     },

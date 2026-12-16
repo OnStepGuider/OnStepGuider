@@ -1095,35 +1095,44 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    /** 紧凑坐标输入框：标签固定在上、输入值在下，不用 OutlinedTextField 的浮动 label，
-     *  避免横竖屏下 label 被 52dp 固定高度压到边框上、看起来文字被遮挡。 */
+    /** 手动坐标输入框：左侧固定标签、右侧输入区（与用户给的示意图一致）。
+     *  标签和输入值水平排列，不再有浮动 label 压住文字的问题。 */
     @Composable
     private fun ManualCoordField(label: String, value: String, onValueChange: (String) -> Unit) {
         val c = Beichen.colors
         Surface(
-            color = c.surfaceElevated.copy(alpha = 0.30f),
+            color = c.surfaceElevated.copy(alpha = 0.55f),
             shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.fillMaxWidth().height(58.dp),
+            border = BorderStroke(1.dp, c.textSecondary.copy(alpha = 0.25f)),
+            modifier = Modifier.fillMaxWidth().height(56.dp),
         ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.Center,
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = label,
-                    color = c.textSecondary,
-                    fontSize = 10.sp,
+                    color = c.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
+                    modifier = Modifier.widthIn(min = 96.dp),
                 )
-                Spacer(Modifier.height(4.dp))
-                BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    textStyle = TextStyle(fontSize = 15.sp, color = c.textPrimary),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Spacer(Modifier.width(8.dp))
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    BasicTextField(
+                        value = value,
+                        onValueChange = onValueChange,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        textStyle = TextStyle(
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.textPrimary,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
     }

@@ -80,12 +80,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * 首次启动全屏「假开屏广告 · 真开源致敬」原生 Compose 动效页（仅首启展示一次）。
+ * 每次启动全屏「假开屏广告 · 真开源致敬」原生 Compose 动效页（每次冷启动都展示）。
  *
  * 采用原生矢量布局 + 60fps 动效替代固定比例视频：
  * - 100% 全屏铺满，自适应任意竖屏（16:9 / 19.5:9 / 20:9 / 21:9）、横屏、小屏与平板，无黑边、无拉伸、零解码兼容性风险；
  * - 复刻经典高饱和红黄蓝「开屏广告」视觉反差：左右竖排滚动「开源精神 / 感恩同行」灯箱、顶部彩虹闪耀「特别鸣谢」、
- *   红白斜纹「致谢开源作者」主牌匾、四周俏皮微晃贴纸、底部「致敬每一位开源贡献者」横幅及右上角经典「跳过 4s」倒计时；
+ *   红白斜纹「致谢开源作者」主牌匾、四周俏皮微晃贴纸、底部「致敬每一位开源贡献者」横幅及右上角经典「跳过 5s」倒计时；
  * - 倒计时结束或点击「跳过」后平滑淡出，绝不阻塞主界面初始化。
  */
 class TributeSplashDialog private constructor(
@@ -94,7 +94,7 @@ class TributeSplashDialog private constructor(
 ) : ComponentDialog(host, android.R.style.Theme_Black_NoTitleBar_Fullscreen) {
 
     companion object {
-        private const val TOTAL_SECONDS = 4
+        private const val TOTAL_SECONDS = 5
 
         fun show(activity: Activity, onFinished: () -> Unit): TributeSplashDialog? {
             if (activity.isFinishing || activity.isDestroyed) {
@@ -361,7 +361,7 @@ private fun TributeSplashScreen(
                     )
                 }
 
-                // 右上角经典开屏「跳过 4s」按钮
+                // 右上角经典开屏「跳过 5s」按钮
                 Surface(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)

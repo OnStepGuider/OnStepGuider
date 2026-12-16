@@ -11,6 +11,19 @@
     <!-- 方位罗盘（跟随当前星空朝向）+ 梅西耶天体圈；pointer-events:none 由子项按需接管 -->
     <svg id="scope-overlay" xmlns="http://www.w3.org/2000/svg">
       <g id="messier-overlay"></g>
+      <!-- 望远镜当前指向标记：由 JS publishMountOverlay 定位到赤道仪实时指向 -->
+      <g id="scope-model" style="display:none">
+        <circle r="18" fill="none" stroke="#ff8a65" stroke-width="1.5" stroke-opacity="0.9"/>
+        <!-- 中心长方形（模拟望远镜镜筒），与图标同锚点、随北向角一起旋转 -->
+        <rect x="-6" y="-12" width="12" height="24" rx="2" fill="#ff8a65" fill-opacity="0.18" stroke="#ff8a65" stroke-width="1.5"/>
+        <circle r="2.5" fill="#ff8a65"/>
+        <line x1="-26" y1="0" x2="-9" y2="0" stroke="#ff8a65" stroke-width="1.4"/>
+        <line x1="9" y1="0" x2="26" y2="0" stroke="#ff8a65" stroke-width="1.4"/>
+        <line x1="0" y1="-26" x2="0" y2="-9" stroke="#ff8a65" stroke-width="1.4"/>
+        <line x1="0" y1="9" x2="0" y2="26" stroke="#ff8a65" stroke-width="1.4"/>
+        <!-- 名称作为图标组的子元素：与图标同锚点移动，JS 反向旋转保持文字水平 -->
+        <text id="scope-name" x="0" y="34" fill="#ffab91" font-size="12" font-weight="700" text-anchor="middle" dominant-baseline="middle">望远镜</text>
+      </g>
       <g id="compass-model" style="display:none">
         <circle r="3.5" fill="none" stroke="#90a4ae" stroke-width="1" stroke-opacity="0.8"/>
         <line x1="-9" y1="0" x2="9" y2="0" stroke="#78909c" stroke-width="1" stroke-opacity="0.7"/>
@@ -46,6 +59,27 @@
         window.addEventListener("unhandledrejection", function (e) {
           report("unhandled rejection: " + (e.reason && e.reason.message ? e.reason.message : e.reason));
         }, false);
+      })();
+    </script>
+    <script>
+      // 【流畅度关键修复】引擎每帧这样渲染：
+      //   dpr = window.devicePixelRatio (高清屏 2~3)
+      //   sizeChanged = (canvas.width !== displayWidth)   // displayWidth 是 CSS 像素，没乘 dpr！
+      //   if (sizeChanged) canvas.width = displayWidth * dpr;  // 重新分配整块 GPU 缓冲区
+      // dpr≠1 时 canvas.width(物理像素) 永远 !== displayWidth(CSS像素)，
+      // 于是每一帧都重新分配并清空几千万像素的缓冲区 -> 这就是"怎么调频率都卡"的真正病根。
+      // 把 dpr 锁成 1：既消除每帧重分配，又把渲染像素降到 1/4~1/9，是移动端最有效的流畅化。
+      (function () {
+        var locked = 1;
+        try {
+          Object.defineProperty(window, "devicePixelRatio", {
+            get: function () { return locked; }, configurable: true
+          });
+        } catch (e) {
+          try { window.devicePixelRatio = locked; } catch (e2) {}
+        }
+        // 预留：运行期可微调（仅供诊断/调试，正常固定 1 最流畅）。
+        window.__setRenderDpr = function (v) { locked = v > 0 ? v : 1; return locked; };
       })();
     </script>
     <script src="./stellarium-web-engine.js"

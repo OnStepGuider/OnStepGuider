@@ -22,7 +22,7 @@
     <string name="tools">工具</string>
     <string name="mount_control">赤道仪控制</string>
     <string name="sky_chart">星图</string>
-    <string name="dslr_control">单反</string>
+    <string name="dslr_control">主相机</string>
 
     <string name="hint_host">赤道仪 IP，例如 192.168.0.1</string>
     <string name="hint_port">端口（OnStep 默认 9999）</string>

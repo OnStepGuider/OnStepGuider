@@ -5,12 +5,15 @@ import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.os.Bundle
+import android.os.Environment
+import java.io.File
 import android.text.InputType
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
 import android.view.View
 import android.view.ViewGroup
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -67,9 +70,11 @@ import com.beichen.guider.util.DeviceStore
 import com.beichen.guider.util.Prefs
 import com.beichen.guider.util.ScreenInfo
 import com.beichen.guider.util.moveGearLabel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -101,6 +106,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var cmdIoText: TextView? = null
     private var cmdStatText: TextView? = null
 
+    /** 星点图 / 散点图点击放大的大窗口（同一 View 实例提升，关闭后归位，数据实时同步） */
+    private var panelZoomDialog: android.app.Dialog? = null
+
     /** 参数页「导星速率」那一行的重绘回调（读回新值后立刻刷新徽标） */
     private var onRateUpdated: (() -> Unit)? = null
 
@@ -127,6 +135,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 「USB 上有视频类设备但没出画面」的自动切换只做一次，避免来回重开 */
     private var uvcAutoTried = false
+
+    /** 一键连接导星相机：正在等待授权+等待真实出帧的协程（避免与后台兜底重试打架） */
+    private var oneTapWatchJob: kotlinx.coroutines.Job? = null
+
+    /** 一键连接已发起、正在等 USB 授权回调；授权完成后据此继续打开并跟帧 */
+    private var oneTapPending = false
+
+    /** 申请了 CAMERA 权限后要立刻打开系统外部相机（OTG UVC）——走 Camera2 通道，免 USB 授权框 */
+    private var pendingExternalCamOpen = false
 
     /** 丢星提示音（PHD2 的 Beep for lost star） */
     private var tone: android.media.ToneGenerator? = null
@@ -430,13 +447,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             b.graphPanel.layoutParams = this
         }
 
-        b.tvRms.textSize = when {
+        rmsBaseSize = when {
             isShortPortrait -> 17f
             portrait -> 20f
             fontScale >= 1.3f -> 14f
             isCompactLand -> 17f
             else -> 19f
         }
+        // 校准进度那行文字很长（「西校准：正在打第一针 750ms」），用小字避免省略号
+        applyRmsSize(lastGuideState == GuideState.CALIBRATING)
         val graphPad = dp(if (!portrait && dpH < 300) 3 else 8)
         b.graphPanel.setPaddingRelative(b.graphPanel.paddingStart, graphPad, b.graphPanel.paddingEnd, graphPad)
 
@@ -700,8 +719,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     }
                     // 校准中把 PHD2 那行状态直接顶到误差栏上（「西校准 第 6 步 · 15.1/25px」）
                     if (engine.state == GuideState.CALIBRATING) {
+                        applyRmsSize(true)
                         b.tvRms.text = engine.calibStatus.ifEmpty { msg }
-                    refreshHudHandleText()
+                        refreshHudHandleText()
                     }
                 }
             },
@@ -888,11 +908,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     ) {
                         engine.detectOnce()
                     }
-                    // UVC 那一路自己不会重试：没帧就每 10 秒悄悄重开一次
+                    // UVC 兜底重试：只看「有没有真的出帧」，不看 AUSBC 那个会撒谎的 isCameraOpened()。
+                    // 一键连接的 Watch 协程正在接管时跳过，避免两路同时 rebuild 打架。
                     tick++
-                    if (!prefs.demoMode && useUvc && !FrameHub.isCameraFresh() && tick % 5 == 0) {
+                    if (!prefs.demoMode && useUvc && !FrameHub.isCameraFresh() && tick % 5 == 0 &&
+                        oneTapWatchJob?.isActive != true
+                    ) {
                         val f = uvcFragment()
-                        if (f != null && !f.opened()) f.retryPreview()
+                        if (f != null) f.retryPreview(force = true)
                     }
                     // 兜底：有些 ROM 根本不广播 USB_DEVICE_ATTACHED（或者被弹窗抢走），
                     // 那就定期看一眼 USB 里有没有视频类设备 —— 有、但画面没起来，就按识别策略自动切 UVC
@@ -956,6 +979,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun afterUsbGranted() {
         if (overlayState.cameraSourceOpen) refreshCameraScan()
+        // 一键连接：授权回来后直接走 UVC 通道并盯着真实出帧，不在这里绕原分支。
+        // （一键连接的目标就是让普通 UVC 免驱相机出画面；天文 SDK 相机在扫描阶段已优先处理。）
+        if (oneTapPending) {
+            oneTapPending = false
+            appendLog("一键连接：USB 授权已拿到，开启 UVC 并等待出帧")
+            useUvcPreview()
+            startUvcWaitForFrame()
+            return
+        }
         // 0) 优先响应用户手动指定厂商 SDK 的设备（例如未收录 VID/PID 的贴牌机）
         val manual = pendingManualAstro
         if (manual != null) {
@@ -967,6 +999,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 appendLog("手动识别设备已授权，正在按 ${manual.second.shortTag} SDK 启动…")
                 toast("已授权，正在连接 ${manual.second.shortTag} 相机")
                 openAstroCamera(AstroDeviceCandidate(dev, manual.second, dev.vendorId, dev.productId, prod))
+                watchCameraUntilFrame("${manual.second.shortTag} 相机")
                 return
             }
         }
@@ -986,6 +1019,161 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             appendLog("OTG 导星相机已授权，原地开启 UVC 预览")
             toast("已授权，正在开启 UVC 预览")
             useUvcPreview()
+        }
+    }
+
+    // ------------------------------------------------------------------ 一键连接导星相机
+
+    /**
+     * 优先走「系统 Camera2 外部相机」通道打开 OTG / UVC 相机。
+     *
+     * 决定性依据：能直接出画面的第三方 OTG 相机 App 走的就是这条路
+     * （CameraCharacteristics.LENS_FACING == EXTERNAL），只要一次 CAMERA 运行时权限，
+     * 不需要 UsbManager 那个总被 ROM 拦掉的 USB 授权框。地平线上此前死磕
+     * 「USB 授权 → AUSBC」一条路，授权拿不到就卡在「未授权」，于是出现
+     * 「别的 App 有画面、地平线上没有」——这是选错通道，不是 ROM 拦授权。
+     *
+     * @return true 表示已接管（外部相机已开，或已发起 CAMERA 权限申请等回调）；
+     *         false 表示系统没把相机注册为外部相机，调用方应降级到 USB 授权 + AUSBC。
+     */
+    private fun openExternalCameraIfAvailable(): Boolean {
+        val externals = ExtCam.external(this)
+        if (externals.isEmpty()) {
+            appendLog("系统未把相机注册为外部相机（Camera2 无 EXTERNAL 设备），退回 USB 通道")
+            return false
+        }
+        val ext = externals.first()
+        if (hasCameraPermission()) {
+            appendLog("系统已把 OTG 相机注册为外部相机（${ext.id} ${ext.maxText}），走 Camera2 通道，免 USB 授权")
+            overlayState.cameraConnectProgress = "正在打开系统相机…"
+            openCam(ext.id)
+            watchCameraUntilFrame("外部相机")
+        } else {
+            appendLog("发现外部相机，申请 CAMERA 权限（这条路不需要 USB 授权框）")
+            pendingExternalCamOpen = true
+            overlayState.cameraConnectProgress = "正在申请相机权限…"
+            requestCameraPermission()
+        }
+        return true
+    }
+
+    /**
+     * 一键连接：扫描 → 选设备 → 申请权限 → 打开 → 死盯真实出帧，直到出画面或超时。
+     *
+     * 普通用户只需点这一个按钮，不再需要在「识别策略 / 授权 / UVC打开 / 手动识别」之间来回试。
+     * 优先级：已插着的天文 SDK 相机 → UVC 免驱相机 → 系统外部相机。
+     */
+    private fun oneTapConnectCamera() {
+        if (prefs.demoMode) {
+            prefs.demoMode = false
+            applyDemoMode(autoOpen = false)
+            appendLog("一键连接：演示模式已自动关闭")
+        }
+        overlayState.cameraConnectProgress = "正在扫描 USB 相机…"
+        appendLog("一键连接导星相机：开始扫描")
+        toast("正在扫描相机，请稍候…")
+
+        val devices = UsbScan.scan(this)
+        // 1) 天文 SDK 相机（ZWO / 玩家一号 / 图谱）——按原厂 SDK 走，能力最强
+        val astro = devices.firstOrNull { it.astroVendor != null }
+        if (astro != null) {
+            val vendor = astro.astroVendor!!
+            val prod = runCatching { astro.device.productName }.getOrNull().takeUnless { it.isNullOrBlank() }
+                ?: vendor.displayName
+            overlayState.cameraConnectProgress = "正在连接 ${vendor.shortTag} 相机…"
+            if (UsbScan.hasPermission(this, astro.device)) {
+                openAstroCamera(AstroDeviceCandidate(astro.device, vendor, astro.vid, astro.pid, prod))
+                watchCameraUntilFrame("${vendor.shortTag} 相机")
+            } else {
+                pendingManualAstro = astro.device.deviceId to vendor
+                oneTapPending = false // 天文相机走 pendingManualAstro 分支，不能误入 UVC
+                requestUsbPermission(astro.device)
+            }
+            return
+        }
+
+        // 2) UVC 免驱相机 —— 优先走系统 Camera2 外部相机通道（和第三方 OTG 相机 App 一样，
+        //    只要 CAMERA 权限、免 USB 授权框）；系统没注册外部相机才降级到 USB 授权 + AUSBC。
+        val uvc = devices.firstOrNull { it.uvcLike || it.videoClassDevice }
+        if (uvc != null) {
+            if (openExternalCameraIfAvailable()) return
+            overlayState.cameraConnectProgress = "正在打开 UVC 相机…"
+            if (UsbScan.hasPermission(this, uvc.device)) {
+                oneTapPending = false
+                useUvcPreview()
+                startUvcWaitForFrame()
+            } else {
+                oneTapPending = true
+                appendLog("一键连接：系统无外部相机通道，请求 USB 授权，请在系统弹窗点「允许」")
+                requestUsbPermission(uvc.device)
+            }
+            return
+        }
+
+        // 3) 没有 USB 相机：退回系统相机通道（外部 Camera2 / 手机摄像头）
+        if (hasCameraPermission()) {
+            val ext = ExtCam.list(this).firstOrNull { it.external }
+                ?: ExtCam.list(this).firstOrNull()
+            if (ext != null) {
+                overlayState.cameraConnectProgress = "正在打开系统相机…"
+                openCam(ext.id)
+                watchCameraUntilFrame("系统相机")
+                return
+            }
+        }
+        overlayState.cameraConnectProgress = ""
+        appendLog("一键连接：未发现任何可用相机")
+        toast("未发现相机：请插上 UVC 导星相机后再点一次，或到「高级」里手动识别")
+    }
+
+    /**
+     * UVC 专用跟帧：useUvcPreview() 之后启动。USBMonitor 授权 future 卡住时会开不出画面，
+     * 这里持续强制重开（close→open 走完整授权流程），直到真的出帧或超时。
+     */
+    private fun startUvcWaitForFrame() {
+        watchCameraUntilFrame("UVC 相机", uvc = true)
+    }
+
+    /**
+     * 盯着 FrameHub 直到真实出帧；期间每 [retryEveryMs] 对 UVC 强制重开一次。
+     * 只认 isCameraFresh()，不再相信 AUSBC 的 isCameraOpened()——后者会在没出帧时也返回 true。
+     */
+    private fun watchCameraUntilFrame(label: String, uvc: Boolean = false) {
+        oneTapWatchJob?.cancel()
+        overlayState.cameraConnectProgress = "正在等待 $label 出画面…"
+        syncActiveCameraProfile()
+        oneTapWatchJob = lifecycleScope.launch {
+            val deadline = System.currentTimeMillis() + 25_000L
+            var attempt = 0
+            try {
+                while (isActive && !FrameHub.isCameraFresh()) {
+                    if (System.currentTimeMillis() >= deadline) break
+                    // UVC 才需要强制重开：天文 SDK / Camera2 有自己的重试
+                    if (uvc && attempt > 0 && attempt % 4 == 0) {
+                        appendLog("一键连接：等待出帧中，第 ${attempt / 4} 次强制重开 UVC")
+                        withContext(Dispatchers.Main) {
+                            val f = uvcFragment()
+                            if (f != null) f.retryPreview(force = true) else rebuildUvcFragment()
+                        }
+                    }
+                    attempt++
+                    delay(1000)
+                }
+                val ok = FrameHub.isCameraFresh()
+                withContext(Dispatchers.Main) {
+                    overlayState.cameraConnectProgress = ""
+                    if (ok) {
+                        appendLog("一键连接成功：$label 已出画面")
+                        toast("$label 已就绪，可以开始导星")
+                        syncActiveCameraProfile()
+                    } else {
+                        appendLog("一键连接超时：$label 已授权但 25 秒没出画面")
+                        toast("$label 没出画面：请到「高级 → 复制诊断」看日志，或换一根 OTG 线 / 带供电 HUB")
+                    }
+                }
+            } finally {
+                overlayState.cameraConnectProgress = ""
+            }
         }
     }
 
@@ -1461,7 +1649,16 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var chipExpo: TextView? = null
     private var chipGain: TextView? = null
     private var chipUvcRes: TextView? = null
+    private var chipDark: TextView? = null
     private var chipBar: LinearLayout? = null
+
+    /** 暗场采集中：临时屏蔽暗场减法，避免把待合成的原始帧减掉 */
+    @Volatile
+    private var darkCapturing = false
+    /** 暗场采集到的原始帧（盖镜头拍摄） */
+    private val darkFrames = ArrayList<ByteArray>()
+    /** 暗场采集进行中的协程 */
+    private var darkCaptureJob: kotlinx.coroutines.Job? = null
 
     /** 「⤢ 原始画面」按钮：只在画面被缩放/拖动过之后出现 */
     private var chipResetView: TextView? = null
@@ -1473,6 +1670,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), 0, dp(4), dp(2))
         }
+        val dark = chip("暗场设置") { showDarkFrameDialog() }
         val auto = chip("自动选星") { engine.autoSelectStar() }
         val expo = chip(formatExpo()) { showExposureDialog() }
         val gain = chip("增益 ${prefs.astroGain}") { showExposureDialog() }.apply {
@@ -1481,6 +1679,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val uvcRes = chip("分辨率") { showResolutionQuickPicker() }.apply {
             visibility = if (useUvc) View.VISIBLE else View.GONE
         }
+        bar.addView(dark)
         bar.addView(auto)
         bar.addView(expo)
         bar.addView(gain)
@@ -1492,6 +1691,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         )
         b.previewBox.addView(bar, lp)
         chipBar = bar
+        chipDark = dark
         chipAutoStar = auto
         chipExpo = expo
         chipGain = gain
@@ -1561,6 +1761,204 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     /**
+     * 暗场设置对话框（PHD2 Dark Library 逻辑）：
+     * - 显示当前 master dark 状态与参数匹配情况；
+     * - 开关暗场减法；
+     * - 盖住镜头后拍 N 帧，中值合成 master dark 并保存；
+     * - 清除已有暗场。
+     */
+    private fun showDarkFrameDialog() {
+        if (darkCapturing) {
+            toast("暗场拍摄中，请稍候…")
+            return
+        }
+        val dm = com.beichen.guider.guide.DarkFrameManager
+        val darkDir = File(getExternalFilesDir(Environment.DIRECTORY_DCIM), "dark_library")
+        val expMs = prefs.exposureMs
+        val gain = prefs.astroGain
+        val bin = prefs.binning
+        val frameW = when {
+            prefs.demoMode -> 640
+            else -> FrameHub.latest?.width ?: 640
+        }
+        val frameH = when {
+            prefs.demoMode -> 480
+            else -> FrameHub.latest?.height ?: 480
+        }
+
+        // 尝试从暗场库加载与当前参数匹配的 master dark
+        val loaded = dm.load(darkDir, frameW, frameH, expMs, gain, bin)
+        if (dm.current() == null && loaded != null) dm.setCurrent(loaded, prefs.darkEnabled)
+
+        val countInput = EditText(this).apply {
+            setText("20")
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+        }
+        val status = TextView(this).apply {
+            textSize = 13f
+            setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+            text = buildDarkStatusText(dm.current(), expMs, gain, bin, frameW, frameH)
+        }
+        // 「是否启用暗场库」总开关：勾选=导星时自动减暗场。
+        // 绑定 prefs.darkEnabled 并即时生效——不必等「开始拍摄」，也不要求已经拍过暗场。
+        val enableBox = CheckBox(this).apply {
+            isChecked = prefs.darkEnabled
+            text = "是否启用暗场库"
+            textSize = 13f
+            setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+            setOnCheckedChangeListener { _, checked ->
+                prefs.darkEnabled = checked
+                com.beichen.guider.guide.DarkFrameManager.enabled =
+                    checked && com.beichen.guider.guide.DarkFrameManager.current() != null
+                updateDarkChip()
+            }
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), 0)
+            addView(status)
+            addView(enableBox)
+            addView(TextView(this@MainActivity).apply {
+                text = "拍摄张数（建议 15–30 张，中值合成抑制热像素）："
+                textSize = 12f
+                setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                setPadding(0, dp(12), 0, 0)
+            })
+            addView(countInput)
+            addView(TextView(this@MainActivity).apply {
+                text = "请先盖住望远镜/镜头完全遮光，再点「开始拍摄」。曝光、增益需与导星时一致。"
+                textSize = 11.5f
+                setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("暗场设置（PHD2 Dark Library）")
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton("开始拍摄", { _, _ ->
+                val n = countInput.text.toString().trim().toIntOrNull()?.coerceIn(3, 60) ?: 20
+                prefs.darkEnabled = enableBox.isChecked
+                dm.enabled = enableBox.isChecked
+                startDarkCapture(n)
+            })
+            .setNeutralButton("清除暗场", { _, _ ->
+                dm.current()?.let { dm.delete(darkDir, it) }
+                dm.clearCurrent()
+                prefs.darkEnabled = false
+                updateDarkChip()
+                toast("已清除当前暗场")
+            })
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun buildDarkStatusText(
+        dark: com.beichen.guider.guide.DarkFrameManager.MasterDark?,
+        expMs: Int, gain: Int, bin: Int, w: Int, h: Int,
+    ): String = if (dark == null) {
+        "当前暗场：无（拍一张中值合成的暗场可消除热噪声）\n当前导星参数：${w}×${h} · ${expMs}ms · 增益 $gain · bin$bin"
+    } else {
+        val match = dark.matches(w, h, expMs, gain, bin)
+        "当前暗场：${dark.width}×${dark.height} · ${dark.exposureMs}ms · 增益 ${dark.gain} · bin${dark.bin}（${dark.frameCount} 帧合成）\n" +
+            "参数匹配：${if (match) "✓ 匹配当前导星设置" else "✗ 与当前导星参数不符，请重新拍摄"}\n" +
+            "当前导星参数：${w}×${h} · ${expMs}ms · 增益 $gain · bin$bin"
+    }
+
+    /** 拍摄 N 帧暗场（盖镜头），中值合成 master dark 并持久化。 */
+    private fun startDarkCapture(count: Int) {
+        if (!Core.client.isReady() && !prefs.demoMode && FrameHub.latest == null) {
+            toast("请先连接导星相机再拍暗场")
+            return
+        }
+        darkCaptureJob?.cancel()
+        darkFrames.clear()
+        darkCapturing = true
+        updateDarkChip()
+        toast("暗场拍摄开始：请用镜头盖完全遮光，共 $count 帧")
+        appendLog("暗场拍摄开始：${prefs.exposureMs}ms · 增益 ${prefs.astroGain} · 共 $count 帧（中值合成）")
+        val expMs = prefs.exposureMs
+        val gain = prefs.astroGain
+        val bin = prefs.binning
+        val darkDir = File(getExternalFilesDir(Environment.DIRECTORY_DCIM), "dark_library")
+        darkCaptureJob = lifecycleScope.launch {
+            try {
+                var got = 0
+                var lastSeq = FrameHub.latest?.seq ?: -1L
+                // 用实际出帧自带的宽高（UVC 从 NV21 长度反解），不用 640×480 兜底值，
+                // 否则合成只取左上角一小块，且导星时参数匹配不上。
+                var capW = 0
+                var capH = 0
+                while (isActive && got < count) {
+                    // 等一帧新的（拍摄间隔 ≥ 曝光周期）
+                    val f = FrameHub.latest
+                    if (f != null && f.seq > lastSeq) {
+                        lastSeq = f.seq
+                        if (capW <= 0) {
+                            capW = f.width
+                            capH = f.height
+                        }
+                        // 采集期间若用户切了分辨率，尺寸不一致的帧丢弃，保证中值合成同一尺寸
+                        if (f.width == capW && f.height == capH) {
+                            darkFrames.add(f.data.copyOf())
+                            got++
+                            withContext(Dispatchers.Main) {
+                                chipDark?.text = "暗场 $got/$count"
+                                appendLog("暗场采样 $got/$count（${capW}×${capH}）")
+                            }
+                        }
+                    }
+                    delay(120)
+                }
+                if (!isActive) return@launch
+                if (capW <= 0 || darkFrames.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        toast("暗场合成失败：没采到有效帧")
+                        appendLog("暗场合成失败：采集期间没有拿到有效帧")
+                    }
+                    return@launch
+                }
+                withContext(Dispatchers.Main) {
+                    chipDark?.text = "合成中…"
+                    toast("正在中值合成暗场…")
+                }
+                val master = withContext(Dispatchers.IO) {
+                    com.beichen.guider.guide.DarkFrameManager.buildAndInstall(
+                        darkFrames, capW, capH, expMs, gain, bin, darkDir
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    if (master != null) {
+                        // 尊重弹窗顶部的「是否启用暗场库」开关：勾选才真正启用减法
+                        com.beichen.guider.guide.DarkFrameManager.enabled = prefs.darkEnabled
+                        updateDarkChip()
+                        if (prefs.darkEnabled) {
+                            toast("暗场完成：${darkFrames.size} 帧中值合成，已启用")
+                            appendLog("暗场完成：${capW}×${capH} · ${darkFrames.size} 帧中值合成，已保存并启用")
+                        } else {
+                            toast("暗场完成：${darkFrames.size} 帧中值合成（未启用，勾选开关后生效）")
+                            appendLog("暗场完成：${capW}×${capH} · ${darkFrames.size} 帧中值合成，已保存但未启用")
+                        }
+                    } else {
+                        toast("暗场合成失败：没有有效亮度帧")
+                        appendLog("暗场合成失败：中值合成未返回 master dark")
+                    }
+                }
+            } finally {
+                darkCapturing = false
+                darkFrames.clear()
+                withContext(Dispatchers.Main) { updateDarkChip() }
+            }
+        }
+    }
+
+    private fun updateDarkChip() {
+        val dm = com.beichen.guider.guide.DarkFrameManager
+        val d = dm.current()
+        chipDark?.text = if (darkCapturing) "暗场…" else if (d != null && dm.enabled) "暗场✓" else "暗场设置"
+    }
+
+    /**
      * 天文导星相机（ZWO / Player One / ToupTek）走原厂 SDK 真实硬件曝光；
      * UVC 相机（AUSBC 3.2.3）没有曝光接口，仅控制取帧间隔，故文案明确区分「曝光」与「间隔」。
      */
@@ -1592,13 +1990,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val profile = when {
             prefs.demoMode -> ActiveCameraProfile.demo()
             useAstroCam && astroCam?.currentCaps != null -> ActiveCameraProfile.fromAstro(astroCam!!.currentCaps!!)
-            useUvc -> ActiveCameraProfile.fromUvc(lastActualW, lastActualH)
+            // UVC 只有真的出帧才算「已连接」，否则显示「连接中」，杜绝假连接
+            useUvc && FrameHub.isCameraFresh() -> ActiveCameraProfile.fromUvc(lastActualW, lastActualH)
+            useUvc -> ActiveCameraProfile.uvcConnecting()
             cam?.isRunning == true -> ActiveCameraProfile.fromCamera2(cam?.currentCameraId ?: "0")
             else -> ActiveCameraProfile.none()
         }
         overlayState.activeCameraProfile = profile
         overlayState.cameraSourceMode = prefs.cameraSourceMode
-        chipCamBadge?.text = profile.viewfinderBadgeText(lastActualW, lastActualH)
+        chipCamBadge?.text = if (overlayState.cameraConnectProgress.isNotEmpty())
+            overlayState.cameraConnectProgress
+        else
+            profile.viewfinderBadgeText(lastActualW, lastActualH)
         refreshExpoChip()
     }
 
@@ -1607,6 +2010,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         overlayState.scannedUsbDevices = UsbScan.scan(this)
         val hasPerm = hasCameraPermission()
         overlayState.hasCameraPerm = hasPerm
+        // 外部相机是否可用与相机权限无关：权限没给也能枚举到，只是打开时才需要授权。
+        // 这样 UVC 卡片能提示「走系统相机通道免 USB 授权」，而不是误导用户去点注定失败的授权。
+        overlayState.externalCamAvailable = ExtCam.external(this).isNotEmpty()
         overlayState.scannedSystemCams = if (hasPerm) ExtCam.list(this) else emptyList()
         overlayState.cameraSourceMode = prefs.cameraSourceMode
         overlayState.cameraScanRevision++
@@ -1829,9 +2235,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             clearLivePreview()
 
             val iv = demoImage ?: android.widget.ImageView(this).apply {
-                // CENTER_CROP：等比放大铺满屏幕，避免 4:3 演示星场在宽屏左右留黑边；
-                // 与 ViewTransform.fit() 的 CENTER_CROP 映射一致，准星圈不错位。
-                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                // FIT_CENTER：完整显示画面、绝不裁切星点；四周可能留黑边属正常。
+                // 与 ViewTransform.fit() 的 FIT_CENTER 映射一致，准星圈不错位。
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
                 setBackgroundColor(android.graphics.Color.BLACK)
             }.also {
                 b.previewBox.addView(it, 0, android.view.ViewGroup.LayoutParams(-1, -1))
@@ -2069,7 +2475,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         syncActiveCameraProfile()
         // 设置和实际不一致：相机没按我们的要求开（常见于 App 先启动、相机后插/后授权）。
         // 隔一会儿重下发一次，最多试 3 次，避免跟相机的 AE 换档来回拉锯。
-        if (want.first > 0 && want.second > 0 && want != (w to h) && sizeSyncTries < 3) {
+        // 刚下发过分辨率、AUSBC 还在 500ms 重开窗口内时，不安排自动重下发：
+        // 这时的「实际尺寸」多半是过渡帧，重下发会和正在进行的重开撞车导致 native 闪退。
+        val cooling = System.currentTimeMillis() - lastCamSizeApplyMs < 2_500L
+        if (!cooling && want.first > 0 && want.second > 0 && want != (w to h) && sizeSyncTries < 3) {
             sizeSyncTries++
             b.uvcHost.postDelayed({
                 appendLog("实际 ${w}×${h} ≠ 设置 ${want.first}×${want.second}，重新下发一次（第 ${sizeSyncTries} 次）")
@@ -2105,7 +2514,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /** 参数页里那个「相机分辨率」按钮，实际尺寸变了要就地刷新它的字 */
     private var camResBtn: android.widget.TextView? = null
 
-    private fun applyCamSize() {
+    /** AUSBC 切分辨率是 500ms 异步重开；这段时间内重复下发会并发 close/open 导致 native 闪退 */
+    private var lastCamSizeApplyMs = 0L
+    /** 冷却期内用户又选了新尺寸：延迟补下发用 */
+    private val pendingSizeApply = Runnable {
+        if (!isDestroyed && !isFinishing) applyCamSize(force = true)
+    }
+
+    private fun applyCamSize(force: Boolean = false) {
+        // 冷却 2 秒：切分辨率后 AUSBC 要 close + 500ms 重开 + 首帧稳定，
+        // 期间 onActualFrameSize / 按钮 / 设置页可能再次触发，直接吞掉，防止并发重开崩溃。
+        // force=true 用于冷却结束后补下发用户最后选定的尺寸。
+        if (!force && System.currentTimeMillis() - lastCamSizeApplyMs < 2_000L) return
         val f = uvcFragment()
         if (f == null) {
             appendLog("相机还没挂上，分辨率 ${prefs.camModeText()} 先存着，UVC 出画面后自动生效")
@@ -2131,9 +2551,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             return
         }
         if (!f.applySize(target.first, target.second)) {
-            appendLog("切分辨率失败（AUSBC updateResolution 抛异常），保持原样")
+            // 可能是上一次切换还没走完（UvcFragment 内置防重入），属正常保护，不刷屏
+            appendLog("分辨率切换被抑制（上一次还在重开），稍后再试")
             return
         }
+        lastCamSizeApplyMs = System.currentTimeMillis()
         FrameHub.resetStats()
         val autoTag = if (want.first <= 0) "（自动）" else ""
         appendLog("相机分辨率 → ${target.first}×${target.second}${autoTag}，预览正在重开")
@@ -2153,15 +2575,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val options = mutableListOf<Pair<Int, Int>?>(null) // null = 自动（≤640×480）
         options.addAll(sizes)
         val labels = options.map { sz ->
-            if (sz == null) {
-                val autoPick = CameraModes.pickAuto(sizes)
-                "自动（优先 ≤640×480，当前 ${autoPick?.let { "${it.first}×${it.second}" } ?: "未知"}）"
-            } else CameraModes.label(sz)
+            if (sz == null) "自动" else CameraModes.label(sz)
         }.toTypedArray()
         val cur = prefs.camWidth to prefs.camHeight
         val checked = options.indexOfFirst { sz -> sz != null && sz == cur }.let { if (it >= 0) it else 0 }
         AlertDialog.Builder(this)
-            .setTitle("相机分辨率（选中即生效）")
+            .setTitle("相机分辨率")
             .setSingleChoiceItems(labels, checked) { d, which ->
                 d.dismiss()
                 val sz = options[which]
@@ -2185,7 +2604,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         sizeSyncTries = 0
         prefs.camWidth = w
         prefs.camHeight = h
-        if (old != newCam) applyCamSize() else appendLog("相机分辨率未变（${w}×${h}）")
+        if (old != newCam) {
+            if (System.currentTimeMillis() - lastCamSizeApplyMs < 2_000L) {
+                // 上一次切换还在进行：先记下目标尺寸，2.1 秒后补下发用户最后选的这一档，
+                // 既不并发重开，也不会让"设置值"和"实际值"脱节。
+                b.uvcHost.removeCallbacks(pendingSizeApply)
+                b.uvcHost.postDelayed(pendingSizeApply, 2_100L)
+            } else {
+                applyCamSize(force = true)
+            }
+        } else {
+            appendLog("相机分辨率未变（${w}×${h}）")
+        }
         refreshExpoChip()
         DeviceStore.syncCurrent(this, prefs)
     }
@@ -2533,10 +2963,28 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         ) {
             appendLog("系统相机权限已允许")
             refreshCameraScan()
+            // OTG 相机：刚申请 CAMERA 权限就是为了走外部相机通道，拿到后立即打开并跟帧
+            if (pendingExternalCamOpen) {
+                pendingExternalCamOpen = false
+                val ext = ExtCam.external(this).firstOrNull()
+                if (ext != null) {
+                    appendLog("相机权限就绪，打开外部相机 ${ext.id}（${ext.maxText}）")
+                    overlayState.cameraConnectProgress = "正在打开系统相机…"
+                    openCam(ext.id)
+                    watchCameraUntilFrame("外部相机")
+                    return
+                }
+                // 权限给了但系统没列出外部相机：退回 USB 通道
+                appendLog("相机权限已给，但系统没有外部相机，退回 USB 通道")
+                useUvcPreview()
+                startUvcWaitForFrame()
+                return
+            }
             if (!prefs.demoMode && !useAstroCam && !useUvc) autoOpenCamera()
         } else {
             appendLog("系统相机权限被拒绝（天文 SDK / UVC 导星相机不受影响）")
-            toast("已拒绝系统相机权限，仍可使用 USB 天文/UVC 相机")
+            pendingExternalCamOpen = false
+            toast("已拒绝系统相机权限，可到「相机来源 → 高级」走 USB 通道")
             refreshCameraScan()
         }
     }
@@ -2550,15 +2998,47 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         applyDisplayPrefs()
         syncServer()
         syncActiveCameraProfile()
+        // 注入暗场减法钩子：导星帧在入库前减去中值合成的 master dark（PHD2 Dark Library 逻辑）
+        // 先按当前曝光/gain/bin 恢复上次保存的 master dark，保证重启后暗场仍然生效。
+        runCatching {
+            val dm = com.beichen.guider.guide.DarkFrameManager
+            val darkDir = File(getExternalFilesDir(Environment.DIRECTORY_DCIM), "dark_library")
+            var restored = dm.load(darkDir, FrameHub.latest?.width ?: 640, FrameHub.latest?.height ?: 480,
+                prefs.exposureMs, prefs.astroGain, prefs.binning)
+            // 兜底：尺寸未知时在暗场库里按「曝光/gain/bin」找一张匹配的
+            if (restored == null) {
+                restored = dm.listLibrary(darkDir).firstOrNull {
+                    kotlin.math.abs(it.exposureMs - prefs.exposureMs) <= 1 &&
+                        it.gain == prefs.astroGain && it.bin == prefs.binning
+                }
+            }
+            dm.setCurrent(restored, prefs.darkEnabled)
+            updateDarkChip()
+        }
+        FrameHub.framePreprocess = { data, w, h ->
+            if (darkCapturing) data
+            else com.beichen.guider.guide.DarkFrameManager.apply(
+                data, w, h, prefs.exposureMs, prefs.astroGain, prefs.binning
+            )
+        }
+        // 从连接赤道仪页切换了演示模式开关：重新应用（应用星场/模拟赤道仪的启停）
+        if (ConnectActivity.demoModeChanged) {
+            ConnectActivity.demoModeChanged = false
+            overlayState.demoMode = prefs.demoMode
+            applyDemoMode()
+        }
         updateButtons()
         // 从连接页/参数页回来，仅在未连接任何相机且非演示模式时静默探测一次（不弹权限）
         if (!prefs.demoMode && !useAstroCam && !useUvc && cam?.isRunning != true) autoOpenCamera()
     }
 
     override fun onDestroy() {
+        b.uvcHost.removeCallbacks(pendingSizeApply)
         BeichenThemeState.removeListener(themeListener)
         trackDotBlinkJob?.cancel()
         trackDotBlinkJob = null
+        oneTapWatchJob?.cancel()
+        oneTapWatchJob = null
         tributeSplashDialog?.dismissImmediately()
         tributeSplashDialog = null
         super.onDestroy()
@@ -2578,6 +3058,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         UvcFragment.onFrameSizeChanged = null
         FrameHub.consumerActive = false
         FrameHub.onNewFrame = null
+        FrameHub.framePreprocess = null
+        darkCaptureJob?.cancel()
         runCatching { frameRenderExec.shutdownNow() }
         runCatching { tone?.release() }
         tone = null
@@ -2707,6 +3189,64 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 syncDpadVisibility()
             } else hudGesture.collapse()
         }
+
+        // 星点图 / 散点图小卡片：点击弹出大窗口放大（同一 View 实例提升，实时同步）
+        b.starPanel.setOnClickListener { openPanelZoom(b.starImage, b.starPanel, "星点放大图") }
+        b.scatterPanel.setOnClickListener { openPanelZoom(b.scatterView, b.scatterPanel, "误差散点图") }
+    }
+
+    /**
+     * 把 HUD 里的小图卡提升到一个居中大窗口放大显示。
+     * 直接移动同一个 View 实例（而非复制），因此 engine 每帧对 update()/addPoint() 的调用
+     * 会继续作用到它，放大图天然实时同步；关闭时把 View 放回原容器原位置即可。
+     */
+    private fun openPanelZoom(view: android.view.View, panel: android.view.ViewGroup, title: String) {
+        if (panelZoomDialog?.isShowing == true) return
+        val ctx = this
+        val parent = view.parent as? android.view.ViewGroup ?: return
+        val index = parent.indexOfChild(view)
+        val oldParams = view.layoutParams
+        // 关键：必须先从原容器摘下，否则 addView 到弹窗会抛
+        // "The specified child already has a parent"（闪退根因）
+        parent.removeView(view)
+
+        val d = resources.displayMetrics.density
+        val size = (minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels) * 0.78f).toInt()
+        val content = android.widget.LinearLayout(ctx).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            background = android.graphics.drawable.ColorDrawable(0xFF0B0E14.toInt())
+            setPadding((16 * d).toInt(), (14 * d).toInt(), (16 * d).toInt(), (16 * d).toInt())
+            addView(android.widget.TextView(ctx).apply {
+                text = title
+                textSize = 14f
+                setTextColor(0xFFE6EDF3.toInt())
+                gravity = android.view.Gravity.CENTER
+                setPadding(0, 0, 0, (8 * d).toInt())
+            }, android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            addView(view, android.widget.LinearLayout.LayoutParams(size, size).apply {
+                gravity = android.view.Gravity.CENTER
+            })
+        }
+
+        val dialog = android.app.Dialog(ctx, android.R.style.Theme_Translucent_NoTitleBar).apply {
+            setContentView(content)
+            window?.setLayout(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            setOnDismissListener {
+                // View 归位：先从小窗口移除，插回原容器的原位置与原布局参数
+                (view.parent as? android.view.ViewGroup)?.removeView(view)
+                parent.addView(view, index, oldParams)
+                panelZoomDialog = null
+            }
+            // 点窗口外空白关闭
+            content.setOnClickListener { dismiss() }
+        }
+        panelZoomDialog = dialog
+        dialog.show()
     }
 
     // ------------------------------------------------------------------ 算法条（主界面直接改算法/参数）
@@ -3234,6 +3774,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     mountTracking = false
                     refreshTrackHoldUi()
                     appendLog("追踪：已发 :Td#，关闭跟踪")
+                    toast("已停止追踪：赤道仪电机跟踪已关闭 (:Td#)")
                 } else {
                     val rate = mountTrackingRate
                     Core.client.fire(rate.cmd)
@@ -3249,6 +3790,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                             r == null -> "追踪：:Te# 没有回包（链路可能断了），按钮状态按 :GU# 回报显示"
                             r == "0" -> "追踪：赤道仪拒绝打开跟踪（:Te# 应答 0，检查限位/是否已停放）"
                             else -> "追踪：已发 ${rate.cmd}#（${rate.label}）+ :Te#（开跟踪），应答 $r"
+                        }
+                    )
+                    toast(
+                        when {
+                            r == "0" -> "启动追踪失败：赤道仪拒绝（检查限位/是否已停放）"
+                            r == null && mountTracking -> "已启动追踪（${rate.label}），未收到回包但状态显示跟踪中"
+                            r == null -> "启动追踪指令已发出，未收到回包，请检查赤道仪"
+                            else -> "已启动追踪：${rate.label} 跟踪运行中 (:Te#)"
                         }
                     )
                 }
@@ -3424,6 +3973,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         val raArc = -s.raCorrPx * prefs.pixelScale
         val decArc = -s.decCorrPx * prefs.pixelScale
+        applyRmsSize(false)
         b.tvRms.text = "RMS %.2f″".format(s.rmsArcsec)
         refreshHudHandleText()
         b.tvErr.text = "RA %+.2f″  DEC %+.2f″".format(raArc, decArc)
@@ -3569,7 +4119,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.starImage.updateInfo(m?.brief() ?: "", engine.starLost)
         val line = SpannableStringBuilder()
         when {
-            engine.starLost -> line.append("被导星丢失　本帧检出 ${m?.detected ?: 0} 颗，正在等它回来")
+            engine.starLost -> line.append("被导星丢失　本帧检出 ${m?.detected ?: 0} 颗，正在重新搜索")
             m == null -> line.append("星点 —")
             else -> {
                 // PHD2：饱和时在 SNR 左边用红字标出来（手册 p6）
@@ -3622,6 +4172,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 b.btnGuide.text = "停止校准"
                 b.tvState.text = "校准中"
                 b.tvState.setTextColor(p.accent.toAndroidInt())
+                applyRmsSize(true)
                 b.tvRms.text = engine.calibStatus.ifEmpty { "校准：准备…" }
                 refreshHudHandleText()
             }
@@ -3668,6 +4219,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private var lastGuideState: GuideState = GuideState.IDLE
 
+    /** 误差栏基准字号（横竖屏/字体缩放各不同）；校准进度那行改用小字避免省略号 */
+    private var rmsBaseSize = 19f
+
+    private fun applyRmsSize(calibrating: Boolean) {
+        b.tvRms.textSize = if (calibrating) (rmsBaseSize * 0.68f).coerceAtLeast(12f) else rmsBaseSize
+    }
+
     private fun serverRunState(): String = when (engine.state) {
         GuideState.IDLE -> "Stopped"
         GuideState.ACQUIRING -> "Looping"
@@ -3711,6 +4269,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun updateGuideInfo() {
+        applyRmsSize(false)
         b.tvRms.text = "RMS —"
         refreshHudHandleText()
         b.tvErr.text = "%.2f″/px · %s".format(
@@ -4036,11 +4595,27 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             },
             onRequestUsbPermission = { dev ->
                 overlayState.cameraSourceOpen = false
-                requestUsbPermission(dev)
+                // UVC 相机优先走系统相机通道（免 USB 授权框）；只有系统没注册外部相机时才申请 USB 授权。
+                // 天文 SDK 相机没有外部相机通道，仍走原来的 USB 授权。
+                val info = UsbScan.scan(this).firstOrNull { it.device.deviceId == dev.deviceId }
+                val isUvc = info?.astroVendor == null && (info?.uvcLike == true || info?.videoClassDevice == true)
+                if (isUvc && openExternalCameraIfAvailable()) {
+                    // 已由系统相机通道接管
+                } else {
+                    requestUsbPermission(dev)
+                }
             },
             onConnectUvcCamera = {
                 overlayState.cameraSourceOpen = false
-                useUvcPreview()
+                // 优先系统 Camera2 外部相机通道（免 USB 授权），系统没注册才走 AUSBC
+                if (!openExternalCameraIfAvailable()) {
+                    useUvcPreview()
+                    startUvcWaitForFrame()
+                }
+            },
+            onOneTapConnectCamera = {
+                overlayState.cameraSourceOpen = false
+                oneTapConnectCamera()
             },
             onConnectSystemCamera = { id ->
                 overlayState.cameraSourceOpen = false
@@ -4461,19 +5036,25 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun showUsbPermissionHint() {
+        val hasExt = ExtCam.external(this).isNotEmpty()
+        val msg = if (hasExt) {
+            "系统其实已经把这台 OTG 相机识别成「外部相机」了——这正是那些能直接出画面的 OTG 相机 App 用的方式：" +
+                "只要一次「相机」权限，不需要 USB 授权框。\n\n" +
+                "点下面的「用相机权限打开」，地平线上会走同样的通道，一般即可出画面。"
+        } else {
+            "USB 授权框没有弹出来，系统也还没把这台相机注册成外部相机。可以按顺序试：\n\n" +
+                "① 点下面的「用相机权限打开」——只要相机权限，绕开 USB 授权框。\n\n" +
+                "② 拔下相机重新插入。系统会问「用哪个应用打开此 USB 设备？」，选「地平线上」并允许；" +
+                "若直接跳去别的相机 App，去 设置 → 应用 → 那个相机 App → 清除默认打开，再插一次。\n\n" +
+                "③ 换一根支持数据传输的 OTG 线，或给相机用带供电的 HUB（供电不足也会导致枚举异常）。"
+        }
         AlertDialog.Builder(this)
-            .setTitle("系统没有弹出授权框")
-            .setMessage(
-                "Android 的规矩是：任何 App 想读 USB 相机，都必须过 system_server 的设备授权，这一步没法绕过（普通 App 拿不到跳过它的权限）。\n\n" +
-                    "但这台机器的系统把授权框拦掉了，代码里发出去的请求是被 ROM 吞了。可以这样做：\n\n" +
-                    "① 拔下相机再插上。系统会问「用哪个应用打开此 USB 设备？」，选「地平线上」并允许——" +
-                    "这次授权由系统记住，之后插上就自动出画面。\n\n" +
-                    "② 如果插上后直接跳去别的相机 App、根本不问你，说明它被设成了默认：" +
-                    "去 设置 → 应用 → 找到那个相机 App → 「默认打开 / 打开支持的链接」→ 清除默认值，再插上就会让你选。\n\n" +
-                    "③ 少数系统（MIUI / HyperOS）在「设置 → 应用 → 特殊权限 → 后台弹出界面（显示弹出式窗口）」里把本应用关掉了，" +
-                    "也会连累这类弹窗，请给地平线上打开这个开关。"
-            )
-            .setPositiveButton("知道了", null)
+            .setTitle("换个通道打开相机")
+            .setMessage(msg)
+            .setPositiveButton("用相机权限打开") { _, _ ->
+                if (!openExternalCameraIfAvailable() && !hasCameraPermission()) requestCameraPermission()
+            }
+            .setNegativeButton("知道了", null)
             .showWithMountStop()
     }
 
@@ -4680,8 +5261,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun saveSettingsFromOverlay(s: MainOverlayState) {
-        val demoWas = prefs.demoMode
-        prefs.demoMode = s.demoMode
+        // 演示模式开关已迁到「连接赤道仪」页顶栏，设置页不再改写此值，避免误覆盖
         prefs.showToolbar = s.showToolbar
         prefs.showGraph = s.showGraph
         prefs.showScatter = s.showScatter
@@ -4752,7 +5332,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         refreshAlgoStrip()
         syncActiveCameraProfile()
         DeviceStore.syncCurrent(this, prefs)
-        if (demoWas != prefs.demoMode) applyDemoMode()
         if (Core.client.isReady()) lifecycleScope.launch { readGuideRate() }
         appendLog(
             "参数已保存：%.2f″/px，导星速率 %s，%s".format(

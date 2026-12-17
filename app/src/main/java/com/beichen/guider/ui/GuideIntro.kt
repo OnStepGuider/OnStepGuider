@@ -55,7 +55,7 @@ internal data class GuideIntro(
         GuideStep.ACTIVE -> "查看导星状态"
     }
     val instruction get() = when (step) {
-        GuideStep.CAMERA -> "用 OTG 数据线连接导星相机，选择设备并允许 USB 访问。看到实时画面后再对焦。拍摄用的索尼或尼康相机请到「单反」页连接。"
+        GuideStep.CAMERA -> "用 OTG 数据线连接导星相机，选择设备并允许 USB 访问。看到实时画面后再对焦。拍摄用的索尼或尼康相机请到「主相机」页连接。"
         GuideStep.MOUNT -> "已收到相机画面。选择赤道仪的连接方式。使用 Wi-Fi 时，先把手机连到赤道仪热点，再核对 IP 和端口。"
         GuideStep.STAR -> if (stars > 0) "当前检出 ${stars} 颗星。可以自动选星，也可以返回画面点选一颗圆而清晰、没有饱和的星。"
             else "当前没有检出星点。先检查镜头盖、对焦和曝光间隔，看到清晰星点后点「自动选星」。"

@@ -51,8 +51,28 @@ class UvcFragment : CameraFragment() {
     @Volatile private var lastH = 0
     private var previewView: AspectRatioTextureView? = null
 
+    /**
+     * 是否真正吐出过一帧。AUSBC 的「Fragment 起来了」「isCameraOpened()==true」都不等于出画面
+     * （USBMonitor 的授权 future 没走完时会卡在 startPreview），所以「已连接」只认这里。
+     */
+    @Volatile private var firstFrameReported = false
+
+    /**
+     * 切分辨率期间的帧闸门。AUSBC 的 updateResolution 是「同步 closeCamera + 主线程 500ms
+     * 后 openCamera」，期间会吐出尺寸正在切换的过渡帧；再叠加界面自动重下发，多条 close/open
+     * 交错会在 native 层崩溃（Java catch 不住，表现就是改分辨率闪退）。闸门在切换窗口内
+     * 直接丢弃回调帧，等重开稳定后再放行，切断竞态链。
+     */
+    @Volatile private var suppressFrames = false
+    /** 防止同一时间多次 updateResolution（AUSBC 内部无防重入） */
+    private val sizeLock = Any()
+    @Volatile private var sizeSwitching = false
+    /** 闸门关闭后多久自动放行（给 AUSBC 500ms 重开 + 稳定留余量） */
+    private val unsuppressHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
     private val previewDataCallback = object : IPreviewDataCallBack {
         override fun onPreviewData(data: ByteArray?, format: IPreviewDataCallBack.DataFormat) {
+            if (suppressFrames) return
             val arr = data ?: return
             if (arr.isEmpty()) return
             val (w, h) = sizeOf(arr.size)
@@ -60,6 +80,10 @@ class UvcFragment : CameraFragment() {
                 lastW = w
                 lastH = h
                 onFrameSizeChanged?.invoke(w, h)
+            }
+            if (!firstFrameReported) {
+                firstFrameReported = true
+                onCameraStateChanged?.invoke(true, "UVC 首帧 ${w}×${h}")
             }
             FrameHub.push(arr, w, h)
         }
@@ -89,7 +113,8 @@ class UvcFragment : CameraFragment() {
         super.initData()
         // super 里已经建好 client（UVC 策略 + rawImage），这里挂回调拿 NV21
         addPreviewDataCallBack(previewDataCallback)
-        onCameraStateChanged?.invoke(true, null)
+        // 不在这里上报「已连接」：Fragment 初始化 ≠ 相机真的出帧。
+        // 真正的「已连接」由 previewDataCallback 收到首帧时上报，避免假连接。
     }
 
     // ---------------------------------------------------------------- 分辨率（AUSBC 官方接口）
@@ -124,15 +149,39 @@ class UvcFragment : CameraFragment() {
      */
     fun applySize(w: Int, h: Int): Boolean {
         if (w <= 0 || h <= 0) return false
+        synchronized(sizeLock) {
+            if (sizeSwitching) {
+                // 上一次切换还没走完（AUSBC 是 500ms 异步重开），忽略这次，避免并发 close/open 崩溃
+                return false
+            }
+            sizeSwitching = true
+        }
+        // 先关帧闸门：从这一刻起过渡帧不再往 FrameHub / 尺寸回调走，切断竞态链
+        suppressFrames = true
+        unsuppressHandler.removeCallbacksAndMessages(null)
         return try {
-            updateResolution(w, h)
+            updateResolution(w, h)   // 内部 closeCamera + 500ms 后主线程 openCamera
+            // 1.6s 后放行：给 500ms 重开 + 首帧稳定留足余量；期间即使有旧帧也被丢弃
+            unsuppressHandler.postDelayed({
+                suppressFrames = false
+                synchronized(sizeLock) { sizeSwitching = false }
+            }, 1600L)
             true
         } catch (_: Throwable) {
+            // 同步 closeCamera 抛异常也要恢复，否则闸门永久关闭
+            unsuppressHandler.postDelayed({
+                suppressFrames = false
+                synchronized(sizeLock) { sizeSwitching = false }
+            }, 1600L)
             false
         }
     }
 
     override fun onDestroyView() {
+        suppressFrames = true
+        unsuppressHandler.removeCallbacksAndMessages(null)
+        synchronized(sizeLock) { sizeSwitching = false }
+        firstFrameReported = false
         onCameraStateChanged?.invoke(false, null)
         super.onDestroyView()
     }
@@ -148,10 +197,14 @@ class UvcFragment : CameraFragment() {
      * 手动重开一次。
      * 典型场景：插上相机时还没授权 → AUSBC 打开失败后不会自己重试；
      * 授权拿到后用户点「用这个出画面」，靠这个把相机真正拉起来。
+     *
+     * [force]=true 时无视 isCameraOpened()：AUSBC 有时把状态置为 opened 但 USBMonitor 的
+     * 授权 future 没走完，实际一帧不出。此时必须 close→open 走一遍完整连接流程。
      */
-    fun retryPreview(): Boolean = try {
-        if (!isCameraOpened()) {
+    fun retryPreview(force: Boolean = false): Boolean = try {
+        if (force || !isCameraOpened()) {
             closeCamera()
+            firstFrameReported = false
             openCamera(getCameraView())
         }
         true

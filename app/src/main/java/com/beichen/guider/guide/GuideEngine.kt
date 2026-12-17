@@ -795,12 +795,12 @@ class GuideEngine(
             calibStatus = "%s校准：第 %d 步打完（%dms），等星点稳定，正在量…".format(name, steps + 1, stepMs)
             val next = measureStarRobust(cur, 3)
             if (next == null) {
-                // 和 PHD2 一样：校准中丢一帧不是失败，继续等它回来（status 只打一句 star lost）
+                // 和 PHD2 一样：校准中丢一帧不是失败，继续发脉冲重新搜索（status 只打一句 star lost）
                 lostStreak++
                 steps++                       // 也吃掉一步，避免永远循环
                 // totalMs 已在上面 pulseCmd 之后累加过（第 787 行）：这一针的时间已经计进去了。
                 // 这里若再加一次，累计时长会翻倍，px/ms 被算小、后续导星脉冲被算大 → 过冲。
-                calibStatus = "校准中丢星（%s）：第 %d 次，继续发脉冲等它回来".format(name, lostStreak)
+                calibStatus = "校准中丢星（%s）：第 %d 次，继续发脉冲重新搜索".format(name, lostStreak)
                 onMessage(calibStatus)
                 if (lostStreak >= 4) {
                     calibFail = Msg.starLostInCalib(name)
@@ -1253,7 +1253,7 @@ class GuideEngine(
                     if (lostFrames > 0) {
                         lostFrames = 0
                         setState(GuideState.GUIDING)
-                        onMessage("主星回来了，继续导星")
+                        onMessage("已重新锁定主星，继续导星")
                     }
 
                     val p = tracker.primary

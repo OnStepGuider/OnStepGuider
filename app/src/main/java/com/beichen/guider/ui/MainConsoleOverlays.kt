@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ControlCamera
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Devices
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.rounded.DisplaySettings
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MyLocation
@@ -63,6 +65,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material.icons.rounded.WbTwilight
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -129,6 +132,8 @@ class MainOverlayState {
     var toolsOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
     var cameraSourceOpen by mutableStateOf(false)
+    /** 外观与主题色弹窗（工具中心「配色 ›」入口，独立弹窗展示完整主题设置） */
+    var themeDialogOpen by mutableStateOf(false)
     var trackMenuOpen by mutableStateOf(false)
     var trackingOn by mutableStateOf(true)
     var trackingRate by mutableStateOf(OnStepCmd.TrackingRate.SIDEREAL)
@@ -169,9 +174,13 @@ class MainOverlayState {
     var scannedUsbDevices by mutableStateOf<List<UsbScan.DevInfo>>(emptyList())
     var scannedSystemCams by mutableStateOf<List<ExtCam.Info>>(emptyList())
     var hasCameraPerm by mutableStateOf(false)
+    /** 系统是否已把 OTG 相机注册为外部相机（走 Camera2 通道，免 USB 授权框） */
+    var externalCamAvailable by mutableStateOf(false)
+    /** 一键连接导星相机的进度文案（空 = 未在连接中） */
+    var cameraConnectProgress by mutableStateOf("")
 
-    var lostWaitForever by mutableStateOf(false)
-    var lostStopFrames by mutableStateOf("12")
+    var lostWaitForever by mutableStateOf(true)
+    var lostStopFrames by mutableStateOf("0")
     var autoLoadCalib by mutableStateOf(true)
     var calDurationMs by mutableStateOf("750")
     var decComp by mutableStateOf(true)
@@ -233,6 +242,7 @@ data class MainOverlayCallbacks(
     val onConnectAstroDevice: (UsbDevice, AstroVendor) -> Unit = { _, _ -> },
     val onRequestUsbPermission: (UsbDevice) -> Unit = {},
     val onConnectUvcCamera: () -> Unit = {},
+    val onOneTapConnectCamera: () -> Unit = {},
     val onConnectSystemCamera: (String) -> Unit = {},
     val onRequestSystemCameraPermission: () -> Unit = {},
     val onCopyUsbDiagnostics: () -> Unit = {},
@@ -643,9 +653,10 @@ fun MainConsoleOverlayHost(
     BeichenTheme {
         BackHandler(
             enabled = state.introOpen || state.toolsOpen || state.settingsOpen || state.trackMenuOpen ||
-                state.algoPickerForRa != null || state.decModePickerOpen
+                state.themeDialogOpen || state.algoPickerForRa != null || state.decModePickerOpen
         ) {
             when {
+                state.themeDialogOpen -> state.themeDialogOpen = false
                 state.algoPickerForRa != null -> state.algoPickerForRa = null
                 state.decModePickerOpen -> state.decModePickerOpen = false
                 else -> {
@@ -685,10 +696,65 @@ fun MainConsoleOverlayHost(
                 MainToolsSheetBody(state, cb)
             }
 
+            // 外观与主题色弹窗（工具中心「配色 ›」入口）
+            if (state.themeDialogOpen) {
+                Dialog(onDismissRequest = { state.themeDialogOpen = false }) {
+                    val c = Beichen.colors
+                    Surface(
+                        modifier = Modifier.widthIn(min = 320.dp, max = 460.dp),
+                        shape = RoundedCornerShape(20.dp),
+                        color = c.surface,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column {
+                                    Text(
+                                        "外观与主题色",
+                                        color = c.textPrimary,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        BeichenThemeState.statusDescription(),
+                                        color = c.textMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                IconButton(onClick = { state.themeDialogOpen = false }) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "关闭",
+                                        tint = c.textSecondary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                            HorizonThemeSettingsCard()
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                BeichenButton(
+                                    "完成",
+                                    variant = BeichenButtonVariant.Primary,
+                                    onClick = { state.themeDialogOpen = false },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // 参数设置抽屉
             BeichenSideSheet(
                 visible = state.settingsOpen,
-                title = "导星与系统参数",
+                title = "导星参数设置",
                 width = 460.dp,
                 onDismiss = { state.settingsOpen = false },
             ) {
@@ -881,32 +947,19 @@ private fun MainToolsSheetBody(
             .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // 快捷参数与屏幕方向控制（竖屏点「更多」一触即达）
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            BeichenButton(
-                text = "导星与系统设置",
-                icon = Icons.Rounded.Settings,
-                variant = BeichenButtonVariant.Tonal,
-                height = 38.dp,
-                modifier = Modifier.weight(1f),
-                onClick = {
-                    state.toolsOpen = false
-                    cb.onOpenSettingsFromTools()
-                },
-            )
-        }
-        BeichenButton("新手引导", onClick = cb.onGuideIntro, modifier = Modifier.fillMaxWidth(),
-            variant = BeichenButtonVariant.Tonal, height = 38.dp)
+        // 顶部主入口：三点极轴（原「新手引导」位置）
+        BeichenButton("三点极轴", onClick = { state.toolsOpen = false; cb.onPolarAlign() },
+            modifier = Modifier.fillMaxWidth(), variant = BeichenButtonVariant.Tonal, height = 38.dp)
 
-        HorizonThemeQuickCard(
-            onOpenFullTheme = {
-                state.toolsOpen = false
-                cb.onOpenAppearanceFromTools()
-            },
+        // 顺序调整：3 导星与校准 → 2 相机与诊断 → 1 配色
+        SectionHeader(title = "导星与校准")
+        ToolGridRow(
+            ToolItem("星点侦测", "多星质心监视", Icons.Rounded.StarOutline) { state.toolsOpen = false; cb.onStarMonitor() },
+            ToolItem("校准数据", "矢量与正交", Icons.Rounded.GpsFixed) { state.toolsOpen = false; cb.onCalibData() },
+        )
+        ToolGridRow(
+            ToolItem("导星助手", "漂移与空程", Icons.Rounded.AutoGraph) { state.toolsOpen = false; cb.onAssistant() },
+            ToolItem("清除校准数据", "清除已保存的校准", Icons.Rounded.Refresh) { state.toolsOpen = false; state.clearCalibConfirm = true },
         )
 
         SectionHeader(title = "相机与诊断")
@@ -919,26 +972,10 @@ private fun MainToolsSheetBody(
             ToolItem("指令监视", "收发与延迟", Icons.Rounded.Terminal) { state.toolsOpen = false; cb.onCmdMonitor() },
         )
 
-        SectionHeader(title = "导星与校准")
-        ToolGridRow(
-            ToolItem("星点侦测", "多星质心监视", Icons.Rounded.StarOutline) { state.toolsOpen = false; cb.onStarMonitor() },
-            ToolItem("校准数据", "矢量与正交", Icons.Rounded.GpsFixed) { state.toolsOpen = false; cb.onCalibData() },
-        )
-        ToolGridRow(
-            ToolItem("导星助手", "漂移与空程", Icons.Rounded.AutoGraph) { state.toolsOpen = false; cb.onAssistant() },
-            ToolItem("三点极轴", "极轴误差与调整", Icons.Rounded.Explore) { state.toolsOpen = false; cb.onPolarAlign() },
-        )
-        ToolGridRow(
-            ToolItem("重新校准", "强制重跑校准", Icons.Rounded.Refresh) { state.toolsOpen = false; cb.onRecalibrate() },
-            ToolItem("清除星点", "重新锁星", Icons.Rounded.DeleteSweep) { state.toolsOpen = false; cb.onClearStars() },
-        )
-
-        SectionHeader(title = "赤道仪控制")
-        ToolGridRow(
-            ToolItem("恢复恒星时", "发送 :TQ#", Icons.Rounded.PlayArrow) { state.toolsOpen = false; cb.onResumeSidereal() },
-            ToolItem("停止恒星时跟踪", "关闭电机跟踪 (:Td#)", Icons.Rounded.StopCircle, danger = true) {
+        HorizonThemeQuickCard(
+            onOpenFullTheme = {
                 state.toolsOpen = false
-                state.stopTrackConfirm = true
+                state.themeDialogOpen = true
             },
         )
     }
@@ -1202,7 +1239,7 @@ private fun MainSettingsSheetBody(
                                 height = 34.dp,
                             )
 
-                            // 按设备类型自适应：主流天文相机显示真实硬件曝光 + 硬件增益；UVC/其它显示单帧间隔
+                            // 按设备类型自适应：主流天文相机显示真实硬件曝光 + 硬件增益；UVC/其它仅保留脉冲静置
                             if (profile.supportsRealExposure && profile.supportsHardwareGain) {
                                 SectionHeader(
                                     title = "${profile.vendorTag} 原厂相机硬件参数",
@@ -1243,22 +1280,13 @@ private fun MainSettingsSheetBody(
                                     )
                                 }
                             } else {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    KeypadValueField(
-                                        label = if (profile.driverType == CameraDriverType.UVC) "UVC 取帧间隔" else "单帧曝光 / 间隔",
-                                        value = state.exposureSec,
-                                        unit = "s",
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { askNumber("单帧曝光/间隔（秒，0.1~30）", state.exposureSec) { state.exposureSec = it } },
-                                    )
-                                    KeypadValueField(
-                                        label = "脉冲静置",
-                                        value = state.settleMs,
-                                        unit = "ms",
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { askNumber("脉冲后静置（ms）", state.settleMs, allowDec = false) { state.settleMs = it } },
-                                    )
-                                }
+                                KeypadValueField(
+                                    label = "脉冲静置",
+                                    value = state.settleMs,
+                                    unit = "ms",
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = { askNumber("脉冲后静置（ms）", state.settleMs, allowDec = false) { state.settleMs = it } },
+                                )
                             }
 
                             // 仅在使用 UVC 免驱相机时才展示 UVC 专属分辨率选择（避免接入 ZWO/玩家一号/图谱时误导）
@@ -1431,19 +1459,6 @@ private fun MainSettingsSheetBody(
                         }
 
                         else -> {
-                            SectionHeader(
-                                title = "外观与主题色",
-                                subtitle = BeichenThemeState.statusDescription(),
-                            )
-                            HorizonThemeSettingsCard()
-
-                            SectionHeader(title = "显示与方向")
-                            BeichenSegmentedControl(
-                                items = listOf("强制横屏（本版本固定）"),
-                                selectedIndex = 0,
-                                onSelect = { state.orientationMode = 2 },
-                                height = 34.dp,
-                            )
                             BeichenSwitchRow(
                                 title = "导星中锁定当前方向",
                                 subtitle = "防止手机平放托盘时误翻转",
@@ -1454,12 +1469,6 @@ private fun MainSettingsSheetBody(
                                 title = "天文夜间红光模式",
                                 checked = BeichenThemeState.nightRed,
                                 onCheckedChange = { BeichenThemeState.setNightRed(ctx, it) },
-                            )
-                            BeichenSwitchRow(
-                                title = "离线演示模式",
-                                subtitle = "合成星场 + 虚拟赤道仪",
-                                checked = state.demoMode,
-                                onCheckedChange = { state.demoMode = it },
                             )
                             SectionHeader(title = "主控台模块")
                             BeichenSwitchRow("误差曲线图", state.showGraph, { state.showGraph = it })
@@ -1540,7 +1549,7 @@ private fun MainSettingsSheetBody(
                 ) {
                     Text("选择 UVC 相机分辨率", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     val options = buildList {
-                        add((0 to 0) to "自动（优先 ≤640×480）")
+                        add((0 to 0) to "自动")
                         state.camSupportedSizes.forEach { add(it to CameraModes.label(it)) }
                     }
                     options.forEach { (sz, label) ->
@@ -1599,7 +1608,7 @@ private fun ChoiceRow(
 
 /**
  * 追踪二级菜单：
- * - 顶部状态条 + 电机跟踪开关（:Te# / :Td#）
+ * - 顶部状态条（电机跟踪开关已移到工具菜单，此处只保留状态显示）
  * - 2×2 跟踪速率卡片（恒星 :TQ# / 月球 :TL# / 太阳 :TS# / King :TK#）
  * - 底部快捷「锁定防误触」按钮（锁后关闭本菜单并锁定顶栏追踪胶囊与方向键）
  */
@@ -1667,41 +1676,29 @@ private fun TrackingMenuDialog(
                     }
                 }
 
-                // 电机跟踪总开关卡片
-                Surface(
+                // 启动 / 停止追踪 两个主操作按钮（无论按哪个都会给出 Toast 反馈）
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = c.surfaceInput,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "跟踪电机开关",
-                                color = c.textPrimary,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = if (trackingOn) "发送 :Td# 停止电机跟踪" else "以${currentRate.label}启动跟踪 (:Te#)",
-                                color = c.textMuted,
-                                fontSize = 10.5.sp,
-                            )
-                        }
-                        BeichenButton(
-                            text = if (trackingOn) "停止跟踪" else "开启跟踪",
-                            icon = Icons.Rounded.PowerSettingsNew,
-                            variant = if (trackingOn) BeichenButtonVariant.Danger else BeichenButtonVariant.Primary,
-                            height = 36.dp,
-                            fontSize = 11.5.sp,
-                            onClick = { onToggleTracking(!trackingOn) },
-                        )
-                    }
+                    BeichenButton(
+                        text = "启动追踪",
+                        icon = Icons.Rounded.PlayArrow,
+                        variant = BeichenButtonVariant.Primary,
+                        height = 40.dp,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onToggleTracking(true) },
+                    )
+                    BeichenButton(
+                        text = "停止追踪",
+                        icon = Icons.Rounded.StopCircle,
+                        variant = BeichenButtonVariant.Danger,
+                        height = 40.dp,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onToggleTracking(false) },
+                    )
                 }
 
                 // 四种 OnStep 追踪速率 2×2 网格
@@ -1826,6 +1823,7 @@ private fun CameraSourceSheetBody(
     val profile = state.activeCameraProfile
     val mode = CameraSourceMode.fromId(state.cameraSourceMode)
     var manualExpandId by remember { mutableStateOf<Int?>(null) }
+    var advancedExpanded by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -1878,6 +1876,84 @@ private fun CameraSourceSheetBody(
                 }
             }
 
+            // 1.5) 一键连接主操作：普通用户只需要这一个按钮
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = c.accentSoft,
+                border = BorderStroke(1.dp, c.borderAccent),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Link,
+                            contentDescription = null,
+                            tint = c.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (state.cameraConnectProgress.isNotEmpty()) state.cameraConnectProgress else "一键连接导星相机",
+                                color = c.textPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "自动扫描 → 授权 → 打开 → 等待出画面，点一次即可",
+                                color = c.textSecondary,
+                                fontSize = 10.5.sp,
+                            )
+                        }
+                    }
+                    BeichenButton(
+                        text = if (profile.isConnected) "重新连接相机" else "一键连接相机",
+                        icon = Icons.Rounded.PlayArrow,
+                        variant = BeichenButtonVariant.Primary,
+                        modifier = Modifier.fillMaxWidth(),
+                        height = 40.dp,
+                        onClick = { cb.onOneTapConnectCamera() },
+                    )
+                }
+            }
+
+            // 高级选项折叠开关
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { advancedExpanded = !advancedExpanded },
+                shape = RoundedCornerShape(12.dp),
+                color = c.surfaceElevated,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = null,
+                        tint = c.textMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "高级：手动识别 / 识别策略 / 系统相机",
+                        color = c.textSecondary,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = if (advancedExpanded) "收起 ▴" else "展开 ▾",
+                        color = c.accent,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+
+            if (advancedExpanded) {
             // 2) 自动识别 / 手动指定通道策略
             SectionHeader(title = "识别策略", subtitle = mode.desc)
             BeichenSegmentedControl(
@@ -1914,6 +1990,7 @@ private fun CameraSourceSheetBody(
                 usbList.forEach { info ->
                     val authorized = UsbScan.hasPermission(ctx, info.device)
                     val av = info.astroVendor
+                    val uvcNoAuth = av == null && (info.uvcLike || info.videoClassDevice)
                     val title = listOfNotNull(info.manufacturer, info.product)
                         .joinToString(" ")
                         .ifBlank { av?.displayName ?: "USB 设备" }
@@ -1949,8 +2026,12 @@ private fun CameraSourceSheetBody(
                                     maxLines = 1,
                                 )
                                 Text(
-                                    text = if (authorized) "已授权" else "未授权",
-                                    color = if (authorized) c.ok else c.warn,
+                                    text = when {
+                                        authorized -> "已授权"
+                                        uvcNoAuth && state.externalCamAvailable -> "免授权可开"
+                                        else -> "未授权"
+                                    },
+                                    color = if (authorized || (uvcNoAuth && state.externalCamAvailable)) c.ok else c.warn,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
@@ -1960,13 +2041,20 @@ private fun CameraSourceSheetBody(
                                 color = c.textSecondary,
                                 style = TextStyle(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
                             )
+                            if (uvcNoAuth && state.externalCamAvailable) {
+                                Text(
+                                    text = "系统已识别为外部相机：走「系统相机」通道即可出画面，不需要 USB 授权框。",
+                                    color = c.ok,
+                                    fontSize = 10.sp,
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 if (!authorized) {
                                     BeichenButton(
-                                        text = "授权",
+                                        text = if (uvcNoAuth && state.externalCamAvailable) "相机权限打开" else "授权",
                                         variant = BeichenButtonVariant.Tonal,
                                         height = 32.dp,
                                         fontSize = 11.sp,
@@ -2109,6 +2197,7 @@ private fun CameraSourceSheetBody(
                     }
                 }
             }
+            } // end if (advancedExpanded)
         }
 
         // 底部固定操作栏

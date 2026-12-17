@@ -55,7 +55,7 @@ enum class BeichenTab(
 ) {
     GUIDER(0, "导星", Icons.Rounded.GpsFixed),
     MOUNT(1, "赤道仪", Icons.Rounded.ControlCamera),
-    DSLR(2, "单反", Icons.Rounded.PhotoCamera),
+    DSLR(2, "主相机", Icons.Rounded.PhotoCamera),
     SKYCHART(3, "星图", Icons.Rounded.Explore);
 
     companion object {

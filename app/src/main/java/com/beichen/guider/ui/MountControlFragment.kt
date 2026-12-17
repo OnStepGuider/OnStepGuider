@@ -1036,19 +1036,6 @@ class MountControlFragment : Fragment(), BeichenTabPage {
             }
         }
 
-        // 停止 GOTO：OnStep :Q 全停，立即熄灭「GOTO中」闪烁状态。
-        fun stopGoto() {
-            (activity as? MainActivity)?.let { it.stopMount(); return }
-            if (!guard()) return
-            scope.launch {
-                runCatching { Core.client.safeCmd(":Q", 1200) }
-                manualGotoActive = false
-                manualGotoAtMs = 0L
-                toast3s("已停止 GOTO / 赤道仪转动")
-                log("停止 GOTO：:Q")
-            }
-        }
-
         Surface(
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)),
             shape = RoundedCornerShape(16.dp),
@@ -1132,15 +1119,6 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                                 onClick = { if (!manualGotoActive) gotoHorizontal() },
                                 variant = if (manualGotoActive) BeichenButtonVariant.Danger else BeichenButtonVariant.Tonal,
                                 modifier = Modifier.height(44.dp).alpha(if (manualGotoActive) blink.value else 1f),
-                            )
-                        }
-                        // 停止 GOTO：仅在进行中出现，一键 :Q 全停
-                        if (manualGotoActive) {
-                            BeichenButton(
-                                text = "■ 停止 GOTO",
-                                onClick = { stopGoto() },
-                                variant = BeichenButtonVariant.Danger,
-                                modifier = Modifier.fillMaxWidth().height(40.dp),
                             )
                         }
                     }

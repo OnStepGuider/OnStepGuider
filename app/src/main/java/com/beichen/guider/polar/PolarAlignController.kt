@@ -70,6 +70,13 @@ class PolarAlignController(
     var gotoTimeoutMs: Long = 45_000
     /** 进入测量时自动关闭跟踪（避免跟踪中的转动污染解析）；NINA TPPA 也是停跟踪拍三点 */
     var trackOffOnStart: Boolean = true
+    /**
+     * 外部帧提供器（主相机 PTP）：返回当前天区的一帧灰度图。
+     * null 时退回默认 FrameHub（导星相机/演示模式）。由界面在选用主相机时注入。
+     */
+    var frameProvider: (suspend () -> com.beichen.guider.camera.FrameHub.Frame?)? = null
+    /** 外部帧提供器的显示名（UI 展示用） */
+    var frameProviderName: String = ""
 
     // ---- 靛空台 / NINA TPPA 移植参数 ----
     /** 真极(true)/折射极(false)：true 以几何天极为参考，false 以折射抬升后的天极为参考 */
@@ -427,6 +434,8 @@ class PolarAlignController(
      */
     private suspend fun awaitExposureDone(): Boolean {
         if (exposureMs <= 0) return true
+        // 主相机模式：拍照本身是「触发→等曝光完成→回传」的同步过程，无需等 FrameHub 帧滚动。
+        if (frameProvider != null) return true
         val startSeq = FrameHub.latest?.seq
         if (startSeq == null) {
             // 演示模式 / 相机未启动：FrameHub 无帧。演示模式直接放行（合成帧不需要等）。
@@ -521,7 +530,8 @@ class PolarAlignController(
     }
 
     private suspend fun solveFrame(approxRa: Double, approxDec: Double): PolarAlignSolver.SkyPoint? {
-        val frame = FrameHub.latest
+        // 主相机（PTP）已注入提供器时，拍一张新帧；否则用导星相机/演示模式的 FrameHub 帧。
+        val frame = frameProvider?.invoke() ?: FrameHub.latest
         val luma = frame?.data ?: ByteArray(640 * 480)
         val result = withContext(Dispatchers.IO) {
             plateSolver.solve(

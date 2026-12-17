@@ -65,6 +65,7 @@ import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
@@ -161,6 +162,7 @@ class ConnectActivity : AppCompatActivity() {
     private var connecting by mutableStateOf(false)
     private var connectedLabel by mutableStateOf("")
     private var helpDialogOpen by mutableStateOf(false)
+    private var demoMode by mutableStateOf(false)
 
     private val devs = mutableStateListOf<DevItem>()
     private val usbDevices = ArrayList<UsbDevice>()
@@ -193,6 +195,8 @@ class ConnectActivity : AppCompatActivity() {
 
     companion object {
         private const val ACTION_USB_PERMISSION = "com.beichen.guider.USB_PERMISSION"
+        /** 连接页切换了演示模式；MainActivity.onResume 消费此标志并重新应用演示模式。 */
+        var demoModeChanged = false
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -206,6 +210,7 @@ class ConnectActivity : AppCompatActivity() {
         portInput = prefs.port.toString()
         selectedBaudIdx = bauds.indexOf(prefs.baud).coerceAtLeast(0)
         connectedLabel = if (Core.client.isReady()) Core.client.linkName else ""
+        demoMode = prefs.demoMode
 
         ContextCompat.registerReceiver(
             this,
@@ -272,6 +277,13 @@ class ConnectActivity : AppCompatActivity() {
                             contentDescription = "连接帮助",
                             onClick = { helpDialogOpen = true },
                         )
+                        Spacer(Modifier.width(8.dp))
+                        IconChipButton(
+                            icon = Icons.Rounded.Science,
+                            contentDescription = if (demoMode) "关闭演示模式" else "开启演示模式",
+                            active = demoMode,
+                            onClick = { toggleDemoMode() },
+                        )
                     },
                 )
 
@@ -292,6 +304,22 @@ class ConnectActivity : AppCompatActivity() {
             if (helpDialogOpen) {
                 ConnectHelpDialog(onDismiss = { helpDialogOpen = false })
             }
+        }
+    }
+
+    /** 演示模式开关：从设置弹窗迁到连接页顶栏，点击即可切换；返回主界面后由 MainActivity 应用。 */
+    private fun toggleDemoMode() {
+        val next = !demoMode
+        demoMode = next
+        prefs.demoMode = next
+        demoModeChanged = true
+        if (next) {
+            // 开演示模式：清掉真实赤道仪连接态，避免两套状态并存
+            Core.disconnect()
+            connectedLabel = ""
+            tip("已开启演示模式：合成星场 + 模拟赤道仪，返回导星页即可体验")
+        } else {
+            tip("已关闭演示模式，返回导星页将连接真实设备")
         }
     }
 

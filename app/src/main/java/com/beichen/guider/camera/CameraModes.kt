@@ -37,13 +37,6 @@ object CameraModes {
 
     fun isOversize(s: Pair<Int, Int>): Boolean = pixels(s) > MAX_PIXELS
 
-    /** 设置页里的标签 */
-    fun label(s: Pair<Int, Int>): String {
-        val base = "${s.first}×${s.second}"
-        return when {
-            isOversize(s) -> "$base（偏大，导星不建议）"
-            pixels(s) < MIN_PIXELS -> "$base（视场很小）"
-            else -> "$base（合适）"
-        }
-    }
+    /** 分辨率标签：只显示尺寸，不附加括号说明（界面保持简洁） */
+    fun label(s: Pair<Int, Int>): String = "${s.first}×${s.second}"
 }

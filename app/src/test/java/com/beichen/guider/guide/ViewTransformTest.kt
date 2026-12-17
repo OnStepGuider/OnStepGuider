@@ -5,10 +5,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 画面缩放/平移的几何：屏幕↔相机像素互逆、缩放焦点不跑、平移不拖出黑边 */
+/** 画面缩放/平移的几何：屏幕↔相机像素互逆、缩放焦点不跑、完整显示不裁切、平移不露黑边 */
 class ViewTransformTest {
 
-    /** 640×480 的帧放在 800×600 的控件里：等比缩放 1.25，上下留 0，左右留 0（比例相同则满屏） */
+    /** 640×480 的帧放在 800×600 的控件里：等比缩放 1.25，比例相同则刚好满屏 */
     private fun t1(): ViewTransform = ViewTransform().apply {
         setViewport(800, 600)
         setFrame(640, 480)
@@ -26,21 +26,23 @@ class ViewTransformTest {
     }
 
     @Test
-    fun croppedFrameFillsViewportWithoutBlackBars() {
-        // 640×480 (4:3) 铺进 960×540 (16:9)：CENTER_CROP 宽度满屏、高度放大裁掉上下。
-        // 缩放比取 max(960/640=1.5, 540/480=1.125)=1.5，画面 960×720，left=0、top=-90。
+    fun frameShownWholeWithLetterbox() {
+        // 640×480 (4:3) 放进 960×540 (16:9)：FIT_CENTER 高度紧贴、左右留黑边，绝不裁切。
+        // 缩放比取 min(960/640=1.5, 540/480=1.125)=1.125，画面 720×540，left=120、top=0。
         val t = ViewTransform().apply {
             setViewport(960, 540)
             setFrame(640, 480)
         }
         val f = t.fit()
-        assertEquals(0f, f.left, 1e-3f)
-        assertEquals(-90f, f.top, 1e-3f)
-        assertEquals(960f, f.w, 1e-3f)
-        assertEquals(720f, f.h, 1e-3f)
-        // 左右两端刚好贴住视口，不再有黑边
-        assertEquals(0f, t.toViewX(0.0), 1e-3f)
-        assertEquals(960f, t.toViewX(640.0), 1e-3f)
+        assertEquals(120f, f.left, 1e-3f)
+        assertEquals(0f, f.top, 1e-3f)
+        assertEquals(720f, f.w, 1e-3f)
+        assertEquals(540f, f.h, 1e-3f)
+        // 画面完整落在视口内：左右两端都在视口内，且顶到底贴住
+        assertEquals(120f, t.toViewX(0.0), 1e-3f)
+        assertEquals(840f, t.toViewX(640.0), 1e-3f)
+        assertEquals(0f, t.toViewY(0.0), 1e-3f)
+        assertEquals(540f, t.toViewY(480.0), 1e-3f)
     }
 
     @Test

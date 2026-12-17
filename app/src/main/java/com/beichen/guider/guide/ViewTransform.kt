@@ -1,19 +1,19 @@
 package com.beichen.guider.guide
 
 import kotlin.math.abs
-import kotlin.math.max
+import kotlin.math.min
 
 /**
  * 相机画面的「缩放 + 平移」变换（双指缩放、双指拖动）。
  *
  * 坐标系约定：
- *  - 每帧按等比放大铺满控件（CENTER_CROP），得到 fit 矩形（未缩放时的画面矩形，
- *    left/top 为负表示画面溢出被裁掉的部分）；这样宽屏下画面铺满四周，不留黑边；
+ *  - 每帧等比缩放完整放进控件（FIT_CENTER），得到 fit 矩形（未缩放时的画面矩形，
+ *    left/top ≥ 0 表示居中后四周留出的黑边）；画面全像素都可见，绝不裁切星点；
  *  - 屏幕上一点 = (fit.left + fx*fit.w/frameW) * scale + tx，y 同理；
  *    这跟「把 ImageView 的 pivot 设成 (0,0)、再 setScale/translation」完全一致，
  *    所以叠加层和画面视图用的是同一套数字，缩放到哪，星点圈就画到哪。
  *  - 缩放以双指焦点为中心（焦点下的像素不动）；
- *  - 平移有边界：CENTER_CROP 下画面始终不小于视口，不许拖出黑边。
+ *  - 平移有边界：画面不小于视口时不许把黑边拖进来；小于视口时锁死居中。
  *
  * 纯几何、不依赖 Android，方便单测（ViewTransformTest）。
  */
@@ -38,7 +38,7 @@ class ViewTransform {
     val maxScale = 10f
     val minScale = 1f
 
-    /** 未缩放时的等比铺满矩形（控件坐标；left/top 可为负，表示溢出被裁掉的部分） */
+    /** 未缩放时的等比完整显示矩形（控件坐标；left/top ≥ 0，表示居中后四周的黑边） */
     data class Fit(val left: Float, val top: Float, val w: Float, val h: Float)
 
     fun setViewport(w: Int, h: Int) {
@@ -61,9 +61,9 @@ class ViewTransform {
     fun fit(): Fit {
         if (viewW <= 0 || viewH <= 0) return Fit(0f, 0f, 0f, 0f)
         if (frameW <= 0 || frameH <= 0) return Fit(0f, 0f, viewW.toFloat(), viewH.toFloat())
-        // CENTER_CROP：取较大缩放比，画面等比放大到铺满控件，多出的部分居中裁掉。
-        // left/top 因此可能是负数（画面边缘落在控件之外），这正是「铺满、无黑边」的映射。
-        val s = max(viewW.toFloat() / frameW, viewH.toFloat() / frameH)
+        // FIT_CENTER：取较小缩放比，画面等比缩小到完整放进控件，四周留黑边，绝不裁掉星点。
+        // left/top ≥ 0（画面居中，边缘落在控件之内），这正是「完整显示」的映射。
+        val s = min(viewW.toFloat() / frameW, viewH.toFloat() / frameH)
         val w = frameW * s
         val h = frameH * s
         return Fit((viewW - w) / 2f, (viewH - h) / 2f, w, h)
@@ -124,9 +124,24 @@ class ViewTransform {
         ty = 0f
     }
 
-    /** CENTER_CROP 在 ImageView 内先裁切，手势移动的是整个 View，不能用裁掉的像素抵扣平移量。 */
+    /**
+     * 平移边界：画面放大到覆盖视口后才允许拖动，且不许把黑边拖进来；
+     * 画面还小于视口（含初始 FIT_CENTER 完整显示）时锁死居中，不让用户把画面拖偏。
+     */
     private fun clamp() {
-        tx = tx.coerceIn(viewW.coerceAtLeast(0) * (1f - scale), 0f)
-        ty = ty.coerceIn(viewH.coerceAtLeast(0) * (1f - scale), 0f)
+        val f = fit()
+        tx = clampAxis(viewW, f.left, f.w, tx)
+        ty = clampAxis(viewH, f.top, f.h, ty)
+    }
+
+    private fun clampAxis(view: Int, fLeft: Float, fSize: Float, value: Float): Float {
+        if (view <= 0) return 0f
+        val drawn = fSize * scale
+        return if (drawn >= view) {
+            value.coerceIn(view - (fLeft + fSize) * scale, -fLeft * scale)
+        } else {
+            // 画面比视口小：锁居中（fit 已居中，这里补偿缩放带来的偏移）
+            (view - drawn) / 2f - fLeft * scale
+        }
     }
 }

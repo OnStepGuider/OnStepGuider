@@ -176,6 +176,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         private const val KEY_ISO = "iso_input"
         private const val KEY_SAVE_PHONE = "save_to_phone"
         private const val KEY_BURST_GAP = "burst_gap"
+        private const val KEY_BURST_TARGET = "burst_target"
 
         fun newInstance(embedded: Boolean = true): DslrControlFragment =
             DslrControlFragment().apply {
@@ -254,6 +255,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var delayClockInput by mutableStateOf("")
     private var burstEnabled by mutableStateOf(false)
     private var burstGapInput by mutableStateOf("2")
+    /** 连拍目标张数输入（0 或空 = 不限张数，一直拍到手动停止）。 */
+    private var burstTargetInput by mutableStateOf("0")
+    /** 本次连拍已完成张数（仅在连拍进行中有效，用于显示「剩 N 张」）。 */
+    private var burstTaken by mutableIntStateOf(0)
 
     private var liveRunning by mutableStateOf(false)
     private var timerRunning by mutableStateOf(false)
@@ -413,6 +418,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         bulbProgressFraction = 0f
         val wasConnected = connected
         connected = false
+        if (Core.sharedPtp === ptp) Core.sharedPtp = null  // 三点极轴页不再可调用
         connecting = false
         liveRunning = false
         burstRunning = false
@@ -485,6 +491,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             Thread {
                 if (liveRunning) runCatching { ptp.endLiveView() }
                 runCatching { ptp.disconnect(graceful = true) }
+                if (Core.sharedPtp === ptp) Core.sharedPtp = null
             }.start()
         }
         super.onDestroy()
@@ -561,7 +568,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     if (!embedded) {
                         val isNarrow = cfg.screenWidthDp < 600
                         BeichenTopBar(
-                            title = "单反",
+                            title = "主相机",
                             statusText = statusText,
                             statusColor = when {
                                 connected -> c.ok
@@ -1478,9 +1485,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         )
                         Text(
                             text = when {
-                                connected -> "单反已连接"
+                                connected -> "主相机已连接"
                                 connecting -> "连接中…"
-                                else -> "连接单反相机"
+                                else -> "连接主相机"
                             },
                             color = if (connected) c.textPrimary else c.textSecondary,
                             fontSize = 12.sp,
@@ -2028,6 +2035,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         ) {
                             Text(
                                 text = when {
+                                    burstRunning && burstTargetInput.trim().toIntOrNull().let { it != null && it > 0 } ->
+                                        statusText // 例如「剩 35 张 · 间隔 2s…」
                                     burstRunning && bulbExposing -> "连拍 · 曝光中"
                                     burstRunning -> "连拍运行中"
                                     bulbExposing -> "曝光中"
@@ -2167,6 +2176,17 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 onClick = {
                     keypadReq = KeypadReq("连拍间隔（秒）", burstGapInput) {
                         burstGapInput = it
+                        savePrefs()
+                    }
+                },
+            )
+            KeypadValueField(
+                label = "拍照张数（0 = 不限，拍满自动停止）",
+                value = if (burstTargetInput == "0") "不限" else burstTargetInput,
+                unit = "张",
+                onClick = {
+                    keypadReq = KeypadReq("拍照张数（0 = 不限）", burstTargetInput) {
+                        burstTargetInput = (it.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0).toString()
                         savePrefs()
                     }
                 },
@@ -2555,6 +2575,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             sp.getString(KEY_ISO, null)?.takeIf { it.isNotBlank() }?.let { isoInput = it }
             saveToPhone = sp.getBoolean(KEY_SAVE_PHONE, false)
             sp.getString(KEY_BURST_GAP, null)?.takeIf { it.isNotBlank() }?.let { burstGapInput = it }
+            sp.getString(KEY_BURST_TARGET, null)?.takeIf { it.isNotBlank() }?.let { burstTargetInput = it }
         }
     }
 
@@ -2566,6 +2587,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 .putString(KEY_ISO, isoInput)
                 .putBoolean(KEY_SAVE_PHONE, saveToPhone)
                 .putString(KEY_BURST_GAP, burstGapInput)
+                .putString(KEY_BURST_TARGET, burstTargetInput)
                 .apply()
         }
     }
@@ -2619,6 +2641,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     ptp.disconnect(graceful = true)
                 }
                 connected = false
+                if (Core.sharedPtp === ptp) Core.sharedPtp = null
                 statusText = "已断开"
                 log("已断开相机连接")
             }
@@ -2671,6 +2694,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 lastPhotoPath = null
                 lastPhotoBytes = null
                 connected = true
+                Core.sharedPtp = ptp  // 登记给三点极轴页调用主相机
                 statusText = "已连接"
                 log(result.removePrefix("OK:"))
                 val info = ptp.info
@@ -3211,25 +3235,41 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val raw = burstGapInput.trim().toDoubleOrNull() ?: 2.0
         val gap = maxOf(MIN_BURST_GAP_SEC.toDouble(), raw)
         burstGapInput = gap.toString()
+        // 目标张数：0/空/非法 = 不限张数
+        val target = burstTargetInput.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
         savePrefs()
         burstRunning = true
-        log("连拍开始：曝光完成后间隔 $gap 秒拍下一张（再点下方按钮停止）")
+        burstTaken = 0
+        log(
+            if (target > 0) "连拍开始：共 $target 张，间隔 $gap 秒（拍满自动停止；也可点下方按钮提前停止）"
+            else "连拍开始：不限张数，间隔 $gap 秒拍下一张（再点下方按钮停止）"
+        )
         burstJob = lifecycleScope.launch {
             try {
                 var n = 1
                 while (isActive && ptp.isConnected) {
-                    statusText = "连拍第 $n 张…"
+                    val remain = if (target > 0) (target - n + 1) else 0
+                    statusText = if (target > 0) "连拍第 $n/$target 张 · 剩 $remain 张" else "连拍第 $n 张…"
                     val ok = doCapture(loadPreview = false)
                     if (!ptp.isConnected || !isActive) break
                     if (sonyConnected && !ok) break
                     log(if (sonyConnected) "第 $n 张快门已释放" else if (ok) "第 $n 张曝光与写卡完成" else "第 $n 张触发失败")
+                    burstTaken = n
                     n++
-                    statusText = "连拍间隔 ${gap}s…"
+                    // 达到目标张数：拍满自动停止
+                    if (target > 0 && burstTaken >= target) {
+                        log("已完成全部 $target 张，连拍自动停止")
+                        toast("连拍完成：共 $target 张")
+                        break
+                    }
+                    val remainNext = if (target > 0) (target - n + 1) else 0
+                    statusText = if (target > 0) "剩 $remainNext 张 · 间隔 ${gap}s…" else "连拍间隔 ${gap}s…"
                     delay((gap * 1000).toLong())
                 }
             } finally {
                 burstJob = null
                 burstRunning = false
+                burstTaken = 0
                 bulbExposing = false
                 bulbProgressText = ""
                 if (connected) statusText = "已连接"

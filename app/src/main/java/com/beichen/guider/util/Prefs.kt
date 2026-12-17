@@ -372,10 +372,10 @@ class Prefs(context: Context) {
 
     /**
      * 连续多少帧找不到主星就停止导星；**0 = 一直等（PHD2 的行为：只提示不停）**。
-     * 缺省 12 帧，给手机端一个保护值。
+     * 缺省 0（即默认「丢星后持续等待」开启，与 PHD2 行为一致）。
      */
     var lostStopFrames: Int
-        get() = sp.getInt("lost_stop_frames", 12).coerceIn(0, 60)
+        get() = sp.getInt("lost_stop_frames", 0).coerceIn(0, 60)
         set(v) = sp.edit().putInt("lost_stop_frames", v.coerceIn(0, 60)).apply()
 
     /**
@@ -385,6 +385,11 @@ class Prefs(context: Context) {
     var demoMode: Boolean
         get() = sp.getBoolean("demo_mode", false)
         set(v) = sp.edit().putBoolean("demo_mode", v).apply()
+
+    /** 暗场减法是否启用（PHD2 Dark Library）：导星帧减去中值合成的 master dark */
+    var darkEnabled: Boolean
+        get() = sp.getBoolean("dark_enabled", false)
+        set(v) = sp.edit().putBoolean("dark_enabled", v).apply()
 
     // ---- 显示开关（对应 PHD2「查看」「导星」菜单里的勾选项）----
 

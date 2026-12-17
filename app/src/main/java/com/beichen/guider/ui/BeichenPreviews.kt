@@ -129,7 +129,7 @@ private fun ConsoleDashboardSample(nightRed: Boolean) {
                         }
                         Spacer(Modifier.height(10.dp))
                         BeichenButton(
-                            text = "触发单反快门",
+                            text = "触发主相机快门",
                             icon = Icons.Rounded.Camera,
                             variant = BeichenButtonVariant.Primary,
                             modifier = Modifier.fillMaxWidth(),

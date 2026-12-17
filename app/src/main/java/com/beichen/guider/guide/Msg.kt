@@ -41,14 +41,14 @@ object Msg {
 
     /** _("star lost")，导星中（guider.cpp:1340-1359） */
     fun starLost(radius: Int, detected: Int) =
-        "被导星丢失：主星不在 ±%dpx 搜索区域（本帧检出 %d 颗），继续循环等它回来".format(radius, detected)
+        "被导星丢失：主星不在 ±%dpx 搜索区域（本帧检出 %d 颗），正在重新搜索".format(radius, detected)
     /** _("Recovering")（guider_multistar.cpp:1016） */
     val RECOVERING = "重新捕获主星中…"
     fun reacquired(snr: Double, hfd: Double) =
         "重新捕获主星 SNR %.1f HFD %.1f，锁定点已移到当前位置".format(snr, hfd)
     /** 校准中丢星：guider.cpp:1336 "Star lost during calibration... blundering on" */
     fun starLostInCalib(step: String) =
-        "校准中连续丢星（%s）：PHD2 也会先硬走等它回来，这里等不回来才中止。检查东方云量/露水/赤道仪是否被碰"
+        "校准中连续丢星（%s）：会继续发脉冲重新搜索，始终找不回才中止。检查云量/露水/赤道仪是否被碰"
     /** _("could not start calibration")（phdcontrol.cpp:463） */
     val CAL_CANNOT_START = "校准起不来：没有可用的星点或赤道仪不在跟踪"
     /** _("could not start guiding")（phdcontrol.cpp:491） */

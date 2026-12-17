@@ -95,6 +95,21 @@ data class ActiveCameraProfile(
             supportedBins = listOf(1, 2, 4),
         )
 
+        /**
+         * UVC 已选中但还没真正出帧（USBMonitor 授权/startPreview 尚未完成）。
+         * driverType 用 NONE，让 UI 不再显示「已连接/断开」这种假状态。
+         */
+        fun uvcConnecting(): ActiveCameraProfile = ActiveCameraProfile(
+            driverType = CameraDriverType.NONE,
+            vendorTag = "UVC",
+            modelName = "UVC 相机连接中…",
+            sensorSummary = "已找到相机，正在等待画面。若一直无画面，请点「一键连接」重试或到高级里复制诊断。",
+            supportsRealExposure = false,
+            supportsHardwareGain = false,
+            supportsUvcResolution = true,
+            supportedBins = listOf(1, 2, 4),
+        )
+
         fun fromCamera2(cameraId: String): ActiveCameraProfile = ActiveCameraProfile(
             driverType = CameraDriverType.CAMERA2,
             vendorTag = "Camera2",

@@ -67,6 +67,13 @@ object FrameHub {
     @Volatile
     var onNewFrame: ((Frame) -> Unit)? = null
 
+    /**
+     * 帧预处理钩子（暗场减法）：相机送来的原始帧在入 latest/onNewFrame 之前先过一遍。
+     * 返回处理后的 data；由导星页在启用暗场时注入。签名 (data,w,h)->data。
+     */
+    @Volatile
+    var framePreprocess: ((ByteArray, Int, Int) -> ByteArray)? = null
+
     private var seq = 0L
     private var lastPushMs = 0L
 
@@ -132,7 +139,9 @@ object FrameHub {
         if (now - lastPushMs < minIntervalMs) return
         lastPushMs = now
         seq++
-        val f = Frame(data.copyOf(), width, height, now, seq, lsbScale)
+        // 暗场减法：在帧入库前处理，保证 latest / onNewFrame / 检星拿到的是同一份「减暗场后」的帧。
+        val processed = framePreprocess?.invoke(data, width, height) ?: data
+        val f = Frame(processed.copyOf(), width, height, now, seq, lsbScale)
         latest = f
         lastFrameAt = now
         onNewFrame?.invoke(f)

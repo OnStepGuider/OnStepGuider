@@ -2,10 +2,13 @@ package com.beichen.guider.ui
 
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.text.InputType
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
@@ -96,28 +99,53 @@ class StarMonitorPanel(
         val scroll = ScrollView(ctx).apply {
             addView(rowBox)
         }
-        val scrollLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp2(82))
+        val scrollLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp2(62))
         scrollLp.topMargin = dp2(4)
         inner.addView(scroll, scrollLp)
 
-        // ---- 参数行（点一下就能改），两列排，省高度 ----
+        // ---- 参数行（点一下就能改），两列排，做成「可点卡片」样式 ----
         val chipsBox = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
+        }
+        fun cardBg(fill: Int, stroke: Int): GradientDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 8f * dp
+            setColor(fill)
+            setStroke(dp2(1), stroke)
         }
         fun chip(id: String): TextView = TextView(ctx).apply {
             tag = id
             textSize = 11f
             setTextColor(pal.textPrimary.toAndroidInt())
-            setPadding(dp2(6), dp2(4), dp2(6), dp2(4))
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            setPadding(dp2(9), dp2(6), dp2(9), dp2(6))
+            // 细边框 + 按压高亮：明确的「可点击编辑」视觉暗示
+            background = StateListDrawable().apply {
+                addState(
+                    intArrayOf(android.R.attr.state_pressed),
+                    cardBg(pal.accentSoft.toAndroidInt(), pal.accent.toAndroidInt()),
+                )
+                addState(
+                    intArrayOf(),
+                    cardBg(pal.surfaceInput.toAndroidInt(), pal.borderSubtle.toAndroidInt()),
+                )
+            }
             setOnClickListener { editParam(id) }
         }
         fun chipRow(vararg v: TextView) {
             val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-            for (t in v) {
+            for ((i, t) in v.withIndex()) {
                 val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                // 卡片之间留出间隔，避免挨在一起看不出是独立的按钮
+                lp.setMargins(if (i == 0) 0 else dp2(5), 0, 0, 0)
                 row.addView(t, lp)
             }
-            chipsBox.addView(row)
+            val rowLp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            rowLp.topMargin = dp2(4)
+            chipsBox.addView(row, rowLp)
         }
         btnSearch = chip("search")
         btnStars = chip("stars")
@@ -257,16 +285,37 @@ class StarMonitorPanel(
         }
     }
 
-    private fun refreshChips() {
-        btnSearch.text = "搜索区域　±${prefs.searchRegionPx} px"
-        btnStars.text = "最多用星　${prefs.maxStars} 颗"
-        btnThreshold.text = "星点门槛　SNR ≥${prefs.minStarSnr.toInt()}　HFD %.1f–%.1f".format(
-            prefs.minStarHfd, prefs.maxStarHfd
+    /** 参数卡文案：标签淡色 + 数值强调色加粗 + 末尾箭头，强化「可点进去编辑」的观感 */
+    private fun chipText(label: String, value: String): CharSequence {
+        val pal = BeichenThemeState.currentPalette()
+        val b = SpannableStringBuilder()
+        b.append(label)
+        b.setSpan(
+            ForegroundColorSpan(pal.textSecondary.toAndroidInt()),
+            0, label.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
         )
-        btnMulti.text = "多星导星　${if (prefs.useMultiStar) "开" else "关"}"
-        btnBeep.text = "丢星提示音　${if (prefs.beepLostStar) "开" else "关"}"
-        btnLostStop.text = "丢星停止　连续 ${prefs.lostStopFrames} 帧"
-        btnBin.text = "检星合并　%d×%d%s".format(prefs.detectBin, prefs.detectBin, if (prefs.detectBin > 1) "（视场不变）" else "")
+        b.append("  ")
+        val vs = b.length
+        b.append(value)
+        b.setSpan(ForegroundColorSpan(pal.accent.toAndroidInt()), vs, b.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        b.setSpan(StyleSpan(Typeface.BOLD), vs, b.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        b.append("  ›")
+        val arrow = b.length - 1
+        b.setSpan(ForegroundColorSpan(pal.textMuted.toAndroidInt()), arrow, b.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return b
+    }
+
+    private fun refreshChips() {
+        btnSearch.text = chipText("搜索区域", "±${prefs.searchRegionPx} px")
+        btnStars.text = chipText("最多用星", "${prefs.maxStars} 颗")
+        btnThreshold.text = chipText(
+            "星点门槛",
+            "SNR ≥${prefs.minStarSnr.toInt()} / HFD %.1f–%.1f".format(prefs.minStarHfd, prefs.maxStarHfd),
+        )
+        btnMulti.text = chipText("多星导星", if (prefs.useMultiStar) "开" else "关")
+        btnBeep.text = chipText("丢星提示音", if (prefs.beepLostStar) "开" else "关")
+        btnLostStop.text = chipText("丢星停止", "连续 ${prefs.lostStopFrames} 帧")
+        btnBin.text = chipText("检星合并", "%d×%d".format(prefs.detectBin, prefs.detectBin))
     }
 
     private fun editParam(id: String) {

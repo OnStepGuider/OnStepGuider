@@ -54,7 +54,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -73,7 +76,16 @@ import com.beichen.guider.polar.CatalogPlateSolver
 import com.beichen.guider.polar.DemoPlateSolver
 import com.beichen.guider.polar.PolarAlignController
 import com.beichen.guider.polar.PolarAlignSolver
+import com.beichen.guider.polar.PolarAngleFormat
+import com.beichen.guider.polar.PolarCorrectionGeometry
+import com.beichen.guider.polar.PolarSample
+import com.beichen.guider.polar.PolarSamplePhase
+import com.beichen.guider.polar.PolarSampleSession
+import com.beichen.guider.polar.PlateSolveMath
 import com.beichen.guider.polar.StarCatalogManager
+import com.beichen.guider.polar.adviceFor
+import com.beichen.guider.polar.adviceText
+import com.beichen.guider.polar.diagnosePolarFailure
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
 import com.beichen.guider.ui.components.KeypadInput
@@ -271,6 +283,7 @@ private fun PolarAlignScreen(
     val logs by logsFlow.collectAsState()
     val catalogReady by catalogReadyFlow.collectAsState()
     val pointing by pointingFlow.collectAsState()
+    val samples by controller.sampleSession.samples.collectAsState()
 
     // 靛空台（Indigo Observatory）三点极轴参数体系：起点=赤道仪当前指向，不再手填 RA/Dec
     var spacingText by remember { mutableStateOf("15") }          // 目标距离（沿赤经轴每次转多少度）
@@ -395,7 +408,12 @@ private fun PolarAlignScreen(
 
         if (showHelp) InfoCard(onClose = { showHelp = false })
 
-        CameraPreviewCard(bitmap = previewBitmap, seq = cameraSeq, fresh = cameraFresh, isDemo = isDemo)
+        CameraPreviewCard(
+            bitmap = previewBitmap, seq = cameraSeq, fresh = cameraFresh, isDemo = isDemo,
+            geometry = state.geometry,
+        )
+
+        SampleSlotsCard(samples = samples)
 
         CurrentPointingCard(pointing = pointing)
 
@@ -917,7 +935,13 @@ private fun CurrentPointingCard(pointing: PolarAlignActivity.CurrentPointing?) {
 }
 
 @Composable
-private fun CameraPreviewCard(bitmap: Bitmap?, seq: Long, fresh: Boolean, isDemo: Boolean) {
+private fun CameraPreviewCard(
+    bitmap: Bitmap?,
+    seq: Long,
+    fresh: Boolean,
+    isDemo: Boolean,
+    geometry: PolarCorrectionGeometry? = null,
+) {
     val c = Beichen.colors
     Column(
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
@@ -950,12 +974,27 @@ private fun CameraPreviewCard(bitmap: Bitmap?, seq: Long, fresh: Boolean, isDemo
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit,
                 )
+                if (geometry != null) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCorrectionGeometry(geometry)
+                    }
+                }
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Rounded.Info, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(28.dp))
                     Spacer(Modifier.height(6.dp))
                     Text("暂无画面", fontSize = 13.sp, color = c.textMuted)
                 }
+            }
+        }
+        if (geometry != null) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "⊕ 参考星 → ◎ 目标位置：把参考星移进绿圈即完成极轴校准（A=先调方位后的落点，细线路径为调整顺序）",
+                fontSize = 11.sp, lineHeight = 16.sp, color = c.textSecondary,
+            )
+            if (geometry.targetOutsideImage) {
+                Text("⚠ 目标位置在画面外：误差较大，请先用粗调把极轴靠近天极后复测", fontSize = 11.sp, color = c.warn)
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -966,6 +1005,127 @@ private fun CameraPreviewCard(bitmap: Bitmap?, seq: Long, fresh: Boolean, isDemo
         )
         if (bitmap != null && seq > 0) {
             Text("帧序号 $seq", fontSize = 10.sp, color = c.textMuted)
+        }
+    }
+}
+
+/**
+ * 靛空台校正几何叠加：⊕ 参考星、A 方位落点、◎ 目标位置、高度落点及虚线调整路径。
+ * 按 ContentScale.Fit 把图像像素映射到预览区域。
+ */
+private fun DrawScope.drawCorrectionGeometry(geometry: PolarCorrectionGeometry) {
+    val azimuthColor = Color(0xFFFFD54F)
+    val altitudeColor = Color(0xFF43D9EF)
+    val targetColor = Color(0xFF62E39E)
+    val referenceColor = Color.White
+    val iw = geometry.width.toFloat().coerceAtLeast(1f)
+    val ih = geometry.height.toFloat().coerceAtLeast(1f)
+    val scale = minOf(size.width / iw, size.height / ih)
+    val ox = (size.width - iw * scale) / 2f
+    val oy = (size.height - ih * scale) / 2f
+    fun map(p: PlateSolveMath.Xy) = Offset(
+        (ox + (p.x + 0.5) * scale).toFloat(),
+        (oy + (p.y + 0.5) * scale).toFloat(),
+    )
+    val o = map(geometry.reference)
+    val a = map(geometry.azimuth)
+    val t = map(geometry.target)
+    val h = map(geometry.altitude)
+    val stroke = 2.dp.toPx()
+    fun line(from: Offset, to: Offset, color: Color, dashed: Boolean = false) {
+        drawLine(Color.Black.copy(alpha = 0.8f), from, to, stroke + 2.dp.toPx())
+        drawLine(
+            color, from, to, stroke,
+            pathEffect = if (dashed) PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx())) else null,
+        )
+    }
+    fun arrow(from: Offset, to: Offset, color: Color) {
+        line(from, to, color)
+        val delta = to - from
+        val length = delta.getDistance()
+        if (length > 5.dp.toPx()) {
+            val unit = delta / length
+            val side = Offset(-unit.y, unit.x)
+            val wing = minOf(8.dp.toPx(), length * 0.3f)
+            line(to, to - unit * wing + side * wing * 0.45f, color)
+            line(to, to - unit * wing - side * wing * 0.45f, color)
+        }
+    }
+    line(o, h, altitudeColor, dashed = true)
+    line(h, t, azimuthColor, dashed = true)
+    arrow(o, a, azimuthColor)
+    arrow(a, t, altitudeColor)
+    // 参考星：黑底白十字
+    drawCircle(Color.Black, 6.dp.toPx(), o)
+    drawLine(referenceColor, o - Offset(7.dp.toPx(), 0f), o + Offset(7.dp.toPx(), 0f), stroke)
+    drawLine(referenceColor, o - Offset(0f, 7.dp.toPx()), o + Offset(0f, 7.dp.toPx()), stroke)
+    // 目标位置：圆环
+    drawCircle(Color.Black, 8.dp.toPx(), t, style = Stroke(4.dp.toPx()))
+    drawCircle(targetColor, 8.dp.toPx(), t, style = Stroke(stroke))
+    // 方位 / 高度落点
+    drawCircle(Color.Black, 4.dp.toPx(), a)
+    drawCircle(azimuthColor, 3.dp.toPx(), a)
+    drawCircle(Color.Black, 4.dp.toPx(), h)
+    drawCircle(altitudeColor, 3.dp.toPx(), h)
+}
+
+/** 采样槽：3 个测量点 + 1 个实时预览，显示每个槽的状态、解析结果与失败诊断。 */
+@Composable
+private fun SampleSlotsCard(samples: List<PolarSample>) {
+    val c = Beichen.colors
+    Column(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(c.surface).padding(14.dp),
+    ) {
+        Text("采样槽（三点测量 + 实时预览）", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.textPrimary)
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (i in 0 until 3) {
+                SampleSlot("第 ${i + 1} 点", samples.getOrNull(i), Modifier.weight(1f))
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        SampleSlot(
+            "实时预览（修正帧）", samples.getOrNull(PolarSampleSession.PREVIEW_INDEX),
+            Modifier.fillMaxWidth(),
+        )
+        // 任一槽失败 → 给出归类后的中文建议
+        val failed = samples.firstOrNull { it.phase == PolarSamplePhase.FAILED }
+        if (failed != null) {
+            val details = diagnosePolarFailure(failed.failure.orEmpty(), failed.failedPhase)
+            val stars = details.detectedStars?.let { "（检出 $it 颗星）" } ?: ""
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "诊断：${adviceText(adviceFor(details.reason))}$stars",
+                fontSize = 12.sp, lineHeight = 17.sp, color = c.warn,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SampleSlot(title: String, sample: PolarSample?, modifier: Modifier = Modifier) {
+    val c = Beichen.colors
+    val (statusText, statusColor) = when (sample?.phase) {
+        PolarSamplePhase.COMPLETE -> "✓ 已解析" to c.ok
+        PolarSamplePhase.CAPTURING -> "拍摄中…" to c.accent
+        PolarSamplePhase.SOLVING -> "解析中…" to c.accent
+        PolarSamplePhase.FAILED -> "✗ 失败" to c.danger
+        PolarSamplePhase.CANCELLED -> "已取消" to c.textMuted
+        else -> "待测" to c.textMuted
+    }
+    Column(
+        modifier = modifier.clip(RoundedCornerShape(8.dp)).background(c.surfaceElevated).padding(8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(title, fontSize = 11.sp, color = c.textMuted)
+        Text(statusText, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = statusColor)
+        val center = sample?.result?.center
+        if (sample?.phase == PolarSamplePhase.COMPLETE && center != null) {
+            Text(
+                "RA %.2f° Dec %.2f°".format(center.raDeg, center.decDeg),
+                fontSize = 10.sp, color = c.textSecondary,
+            )
         }
     }
 }
@@ -1024,6 +1184,11 @@ private fun ResultCard(
             MetricBox("高度", "%+.1f′".format(shown.altitudeErrorArcmin), Modifier.weight(1f))
             MetricBox("方位", "%+.1f′".format(shown.azimuthErrorArcmin), Modifier.weight(1f))
         }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "总误差 " + PolarAngleFormat.format(shown.totalErrorArcmin / 60.0, compact = true),
+            fontSize = 11.sp, color = c.textMuted,
+        )
         Spacer(Modifier.height(10.dp))
         // 靛空台误差瞄准镜：1-2-5-10 阶梯刻度，把当前误差点画在「东/上」坐标里，移向圆心即校准
         if (reticle != null) {

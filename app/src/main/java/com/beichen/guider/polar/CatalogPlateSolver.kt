@@ -222,11 +222,19 @@ class CatalogPlateSolver : PlateSolver {
         val elapsed = System.currentTimeMillis() - t0
         lastNote = "匹配 ${best.matched}/${best.totalImage} 颗，RMS ${best.rmsPix.toInt()}px，置信度 %.0f%%".format(
             best.confidence * 100)
+        // 简化 WCS：星表切平面以 approxCenter 为原点，best.sim 即「切平面弧度 → 像素」
+        val wcs = PlateSolveMath.Wcs(
+            center = PlateSolveMath.RaDec(approxRaDeg, approxDecDeg),
+            sim = best.sim, width = width, height = height,
+        )
         return SolveResult(
             center = PolarAlignSolver.SkyPoint(best.center.raDeg, best.center.decDeg),
             confidence = best.confidence,
             elapsedMs = elapsed,
             note = lastNote,
+            imageWidth = width,
+            imageHeight = height,
+            wcs = wcs,
         )
     }
 }

@@ -28,6 +28,11 @@ data class SolveResult(
     val confidence: Double,
     val elapsedMs: Long,
     val note: String,
+    /** 参与解析的图像尺寸（0 表示未知） */
+    val imageWidth: Int = 0,
+    val imageHeight: Int = 0,
+    /** 简化 WCS：供校正几何投影使用；null 表示该解析器不提供投影 */
+    val wcs: PlateSolveMath.Wcs? = null,
 )
 
 /**
@@ -107,11 +112,21 @@ class DemoPlateSolver(
             raDeg = (eq.raDeg + jitterRa + 360.0) % 360.0,
             decDeg = (eq.decDeg + jitterDec).coerceIn(-89.9, 89.9),
         )
+        // 演示用简化 WCS：像素尺度取 20″/px，使几角分的残余误差在画面上可见
+        val radPerPx = 20.0 / 206264.806247
+        val sim = PlateSolveMath.Sim(a = 1.0 / radPerPx, b = 0.0, tx = width / 2.0, ty = height / 2.0)
+        val wcs = PlateSolveMath.Wcs(
+            center = PlateSolveMath.RaDec(eq.raDeg, eq.decDeg),
+            sim = sim, width = width, height = height,
+        )
         return SolveResult(
             center = noisy,
             confidence = 0.98,
             elapsedMs = 120,
             note = "靛空台模型合成视场中心（演示）",
+            imageWidth = width,
+            imageHeight = height,
+            wcs = wcs,
         )
     }
 

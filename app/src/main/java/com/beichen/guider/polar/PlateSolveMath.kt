@@ -60,6 +60,27 @@ object PlateSolveMath {
         return Math.toDegrees(acos(d))
     }
 
+    /**
+     * 简化 WCS：由「切平面 ↔ 像素」相似变换构成，供靛空台风格的校正几何把
+     * 参考星与拧螺丝后的目标位置投影回图像。
+     */
+    class Wcs(val center: RaDec, val sim: Sim, val width: Int, val height: Int) {
+        /** 天球方向 → 像素坐标（可落在图像外，由调用方判断边界）。 */
+        fun pixel(raDeg: Double, decDeg: Double): Xy? {
+            val xy = project(center, raDeg, decDeg)
+            if (!xy.x.isFinite() || !xy.y.isFinite()) return null
+            val p = sim.map(xy)
+            return if (p.x.isFinite() && p.y.isFinite()) p else null
+        }
+
+        /** 像素坐标 → 天球方向。 */
+        fun direction(p: Xy): RaDec? {
+            val xy = sim.inv(p)
+            if (!xy.x.isFinite() || !xy.y.isFinite()) return null
+            return unproject(center, xy.x, xy.y)
+        }
+    }
+
     /** gnomonic 正投影：球面点 → 以 center 为原点的切平面（弧度） */
     fun project(center: RaDec, raDeg: Double, decDeg: Double): Xy {
         val ra0 = Math.toRadians(center.raDeg)

@@ -54,7 +54,14 @@ class PolarAlignController(
         val autoCompleted: Boolean = false,
         /** 连续估计不稳定（病态/无解） */
         val unstable: Boolean = false,
+        /** 靛空台校正几何：参考星 / 方位目标 / 总目标 / 高度目标 在画面上的投影 */
+        val geometry: PolarCorrectionGeometry? = null,
+        /** 解析失败时的中文诊断建议（来自 PolarSampleFailure 归类） */
+        val failureAdvice: String? = null,
     )
+
+    /** 靛空台采样会话：3 个测量槽 + 1 个实时预览槽，保留每点解析结果与失败原因 */
+    val sampleSession = PolarSampleSession()
 
     var latitudeDeg: Double = 30.0
     var longitudeDeg: Double = 118.7
@@ -111,6 +118,7 @@ class PolarAlignController(
         startDecDeg = decDeg
         points.clear()
         timedPoints.clear()
+        sampleSession.clear()
         val site = NinaAstro.Site(latitudeDeg, longitudeDeg, 0.0)
         val measureEpoch = System.currentTimeMillis()
         job = scope.launch(Dispatchers.Default) {
@@ -170,17 +178,21 @@ class PolarAlignController(
                     val p = solveFrame(targetRa, targetDec)
                     if (p == null) {
                         val why = (plateSolver as? CatalogPlateSolver)?.lastNote?.let { "（$it）" } ?: ""
-                        emit(State(Phase.ERROR, i, message = "第 ${i + 1} 点解析失败：请检查对焦/曝光，或换更亮的天区$why"))
+                        val raw = "第 ${i + 1} 点解析失败：请检查对焦/曝光，或换更亮的天区$why"
+                        sampleSession.fail(i, PolarSamplePhase.SOLVING, raw)
+                        val advice = adviceText(adviceFor(diagnosePolarFailure(raw, PolarSamplePhase.SOLVING).reason))
+                        emit(State(Phase.ERROR, i, message = "$raw\n$advice", failureAdvice = advice))
                         return@launch
                     }
-                    points.add(p)
+                    points.add(p.center)
                     // 真实模式：三点间隔数分钟，地球自转改变地平指向，每点必须用【自己的观测历元】。
                     // 若统一用 measureEpoch，等于假设三点同一瞬间拍摄，会引入约 0.8′ 的系统偏差。
                     // 演示模式：合成模型按固定历元生成，必须继续用 measureEpoch 才能精确回收注入误差。
                     val pointEpoch = if (plateSolver is DemoPlateSolver) measureEpoch else System.currentTimeMillis()
-                    timedPoints.add(NinaPolarMath.SolvePoint(p.raDeg, p.decDeg, pointEpoch))
+                    timedPoints.add(NinaPolarMath.SolvePoint(p.center.raDeg, p.center.decDeg, pointEpoch))
+                    sampleSession.complete(i, p, pointEpoch)
                     emit(State(Phase.MEASURING, i + 1, message = "第 ${i + 1} 点解析成功"))
-                    withContext(Dispatchers.Main) { onLog("解析成功：RA %.3f° Dec %.3f°".format(p.raDeg, p.decDeg)) }
+                    withContext(Dispatchers.Main) { onLog("解析成功：RA %.3f° Dec %.3f°".format(p.center.raDeg, p.center.decDeg)) }
                     delay(150)
                 }
 
@@ -352,15 +364,19 @@ class PolarAlignController(
                 var stableStep = if (reticleStepArcMin > 0) reticleStepArcMin
                                  else NinaCorrection.Reticle.from(det.initial, latitudeDeg).stepArcMin
                 while (isActive) {
-                    val p = solveFrame(refRa, refDec)
-                    if (p == null) {
+                    sampleSession.beginCapturing(PolarSampleSession.PREVIEW_INDEX)
+                    val solved = solveFrame(refRa, refDec)
+                    if (solved == null) {
+                        sampleSession.fail(PolarSampleSession.PREVIEW_INDEX, PolarSamplePhase.SOLVING, "解析失败")
                         emit(State(Phase.CORRECTING, 3, message = "解析失败，稍后重试", unstable = true))
                         delay(1200)
                         continue
                     }
+                    val p = solved.center
                     // 演示模式下解析器按固定历元合成，frame 必须用同一历元；真实模式用当前时刻
                     val frameEpoch = if (plateSolver is DemoPlateSolver) (plateSolver as DemoPlateSolver).epochMillis
                                      else System.currentTimeMillis()
+                    sampleSession.complete(PolarSampleSession.PREVIEW_INDEX, solved, frameEpoch)
                     val frame = NinaPolarMath.SolvePoint(p.raDeg, p.decDeg, frameEpoch)
                     val est = NinaContinuousEstimator.estimate(det, frame, seedAzDeg, seedAltDeg, localSite)
                     if (!est.success) {
@@ -378,6 +394,10 @@ class PolarAlignController(
                     reticleStepArcMin = stableStep
                     val live = toLegacyResult(residual)
                     val done = gate.accept(residual.totalErrorArcMin)
+                    // 靛空台校正几何：把参考星与「拧螺丝后的目标位置」投影回当前帧
+                    val geometry = solved.wcs?.let { wcs ->
+                        correctionGeometry(det, residual, wcs, frameEpoch, localSite)
+                    }
                     val msg = when {
                         done -> "✓ 已达标（连续两次 ≤ ${toleranceArcMin}′），极轴调整完成"
                         fieldInfo.nearEastWest -> "⚠ 视场距正东/正西仅 %.1f°，方位螺丝几乎不动，请换天区".format(fieldInfo.distanceToEastWestDeg)
@@ -387,6 +407,7 @@ class PolarAlignController(
                         Phase.CORRECTING, 3, message = msg,
                         result = live, liveError = live,
                         reticle = reticle, nearEastWest = fieldInfo.nearEastWest, autoCompleted = done,
+                        geometry = geometry,
                     ))
                     if (done) break
                     delay(1200)
@@ -529,11 +550,11 @@ class PolarAlignController(
         return false
     }
 
-    private suspend fun solveFrame(approxRa: Double, approxDec: Double): PolarAlignSolver.SkyPoint? {
+    private suspend fun solveFrame(approxRa: Double, approxDec: Double): SolveResult? {
         // 主相机（PTP）已注入提供器时，拍一张新帧；否则用导星相机/演示模式的 FrameHub 帧。
         val frame = frameProvider?.invoke() ?: FrameHub.latest
         val luma = frame?.data ?: ByteArray(640 * 480)
-        val result = withContext(Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             plateSolver.solve(
                 luma = luma,
                 width = frame?.width ?: 640,
@@ -545,7 +566,6 @@ class PolarAlignController(
                 approxDecDeg = approxDec,
             )
         }
-        return result?.center
     }
 
     /** 解析 OnStep 经纬度回包：±DD*MM[.m] → 度 */

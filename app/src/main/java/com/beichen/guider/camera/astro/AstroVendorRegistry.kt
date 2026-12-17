@@ -10,6 +10,7 @@ enum class AstroVendor(val displayName: String, val shortTag: String) {
     ZWO("ZWO 振旺", "ZWO"),
     PLAYER_ONE("Player One 玩家一号", "POA"),
     TOUPTEK("ToupTek 图谱", "ToupTek"),
+    QHY("QHY5-II / 5L-II", "QHY"),
 }
 
 /**
@@ -25,7 +26,7 @@ data class AstroDeviceCandidate(
 
 /**
  * 纯函数 USB VID/PID 分类器（便于单元测试覆盖）：
- * - 精准区分 ZWO / Player One / ToupTek 导星相机；
+ * - 精准区分 ZWO / Player One / ToupTek / QHY 导星相机；
  * - 严格排除 ZWO AM5 赤道仪串口、ToupTek GS-AAF 电调焦、USB 串口芯片、UVC 与 PTP 单反，避免互相抢设备。
  */
 object AstroVendorRegistry {
@@ -59,7 +60,7 @@ object AstroVendorRegistry {
     )
 
     /**
-     * 按 VID/PID 及接口类别判定是否属于已支持的三家主流天文导星相机。
+     * 按 VID/PID 及接口类别判定是否属于已支持的主流天文导星相机。
      * @param hasCdcOrHidOnly 若设备仅暴露 CDC 串口或 HID 接口（典型电调焦/滤镜轮/赤道仪），直接排除。
      */
     fun classifyVendor(
@@ -99,6 +100,13 @@ object AstroVendorRegistry {
         }
 
         return when (vid) {
+            Qhy5Protocol.VID -> if (
+                (pid == Qhy5Protocol.BOOT || pid == Qhy5Protocol.READY) &&
+                deviceClass !in listOf(UsbConstants.USB_CLASS_VIDEO, UsbConstants.USB_CLASS_HID,
+                    UsbConstants.USB_CLASS_COMM, UsbConstants.USB_CLASS_MASS_STORAGE) &&
+                UsbConstants.USB_CLASS_VIDEO !in interfaceClasses &&
+                "polemaster" !in lowerName
+            ) AstroVendor.QHY else null
             VID_ZWO -> if (pid in ZWO_NON_CAMERA_PIDS) null else AstroVendor.ZWO
             VID_PLAYER_ONE -> AstroVendor.PLAYER_ONE
             VID_TOUPTEK -> if (pid in TOUPTEK_NON_CAMERA_PIDS) null else AstroVendor.TOUPTEK

@@ -81,6 +81,21 @@ class PlateSolveEndToEndTest {
         val pixelScale = 2.0 // arcsec/px
         val (catPts, _) = synth(centerRa, centerDec, cat, pixelScale, rotDeg = 23.0, luma)
 
+        CatalogPlateSolver.injectForTest(cat)
+        try {
+            val solver = CatalogPlateSolver()
+            val solved = checkNotNull(solver.solve(luma, W, H, 412.53, 4.0, 1, centerRa, centerDec)) {
+                solver.lastNote
+            }
+            val star = checkNotNull(solved.referenceStar(null))
+            val position = checkNotNull(solved.wcs?.pixel(star.raDeg, star.decDeg))
+            assertTrue((luma[position.y.toInt() * W + position.x.toInt()].toInt() and 255) > 15)
+            assertEquals(solved.matchedStars.last(), solved.referenceStar(solved.matchedStars.last()))
+            assertEquals(centerDec, solved.center.decDeg, 0.002)
+        } finally {
+            CatalogPlateSolver.injectForTest(null)
+        }
+
         // StarDetector 提星点
         val det = StarDetector()
         det.minSnr = 5.0

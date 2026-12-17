@@ -8,7 +8,7 @@ import android.util.Log
 import com.beichen.guider.camera.FrameHub
 
 /**
- * 统一天文导星相机控制器（ZWO ASI / Player One / ToupTek）：
+ * 统一天文导星相机控制器（ZWO ASI / Player One / ToupTek / QHY）：
  * - 负责 USB 枚举扫描、权限检查、UsbDeviceConnection 生命周期托管；
  * - 根据 [AstroVendorRegistry] 自动创建对应厂商驱动并将 8-bit 亮度帧直推 [FrameHub]；
  * - 支持在线调整真实硬件曝光（ms -> us）与增益，无需中断导星闭环。
@@ -25,10 +25,10 @@ class AstroCameraController(private val appCtx: Context) {
     @Volatile
     var onFrameSizeChanged: ((width: Int, height: Int) -> Unit)? = null
 
-    private var activeCamera: AstroGuideCamera? = null
-    private var activeDevice: UsbDevice? = null
+    @Volatile private var activeCamera: AstroGuideCamera? = null
+    @Volatile private var activeDevice: UsbDevice? = null
     private var activeConnection: UsbDeviceConnection? = null
-    private var activeCaps: AstroCameraCapabilities? = null
+    @Volatile private var activeCaps: AstroCameraCapabilities? = null
     private var lastFrameW: Int = 0
     private var lastFrameH: Int = 0
 
@@ -36,7 +36,7 @@ class AstroCameraController(private val appCtx: Context) {
     val currentCaps: AstroCameraCapabilities? get() = activeCaps
     val currentDevice: UsbDevice? get() = activeDevice
 
-    /** 扫描当前 USB 总线上已支持的三家天文导星相机 */
+    /** 扫描当前 USB 总线上已支持的天文导星相机 */
     fun scanCandidates(): List<AstroDeviceCandidate> {
         val mgr = appCtx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return emptyList()
         return mgr.deviceList.values.mapNotNull { dev ->
@@ -68,11 +68,11 @@ class AstroCameraController(private val appCtx: Context) {
             return false
         }
 
-        // ToupTek 依赖我们主动 openDevice 提供 fd；ZWO / PlayerOne 由各自 SDK 内部 openDevice，
+        // QHY 和 ToupTek 由控制器持有 USB 连接；ZWO / PlayerOne 由各自 SDK 内部 openDevice，
         // 避免重复 openDevice 导致接口被抢占。
-        val conn: UsbDeviceConnection? = if (candidate.vendor == AstroVendor.TOUPTEK) {
-            mgr.openDevice(candidate.device) ?: run {
-                onStateChanged?.invoke(false, null, "无法打开 ToupTek USB 连接（可能被占用）")
+        val conn: UsbDeviceConnection? = if (candidate.vendor == AstroVendor.TOUPTEK || candidate.vendor == AstroVendor.QHY) {
+            runCatching { mgr.openDevice(candidate.device) }.getOrNull() ?: run {
+                onStateChanged?.invoke(false, null, "无法打开 ${candidate.vendor.shortTag} USB 连接（可能被占用）")
                 return false
             }
         } else {
@@ -83,6 +83,7 @@ class AstroCameraController(private val appCtx: Context) {
             AstroVendor.ZWO -> ZwoGuideCamera()
             AstroVendor.PLAYER_ONE -> PlayerOneGuideCamera()
             AstroVendor.TOUPTEK -> ToupTekGuideCamera()
+            AstroVendor.QHY -> QhyGuideCamera()
         }
 
         val openRes = driver.open(appCtx, candidate.device, conn)
@@ -104,19 +105,39 @@ class AstroCameraController(private val appCtx: Context) {
 
         val expUs = exposureMs.coerceIn(10, 30_000).toLong() * 1000L
         val clampedGain = caps.clampGain(gain)
+        val summary = "已连接 ${caps.vendor.shortTag} ${caps.modelName}（${caps.sensorWidth}×${caps.sensorHeight}, %.2fµm, 曝光 ${exposureMs}ms, 增益 $clampedGain）"
+            .format(caps.pixelSizeUm)
         val started = driver.startCapture(
             exposureUs = expUs,
             gain = clampedGain,
             bin = bin,
-            onFrame = { luma, w, h, lsbScale ->
+            onFrame = frame@{ luma, w, h, lsbScale ->
+                if (activeCamera !== driver) return@frame
+                val firstQhyFrame = driver.vendor == AstroVendor.QHY && lastFrameW == 0
                 if (w != lastFrameW || h != lastFrameH) {
                     lastFrameW = w
                     lastFrameH = h
                     onFrameSizeChanged?.invoke(w, h)
                 }
                 FrameHub.push(luma, w, h, lsbScale)
+                if (firstQhyFrame && activeCamera === driver) onStateChanged?.invoke(true, caps, summary)
             },
-            onError = { errMsg ->
+            onError = error@{ errMsg ->
+                if (activeCamera !== driver) return@error
+                if (driver.vendor == AstroVendor.QHY && !driver.isOpen) {
+                    // 在采集线程结束后释放 USB 连接，不能在该线程等待自身。
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        synchronized(this) {
+                            if (activeCamera === driver) {
+                                closeInternal(notify = false)
+                                FrameHub.reset()
+                                FrameHub.lastError = errMsg
+                                onStateChanged?.invoke(false, caps, errMsg)
+                            }
+                        }
+                    }
+                    return@error
+                }
                 Log.w(TAG, "Capture error: $errMsg")
                 FrameHub.lastError = errMsg
                 onStateChanged?.invoke(driver.isOpen, activeCaps, errMsg)
@@ -128,10 +149,10 @@ class AstroCameraController(private val appCtx: Context) {
             return false
         }
 
-        val summary = "已连接 ${caps.vendor.shortTag} ${caps.modelName}（${caps.sensorWidth}×${caps.sensorHeight}, %.2fµm, 曝光 ${exposureMs}ms, 增益 $clampedGain）"
-            .format(caps.pixelSizeUm)
-        Log.i(TAG, summary)
-        onStateChanged?.invoke(true, caps, summary)
+        if (driver.vendor != AstroVendor.QHY) {
+            Log.i(TAG, summary)
+            onStateChanged?.invoke(true, caps, summary)
+        }
         return true
     }
 
@@ -147,6 +168,9 @@ class AstroCameraController(private val appCtx: Context) {
         val cam = activeCamera ?: return false
         return cam.updateGain(gain)
     }
+
+    @Synchronized
+    fun updateBin(bin: Int): Boolean = activeCamera?.updateBin(bin) == true
 
     /** USB 物理拔出回调：若正是当前在线导星相机，立即停流并释放句柄 */
     @Synchronized

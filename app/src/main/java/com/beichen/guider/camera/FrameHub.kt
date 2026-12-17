@@ -21,6 +21,8 @@ object FrameHub {
          * 检星算 SNR 时按它折算回原始 ADU 域，数值才和 PHD2 同一量纲。
          */
         val lsbScale: Double = 256.0,
+        /** 解码缩图时每个输出像素覆盖的原图像素宽度。 */
+        val pixelScaleFactor: Double = 1.0,
     )
 
     /** 超过这么久没有新帧，就认为相机没在工作（拔了、供电不足、崩了） */

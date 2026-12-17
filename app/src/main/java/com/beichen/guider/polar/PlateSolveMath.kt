@@ -24,16 +24,25 @@ object PlateSolveMath {
     /** 星表候选星（投影到以参考中心为中心的切平面，单位：弧度） */
     data class CatPoint(val xy: Xy, val raDeg: Double, val decDeg: Double, val mag: Double)
 
+    interface Transform {
+        fun map(p: Xy): Xy
+        fun inv(p: Xy): Xy
+    }
+
     /** 2D 相似变换：z = c·w + t，c = a+ib（含缩放+旋转），t = (tx,ty) */
-    data class Sim(val a: Double, val b: Double, val tx: Double, val ty: Double) {
-        fun map(p: Xy) = Xy(a * p.x - b * p.y + tx, b * p.x + a * p.y + ty)
+    data class Sim(val a: Double, val b: Double, val tx: Double, val ty: Double, val mirrored: Boolean = false) : Transform {
+        override fun map(p: Xy): Xy {
+            val y = if (mirrored) -p.y else p.y
+            return Xy(a * p.x - b * y + tx, b * p.x + a * y + ty)
+        }
         /** 逆变换 w = (z - t) / c */
-        fun inv(p: Xy): Xy {
+        override fun inv(p: Xy): Xy {
             val dx = p.x - tx
             val dy = p.y - ty
             val d = a * a + b * b
             if (d < 1e-15) return Xy(Double.NaN, Double.NaN)
-            return Xy((dx * a + dy * b) / d, (dy * a - dx * b) / d)
+            val y = (dy * a - dx * b) / d
+            return Xy((dx * a + dy * b) / d, if (mirrored) -y else y)
         }
     }
 
@@ -43,6 +52,7 @@ object PlateSolveMath {
         val totalImage: Int,
         val rmsPix: Double,
         val sim: Sim,
+        val matchedStars: List<RaDec> = emptyList(),
     ) {
         val confidence: Double get() = if (totalImage == 0) 0.0 else matched.toDouble() / totalImage
     }
@@ -64,7 +74,7 @@ object PlateSolveMath {
      * 简化 WCS：由「切平面 ↔ 像素」相似变换构成，供靛空台风格的校正几何把
      * 参考星与拧螺丝后的目标位置投影回图像。
      */
-    class Wcs(val center: RaDec, val sim: Sim, val width: Int, val height: Int) {
+    class Wcs(val center: RaDec, val sim: Transform, val width: Int, val height: Int) {
         /** 天球方向 → 像素坐标（可落在图像外，由调用方判断边界）。 */
         fun pixel(raDeg: Double, decDeg: Double): Xy? {
             val xy = project(center, raDeg, decDeg)
@@ -105,7 +115,7 @@ object PlateSolveMath {
         return RaDec(((Math.toDegrees(ra) % 360) + 360) % 360, Math.toDegrees(dec))
     }
 
-    /** 由 2~3 对对应点解相似变换（最小二乘，复数表示） */
+    /** 由 多对对应点解相似变换（最小二乘，复数表示） */
     fun solveSimilarity(image: List<Xy>, catalog: List<Xy>): Sim? {
         val n = min(image.size, catalog.size)
         if (n < 2) return null
@@ -172,6 +182,7 @@ object PlateSolveMath {
         tolPix: Double,
         ratioTol: Double = 0.04,
         mirror: Boolean = false,
+        expectedPixelsPerRad: Double? = null,
     ): Solve? {
         if (imagePts.size < 3 || catalogPts.size < 3) return null
 
@@ -185,7 +196,7 @@ object PlateSolveMath {
         if (imgTris.isEmpty() || catTris.isEmpty()) return null
 
         var best: Solve? = null
-        var bestScore = -1
+        val scaleRange = expectedPixelsPerRad?.let { it * 0.70..it * 1.30 }
 
         for (it in imgTris) {
             val ii = it.ids[0]; val ij = it.ids[1]; val ik = it.ids[2]
@@ -200,37 +211,53 @@ object PlateSolveMath {
                     val c20 = dist(catXy[a2], catXy[a0])
                     val cmx = max(c01, max(c12, c20))
                     if (cmx < 1e-12) continue
-                    val cs = doubleArrayOf(c01 / cmx, c12 / cmx, c20 / cmx)
-                    if (kotlin.math.abs(cs[0] - it.sides[0]) > ratioTol ||
-                        kotlin.math.abs(cs[1] - it.sides[1]) > ratioTol ||
-                        kotlin.math.abs(cs[2] - it.sides[2]) > ratioTol) continue
+                    if (kotlin.math.abs(c01 / cmx - it.sides[0]) > ratioTol ||
+                        kotlin.math.abs(c12 / cmx - it.sides[1]) > ratioTol ||
+                        kotlin.math.abs(c20 / cmx - it.sides[2]) > ratioTol) continue
 
                     val sim = solveSimilarity(
                         listOf(imagePts[ii], imagePts[ij], imagePts[ik]),
                         listOf(catXy[a0], catXy[a1], catXy[a2]),
                     ) ?: continue
 
-                    // 投票：每个图像点找最近的变换后星表点
+                    // 星表中同一颗星只能匹配一次，避免双星或热像素重复投票。
+                    if (scaleRange != null && sqrt(sim.a * sim.a + sim.b * sim.b) !in scaleRange) continue
                     val mapped = catXy.map { sim.map(it) }
-                    var matched = 0
-                    var sq = 0.0
+                    val used = BooleanArray(mapped.size)
+                    val img = ArrayList<Xy>()
+                    val cat = ArrayList<Xy>()
                     for (ip in imagePts) {
-                        var bestD = Double.MAX_VALUE
-                        for (mp in mapped) {
-                            val d = dist(ip, mp)
-                            if (d < bestD) bestD = d
+                        var bestD = tolPix
+                        var nearest = -1
+                        for (k in mapped.indices) {
+                            if (used[k]) continue
+                            val d = dist(ip, mapped[k])
+                            if (d <= bestD) {
+                                bestD = d
+                                nearest = k
+                            }
                         }
-                        if (bestD <= tolPix) { matched++; sq += bestD * bestD }
+                        if (nearest < 0) continue
+                        used[nearest] = true
+                        img.add(ip)
+                        cat.add(catXy[nearest])
                     }
-                    if (matched < 3) continue
-                    val rms = sqrt(sq / matched)
-                    val score = matched * 1000 - rms.toInt()
-                    if (score > bestScore) {
-                        bestScore = score
-                        val c = sim.inv(centerPx)
+                    val matched = img.size
+                    if (matched < 3 || matched < (best?.matched ?: 0)) continue
+                    // 三角形只提供初值，使用全部对应点重新估计视场中心和旋转。
+                    val fit = solveSimilarity(img, cat) ?: continue
+                    if (scaleRange != null && sqrt(fit.a * fit.a + fit.b * fit.b) !in scaleRange) continue
+                    val rms = sqrt(img.indices.sumOf { k ->
+                        val d = dist(img[k], fit.map(cat[k]))
+                        d * d
+                    } / matched)
+                    if (best == null || matched > best.matched || rms < best.rmsPix) {
+                        val projection = fit.copy(mirrored = mirror)
+                        val c = projection.inv(centerPx)
                         val center = if (c.x.isFinite() && c.y.isFinite())
                             unproject(approxCenter, c.x, c.y) else approxCenter
-                        best = Solve(center, matched, imagePts.size, rms, sim)
+                        val stars = catalogPts.filterIndexed { i, _ -> used[i] }.map { RaDec(it.raDeg, it.decDeg) }
+                        best = Solve(center, matched, imagePts.size, rms, projection, stars)
                     }
                 }
             }

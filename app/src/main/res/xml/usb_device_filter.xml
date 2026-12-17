@@ -25,4 +25,7 @@
     <usb-device vendor-id="41120" />
     <usb-device vendor-id="1351" />
     <usb-device vendor-id="11170" />
+    <!-- QHY5-II / QHY5L-II，1618:0920 启动，1618:0921 取帧 -->
+    <usb-device vendor-id="5656" product-id="2336" />
+    <usb-device vendor-id="5656" product-id="2337" />
 </resources>

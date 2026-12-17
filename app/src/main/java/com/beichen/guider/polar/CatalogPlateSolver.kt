@@ -170,7 +170,7 @@ class CatalogPlateSolver : PlateSolver {
         detector.minSnr = 8.0
         detector.minMass = 20.0
         val stars = try {
-            detector.detect(frame, maxStars = 16, bin = bin.coerceIn(1, 4))
+            detector.detect(frame, maxStars = 16, bin = 1)
         } catch (e: Exception) {
             lastNote = "星点提取出错：${e.message}"
             return null
@@ -209,13 +209,15 @@ class CatalogPlateSolver : PlateSolver {
 
         // ---- 3. 三角形匹配（正像 + 镜像各试一次，取匹配多者）----
         val centerPx = PlateSolveMath.Xy(width / 2.0, height / 2.0)
-        val tolPix = max(3.0, minOf(width, height) * 0.012)
+        val tolPix = (minOf(width, height) * 0.006).coerceIn(3.0, 8.0)
+        val expectedScale = 206264.806 / plateScale
         val best = listOf(false, true).mapNotNull { mirror ->
-            PlateSolveMath.solve(imgPts, catPts, approx, centerPx, tolPix, mirror = mirror)
-        }.maxByOrNull { it.matched }
+            PlateSolveMath.solve(imgPts, catPts, approx, centerPx, tolPix, mirror = mirror,
+                expectedPixelsPerRad = expectedScale)
+        }.maxWithOrNull(compareBy<PlateSolveMath.Solve> { it.matched }.thenByDescending { it.rmsPix })
 
         if (best == null || best.matched < 4) {
-            lastNote = "三角形匹配失败（最多匹配 ${best?.matched ?: 0} 颗）"
+            lastNote = "匹配不足（最多 ${best?.matched ?: 0} 颗），请核对指向、焦距、像元与合并倍率"
             return null
         }
 
@@ -235,6 +237,7 @@ class CatalogPlateSolver : PlateSolver {
             imageWidth = width,
             imageHeight = height,
             wcs = wcs,
+            matchedStars = best.matchedStars,
         )
     }
 }

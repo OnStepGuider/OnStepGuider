@@ -1,0 +1,57 @@
+package com.beichen.guider.camera.astro
+
+/** FX2 每帧以 AA 11 CC EE 和帧编号结束。仅交付长度正确的完整帧。 */
+internal class QhyFrames(private val pixels: Int) {
+    private val buffer = ByteArray(pixels + 5)
+    private var used = 0
+
+    fun reset() { used = 0 }
+
+    // buffer 由下一帧复用，接收方须在回调返回前完成拷贝或转换。
+    fun accept(packet: ByteArray, count: Int, receive: (ByteArray) -> Unit) {
+        require(count in 0..packet.size)
+        var start = 0
+        while (start < count) {
+            val n = minOf(buffer.size - used, count - start)
+            packet.copyInto(buffer, used, start, start + n)
+            used += n
+            start += n
+            if (used == buffer.size && trailer(pixels)) {
+                used = 0
+                receive(buffer)
+            } else if (used >= 5 && trailer(used - 5)) {
+                // 残帧在 USB 短包结束，下一次传输从新帧开始。
+                used = 0
+            } else if (used == buffer.size) {
+                // 发生丢包后，可能已读进下一帧。保留上个帧尾后的数据，或跨包的帧尾前缀。
+                val end = (pixels - 1 downTo 0).firstOrNull { trailer(it) }
+                val offset = end?.plus(5) ?: (used - 4)
+                buffer.copyInto(buffer, 0, offset, used)
+                used -= offset
+            }
+        }
+    }
+
+    private fun trailer(i: Int) = buffer[i] == 0xaa.toByte() && buffer[i + 1] == 0x11.toByte() &&
+        buffer[i + 2] == 0xcc.toByte() && buffer[i + 3] == 0xee.toByte()
+}
+
+/** 彩色 Bin1 用滑动 2×2 亮度均值去拜耳，保持角秒/像素与设置一致。 */
+internal fun qhyLuma(raw: ByteArray, width: Int, height: Int, color: Boolean, bin: Int): AstroFrameConverter.LumaResult {
+    if (bin == 2 || bin == 4) {
+        val half = AstroFrameConverter.softwareBin2x2(raw, width, height)
+        return if (bin == 2) half else AstroFrameConverter.softwareBin2x2(half.luma, half.width, half.height)
+    }
+    if (!color) return AstroFrameConverter.raw8ToLuma(raw, width, height, false)
+    val out = ByteArray(width * height)
+    for (y in 0 until height) {
+        val row = minOf(y, height - 2) * width
+        for (x in 0 until width) {
+            val i = row + minOf(x, width - 2)
+            val sum = (raw[i].toInt() and 255) + (raw[i + 1].toInt() and 255) +
+                (raw[i + width].toInt() and 255) + (raw[i + width + 1].toInt() and 255)
+            out[y * width + x] = ((sum + 2) ushr 2).toByte()
+        }
+    }
+    return AstroFrameConverter.LumaResult(out, width, height)
+}

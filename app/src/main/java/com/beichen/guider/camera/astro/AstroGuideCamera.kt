@@ -29,7 +29,7 @@ data class AstroCameraCapabilities(
 
 /**
  * 统一天文导星相机驱动接口：
- * 屏蔽 ZWO ASI / Player One / ToupTek 三家 SDK 差异，统一输出 8-bit 灰度亮度帧直推 FrameHub。
+ * 屏蔽 不同厂商的 USB 协议与 SDK 差异，统一输出 8-bit 灰度亮度帧直推 FrameHub。
  */
 interface AstroGuideCamera {
     val vendor: AstroVendor
@@ -63,7 +63,7 @@ interface AstroGuideCamera {
     /** 在线更新硬件增益 */
     fun updateGain(gain: Int): Boolean
 
-    /** 更新 Binning（1 或 2） */
+    /** 更新 Binning（范围由 supportedBins 指定） */
     fun updateBin(bin: Int): Boolean
 
     /** 停止采集并释放相机句柄 */

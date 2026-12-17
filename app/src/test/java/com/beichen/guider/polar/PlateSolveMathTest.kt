@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Assert.assertNull
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -93,9 +94,28 @@ class PlateSolveMathTest {
     }
 
     @Test
+    fun scaleAndDistinctStarChecks() {
+        val s = buildScene(80.0, 30.0, 8, 1.2, 18000.0, 37.0, 25.0, -18.0)
+        val duplicated = s.imagePts.take(3) + s.imagePts.take(2)
+        val fit = PlateSolveMath.solve(duplicated, s.catPts, s.approx, s.centerPx, 3.0,
+            expectedPixelsPerRad = 18000.0)
+        assertEquals(3, fit?.matched)
+        assertNull(PlateSolveMath.solve(s.imagePts, s.catPts, s.approx, s.centerPx, 3.0,
+            expectedPixelsPerRad = 100.0))
+    }
+
+    @Test
     fun solve_mirroredCamera() {
         val s = buildScene(200.0, -25.0, 14, 1.0, scale = 20000.0, rotDeg = 15.0, offX = 10.0, offY = 10.0, mirror = true)
         val r = solveScene(s, mirror = true)
+        val transform = checkNotNull(r).sim
+        s.catPts.zip(s.imagePts).forEach { (star, pixel) ->
+            val projected = transform.map(star.xy)
+            assertEquals(pixel.x, projected.x, 1e-5)
+            assertEquals(pixel.y, projected.y, 1e-5)
+            val inverse = transform.inv(pixel)
+            assertEquals(star.xy.y, inverse.y, 1e-9)
+        }
         assertNotNull(r)
         assertEquals(s.trueCenter.raDeg, r!!.center.raDeg, 0.08)
         assertEquals(s.trueCenter.decDeg, r.center.decDeg, 0.08)

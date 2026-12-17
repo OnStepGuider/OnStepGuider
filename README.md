@@ -24,10 +24,11 @@
 - **STOP** 沿用赤道仪的 `:Q#` 命令，针对 GOTO 和导星脉冲。恒星跟踪、导星任务和相机曝光各有独立的停止操作。
 
 ### 1. 导星（Autoguiding）
-- **多品牌主流导星相机原厂 SDK 适配**：
+- **多品牌导星相机驱动**：
   - **ZWO 振旺**（ASI120MM / 220MM / 290MM / 174MM / 178 / 585 等，官方 Android SDK，支持真实硬件曝光、增益、Binning）
   - **Player One 玩家一号**（Ceres-M / Mars-M / Sedna-M / Xena-M 等，官方 AAR SDK，独立 SONAME `libusb-1.0-po.so`）
   - **ToupTek 图谱及贴牌生态**（GPM462M/C、GPM585M、RisingCam、Altair、Ogma、欧尼等，官方 `libtoupcam.so` + 轻量 C++ JNI）
+  - **QHY5-II、QHY5L-II-M / C（实验性，待实机验证）**。USB OTG 直连，支持硬件曝光、增益、软件 Bin 1/2/4 和彩色转灰度。在「工具 → 相机来源」选择「一键连接相机」。冷启动会向相机 RAM 加载临时固件，设备从 `1618:0920` 变为 `1618:0921` 后可能再次申请授权。请等到预览出图再选星。如果连接失败，请保留「高级 → 复制诊断」中的 USB 编号、传感器型号与报错。暂未接入 QHY5III、同编号的其他传感器和相机 ST-4 输出。固件与时序表见 [来源说明](app/src/main/assets/qhy/NOTICE.txt)。
   - **通用 UVC 与手机 Camera2**（SVBONY SV105 / SV205、免驱 USB 摄像头及手机自带相机）
   - 插上 USB 自动按 VID/PID 精准分流（隔离单反 PTP、赤道仪串口、AM5 串口、电调焦）；
 - **星点检测与多星追踪**：背景直方图噪声估计 + 亚像素加权质心、多星追踪（`MultiStarTracker`）、跟丢自动重捕；
@@ -87,6 +88,38 @@
 - 顶栏常驻连接状态、追踪/锁定胶囊与急停 `■ STOP`（`:Q#`）。
 
 ---
+
+### 6. 三点极轴对准（TPPA）
+
+在 **工具中心 → 三点极轴** 打开。流程参考 [N.I.N.A. 三点极轴插件](https://github.com/isbeorn/nina.plugin.polaralignment/blob/master/PolarAlignment/FAQ.md) 和 [靛空台 Android 采样流程](https://github.com/Indigo2233/IndigoObservatory/blob/main/docs/POLAR_ALIGNMENT_DIAGNOSTICS.md)。不需要看见北极星。
+
+1. 停止导星和拍摄计划，先粗调极轴、对焦并校准手机时间。选高度超过 15°、远离正东正西及天顶的星区。检查转轴全程的线缆、限位、翻转和碰撞风险。
+2. 打开导星相机，或在进入页面前连接能回传原图 JPEG 的主相机。按实际相机设置焦距、像元尺寸和硬件合并倍率。内置星表需要近似指向及至少 4 颗可匹配的星，窄视场或星少时可换星区或使用更深的星表。
+3. **自动转轴** 会开启恒星速跟踪，从当前视场采第 1 点，再让 OnStep 沿赤经轴同向转两次。默认每次 15°，可选 5°–40°。**手动采点** 需自行保持跟踪和赤纬不变，按提示转动赤经轴并确认停稳。没有架台读数时填写站点经纬度（东经为正）。使用 CSV 或附近解析时还要填写起点赤经、赤纬（度）。
+4. 解析失败时可原位重拍。三点完成后保持跟踪，按实时提示微调高度和方位螺丝。连续两帧进入容差时停止刷新，容差设为 0 可持续刷新。若视场不适合校正或误差过大，请换天区或粗调后重测。
+5. 点击 **STOP** 或离开页面可中止流程。自动模式结束后保留恒星速跟踪。若连接中断或无法确认停轴，请直接在架台上停机。可先在连接页开启演示模式练习。
+
+#### ASTAP 解析与星库管理
+
+支持 Android 8.0 及以上 ARM64 环境。APK 内含[官方 ASTAP Android CLI](https://sourceforge.net/projects/astap-program/files/android/)（Han Kleijn，MPL 2.0），源码见 [han-k59/astap](https://github.com/han-k59/astap)。引擎和 CSV 亮星表随包提供，ASTAP 分区星库单独安装。
+
+进入 **工具中心 → 三点极轴 → 管理星库**（也可点右上角云图标）。输入实际拍摄图像的像素高度，结合焦距、传感器像元尺寸和拍摄 Bin 查看推荐。使用缩图回传时，请按原始拍摄尺寸估算。实际解析会计入应用内部的缩放。
+
+| 星库 | 推荐垂直视场 | 压缩包大小 |
+|---|---|---|
+| D50 | 0.2° 到 0.3° | 901 MB |
+| D20 | 0.3° 到 0.6° | 400 MB |
+| D05 | 0.6° 到 3° | 102 MB |
+| G05 | 3° 到 20° | 102 MB |
+| W08 | 20° 以上 | 327 KB |
+
+推荐表优先考虑下载体积。选中星库后点击 **下载并启用**，中断后可以继续下载。也可以从 [ASTAP 官方目录](https://sourceforge.net/projects/astap-program/files/star_databases/) 获取对应的原始 ZIP，点击 **导入 ZIP**。请勿解压或重新打包。D20、D50 优先尝试[靛空台镜像](https://github.com/Indigo2233/IndigoObservatory/blob/main/app/src/main/java/com/indigo/mobileobservatory/astrometry/PlateSolveModels.kt)。通过 SHA-256 校验并完成解压后可离线使用。星库和交互星图的数据相互独立。
+
+- **附近解析** 使用约 8° 搜索半径，适合已知大致指向的架台。
+- **首点全天盲解** 允许在未知起点坐标时测量，仍需正确的视场参数。后续按上一点和转轴角预测位置，使用附近解析。手动模式无需连接架台。自动转轴仍需有效的 OnStep 状态及坐标反馈。
+- 使用 ASTAP 时不会在失败后静默切换解析器。如要切回内置亮星表，在星库管理中点 **使用 CSV 解析**。演示模式始终使用模拟星场。
+
+设备测试使用 `AstapDeviceTest`。在 ARM64 调试应用的 `cache` 下分别放置官方 W08 和 D05 压缩包，命名为 `astap-test.zip` 和 `astap-d05.zip`，再运行 `:app:connectedDebugAndroidTest`。未提供对应文件时跳过该项。测试以应用亮星表生成两组已知中心的合成图像，验证 ZIP 安装、盲解、附近解析和 WCS 投影方向。
 
 ## 目录结构
 

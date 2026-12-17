@@ -29,12 +29,12 @@ class GuidePreviewLayoutTest {
             assertEquals(layout, "match_parent", layer.getAttribute("android:layout_width"))
             assertEquals(layout, "match_parent", layer.getAttribute("android:layout_height"))
             assertEquals(layout, layer, frame.parentNode)
-            assertEquals(layout, "centerCrop", frame.getAttribute("android:scaleType"))
+            assertEquals(layout, "fitCenter", frame.getAttribute("android:scaleType"))
         }
     }
 
     @Test
-    fun panningCroppedPreviewNeverExposesTheBackingLayer() {
+    fun panningKeepsSmallAxesCenteredAndLargeAxesInsideFrame() {
         for ((w, h) in listOf(1920 to 864, 864 to 1920)) {
             val view = ViewTransform().apply {
                 setFrame(640, 480)
@@ -42,13 +42,20 @@ class GuidePreviewLayoutTest {
             }
             view.pan(5000f, 5000f)
             assertTrue(view.isIdentity)
-            view.applyZoom(2f, w / 2f, h / 2f)
-            view.pan(-10000f, -10000f)
-            assertEquals(-w.toFloat(), view.tx, 0.01f)
-            assertEquals(-h.toFloat(), view.ty, 0.01f)
-            view.pan(10000f, 10000f)
-            assertEquals(0f, view.tx, 0.01f)
-            assertEquals(0f, view.ty, 0.01f)
+            for ((fw, fh) in listOf(640 to 480, 1280 to 960, 1280 to 1024)) {
+                view.reset()
+                view.setFrame(fw, fh)
+                view.applyZoom(2f, w / 2f, h / 2f)
+                val ratio = 2f * minOf(w.toFloat() / fw, h.toFloat() / fh)
+                val gapX = w - fw * ratio
+                val gapY = h - fh * ratio
+                view.pan(-10000f, -10000f)
+                assertEquals(if (gapX > 0) gapX / 2 else gapX, view.toViewX(0.0), 0.01f)
+                assertEquals(if (gapY > 0) gapY / 2 else gapY, view.toViewY(0.0), 0.01f)
+                view.pan(10000f, 10000f)
+                assertEquals(maxOf(0f, gapX / 2), view.toViewX(0.0), 0.01f)
+                assertEquals(maxOf(0f, gapY / 2), view.toViewY(0.0), 0.01f)
+            }
         }
     }
 
@@ -56,10 +63,13 @@ class GuidePreviewLayoutTest {
     fun guideCoordinatesRoundTripAcrossRotationsAndZoom() {
         val view = ViewTransform().apply { setFrame(640, 480) }
         view.setViewport(1920, 864)
-        assertEquals(0f, view.fit().left, 0.01f)
-        assertEquals(-288f, view.fit().top, 0.01f)
-        assertEquals(96.0, view.toFrameY(0f), 0.01)
-        assertEquals(384.0, view.toFrameY(864f), 0.01)
+        // FIT_CENTER 将 640×480 等比放大至 1152×864，左右各留 384 像素。
+        assertEquals(384f, view.fit().left, 0.01f)
+        assertEquals(0f, view.fit().top, 0.01f)
+        assertEquals(0.0, view.toFrameX(384f), 0.01)
+        assertEquals(640.0, view.toFrameX(1536f), 0.01)
+        assertEquals(0.0, view.toFrameY(0f), 0.01)
+        assertEquals(480.0, view.toFrameY(864f), 0.01)
         view.applyZoom(2f, 960f, 432f)
         view.pan(140f, -80f)
         for ((w, h) in listOf(864 to 1920, 1200 to 900, 1920 to 864)) {

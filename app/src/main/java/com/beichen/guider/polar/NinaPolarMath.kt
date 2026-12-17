@@ -167,13 +167,16 @@ object NinaPolarMath {
         correctForRefraction: Boolean = true,
         referenceFrame: SolvePoint? = null,
     ): Determination? {
-        if (points.size != 3) return null
+        if (points.size != 3 || points.any { !it.raDeg.isFinite() || it.decDeg !in -90.0..90.0 } ||
+            site.latitudeDeg !in -90.0..90.0 || !site.longitudeDeg.isFinite()) return null
         val vectors = points.map { p ->
             val topo = NinaAstro.j2000ToTopocentric(p.raDeg, p.decDeg, p.epochMillis, site, refraction)
             VecNWZ.fromTopo(topo)
         }
-        val northern = site.latitudeDeg > 0.0
-        var axis = VecNWZ.planeNormal(vectors[0], vectors[1], vectors[2])
+        val northern = site.latitudeDeg >= 0.0
+        val normal = VecNWZ.cross(vectors[1] - vectors[0], vectors[2] - vectors[0])
+        if (!normal.length.isFinite() || normal.length < 1e-7) return null
+        var axis = normal.unit()
         if ((northern && axis.x < 0.0) || (!northern && axis.x > 0.0)) axis = -axis
         val axisTopo = axis.toTopo()
         val poleAlt = poleAltitude(site.latitudeDeg, refraction, correctForRefraction)

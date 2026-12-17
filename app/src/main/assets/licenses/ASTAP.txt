@@ -1,0 +1,11 @@
+ASTAP CLI 2026.10.30 for Android aarch64, by Han Kleijn.
+The unmodified Android executable is distributed separately within the APK as
+libastap_cli.so and is invoked via its command-line interface.
+License   Mozilla Public License 2.0 (see ASTAP-MPL-2.0.txt)
+Source    https://github.com/han-k59/astap
+Archives  https://sourceforge.net/projects/astap-program/files/android/
+Binary SHA-256 b86cd517f80397f2bcc99e82dab6cca399f117aae19efa2d5f763c29fbc681a6
+Databases are optional downloads from the ASTAP project
+https://sourceforge.net/projects/astap-program/files/star_databases/
+Additional D20 and D50 mirror and archive checksums from Indigo Observatory
+https://github.com/Indigo2233/IndigoObservatory/blob/5755adc11a8f654e73c8b3f8223477cdbfe4273a/app/src/main/java/com/indigo/mobileobservatory/astrometry/PlateSolveModels.kt

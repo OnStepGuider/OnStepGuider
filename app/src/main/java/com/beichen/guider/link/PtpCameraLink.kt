@@ -655,6 +655,7 @@ class PtpCameraLink(private val ctx: Context) {
         },
     )
     private val recentObjectHandles = ArrayList<Int>()
+    @Volatile private var objectEventCount = 0L
     private var haltRecoveries: Int = 0
     private var consecutiveIoErrors: Int = 0
     private var recordingMediaSwitchedToSdram: Boolean = false
@@ -2265,6 +2266,7 @@ class PtpCameraLink(private val ctx: Context) {
     private fun appendRecentHandles(handles: List<Int>) {
         if (handles.isEmpty()) return
         for (h in handles) {
+            objectEventCount++
             recentObjectHandles.remove(h)
             recentObjectHandles.add(h)
         }
@@ -2349,6 +2351,29 @@ class PtpCameraLink(private val ctx: Context) {
         val std = transaction(OC_GET_THUMB, intArrayOf(h), expectDataIn = true, timeoutMs = 5000)
         val sd = std.data
         if (std.ok && sd != null && sd.size > 256) return extractJpeg(sd) ?: sd
+        return null
+    }
+
+    /** 拍摄前建立基线。尼康 SDRAM 可能反复使用同一对象句柄，因此还要记录新增事件。 */
+    internal data class CaptureBaseline(val handles: Set<Int>, val eventCount: Long)
+
+    @Synchronized
+    internal fun captureBaseline(): CaptureBaseline {
+        pollNewObjectHandles()
+        return CaptureBaseline(listObjectHandles().toSet(), objectEventCount)
+    }
+
+    /** 只读本次曝光新增的原尺寸 JPEG，不能用卡内旧照片或缩略图替代。 */
+    @Synchronized
+    internal fun capturedJpegAfter(before: CaptureBaseline): ByteArray? {
+        pollNewObjectHandles()
+        val added = (objectEventCount - before.eventCount).coerceIn(0L, recentObjectHandles.size.toLong())
+        val handles = recentObjectHandles.takeLast(added.toInt()).reversed().toMutableSet()
+        if (handles.isEmpty()) handles += listObjectHandles().asReversed().filterNot { it in before.handles }
+        for (handle in handles.take(4)) {
+            val data = getObject(handle) ?: continue
+            if (data.size > 1024 && data[0] == 0xff.toByte() && data[1] == 0xd8.toByte()) return data
+        }
         return null
     }
 

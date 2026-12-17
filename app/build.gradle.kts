@@ -12,6 +12,7 @@ android {
     defaultConfig {
         applicationId = "com.beichen.guider"
         minSdk = 24
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // AUSBC 3.2.x USBMonitor builds a PendingIntent without FLAG_IMMUTABLE.
         // With targetSdk >= 31 that throws IllegalArgumentException while registering the camera,
         // so keep this at 30. Sideload installs are unaffected.
@@ -77,6 +78,8 @@ android {
             useLegacyPackaging = true
             // 保留 ZWO 依赖的定制 libusb-1.0.so 原始 ELF 节表（避免 strip 破坏符号）
             keepDebugSymbols += "**/libusb-1.0.so"
+            // ASTAP 是按 Android 原生库规则打包的独立 PIE 程序，保留原始文件。
+            keepDebugSymbols += "**/libastap_cli.so"
         }
     }
 
@@ -118,6 +121,8 @@ dependencies {
 
     // unit tests for the PHD2 algorithm port
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.5.2")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
 }
 
 // 3.3.x libnative / libuvc are not published on JitPack (aar 404), and the 3.3.3 core

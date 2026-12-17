@@ -55,3 +55,11 @@ object NinaCorrection {
         fun reset() { consecutive = 0 }
     }
 }
+
+/** 瞄准镜坐标已包含南北半球换向，文字与图上移动方向共用同一符号。 */
+fun polarDirections(east: Double, up: Double): String {
+    fun axis(value: Double, decrease: String, increase: String): String =
+        if (abs(value) < 1.0 / 120) "已对准"
+        else (if (value > 0) decrease else increase) + " " + PolarAngleFormat.format(abs(value) / 60, compact = true)
+    return "高度  " + axis(up, "降低", "抬高") + "    方位  " + axis(east, "向西", "向东")
+}

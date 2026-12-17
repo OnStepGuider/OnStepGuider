@@ -39,6 +39,7 @@ object PolarAlignSolver {
         val azimuthErrorArcmin: Double,
         /** 三点拟定圆的质量（0..1，越接近 1 越可靠）：展开角越大、越不共线越好 */
         val quality: Double,
+        val solverLabel: String? = null,
     ) {
         /** 给用户看的调整建议（中文） */
         fun advice(): String = buildString {

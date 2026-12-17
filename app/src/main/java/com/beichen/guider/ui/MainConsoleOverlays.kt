@@ -1196,7 +1196,7 @@ private fun MainSettingsSheetBody(
                                     onClick = { askNumber("导星镜焦距（mm）", state.focalMm) { state.focalMm = it } },
                                 )
                                 KeypadValueField(
-                                    label = if (profile.sdkPixelSizeUm != null) "相机像元 (SDK)" else "相机像元",
+                                    label = if (profile.sdkPixelSizeUm != null) "相机像元 (驱动)" else "相机像元",
                                     value = state.pixelUm,
                                     unit = "µm",
                                     modifier = Modifier.weight(1f),
@@ -1227,7 +1227,11 @@ private fun MainSettingsSheetBody(
 
                             val binChoices = profile.supportedBins.ifEmpty { listOf(1, 2) }
                             Text(
-                                text = if (profile.driverType == CameraDriverType.ASTRO_SDK) "硬件 Binning" else "相机 Binning",
+                                text = when {
+                                    profile.vendorTag == AstroVendor.QHY.shortTag -> "软件 Binning"
+                                    profile.driverType == CameraDriverType.ASTRO_SDK -> "硬件 Binning"
+                                    else -> "相机 Binning"
+                                },
                                 color = c.textMuted,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
@@ -1242,7 +1246,7 @@ private fun MainSettingsSheetBody(
                             // 按设备类型自适应：主流天文相机显示真实硬件曝光 + 硬件增益；UVC/其它仅保留脉冲静置
                             if (profile.supportsRealExposure && profile.supportsHardwareGain) {
                                 SectionHeader(
-                                    title = "${profile.vendorTag} 原厂相机硬件参数",
+                                    title = "${profile.vendorTag} 相机硬件参数",
                                     subtitle = "支持真实传感器曝光与增益控制",
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1970,7 +1974,7 @@ private fun CameraSourceSheetBody(
             val usbList = state.scannedUsbDevices
             SectionHeader(
                 title = "USB 导星相机（${usbList.size}）",
-                subtitle = "支持 ZWO / 玩家一号 / 图谱原厂 SDK 及 UVC 免驱",
+                subtitle = "支持 ZWO / 玩家一号 / 图谱 / QHY5-II、5L-II 及 UVC",
             )
             if (usbList.isEmpty()) {
                 Surface(
@@ -1995,6 +1999,7 @@ private fun CameraSourceSheetBody(
                         .joinToString(" ")
                         .ifBlank { av?.displayName ?: "USB 设备" }
                     val tagText = when {
+                        av == AstroVendor.QHY -> "QHY5-II / 5L-II · USB 直连（实验性）"
                         av != null -> "${av.displayName} · 原厂 SDK"
                         info.uvcLike -> "USB 免驱 UVC 相机"
                         else -> "未分类 USB 设备（可手动指定驱动）"
@@ -2110,7 +2115,7 @@ private fun CameraSourceSheetBody(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
-                                    AstroVendor.entries.forEach { v ->
+                                    AstroVendor.entries.filter { it != AstroVendor.QHY }.forEach { v ->
                                         BeichenButton(
                                             text = v.shortTag,
                                             variant = BeichenButtonVariant.Tonal,

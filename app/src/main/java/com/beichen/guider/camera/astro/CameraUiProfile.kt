@@ -5,7 +5,7 @@ package com.beichen.guider.camera.astro
  */
 enum class CameraDriverType(val badgeLabel: String) {
     NONE("未连接"),
-    ASTRO_SDK("原厂天文 SDK"),
+    ASTRO_SDK("天文相机驱动"),
     UVC("USB 免驱 UVC"),
     CAMERA2("系统相机"),
     DEMO("演示星场"),
@@ -15,8 +15,8 @@ enum class CameraDriverType(val badgeLabel: String) {
  * 用户可选的导星相机识别/连接策略（支持自动识别或手动指定）。
  */
 enum class CameraSourceMode(val id: Int, val shortLabel: String, val desc: String) {
-    AUTO(0, "自动识别", "优先 ZWO / 玩家一号 / 图谱原厂 SDK，其次 UVC / 外部相机"),
-    ASTRO_SDK(1, "天文 SDK", "仅使用 ZWO / Player One / ToupTek 原厂导星相机驱动"),
+    AUTO(0, "自动识别", "优先 ZWO / 玩家一号 / 图谱 / QHY5-II 系列，其次 UVC / 外部相机"),
+    ASTRO_SDK(1, "天文相机", "仅使用 ZWO / Player One / ToupTek / QHY5-II、5L-II 驱动"),
     UVC(2, "UVC 免驱", "使用 USB 免驱 UVC（AUSBC），适合 SV105 / SV205 / 工业摄像头"),
     CAMERA2(3, "系统相机", "使用手机内置或 Android 系统外部相机通道（Camera2）");
 
@@ -60,7 +60,7 @@ data class ActiveCameraProfile(
             driverType = CameraDriverType.NONE,
             vendorTag = "未连接",
             modelName = "点击选择或自动识别相机",
-            sensorSummary = "支持 ZWO / Player One / ToupTek / UVC / 系统相机",
+            sensorSummary = "支持 ZWO / Player One / ToupTek / QHY5-II、5L-II / UVC / 系统相机",
             supportsRealExposure = false,
             supportsHardwareGain = false,
             supportsUvcResolution = false,

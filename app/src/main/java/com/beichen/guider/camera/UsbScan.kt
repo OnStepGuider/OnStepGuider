@@ -57,7 +57,7 @@ object UsbScan {
         /** 设备类 14 或 239，理论上是相机/复合设备 */
         val videoClassDevice: Boolean get() = devClass == CLASS_VIDEO || devClass == CLASS_MISC
 
-        /** 是否命中已适配的主流天文导星相机原厂 SDK（ZWO / Player One / ToupTek） */
+        /** 是否命中已适配的天文导星相机驱动 */
         val astroVendor: AstroVendor?
             get() = AstroVendorRegistry.classifyVendor(
                 vid = vid,
@@ -209,6 +209,12 @@ object UsbScan {
         }
         sb.appendLine("USB 授权：" + if (hasPermission(ctx, info.device)) "已授权" else "未授权")
         val av = info.astroVendor
+        if (av == AstroVendor.QHY) {
+            sb.appendLine("QHY5-II / QHY5L-II USB 直连（实验性），连接后读取传感器型号")
+            sb.append(if (info.pid == com.beichen.guider.camera.astro.Qhy5Protocol.BOOT)
+                "等待加载临时固件，设备重连后请再次允许 USB 授权" else "支持硬件曝光、增益与软件 Binning")
+            return sb.toString()
+        }
         if (av != null) {
             sb.appendLine("天文导星相机：已识别【${av.displayName}】原厂 SDK（支持真实曝光、硬件增益与 Binning）")
             sb.append("本机预览：支持直连，点击「连接天文相机」即可启动")

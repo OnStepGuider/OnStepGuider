@@ -37,6 +37,9 @@ import com.beichen.guider.camera.astro.ActiveCameraProfile
 import com.beichen.guider.camera.astro.AstroCameraController
 import com.beichen.guider.camera.astro.AstroDeviceCandidate
 import com.beichen.guider.camera.astro.AstroVendorRegistry
+import com.beichen.guider.camera.astro.AstroVendor
+import com.beichen.guider.camera.astro.Qhy5Protocol
+import com.beichen.guider.camera.astro.loadQhyFirmware
 import com.beichen.guider.camera.astro.CameraDriverType
 import com.beichen.guider.camera.astro.CameraSourceMode
 import com.beichen.guider.R
@@ -124,10 +127,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /** 画面来源：系统相机通道（外部相机 / 手机相机） */
     private var cam: Camera2Preview? = null
 
-    /** 主流天文导星相机控制器（ZWO ASI / Player One / ToupTek 原厂 SDK） */
+    /** 天文导星相机控制器（原厂 SDK 及 QHY USB 直连） */
     private var astroCam: AstroCameraController? = null
 
-    /** true = 当前画面由 ZWO / Player One / ToupTek 原厂天文相机 SDK 提供 */
+    /** true = 当前画面由天文导星相机驱动提供 */
     private var useAstroCam = false
 
     /** true = 用 UVC（AUSBC）那一路出画面，false = 用系统相机通道 */
@@ -654,6 +657,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             onStateChanged = { opened, caps, msg ->
                 runOnUiThread {
                     if (msg != null) appendLog("天文相机：$msg")
+                    if (!opened && caps?.vendor == AstroVendor.QHY && msg != null) {
+                        oneTapWatchJob?.cancel()
+                        toast(msg)
+                    }
                     if (opened && caps != null) {
                         useAstroCam = true
                         useUvc = false
@@ -922,7 +929,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     if (FrameHub.isCameraFresh()) {
                         uvcAutoTried = false
                     } else if (!prefs.demoMode && !useUvc && !useAstroCam && !uvcAutoTried && tick % 5 == 0 &&
-                        cam?.isRunning != true &&
+                        cam?.isRunning != true && astroCam?.isRunning != true &&
+                        qhyBootJob?.isActive != true && qhyOpening == null &&
                         (prefs.cameraSourceMode == CameraSourceMode.AUTO.id ||
                             prefs.cameraSourceMode == CameraSourceMode.UVC.id) &&
                         UsbScan.scan(this@MainActivity).any { it.uvcLike && it.astroVendor == null }
@@ -938,7 +946,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     /** 用户在「相机来源」里手动指定某台 USB 设备的厂商 SDK 后，若需先申请 USB 授权，记住待连目标 */
-    private var pendingManualAstro: Pair<Int, com.beichen.guider.camera.astro.AstroVendor>? = null
+    private var pendingManualAstro: Pair<Int, AstroVendor>? = null
+    private var qhyBootJob: kotlinx.coroutines.Job? = null
+    private var qhyOpening: Int? = null
 
     @Suppress("DEPRECATION")
     private fun requestUsbPermission(dev: android.hardware.usb.UsbDevice) {
@@ -967,6 +977,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private suspend fun waitGranted(dev: android.hardware.usb.UsbDevice, tries: Int): Boolean {
         var waited = 0
         while (waited < tries) {
+            // FX2 已重新枚举，旧地址的授权轮询必须结束。
+            if (dev.vendorId == Qhy5Protocol.VID &&
+                UsbScan.scan(this).none { it.device.deviceId == dev.deviceId }) return true
             if (UsbScan.hasPermission(this, dev)) {
                 afterUsbGranted()
                 return true
@@ -996,10 +1009,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 pendingManualAstro = null
                 val prod = runCatching { dev.productName }.getOrNull().takeUnless { it.isNullOrBlank() }
                     ?: manual.second.displayName
-                appendLog("手动识别设备已授权，正在按 ${manual.second.shortTag} SDK 启动…")
+                appendLog("手动识别设备已授权，正在按 ${manual.second.shortTag} 驱动启动…")
                 toast("已授权，正在连接 ${manual.second.shortTag} 相机")
                 openAstroCamera(AstroDeviceCandidate(dev, manual.second, dev.vendorId, dev.productId, prod))
-                watchCameraUntilFrame("${manual.second.shortTag} 相机")
+                if (manual.second != AstroVendor.QHY || dev.productId != Qhy5Protocol.BOOT)
+                    watchCameraUntilFrame("${manual.second.shortTag} 相机")
                 return
             }
         }
@@ -1008,7 +1022,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         if (mode == CameraSourceMode.AUTO || mode == CameraSourceMode.ASTRO_SDK) {
             val astroCand = astroCam?.scanCandidates()?.firstOrNull { UsbScan.hasPermission(this, it.device) }
             if (astroCand != null) {
-                appendLog("天文导星相机（${astroCand.vendor.shortTag}）已授权，正在启动原厂 SDK…")
+                appendLog("天文导星相机（${astroCand.vendor.shortTag}）已授权，正在启动相机驱动…")
                 toast("已授权，正在连接 ${astroCand.vendor.shortTag} 相机")
                 openAstroCamera(astroCand)
                 return
@@ -1083,7 +1097,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             overlayState.cameraConnectProgress = "正在连接 ${vendor.shortTag} 相机…"
             if (UsbScan.hasPermission(this, astro.device)) {
                 openAstroCamera(AstroDeviceCandidate(astro.device, vendor, astro.vid, astro.pid, prod))
-                watchCameraUntilFrame("${vendor.shortTag} 相机")
+                if (vendor != AstroVendor.QHY || astro.pid != Qhy5Protocol.BOOT)
+                    watchCameraUntilFrame("${vendor.shortTag} 相机")
             } else {
                 pendingManualAstro = astro.device.deviceId to vendor
                 oneTapPending = false // 天文相机走 pendingManualAstro 分支，不能误入 UVC
@@ -1143,7 +1158,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         overlayState.cameraConnectProgress = "正在等待 $label 出画面…"
         syncActiveCameraProfile()
         oneTapWatchJob = lifecycleScope.launch {
-            val deadline = System.currentTimeMillis() + 25_000L
+            val waitMs = maxOf(25_000L, prefs.exposureMs + 10_000L)
+            val deadline = System.currentTimeMillis() + waitMs
             var attempt = 0
             try {
                 while (isActive && !FrameHub.isCameraFresh()) {
@@ -1167,7 +1183,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         toast("$label 已就绪，可以开始导星")
                         syncActiveCameraProfile()
                     } else {
-                        appendLog("一键连接超时：$label 已授权但 25 秒没出画面")
+                        appendLog("一键连接超时：$label 已授权但 ${waitMs / 1000} 秒没出画面")
                         toast("$label 没出画面：请到「高级 → 复制诊断」看日志，或换一根 OTG 线 / 带供电 HUB")
                     }
                 }
@@ -1476,6 +1492,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 }
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     if (overlayState.cameraSourceOpen) refreshCameraScan()
+                    if (dev?.vendorId == Qhy5Protocol.VID && dev.productId == Qhy5Protocol.BOOT) {
+                        // 加载固件时启动设备正常消失，不清除正在工作的其他相机的导星状态。
+                        return
+                    }
                     if (dev != null && isPtpCameraDevice(dev)) {
                         appendLog("$name（单反）已拔出")
                         (supportFragmentManager.findFragmentByTag(TAG_DSLR) as? DslrControlFragment)
@@ -2022,6 +2042,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /** 断开当前导星相机（不退出演示模式以外的其他模块，保持赤道仪与单反连接） */
     private fun disconnectGuideCamera() {
         pendingManualAstro = null
+        qhyBootJob?.cancel()
+        oneTapWatchJob?.cancel()
+        overlayState.cameraConnectProgress = ""
         astroCam?.close()
         useAstroCam = false
         useUvc = false
@@ -2224,6 +2247,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val on = prefs.demoMode
         Core.client.demoMode = on
         if (on) {
+            cancelQhyBoot()
             astroCam?.close()
             useAstroCam = false
             refreshExpoChip()
@@ -2276,17 +2300,21 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         updateButtons()
     }
 
-    /** 插入 ZWO / Player One / ToupTek 天文导星相机后的自动接入入口 */
+    /** 天文导星相机热插拔入口。 */
     private fun onAstroCameraPluggedIn(dev: android.hardware.usb.UsbDevice) {
         if (prefs.demoMode) {
             appendLog("现在是演示模式，先关掉演示模式再用天文导星相机")
             return
         }
         val vendor = AstroVendorRegistry.classifyDevice(dev) ?: return
+        if (vendor == AstroVendor.QHY && qhyBootJob?.isActive == true) return
         val name = runCatching { dev.productName }.getOrNull().takeUnless { it.isNullOrBlank() }
             ?: "${vendor.displayName} (0x%04X:0x%04X)".format(dev.vendorId, dev.productId)
         val cand = AstroDeviceCandidate(dev, vendor, dev.vendorId, dev.productId, name)
         b.cameraHost.postDelayed({
+            if (vendor == AstroVendor.QHY && (qhyBootJob?.isActive == true ||
+                    pendingManualAstro?.first == dev.deviceId ||
+                    UsbScan.scan(this).none { it.device.deviceId == dev.deviceId })) return@postDelayed
             if (UsbScan.hasPermission(this, dev)) {
                 openAstroCamera(cand)
             } else {
@@ -2296,8 +2324,58 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }, 600)
     }
 
-    /** 打开并启动 ZWO / Player One / ToupTek 原厂 SDK 导星相机 */
+    private fun cancelQhyBoot() {
+        if (qhyBootJob?.isActive == true) {
+            qhyBootJob?.cancel()
+            overlayState.cameraConnectProgress = ""
+        }
+        if (pendingManualAstro?.second == AstroVendor.QHY) pendingManualAstro = null
+    }
+
+    /** 等待同一轮启动中新出现的相机，不把已插着的另一台 0921 当作目标。 */
+    private fun bootQhyCamera(candidate: AstroDeviceCandidate) {
+        if (qhyBootJob?.isActive == true) return
+        val existing = astroCam?.scanCandidates().orEmpty().map { it.device.deviceId }.toSet()
+        overlayState.cameraConnectProgress = "QHY 正在加载临时固件，请稍候…"
+        appendLog("QHY 将以新 USB 地址重新连接，若弹出第二次授权请允许")
+        qhyBootJob = lifecycleScope.launch {
+            try {
+                val ready = withContext(Dispatchers.IO) {
+                    loadQhyFirmware(applicationContext, candidate.device)
+                    repeat(40) {
+                        delay(250)
+                        astroCam?.scanCandidates()?.firstOrNull {
+                            it.vendor == AstroVendor.QHY && it.pid == Qhy5Protocol.READY &&
+                                it.device.deviceId !in existing
+                        }?.let { return@withContext it }
+                    }
+                    error("加载固件后设备未重新连接，请检查供电并重新插拔")
+                }
+                overlayState.cameraConnectProgress = ""
+                if (UsbScan.hasPermission(this@MainActivity, ready.device)) {
+                    openAstroCamera(ready)
+                    watchCameraUntilFrame("QHY 相机")
+                } else {
+                    pendingManualAstro = ready.device.deviceId to AstroVendor.QHY
+                    requestUsbPermission(ready.device)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = "QHY 启动失败：${e.message}"
+                appendLog(message)
+                toast(message)
+                overlayState.cameraConnectProgress = ""
+            }
+        }
+    }
+
+    /** 打开天文导星相机。 */
     private fun openAstroCamera(candidate: AstroDeviceCandidate) {
+        val qhy = candidate.vendor == AstroVendor.QHY
+        if (!qhy) cancelQhyBoot()
+        if (qhy && (qhyOpening == candidate.device.deviceId ||
+                astroCam?.currentDevice?.deviceId == candidate.device.deviceId && astroCam?.isRunning == true)) return
         if (prefs.demoMode) {
             prefs.demoMode = false
             applyDemoMode(autoOpen = false)
@@ -2305,9 +2383,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         if (!UsbScan.hasPermission(this, candidate.device)) {
             appendLog("${candidate.vendor.shortTag} 相机尚未授权，先请求 USB 权限…")
+            pendingManualAstro = candidate.device.deviceId to candidate.vendor
             requestUsbPermission(candidate.device)
             return
         }
+        if (qhy && candidate.pid == Qhy5Protocol.BOOT) {
+            bootQhyCamera(candidate)
+            return
+        }
+        if (qhy) qhyOpening = candidate.device.deviceId
         runCatching { engine.clearStars() }
         useUvc = false
         cam?.closeSession()
@@ -2317,7 +2401,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         FrameHub.resetStats()
         FrameHub.configureGap(prefs.exposureMs)
         FrameHub.expectedFrameGapMs = prefs.exposureMs
-        appendLog("正在通过原厂 SDK 连接 ${candidate.vendor.displayName}（${candidate.productName}）…")
+        if (qhy) {
+            useAstroCam = false
+            FrameHub.reset()
+            FrameHub.lastError = null
+        }
+        appendLog("正在连接 ${candidate.vendor.displayName}（${candidate.productName}）…")
         toast("正在连接 ${candidate.vendor.shortTag} 相机…")
         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val ok = astroCam?.openAndStart(
@@ -2326,9 +2415,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 gain = prefs.astroGain,
                 bin = prefs.binning,
             ) == true
-            if (!ok) {
-                runOnUiThread {
-                    toast("连接 ${candidate.vendor.shortTag} 相机失败，详见日志")
+            runOnUiThread {
+                if (qhy) qhyOpening = null
+                if (!ok) {
+                    if (qhy) oneTapWatchJob?.cancel()
+                    toast(if (qhy) FrameHub.lastError ?: "QHY 连接失败，详见日志"
+                        else "连接 ${candidate.vendor.shortTag} 相机失败，详见日志")
                 }
             }
         }
@@ -2336,7 +2428,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 按识别策略静默探测并打开导星相机：首启不强弹系统相机权限，也不弹设备向导 */
     private fun autoOpenCamera() {
-        if (useUvc || useAstroCam) return
+        if (useUvc || useAstroCam || qhyBootJob?.isActive == true || qhyOpening != null ||
+            astroCam?.isRunning == true) return
         val mode = CameraSourceMode.fromId(prefs.cameraSourceMode)
         when (mode) {
             CameraSourceMode.AUTO -> {
@@ -2402,6 +2495,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             appendLog("打开真相机，演示模式已自动关闭")
         }
         // 换相机源时旧星点/SNR 是上一路画面的，不清掉会显示「星点 9/9、检出 0 颗」这种自相矛盾的状态
+        cancelQhyBoot()
         runCatching { engine.clearStars() }
         astroCam?.close()
         useAstroCam = false
@@ -2421,6 +2515,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             applyDemoMode(autoOpen = false)
             appendLog("切换到 UVC 相机，演示模式已自动关闭")
         }
+        cancelQhyBoot()
         runCatching { engine.clearStars() }
         astroCam?.close()
         useAstroCam = false
@@ -2631,7 +2726,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val astroCaps = if (useAstroCam) astroCam?.currentCaps else null
         val msg = buildString {
             if (astroCaps != null) {
-                append("当前通道：原厂天文相机 SDK（${astroCaps.vendor.displayName}）\n")
+                append("当前通道：天文相机驱动（${astroCaps.vendor.displayName}）\n")
                 append("型号：${astroCaps.modelName}（${astroCaps.sensorWidth}×${astroCaps.sensorHeight}，像元 %.2fµm，%s）\n"
                     .format(astroCaps.pixelSizeUm, if (astroCaps.isColor) "彩色" else "黑白"))
                 append("硬件曝光：${prefs.exposureMs} ms　硬件增益：${prefs.astroGain}（${astroCaps.minGain}–${astroCaps.maxGain}）\n")
@@ -4561,7 +4656,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         if (cand != null) {
                             openAstroCamera(cand)
                         } else {
-                            toast("当前未自动识别到 ZWO/POA/ToupTek，可在下方 USB 列表手动指定驱动")
+                            toast("当前未自动识别到支持的天文相机，可在下方 USB 列表手动指定驱动")
                         }
                     }
                     CameraSourceMode.UVC -> {
@@ -5289,6 +5384,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                 astroCam?.updateExposureMs(targetExp)
                 astroCam?.updateGain(targetGain)
+                if (astroCaps?.vendor == AstroVendor.QHY) astroCam?.updateBin(prefs.binning)
             }
         }
         prefs.settleMs = (s.settleMs.toIntOrNull() ?: prefs.settleMs).coerceIn(100, 5000)

@@ -1,0 +1,20 @@
+QHY5-II / QHY5L-II USB
+
+qhy5ii_fx2.bin
+  Source: QHYCCD Android SDK 25.03.24, MobileNote2/app/src/main/res/raw/qhy5lii_v20170510.hex
+  https://www.qhyccd.cn/file/repository/publish/SDK/25.03.24/sdk_android_25.03.24.zip
+  Original HEX SHA-256: 7a67f6ce79015361d84031a650ed1b29a09179afaaef67490e8b446bc68952a5
+  Intel HEX data records mapped to FX2 RAM addresses 0x0000..0x2688, gaps filled with zeroes.
+  Firmware belongs to QHYCCD. No persistent firmware update is performed.
+
+mt9m034_linear.bin
+  MT9M034 sensor linear sequencer, 276 big-endian 16-bit register values.
+  Extracted from the mt9m034_seq_data table in the Open Astro Project
+  https://github.com/openastroproject/openastro/blob/master/liboacam/qhy/QHY5LIIcontroller.c
+  Git blob 85afa8c5fdf2b1b324181c08f0b50c28d0ea7c70
+  Copyright 2015,2017,2018,2019,2020,2021 James Fidell (james@openastroproject.org)
+  GNU GPL v3 or later, without warranty. See COPYING.txt.
+
+USB protocol references
+  https://github.com/openastroproject/openastro/tree/master/liboacam/qhy
+  https://github.com/indilib/indi-3rdparty/blob/master/libqhy/85-qhyccd.rules

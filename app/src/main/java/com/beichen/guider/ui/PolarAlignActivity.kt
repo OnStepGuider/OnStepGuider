@@ -11,6 +11,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,7 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -73,9 +74,16 @@ import com.beichen.guider.onstep.MountCmd
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.sky.SkyMath
 import com.beichen.guider.polar.CatalogPlateSolver
+import com.beichen.guider.polar.astap.AstapDatabase
+import com.beichen.guider.polar.astap.AstapSolver
+import java.io.File
 import com.beichen.guider.polar.DemoPlateSolver
 import com.beichen.guider.polar.PolarAlignController
 import com.beichen.guider.polar.PolarAlignSolver
+import com.beichen.guider.polar.SweepDirection
+import com.beichen.guider.polar.PolarExposure
+import com.beichen.guider.polar.polarDirections
+import com.beichen.guider.guide.GuideState
 import com.beichen.guider.polar.PolarAngleFormat
 import com.beichen.guider.polar.PolarCorrectionGeometry
 import com.beichen.guider.polar.PolarSample
@@ -157,6 +165,7 @@ class PolarAlignActivity : AppCompatActivity() {
             longitudeDeg = 118.7
             focalMm = prefs.focalMm.takeIf { it > 0 } ?: 400.0
             pixelUm = prefs.pixelUm.takeIf { it > 0 } ?: 3.75
+            prepareGuideCamera = { ms -> withContext(Dispatchers.IO) { applyExposure(applicationContext, ms) } }
             exposureMs = prefs.exposureMs.takeIf { it > 0 } ?: 1000
         }
 
@@ -165,7 +174,8 @@ class PolarAlignActivity : AppCompatActivity() {
         val ptp = Core.sharedPtp
         if (!isDemo && ptp != null && ptp.isConnected) {
             controller.frameProviderName = "主相机 · ${ptp.info?.model ?: "PTP"}"
-            controller.frameProvider = { captureFrameWithPtp(ptp) }
+            controller.mainCameraProvider = { captureFrameWithPtp(ptp) }
+            controller.frameProvider = controller.mainCameraProvider
             logsFlow.value = logsFlow.value + "相机来源：主相机（PTP）。每次解析会拍一张并回传。"
         } else {
             controller.frameProviderName = if (isDemo) "演示星场" else "导星相机"
@@ -175,6 +185,11 @@ class PolarAlignActivity : AppCompatActivity() {
         // 全部走 safeCmd，断链/超时只记日志不抛异常，避免把本页带崩。
         lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
+                if (stateFlow.value.phase == PolarAlignController.Phase.MEASURING || !Core.client.isReady()) {
+                    if (!Core.client.isReady()) pointingFlow.value = null
+                    kotlinx.coroutines.delay(600)
+                    continue
+                }
                 try {
                     val gr = Core.client.safeCmd(MountCmd.GET_RA, 1500)
                     val gd = Core.client.safeCmd(MountCmd.GET_DEC, 1500)
@@ -215,8 +230,7 @@ class PolarAlignActivity : AppCompatActivity() {
 
     /**
      * 主相机（PTP）拍摄一帧并转成灰度图，供三点极轴 plate solve 使用。
-     * 流程：触发拍一张（下传到手机）→ 取回原片 JPEG → 解码缩放到约 640 宽 → 灰度化。
-     * 曝光时长取三点页配置的 exposureMs（与导星设置一致）；失败返回 null 由控制器兜底。
+     * 按配置曝光并回传 JPEG，缩小到最长边 960 像素。失败时等待重拍。
      */
     private suspend fun captureFrameWithPtp(ptp: com.beichen.guider.link.PtpCameraLink): com.beichen.guider.camera.FrameHub.Frame? =
         withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -225,17 +239,41 @@ class PolarAlignActivity : AppCompatActivity() {
                 val expSec = (controller.exposureMs.coerceAtLeast(100) / 1000.0)
                     .coerceIn(0.1, com.beichen.guider.link.PtpCameraLink.MAX_BULB_EXPOSURE_SEC)
                 withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    logsFlow.value = logsFlow.value + "主相机拍摄中（${expSec}s）…"
+                    logsFlow.value = (logsFlow.value + "主相机拍摄中（${expSec}s）…").takeLast(40)
                 }
-                val resp = ptp.captureTo(com.beichen.guider.link.PtpCameraLink.StorageTarget.PHONE, exposureSec = expSec)
+                if (ptp.isCaptureActive || !ptp.setShutterSeconds(expSec)) return@runCatching null
+                val task = kotlinx.coroutines.currentCoroutineContext()
+                if (!task.isActive) return@runCatching null
+                val previousSony = ptp.sonyLastPhoto
+                val baseline = if (ptp.isSonyCamera) null else ptp.captureBaseline()
+                if (!task.isActive) return@runCatching null
+                val started = System.currentTimeMillis()
+                val resp = ptp.captureTo(com.beichen.guider.link.PtpCameraLink.StorageTarget.PHONE,
+                    exposureSec = expSec, isCancelled = { !task.isActive })
                 if (!resp.ok) {
                     withContext(kotlinx.coroutines.Dispatchers.Main) {
                         logsFlow.value = logsFlow.value + "主相机拍摄失败（返回 ${resp.code}）"
                     }
                     return@runCatching null
                 }
-                val jpeg = ptp.latestPhotoBytes() ?: ptp.latestThumbBytes() ?: return@runCatching null
-                val bmp = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return@runCatching null
+                if (!task.isActive) return@runCatching null
+                val jpeg = if (baseline == null) {
+                    val photo = ptp.sonyLastPhoto?.takeIf { it != previousSony && it.jpeg } ?: return@runCatching null
+                    contentResolver.openInputStream(android.net.Uri.parse(photo.uri))?.use { it.readBytes() }
+                } else ptp.capturedJpegAfter(baseline)
+                if (jpeg == null || !task.isActive) return@runCatching null
+                // 同一张缓存图不能重复用于判定达标。
+                val digest = java.security.MessageDigest.getInstance("SHA-256").digest(jpeg)
+                if (digest.contentEquals(lastPtpDigest)) return@runCatching null
+                lastPtpDigest = digest
+                val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
+                val originalWidth = opts.outWidth
+                if (originalWidth < 64 || opts.outHeight < 64) return@runCatching null
+                opts.inJustDecodeBounds = false
+                opts.inSampleSize = 1
+                while (maxOf(originalWidth, opts.outHeight) / opts.inSampleSize > 1920) opts.inSampleSize *= 2
+                val bmp = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return@runCatching null
                 // 缩放到最长边约 960，控制 plate solve 计算量（星点识别不需要原始高分辨率）
                 val maxSide = 960
                 val scale = minOf(maxSide.toFloat() / bmp.width, maxSide.toFloat() / bmp.height, 1f)
@@ -252,15 +290,23 @@ class PolarAlignActivity : AppCompatActivity() {
                     val b = px and 0xFF
                     luma[i] = ((r * 299 + g * 587 + b * 114) / 1000).toByte()
                 }
-                bmp.recycle()
+                if (bmp !== small) bmp.recycle()
                 small.recycle()
                 com.beichen.guider.camera.FrameHub.Frame(
                     data = luma, width = w, height = h,
-                    timestampMs = System.currentTimeMillis(),
-                    seq = System.currentTimeMillis(),
+                    timestampMs = started + controller.exposureMs,
+                    seq = started,
+                    pixelScaleFactor = originalWidth.toDouble() / w,
                 )
             }.getOrNull()
         }
+
+    private var lastPtpDigest: ByteArray? = null
+
+    override fun onStop() {
+        controller.stop()
+        super.onStop()
+    }
 
     override fun onDestroy() {
         if (::controller.isInitialized) controller.stop()
@@ -285,21 +331,29 @@ private fun PolarAlignScreen(
     val pointing by pointingFlow.collectAsState()
     val samples by controller.sampleSession.samples.collectAsState()
 
-    // 靛空台（Indigo Observatory）三点极轴参数体系：起点=赤道仪当前指向，不再手填 RA/Dec
+    // 默认从当前指向开始，手动模式也允许输入近似坐标。
     var spacingText by remember { mutableStateOf("15") }          // 目标距离（沿赤经轴每次转多少度）
-    var moveRateText by remember { mutableStateOf("3") }          // 赤道仪移动速率（°/s，展示/记录用）
+    var manual by remember { mutableStateOf(!isDemo && !Core.client.isReady()) }
+    var direction by remember { mutableStateOf(SweepDirection.EAST) }
+    var gear by remember { mutableStateOf(8) }
+    var mainCamera by remember { mutableStateOf(controller.mainCameraProvider != null) }
+    var hintRa by remember { mutableStateOf("") }
+    var hintDec by remember { mutableStateOf("") }
+    var focal by remember { mutableStateOf(controller.focalMm.toString()) }
+    var pixel by remember { mutableStateOf(controller.pixelUm.toString()) }
+    val busy = state.phase == PolarAlignController.Phase.MEASURING || state.phase == PolarAlignController.Phase.CORRECTING
     var exposureText by remember { mutableStateOf((controller.exposureMs / 1000.0).toString()) }
     var toleranceText by remember { mutableStateOf(controller.toleranceArcMin.toString()) }
     var refractedPole by remember { mutableStateOf(!controller.correctForRefraction) }
-    var latText by remember { mutableStateOf(controller.latitudeDeg.toString()) }
-    var lonText by remember { mutableStateOf(controller.longitudeDeg.toString()) }
+    var latText by remember { mutableStateOf("") }
+    var lonText by remember { mutableStateOf("") }
     var pressureText by remember { mutableStateOf("1013.25") }
     var tempText by remember { mutableStateOf("15") }
     var binText by remember { mutableStateOf(controller.bin.toString()) }
     var showParams by remember { mutableStateOf(false) }          // 靛空台「参数」折叠面板
     var azText by remember { mutableStateOf("180.0") }
     var altText by remember { mutableStateOf("45.0") }
-    var showHelp by remember { mutableStateOf(true) }
+    var showHelp by remember { mutableStateOf(false) }
     var showStartWarning by remember { mutableStateOf(false) }
     var showNoCameraDialog by remember { mutableStateOf(false) }
     var showNoPointingDialog by remember { mutableStateOf(false) }
@@ -309,11 +363,18 @@ private fun PolarAlignScreen(
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var cameraSeq by remember { mutableStateOf(-1L) }
     var cameraFresh by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(mainCamera, busy) {
+        previewBitmap = null
+        cameraSeq = -1L
         var lastSeq = -1L
         while (true) {
-            val f = FrameHub.latest
-            cameraFresh = FrameHub.isCameraFresh()
+            val f = when {
+                isDemo -> null
+                mainCamera -> controller.previewFrame.takeIf { controller.frameProvider != null }
+                controller.frameProvider == null && controller.previewFrame != null && (busy || state.frameSeq != null) -> controller.previewFrame
+                else -> FrameHub.latest
+            }
+            cameraFresh = f != null && (mainCamera || FrameHub.isCameraFresh())
             if (f != null && f.seq != lastSeq) {
                 lastSeq = f.seq
                 val bmp = withContext(Dispatchers.IO) {
@@ -331,37 +392,108 @@ private fun PolarAlignScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    fun warn(message: String) = Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+
+    fun validSite(): Boolean {
+        if (latText.isBlank() && lonText.isBlank() && (isDemo || Core.client.isReady())) {
+            controller.manualSite = false
+            return true
+        }
+        val lat = latText.toDoubleOrNull()
+        val lon = lonText.toDoubleOrNull()
+        if (lat == null || lon == null || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            showParams = true
+            warn("请同时填写站点纬度和经度，东经为正")
+            return false
+        }
+        controller.manualSite = true
+        controller.latitudeDeg = lat
+        controller.longitudeDeg = lon
+        return true
+    }
+
+    fun equipmentFree(): Boolean {
+        val guide = Core.engine?.state
+        if (guide != null && guide !in listOf(GuideState.IDLE, GuideState.ERROR)) {
+            warn("请先停止导星、导星校准或导星助手")
+            return false
+        }
+        if (Core.sharedPtp?.isCaptureActive == true) {
+            warn("主相机正在拍摄，请等待拍摄结束")
+            return false
+        }
+        return true
+    }
+
+    val root = remember { File(context.noBackupFilesDir, "astap") }
+    val binary = remember { File(context.applicationInfo.nativeLibraryDir, "libastap_cli.so") }
+    val available = remember { android.os.Build.VERSION.SDK_INT >= 26 && binary.canExecute() }
+    val settings = remember { context.getSharedPreferences("polar_solver", Context.MODE_PRIVATE) }
+    var database by remember {
+        mutableStateOf(AstapDatabase.values().firstOrNull {
+            available && it.name == settings.getString("database", "") && it.installed(root)
+        })
+    }
+    var blind by remember { mutableStateOf(settings.getBoolean("blind", false)) }
+    var showLibrary by remember { mutableStateOf(false) }
+    val blindStart = database != null && !isDemo && blind
     fun beginMeasurement() {
-        // 真实模式下没有相机帧就没法 plate solve：旧代码会拿全黑图解析、必然失败且报错含糊。
-        // 这里明确拦截并提示用户先去导星页打开相机，而不是静默跑飞。
-        if (!isDemo && FrameHub.latest == null && controller.frameProvider == null) {
+        if (busy || !equipmentFree()) return
+        if (!isDemo && !mainCamera && !FrameHub.isCameraFresh()) {
             showNoCameraDialog = true
             return
         }
-        // 靛空台：起点 = 赤道仪当前指向（用户不必手填天区）。
-        // 当前指向由后台轮询 :GR/:GD 得到（演示模式由 DemoHarness 提供）。
-        val cur = pointing
-        if (cur == null) {
-            showNoPointingDialog = true
+        val cur = pointing.takeIf { Core.client.isReady() }
+        val custom = manual && !blindStart && (hintRa.isNotBlank() || hintDec.isNotBlank() || cur == null)
+        // 手动盲解不需要起点坐标，首点不会把占位值传给 ASTAP。
+        val ra = if (manual && blindStart) 0.0 else if (custom) hintRa.toDoubleOrNull() else cur?.raHours?.times(15.0)
+        val dec = if (manual && blindStart) 0.0 else if (custom) hintDec.toDoubleOrNull() else cur?.decDeg
+        if (ra == null || dec == null || ra !in 0.0..360.0 || dec !in -89.0..89.0) {
+            if (manual) warn("请填写起点赤经、赤纬（度），避免贴近天极") else showNoPointingDialog = true
             return
         }
-        controller.pointSpacingDeg = spacingText.toDoubleOrNull()?.coerceIn(5.0, 40.0) ?: 15.0
-        applyExposure(context, exposureText) { ms -> controller.exposureMs = ms }
-        controller.toleranceArcMin = toleranceText.toDoubleOrNull()?.coerceIn(0.0, 30.0) ?: 1.0
+        if (!validSite()) return
+        val spacing = spacingText.toDoubleOrNull()
+        val tolerance = toleranceText.toDoubleOrNull()
+        val exp = PolarExposure.parseUs(exposureText, 100_000f, 30_000_000f)
+        if (spacing == null || spacing !in 5.0..40.0 || tolerance == null || tolerance !in 0.0..30.0 || exp == null) {
+            warn("间距 5–40°，曝光 0.1–30 秒，容差 0–30′（0 表示手动结束）")
+            return
+        }
+        val focalMm = focal.toDoubleOrNull()
+        val pixelUm = pixel.toDoubleOrNull()
+        val bin = binText.toIntOrNull()
+        val pressure = pressureText.toDoubleOrNull()
+        val temp = tempText.toDoubleOrNull()
+        if (focalMm == null || focalMm !in 1.0..30000.0 || pixelUm == null || pixelUm !in 0.1..100.0 ||
+            bin == null || bin !in listOf(1, 2, 4) || pressure == null || pressure !in 0.0..1200.0 ||
+            temp == null || temp !in -60.0..60.0) {
+            showParams = true
+            warn("请检查焦距、像元、合并倍率（1、2、4）、气压和温度")
+            return
+        }
+        controller.manual = manual
+        controller.direction = direction
+        controller.gear = gear
+        controller.frameProvider = if (mainCamera) controller.mainCameraProvider else null
+        controller.cameraReady = if (mainCamera) {
+            { Core.sharedPtp?.isConnected == true }
+        } else FrameHub::isCameraFresh
+        controller.frameProviderName = if (mainCamera) "主相机" else if (isDemo) "演示星场" else "导星相机"
+        controller.focalMm = focalMm
+        controller.pixelUm = pixelUm
+        controller.pointSpacingDeg = spacing
+        controller.toleranceArcMin = tolerance
         controller.correctForRefraction = !refractedPole
-        controller.bin = binText.toIntOrNull()?.coerceIn(1, 4) ?: 1
-        // 站点：参数面板手填值优先（靛空台允许手填站点），否则用 controller 已读到的值
-        latText.toDoubleOrNull()?.let { if (it in -90.0..90.0) controller.latitudeDeg = it }
-        lonText.toDoubleOrNull()?.let { if (it in -180.0..180.0) controller.longitudeDeg = it }
-        // 大气折射：温度/气压进 RefractionParams（演示模式控制器内部会切 GEOMETRIC）
-        val pressure = pressureText.toDoubleOrNull()?.coerceIn(0.0, 10000.0) ?: 1013.25
-        val temperature = tempText.toDoubleOrNull()?.coerceIn(-50.0, 60.0) ?: 15.0
+        controller.bin = bin
+        controller.exposureMs = (exp / 1000).toInt()
         controller.refractionParams = com.beichen.guider.polar.NinaAstro.RefractionParams(
-            pressureHPa = pressure, temperatureC = temperature,
+            pressureHPa = pressure, temperatureC = temp,
         )
-        // 赤经小时 → 度，作为三点测量的第一点（从赤道仪零位/当前指向开始）
-        val startRaDeg = ((cur.raHours * 15.0) % 360.0 + 360.0) % 360.0
-        controller.start(startRaDeg, cur.decDeg)
+        val engine = database?.takeUnless { isDemo }?.let {
+            AstapSolver(binary, root, context.cacheDir, it, blindStart)
+        }
+        controller.start(ra, dec, engine)
     }
     var showCatalog by remember { mutableStateOf(false) }
     var catalogUrl by remember { mutableStateOf(StarCatalogManager.lastUsedUrl) }
@@ -372,233 +504,275 @@ private fun PolarAlignScreen(
 
     DisposableEffect(Unit) { onDispose { controller.stop() } }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(c.bgDeep)
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Rounded.ArrowBack, contentDescription = "返回", tint = c.textPrimary)
+    Column(Modifier.fillMaxSize().background(c.bgDeep)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { controller.stop(); onBack() }) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = c.textPrimary)
             }
-            Text("三点极轴对准", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
-            Spacer(Modifier.width(8.dp))
-            Text(controller.frameProviderName, fontSize = 11.sp, color = c.ok, maxLines = 1)
-            Spacer(Modifier.weight(1f))
-            if (isDemo) {
-                Text("演示模式", fontSize = 12.sp, color = c.accent)
-                Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text("三点极轴对准", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
+                Text(if (isDemo) "演示模式" else if (mainCamera) "主相机 PTP" else "导星相机",
+                    fontSize = 11.sp, color = c.ok, maxLines = 1)
             }
-            IconButton(onClick = {
-                catalogState = StarCatalogManager.state(context)
-                catalogUrl = StarCatalogManager.lastUsedUrl
-                dlMessage = ""
-                showCatalog = true
+            if (busy) {
+                BeichenButton("STOP 停止", onClick = { controller.stop() }, variant = BeichenButtonVariant.Danger)
+            } else IconButton(onClick = {
+                showLibrary = true
             }) {
                 Icon(
                     Icons.Rounded.CloudDownload,
                     contentDescription = "星表下载",
-                    tint = if (catalogState.installed) c.ok else c.accent,
+                    tint = if (database != null || catalogState.installed) c.ok else c.accent,
                 )
             }
         }
 
-        if (showHelp) InfoCard(onClose = { showHelp = false })
-
-        CameraPreviewCard(
-            bitmap = previewBitmap, seq = cameraSeq, fresh = cameraFresh, isDemo = isDemo,
-            geometry = state.geometry,
-        )
-
-        SampleSlotsCard(samples = samples)
-
-        CurrentPointingCard(pointing = pointing)
-
-        if (!isDemo && !catalogReady) {
-            Text("星表加载中（11.7 万颗，后台解析）…", fontSize = 12.sp, color = c.accent)
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = c.accent)
+        val scroll = rememberScrollState()
+        val previewScroll = rememberScrollState()
+        LaunchedEffect(state.phase, state.action) {
+            scroll.scrollTo(0)
+            if (busy) previewScroll.scrollTo(0)
         }
 
-        // 靛空台：起点 = 赤道仪当前指向（上面「当前指向」卡片实时显示），无需手填天区
-        SectionHeader(title = "三点极轴参数")
-        Column(
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                .background(c.surface).padding(14.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Navigation, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("测量起点：赤道仪当前指向", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-            }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "从当前视场拍第 1 点，随后沿赤经轴每次转过「目标距离」拍第 2、3 点。" +
-                    "赤经按天文格式（时分秒）显示，当前指向见上卡片。",
-                fontSize = 11.sp, lineHeight = 16.sp, color = c.textMuted,
+        @Composable
+        fun previewPane() {
+            CameraPreviewCard(
+                bitmap = previewBitmap, seq = cameraSeq, fresh = cameraFresh, isDemo = isDemo, mainCamera = mainCamera,
+                geometry = state.geometry.takeIf { isDemo || (mainCamera == (controller.frameProvider != null) && state.frameSeq == cameraSeq) },
             )
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                KeypadInput("目标距离（°）", spacingText, Modifier.weight(1f)) { spacingText = it }
-                KeypadInput("曝光（秒）", exposureText, Modifier.weight(1f)) { exposureText = it }
-                KeypadInput("容差（′）", toleranceText, Modifier.weight(1f)) { toleranceText = it }
+
+            SampleSlotsCard(samples = samples)
+
+            CurrentPointingCard(pointing = pointing)
+        }
+
+        @Composable
+        fun measurementStatus() {
+            if (state.phase == PolarAlignController.Phase.MEASURING) ProgressCard(state)
+            if (state.action != null) {
+                BeichenButton(
+                    text = if (state.action == PolarAlignController.Action.RETRY) "原位重拍第 ${state.step + 1} 点"
+                        else "已停稳，采集第 ${state.step + 1} 点",
+                    onClick = { controller.advance() }, modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (state.message.isNotBlank() && state.phase != PolarAlignController.Phase.MEASURING) {
+                Text(state.message, color = when {
+                    state.phase == PolarAlignController.Phase.ERROR -> c.danger
+                    state.autoCompleted -> c.ok
+                    else -> c.textSecondary
+                }, fontSize = 13.sp)
+            }
+            state.result?.let { result ->
+                ResultCard(result, state.phase, state.liveError, state.reticle, state.nearEastWest, state.autoCompleted, state.unstable)
+                if (!busy && !state.unstable && !state.nearEastWest &&
+                    result.solverLabel == database?.takeUnless { isDemo }?.let { "ASTAP ${it.name}" } &&
+                    mainCamera == (controller.frameProvider != null)) {
+                    BeichenButton("继续实时微调", onClick = { if (equipmentFree()) controller.startCorrection() },
+                        variant = BeichenButtonVariant.Tonal, modifier = Modifier.fillMaxWidth())
+                }
+                if (isDemo) DemoAdjustCard(controller)
             }
         }
 
-        // 靛空台「参数」折叠面板：站点与环境 / 光学 / 赤道仪轴 / 解算
-        TextButton(onClick = { showParams = !showParams }, modifier = Modifier.fillMaxWidth()) {
-            Text("参数（站点 / 光学 / 解算）", modifier = Modifier.weight(1f), color = c.textPrimary)
-            Icon(
-                if (showParams) Icons.Rounded.Close else Icons.Rounded.Tune,
-                contentDescription = null,
-                tint = c.textSecondary,
-            )
-        }
-        if (showParams) {
+        @Composable
+        fun controls() {
+            if (!isDemo && database == null && !catalogReady) {
+                Text("星表加载中（11.7 万颗，后台解析）…", fontSize = 12.sp, color = c.accent)
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = c.accent)
+            }
+            if (!busy) {
+                SectionHeader(title = "三点极轴参数")
+                @Composable
+                fun choice(first: String, second: String, selected: Boolean, choose: (Boolean) -> Unit) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(first, second).forEachIndexed { i, label ->
+                            BeichenButton(label, onClick = { choose(i == 1) }, modifier = Modifier.weight(1f),
+                                variant = if (selected == (i == 1)) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal)
+                        }
+                    }
+                }
+                if (!isDemo) {
+                    TextButton(onClick = { showLibrary = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text(database?.let { "解析引擎  ASTAP ${it.name}" } ?: "解析引擎  CSV 亮星表",
+                            color = c.textPrimary, modifier = Modifier.weight(1f))
+                        Text("管理星库")
+                    }
+                    if (database != null) {
+                        choice("附近解析", "首点全天盲解", blind) {
+                            blind = it
+                            settings.edit().putBoolean("blind", it).apply()
+                        }
+                    }
+                }
+                if (controller.mainCameraProvider != null) {
+                    choice("导星相机", "主相机 PTP", mainCamera) { mainCamera = it }
+                }
+                choice("自动转轴", "手动采点", manual) { manual = it }
+                choice("赤经向东 +", "赤经向西 −", direction == SweepDirection.WEST) {
+                    direction = if (it) SweepDirection.WEST else SweepDirection.EAST
+                }
+                if (manual) {
+                    Text(if (blindStart) "首点无需输入指向。请保持恒星跟踪、锁定赤纬，无架台时填写站点。"
+                        else "请保持恒星跟踪并锁定赤纬。无架台读数时需输入近似坐标和站点。转轴后点确认。",
+                        color = c.textSecondary, fontSize = 12.sp)
+                    if (!blindStart) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KeypadInput("起点赤经（°）", hintRa, Modifier.weight(1f)) { hintRa = it }
+                        KeypadInput("起点赤纬（°）", hintDec, Modifier.weight(1f)) { hintDec = it }
+                    }
+                } else {
+                    choice("慢速 48×", "半速 ½ MAX", gear == 8) { gear = if (it) 8 else 7 }
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .background(c.surface).padding(14.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Navigation, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("测量起点 · 当前视场", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "从当前视场拍第 1 点，随后沿赤经轴每次转过「目标距离」拍第 2、3 点。" +
+                            "当前指向卡片用时分秒显示赤经。",
+                        fontSize = 11.sp, lineHeight = 16.sp, color = c.textMuted,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KeypadInput("目标距离（°）", spacingText, Modifier.weight(1f)) { spacingText = it }
+                        KeypadInput("曝光（秒）", exposureText, Modifier.weight(1f)) { exposureText = it }
+                        KeypadInput("容差（′）", toleranceText, Modifier.weight(1f)) { toleranceText = it }
+                    }
+                }
+
+                // 靛空台「参数」折叠面板：站点与环境 / 光学 / 赤道仪轴 / 解算
+                TextButton(onClick = { showParams = !showParams }, modifier = Modifier.fillMaxWidth()) {
+                    Text("参数（站点 / 光学 / 解算）", modifier = Modifier.weight(1f), color = c.textPrimary)
+                    Icon(
+                        if (showParams) Icons.Rounded.Close else Icons.Rounded.Tune,
+                        contentDescription = null,
+                        tint = c.textSecondary,
+                    )
+                }
+                if (showParams) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            .background(c.surface).padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("站点与环境（经纬度留空时读取架台）", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.accent)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            KeypadInput("纬度（°）", latText, Modifier.weight(1f)) { latText = it }
+                            KeypadInput("经度（°）", lonText, Modifier.weight(1f)) { lonText = it }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            KeypadInput("气压（hPa）", pressureText, Modifier.weight(1f)) { pressureText = it }
+                            KeypadInput("温度（℃）", tempText, Modifier.weight(1f)) { tempText = it }
+                        }
+                        Spacer(Modifier.height(2.dp))
+                        Text("光学", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            KeypadInput("焦距 mm", focal, Modifier.weight(1f)) { focal = it }
+                            KeypadInput("像元 µm", pixel, Modifier.weight(1f)) { pixel = it }
+                            KeypadInput("合并 Bin", binText, Modifier.weight(1f)) { binText = it }
+                        }
+                        Spacer(Modifier.height(2.dp))
+                        Text("天极参考", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            BeichenButton(
+                                text = if (refractedPole) "折射极" else "✓ 真极",
+                                onClick = { refractedPole = !refractedPole },
+                                variant = if (refractedPole) BeichenButtonVariant.Tonal else BeichenButtonVariant.Primary,
+                                modifier = Modifier.height(34.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (refractedPole) "含大气折射抬升，低高度更贴合实际指向" else "几何天极（靛空台/NINA 默认）",
+                                fontSize = 11.sp, color = c.textMuted, modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BeichenButton(
+                        text = "开始三点测量",
+                        onClick = { showStartWarning = true },
+                        icon = Icons.Rounded.Explore,
+                        variant = BeichenButtonVariant.Primary,
+                        modifier = Modifier.weight(1f),
+                        enabled = state.phase != PolarAlignController.Phase.MEASURING && (catalogReady || database != null),
+                    )
+                }
+                Text("每点最多自动尝试 3 次，三点完成后持续更新误差。连续两次达标自动结束，容差填 0 可保持刷新。",
+                    fontSize = 12.sp, color = c.textSecondary)
+
+                if (!manual) {
+                    SectionHeader(title = "自由选天区（按方位角/高度角 Goto）")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KeypadInput("方位角 Az（°）", azText, Modifier.weight(1f)) { azText = it }
+                        KeypadInput("高度角 Alt（°）", altText, Modifier.weight(1f)) { altText = it }
+                    }
+                    BeichenButton(
+                        text = "Goto 到该天区",
+                        onClick = {
+                            val az = azText.toDoubleOrNull()
+                            val alt = altText.toDoubleOrNull()
+                            if (az == null || az !in 0.0..360.0 || alt == null || alt !in 0.0..90.0) {
+                                warn("方位角应在 0–360°，高度角应在 0–90°")
+                            } else if (validSite() && equipmentFree()) {
+                                controller.manual = false
+                                controller.gotoAltAz(az, alt)
+                            }
+                        },
+                        icon = Icons.Rounded.Explore,
+                        variant = BeichenButtonVariant.Tonal,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = state.phase != PolarAlignController.Phase.MEASURING,
+                    )
+                    Text(
+                        "方位角：0=北 90=东 180=南 270=西。会先换算成赤道坐标再 Goto（GEM 赤道仪只认 RA/Dec）。",
+                        fontSize = 11.sp, color = c.textMuted, lineHeight = 16.sp,
+                    )
+                }
+                TextButton(onClick = { showHelp = !showHelp }) { Text(if (showHelp) "收起原理" else "查看校准原理") }
+                if (showHelp) InfoCard(onClose = { showHelp = false })
+            }
+            SectionHeader(title = "过程日志")
             Column(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .background(c.surface).padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .background(c.surface).padding(12.dp),
             ) {
-                Text("站点与环境", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.accent)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    KeypadInput("纬度（°）", latText, Modifier.weight(1f)) { latText = it }
-                    KeypadInput("经度（°）", lonText, Modifier.weight(1f)) { lonText = it }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    KeypadInput("气压（hPa）", pressureText, Modifier.weight(1f)) { pressureText = it }
-                    KeypadInput("温度（℃）", tempText, Modifier.weight(1f)) { tempText = it }
-                }
-                Spacer(Modifier.height(2.dp))
-                Text("光学", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    KeypadInput("检星合并 bin", binText, Modifier.weight(1f)) { binText = it }
-                    KeypadInput("移动速率（°/s）", moveRateText, Modifier.weight(1f)) { moveRateText = it }
-                }
-                Spacer(Modifier.height(2.dp))
-                Text("天极参考", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    BeichenButton(
-                        text = if (refractedPole) "折射极" else "✓ 真极",
-                        onClick = { refractedPole = !refractedPole },
-                        variant = if (refractedPole) BeichenButtonVariant.Tonal else BeichenButtonVariant.Primary,
-                        modifier = Modifier.height(34.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (refractedPole) "含大气折射抬升，低高度更贴合实际指向" else "几何天极（靛空台/NINA 默认）",
-                        fontSize = 11.sp, color = c.textMuted, modifier = Modifier.weight(1f),
-                    )
+                if (logs.isEmpty()) {
+                    Text("尚无日志", fontSize = 12.sp, color = c.textMuted)
+                } else {
+                    logs.takeLast(12).forEach { Text(it, fontSize = 12.sp, color = c.textSecondary) }
                 }
             }
+            Spacer(Modifier.height(24.dp))
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            BeichenButton(
-                text = "开始三点测量",
-                onClick = { showStartWarning = true },
-                icon = Icons.Rounded.Explore,
-                variant = BeichenButtonVariant.Primary,
-                modifier = Modifier.weight(1f),
-                enabled = state.phase != PolarAlignController.Phase.MEASURING && catalogReady,
-            )
-            BeichenButton(
-                text = "停止",
-                onClick = { controller.stop() },
-                icon = Icons.Rounded.Close,
-                variant = BeichenButtonVariant.Danger,
-                enabled = state.phase == PolarAlignController.Phase.MEASURING ||
-                    state.phase == PolarAlignController.Phase.CORRECTING,
-            )
-        }
-
-        Text(
-            "测量期间会自动关闭赤道仪跟踪、并在每次 Goto 前等相机曝光结束，避免拖影；完成后自动恢复跟踪。",
-            fontSize = 11.sp, color = c.textMuted, lineHeight = 16.sp,
-        )
-
-        BeichenButton(
-            text = "我已结束极轴对齐工作，恢复追踪",
-            onClick = {
-                controller.finishAndRestoreTracking { msg ->
-                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    onBack()
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val gap = Arrangement.spacedBy(10.dp)
+            if (maxWidth >= 680.dp) {
+                Row(Modifier.fillMaxSize().padding(horizontal = 10.dp), horizontalArrangement = gap) {
+                    Column(Modifier.weight(1f).verticalScroll(previewScroll), verticalArrangement = gap) {
+                        previewPane()
+                    }
+                    Column(Modifier.weight(1f).verticalScroll(scroll), verticalArrangement = gap) {
+                        measurementStatus()
+                        controls()
+                    }
                 }
-            },
-            icon = Icons.Rounded.CheckCircle,
-            variant = BeichenButtonVariant.Tonal,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        SectionHeader(title = "自由选天区（按方位角/高度角 Goto）")
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            KeypadInput("方位角 Az（°）", azText, Modifier.weight(1f)) { azText = it }
-            KeypadInput("高度角 Alt（°）", altText, Modifier.weight(1f)) { altText = it }
-        }
-        BeichenButton(
-            text = "Goto 到该天区",
-            onClick = {
-                val az = azText.toDoubleOrNull()?.let { ((it % 360) + 360) % 360 } ?: 180.0
-                val alt = altText.toDoubleOrNull()?.coerceIn(-30.0, 90.0) ?: 45.0
-                controller.gotoAltAz(az, alt)
-            },
-            icon = Icons.Rounded.Explore,
-            variant = BeichenButtonVariant.Tonal,
-            modifier = Modifier.fillMaxWidth(),
-            enabled = state.phase != PolarAlignController.Phase.MEASURING,
-        )
-        Text(
-            "方位角：0=北 90=东 180=南 270=西。会先换算成赤道坐标再 Goto（GEM 赤道仪只认 RA/Dec）。",
-            fontSize = 11.sp, color = c.textMuted, lineHeight = 16.sp,
-        )
-
-        if (state.phase == PolarAlignController.Phase.MEASURING) ProgressCard(state)
-
-        if (state.phase == PolarAlignController.Phase.ERROR) {
-            Text(
-                state.message,
-                color = c.danger,
-                fontSize = 14.sp,
-                modifier = Modifier.fillMaxWidth().padding(12.dp),
-            )
-        }
-
-        state.result?.let { result -> ResultCard(
-            result, state.phase, state.liveError,
-            state.reticle, state.nearEastWest, state.autoCompleted, state.unstable,
-        ) }
-
-        if (state.phase == PolarAlignController.Phase.RESULT ||
-            state.phase == PolarAlignController.Phase.CORRECTING) {
-            BeichenButton(
-                text = when {
-                    state.autoCompleted -> "✓ 已完成（点击可继续微调）"
-                    state.phase == PolarAlignController.Phase.CORRECTING -> "刷新中…（实时误差）"
-                    else -> "进入调整模式（实时刷新）"
-                },
-                onClick = { controller.startCorrection() },
-                icon = Icons.Rounded.Refresh,
-                variant = BeichenButtonVariant.Tonal,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (isDemo) DemoAdjustCard(controller)
-        }
-
-        SectionHeader(title = "过程日志")
-        Column(
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                .background(c.surface).padding(12.dp),
-        ) {
-            if (logs.isEmpty()) {
-                Text("尚无日志", fontSize = 12.sp, color = c.textMuted)
             } else {
-                logs.takeLast(12).forEach { Text(it, fontSize = 12.sp, color = c.textSecondary) }
+                Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(12.dp), verticalArrangement = gap) {
+                    measurementStatus()
+                    previewPane()
+                    controls()
+                }
             }
         }
-
-        Spacer(Modifier.height(24.dp))
     }
 
     if (showStartWarning) {
@@ -606,13 +780,17 @@ private fun PolarAlignScreen(
             onDismissRequest = { showStartWarning = false },
             containerColor = c.surface,
             title = {
-                Text("警告", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.danger)
+                Text("确认测量路径", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.danger)
             },
             text = {
                 Text(
-                    "1. 使用此功能期间，赤道仪会暂时停止追踪。\n\n" +
-                        "2. 如果解析失败，赤道仪可能会自动开启追踪，请留意望远镜与周围人员的安全。",
+                    (if (isDemo) "将使用模拟赤道仪和合成星场演示三点测量，不会操作真实设备。"
+                    else if (manual) "请自行保持恒星跟踪。每次只转赤经轴，按提示确认停稳。应用不会发出移动指令。"
+                    else "将开启恒星跟踪，从当前视场拍第 1 点，再沿赤经轴${direction.label}移动两次，每次 ${spacingText}°。请确认全程避开中天翻转、限位和碰撞，随时准备在架台上停机。") +
+                        (if (mainCamera) "\n\n请启用 JPEG 并允许回传手机。主相机会反复拍摄，直到达标或手动停止。" else "") +
+                        "\n\n建议选高度超过 15°、远离正东正西和天顶的星区。",
                     fontSize = 15.sp, lineHeight = 22.sp, color = c.textPrimary,
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
                 )
             },
             confirmButton = {
@@ -658,7 +836,7 @@ private fun PolarAlignScreen(
             text = {
                 Text(
                     "靛空台三点极轴从赤道仪当前指向开始。当前没能从赤道仪读到赤经/赤纬（:GR/:GD）。\n\n" +
-                        "请先连接赤道仪并确认指向已更新，等待上方「当前指向」卡片显示出时分秒读数后，再点开始测量。" +
+                        "请确认赤道仪已连接并等待指向更新，或切换到手动采点并输入近似坐标。" +
                         "演示模式请稍等读数刷新。",
                     fontSize = 14.sp, lineHeight = 21.sp, color = c.textPrimary,
                 )
@@ -669,6 +847,28 @@ private fun PolarAlignScreen(
         )
     }
 
+    if (showLibrary) {
+        val frame = when {
+            isDemo -> null
+            mainCamera -> controller.previewFrame.takeIf { controller.frameProvider != null }
+            else -> FrameHub.latest
+        }
+        AstapLibraryDialog(root, available, database,
+            frame?.let { (it.height * it.pixelScaleFactor).toInt() } ?: 0,
+            focal.toDoubleOrNull() ?: 0.0, pixel.toDoubleOrNull() ?: 0.0, binText.toIntOrNull() ?: 0,
+            onSelect = {
+                database = it
+                settings.edit().putString("database", it?.name).apply()
+            },
+            onCsv = {
+                showLibrary = false
+                catalogState = StarCatalogManager.state(context)
+                catalogUrl = StarCatalogManager.lastUsedUrl
+                dlMessage = ""
+                showCatalog = true
+            },
+            onClose = { showLibrary = false })
+    }
     if (showCatalog) {
         CatalogDialog(
             context = context,
@@ -734,11 +934,11 @@ private fun CatalogDialog(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.CloudDownload, contentDescription = null, tint = c.accent, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("星表数据", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
+                Text("自定义 CSV 星表", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     "App 已内置 mag≤9 亮星表（约 11.7 万颗），真实解析开箱即用，无需下载。"
                         + "如需更深星表（暗星更多、小视场更稳），可在此填入直链下载覆盖。下载后保存在 App 私有目录，离线复用。",
@@ -786,7 +986,7 @@ private fun CatalogDialog(
                     Text(message, fontSize = 12.sp, color = c.textSecondary)
                 }
                 Text(
-                    "提示：拿到星表地址后填入上方输入框再点下载；也可由开发者把地址写死为默认值，打开即预填。",
+                    "仅用于 CSV 解析。要使用 ASTAP，请在解析星库中安装对应 ZIP。",
                     fontSize = 11.sp, color = c.textMuted, lineHeight = 16.sp,
                 )
             }
@@ -940,6 +1140,7 @@ private fun CameraPreviewCard(
     seq: Long,
     fresh: Boolean,
     isDemo: Boolean,
+    mainCamera: Boolean,
     geometry: PolarCorrectionGeometry? = null,
 ) {
     val c = Beichen.colors
@@ -952,8 +1153,9 @@ private fun CameraPreviewCard(
             Spacer(Modifier.width(8.dp))
             val (dotColor, statusText) = when {
                 isDemo -> c.accent to "演示模式"
+                mainCamera && bitmap == null -> c.accent to "等待首次拍摄"
                 !fresh || bitmap == null -> c.danger to "未检测到相机帧"
-                else -> c.ok to "出帧中"
+                else -> c.ok to "采样预览"
             }
             Box(
                 modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor)
@@ -979,6 +1181,8 @@ private fun CameraPreviewCard(
                         drawCorrectionGeometry(geometry)
                     }
                 }
+            } else if (isDemo && geometry != null) {
+                Canvas(Modifier.fillMaxSize()) { drawCorrectionGeometry(geometry) }
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Rounded.Info, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(28.dp))
@@ -990,7 +1194,7 @@ private fun CameraPreviewCard(
         if (geometry != null) {
             Spacer(Modifier.height(6.dp))
             Text(
-                "⊕ 参考星 → ◎ 目标位置：把参考星移进绿圈即完成极轴校准（A=先调方位后的落点，细线路径为调整顺序）",
+                "白十字为参考星，绿圈为目标。黄色表示方位调整，蓝色表示高度调整。以连续两帧的误差为准。",
                 fontSize = 11.sp, lineHeight = 16.sp, color = c.textSecondary,
             )
             if (geometry.targetOutsideImage) {
@@ -999,8 +1203,9 @@ private fun CameraPreviewCard(
         }
         Spacer(Modifier.height(8.dp))
         Text(
-            if (isDemo) "演示模式使用合成星点，画面由解析器直接生成，无需相机。"
-            else "这是导星相机刚拍下、供恒星识别（plate solve）使用的那一帧。看不到星点请先到「导星」页打开相机；画面与解析用图完全一致。",
+            if (isDemo) "合成星场演示，三点测量后显示校正路径。"
+            else if (mainCamera) "主相机每次曝光后回传照片，请使用可回传的 JPEG 格式。"
+            else "测量时显示用于解析的导星画面。如无星点，请先在导星页检查相机和对焦。",
             fontSize = 11.sp, lineHeight = 16.sp, color = c.textMuted,
         )
         if (bitmap != null && seq > 0) {
@@ -1190,18 +1395,21 @@ private fun ResultCard(
             fontSize = 11.sp, color = c.textMuted,
         )
         Spacer(Modifier.height(10.dp))
+        if (!unstable && !nearEastWest) {
+            Text(reticle?.let { polarDirections(it.eastArcMin, it.upArcMin) } ?: shown.advice(),
+                fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Medium, color = c.accent)
+        }
         // 靛空台误差瞄准镜：1-2-5-10 阶梯刻度，把当前误差点画在「东/上」坐标里，移向圆心即校准
-        if (reticle != null) {
+        if (reticle != null && !unstable && !nearEastWest) {
             Text("误差瞄准镜（把点移向圆心 · 正东向右/正上向上）", fontSize = 12.sp, color = c.textSecondary)
             Spacer(Modifier.height(6.dp))
             ReticleView(reticle, Modifier.fillMaxWidth().height(150.dp))
             Spacer(Modifier.height(8.dp))
         }
-        Text(shown.advice(), fontSize = 13.sp, lineHeight = 20.sp, color = c.textPrimary)
         Spacer(Modifier.height(8.dp))
         Text(
-            "拟合质量：%.0f%%（极轴 RA %.1f° Dec %.1f°）".format(
-                shown.quality * 100, shown.poleRaDeg, shown.poleDecDeg),
+            (shown.solverLabel ?: "最低匹配率 %.0f%%".format(shown.quality * 100)) +
+                "（极轴 RA %.1f° Dec %.1f°）".format(shown.poleRaDeg, shown.poleDecDeg),
             fontSize = 12.sp, color = c.textMuted,
         )
         if (autoCompleted) {
@@ -1290,16 +1498,13 @@ private fun DemoAdjustCard(controller: PolarAlignController) {
 
 /**
  * 应用曝光设置：写入 Prefs、更新 UVC/手机相机的出帧间隔，并把真实硬件曝光下发给天文相机。
- * @param onMs 回传实际采用的毫秒值，供控制器判断「Goto 前是否要等曝光」
  */
-private fun applyExposure(context: Context, secondsText: String, onMs: (Int) -> Unit) {
-    val sec = secondsText.toDoubleOrNull()?.coerceIn(0.1, 60.0) ?: 1.0
-    val ms = (sec * 1000).toInt().coerceIn(100, 60_000)
+private fun applyExposure(context: Context, ms: Int) {
+    Core.astroCam?.takeIf { it.isRunning }?.let {
+        check(it.updateExposureMs(ms)) { "无法设置导星相机曝光，请检查相机状态" }
+    }
     val prefs = Prefs(context)
     prefs.exposureMs = ms
     com.beichen.guider.camera.FrameHub.configureGap(ms)
     com.beichen.guider.camera.FrameHub.expectedFrameGapMs = ms
-    // 天文相机走真实硬件曝光；UVC/手机相机只按上面的出帧间隔节流（其 SDK 无曝光接口）
-    Thread { runCatching { Core.astroCam?.updateExposureMs(ms) } }.start()
-    onMs(ms)
 }

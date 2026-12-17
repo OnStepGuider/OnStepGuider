@@ -33,7 +33,30 @@ data class SolveResult(
     val imageHeight: Int = 0,
     /** 简化 WCS：供校正几何投影使用；null 表示该解析器不提供投影 */
     val wcs: PlateSolveMath.Wcs? = null,
-)
+    val matchedStars: List<PlateSolveMath.RaDec> = emptyList(),
+) {
+    /** 优先沿用同一颗已匹配的星，离开画面后选最靠近中心的一颗。 */
+    fun referenceStar(previous: PlateSolveMath.RaDec?): PlateSolveMath.RaDec? {
+        if (previous != null) {
+            if (previous in matchedStars) return previous
+            // 连续 WCS 的实测质心会微移，在 4 像素内沿用同一颗参考星。
+            val pixel = wcs?.pixel(previous.raDeg, previous.decDeg)
+            if (pixel != null) {
+                val nearest = matchedStars.minByOrNull {
+                    PlateSolveMath.separationDeg(previous.raDeg, previous.decDeg, it.raDeg, it.decDeg)
+                }
+                nearest?.let { star ->
+                    wcs.pixel(star.raDeg, star.decDeg)?.let {
+                        if (kotlin.math.hypot(it.x - pixel.x, it.y - pixel.y) <= 4.0) return star
+                    }
+                }
+            }
+        }
+        return matchedStars.minByOrNull {
+            PlateSolveMath.separationDeg(center.raDeg, center.decDeg, it.raDeg, it.decDeg)
+        }
+    }
+}
 
 /**
  * 演示模式解析器 —— 已改用靛空台/NINA 的旋钮运动学模型（与真实求解器同一套前向模型）。
@@ -112,8 +135,8 @@ class DemoPlateSolver(
             raDeg = (eq.raDeg + jitterRa + 360.0) % 360.0,
             decDeg = (eq.decDeg + jitterDec).coerceIn(-89.9, 89.9),
         )
-        // 演示用简化 WCS：像素尺度取 20″/px，使几角分的残余误差在画面上可见
-        val radPerPx = 20.0 / 206264.806247
+        // 演示用简化 WCS：像素尺度取 5″/px，使几角分的残余误差在画面上可见
+        val radPerPx = 5.0 / 206264.806247
         val sim = PlateSolveMath.Sim(a = 1.0 / radPerPx, b = 0.0, tx = width / 2.0, ty = height / 2.0)
         val wcs = PlateSolveMath.Wcs(
             center = PlateSolveMath.RaDec(eq.raDeg, eq.decDeg),

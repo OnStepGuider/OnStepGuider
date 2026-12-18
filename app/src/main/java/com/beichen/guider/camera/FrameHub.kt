@@ -54,6 +54,21 @@ object FrameHub {
     @Volatile
     var consumerActive: Boolean = false
 
+    /**
+     * 暂停发布新帧（导星脉冲期间用）：相机回调照常收帧、统计照常记，但不更新 latest/seq/onNewFrame。
+     *
+     * PHD2 的导星时序是「曝光 → 测量 → 脉冲 → 下一帧曝光」，脉冲只发生在两次曝光之间，
+     * 绝不和一帧正在进行的曝光重叠（否则下一帧星点拖影、质心被平均掉）。
+     * 手机端相机是连续推流的，所以脉冲期间先暂停发布，等脉冲走完+机械稳定后再恢复；
+     * 导星引擎恢复后重新取基准序号，下一帧一定是在脉冲结束后才开始曝光的新帧。
+     */
+    @Volatile
+    var publishPaused: Boolean = false
+
+    fun pausePublishing() { publishPaused = true }
+
+    fun resumePublishing() { publishPaused = false }
+
     @Volatile
     var lastFrameAt: Long = 0L
         private set
@@ -136,6 +151,10 @@ object FrameHub {
             }
         }
         arriveLastMs = now
+
+        // 脉冲/校准等待期间不发布新帧：恢复后下一帧（相机 ≤33ms 内会送来新帧）才是脉冲之后的新曝光。
+        // 放在 minIntervalMs 判断之前，这样恢复发布的瞬间不会被旧节流时间挡住。
+        if (publishPaused) return
 
         // 与旧版「叠加」不同：这里永远是单帧直出，不跨帧累积（累积会在星点移动时叠出鬼影，用户已否决）
         if (now - lastPushMs < minIntervalMs) return

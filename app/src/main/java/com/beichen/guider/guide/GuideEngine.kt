@@ -211,6 +211,16 @@ class GuideEngine(
 
         /** 赤纬补偿的上限：超过 60° 不做补偿（scope.cpp:68 DEC_COMP_LIMIT = 60°） */
         private const val DEC_COMP_LIMIT_DEG = 60.0
+
+        /** PHD2 scope.h:133-135：清回差要连续 3 次同向有效、最多清 60s、最少走 3px 才算清开 */
+        private const val BL_MIN_CLEARING_DISTANCE = 3.0
+        private const val BL_MAX_CLEARING_TIME_MS = 60_000
+
+        /** PHD2 scope.cpp:58 CAL_ALERT_ORTHOGONALITY_TOLERANCE：RA/DEC 轴偏离 90° 超过 12.5° 就提示 */
+        private const val CAL_ALERT_ORTHOGONALITY_TOLERANCE_DEG = 12.5
+
+        /** 轴变换判退化下限（与靛空台 projectError 一致：|sinθ| < 0.2 视为无法可靠分离两轴） */
+        private const val AXIS_ORTHO_MIN = 0.2
     }
 
     private val detector = StarDetector()
@@ -494,7 +504,9 @@ class GuideEngine(
             }
             is ZFilterAlgorithm -> {
                 alg.minMove = mm
-                alg.expFactor = AlgoSpecs.read(prefs, axis, 6, 0)
+                // PHD2：expFactor 变了必须重建滤波器系数（buildFilter），只改字段等于参数没生效；
+                // updateExpFactor 在值没变时不会重建/复位，避免每帧清掉滤波器历史
+                alg.updateExpFactor(AlgoSpecs.read(prefs, axis, 6, 0))
             }
         }
     }
@@ -503,6 +515,8 @@ class GuideEngine(
         job?.cancel()
         job = null
         FrameHub.consumerActive = false
+        // 停止/取消可能落在脉冲暂停窗口里：一定要把帧发布恢复回来，否则相机画面/检星全被冻住
+        FrameHub.resumePublishing()
         starLost = false
         calibStatus = ""
         // 回执能力探测结果只在「本次连接/这台赤道仪」内有效，不能跨会话残留：
@@ -526,6 +540,9 @@ class GuideEngine(
         tracker.searchRegion = prefs.searchRegionPx
         tracker.maxStars = prefs.maxStars
         tracker.multiStar = prefs.useMultiStar
+        tracker.massCheckEnabled = prefs.massChangeDetect
+        tracker.massThreshold = (prefs.massChangePct / 100.0).coerceIn(0.05, 2.0)
+        tracker.exposureMs = prefs.exposureMs
     }
 
     /** 组装一帧的监测快照给界面（PHD2 星点表 + 星点图那条读数） */
@@ -677,7 +694,7 @@ class GuideEngine(
                 // ---- 第 2 段：向东打回起点（scope.cpp:1341 「East step」）----
                 // PHD2 西段走完立刻进 GO_EAST，把西段的总时长原样反向打回去，回到校准起点；
                 // 回来得不对（几乎没动或方向跟西的相反）就只给一条 advisory（scope.cpp:1370-1385）。
-                val east = calibRecenter('e', "东（回位）", p1, west.ms) ?: run {
+                val east = calibRecenter('e', "东（回位）", p1, west.ms, prefs.maxRaPulseMs) ?: run {
                     onMessage(calibFail.ifEmpty { Msg.CAL_CANNOT_START })
                     return false
                 }
@@ -692,16 +709,24 @@ class GuideEngine(
                         .format(eastDist, hypot(east.x - p0.x, east.y - p0.y)))
                 }
 
-                // ---- 第 3 段：向北（scope.cpp:1564 「North step」）----
-                val north = calibLeg('n', "北", east, stepMs) ?: run {
+                // ---- 第 2.5 段：清 Dec 回差（scope.cpp:1424-1536 的 CLEAR_BACKLASH）----
+                // PHD2 在正式往北测速率之前，先往北短打几步把回差吃掉，等连续 3 次同向有效移动才开测；
+                // 否则高回差赤道仪头几步都在「空走」，量出的北向速率偏小、DEC 导星永远欠补。
+                val cleared = clearDecBacklash(east, stepMs, west.dist / max(1.0, west.ms)) ?: run {
+                    onMessage(calibFail.ifEmpty { Msg.CAL_CANNOT_START })
+                    return false
+                }
+
+                // ---- 第 3 段：向北（scope.cpp:1539 「North step」）----
+                val north = calibLeg('n', "北", cleared, stepMs) ?: run {
                     onMessage(calibFail.ifEmpty { Msg.CAL_CANNOT_START })
                     return false
                 }
                 val p2 = north.end
-                val vn = doubleArrayOf((p2.x - east.x) / north.ms, (p2.y - east.y) / north.ms)
+                val vn = doubleArrayOf((p2.x - cleared.x) / north.ms, (p2.y - cleared.y) / north.ms)
 
                 // ---- 第 4 段：向南打回起点（scope.cpp:1642 的 GO_SOUTH）----
-                val south = calibRecenter('s', "南（回位）", p2, north.ms)
+                val south = calibRecenter('s', "南（回位）", p2, north.ms, prefs.maxDecPulseMs)
                 val endStar: Star = if (south == null) {
                     onMessage("提醒：南向回位时星点跟丢了，不影响校准结果，导星会自己重新找星")
                     p2
@@ -738,9 +763,27 @@ class GuideEngine(
                     )
                     return false
                 }
-                if (abs(vw[0] * vn[1] - vn[0] * vw[1]) < 1e-6) {
-                    onMessage("两条轴向量共线（夹角 0°或 180°）：校准失败。检查导星速率档位和是否两个方向都真的动了")
+                val lwCal = hypot(vw[0], vw[1])
+                val lnCal = hypot(vn[0], vn[1])
+                val sinAxis = abs(vw[0] * vn[1] - vw[1] * vn[0]) / max(1e-9, lwCal * lnCal)
+                if (sinAxis < AXIS_ORTHO_MIN) {
+                    onMessage(
+                        "两条轴向量几乎共线（夹角 %.1f°）：校准失败，无法分离 RA/DEC。检查导星速率档位和是否两个方向都真的动了"
+                            .format(Math.toDegrees(kotlin.math.asin(sinAxis.coerceIn(0.0, 1.0))))
+                    )
                     return false
+                }
+                // PHD2 scope.cpp:912-921 SanityCheckCalibration：RA/Dec 轴偏离 90° 超过 12.5° 要给用户提示
+                val axisAngleDeg = Math.toDegrees(kotlin.math.asin(sinAxis.coerceIn(0.0, 1.0)))
+                if (abs(axisAngleDeg - 90.0) > CAL_ALERT_ORTHOGONALITY_TOLERANCE_DEG) {
+                    onMessage(
+                        "提醒（PHD2 SanityCheckCalibration）：RA/DEC 轴不正交——夹角 %.1f°，偏离 90° 达 %.1f°（容差 %.1f°）。" +
+                            "导星轴角可疑、精度可能受影响：检查回差/导星档位/星点是否被拉偏"
+                            .format(
+                                axisAngleDeg, abs(axisAngleDeg - 90.0),
+                                CAL_ALERT_ORTHOGONALITY_TOLERANCE_DEG
+                            )
+                    )
                 }
 
                 wVec = vw
@@ -798,6 +841,101 @@ class GuideEngine(
      */
     private data class CalibLeg(val end: Star, val steps: Int, val ms: Double, val dist: Double)
 
+    /**
+     * 清 Dec 回差（PHD2 scope.cpp:1424-1536 的 CLEAR_BACKLASH）。
+     * 正式往北测速率之前先往北短打：每步位移 ≥ 0.6×校准步长预期位移算「有效」，
+     * 连续 3 次有效且累计距离没倒退，说明回差已吃掉、齿轮真正咬合。
+     * 上限 max(8, 60000/步长) 次（PHD2 BL_MAX_CLEARING_TIME = 60s）或累计 25px 先到；
+     * 用满上限但累计已走 ≥3px（BL_MIN_CLEARING_DISTANCE）照 PHD2 继续，否则判失败。
+     */
+    private suspend fun clearDecBacklash(start: Star, stepMs: Int, raRatePxPerMs: Double): Star? {
+        calibFail = ""
+        val expected = (raRatePxPerMs * stepMs * 0.6).coerceAtLeast(0.3)
+        val maxPulses = max(8, BL_MAX_CLEARING_TIME_MS / stepMs.coerceAtLeast(50))
+        var cur = start
+        var prev = start
+        var cumDist = 0.0
+        var lastCum = 0.0
+        var accepted = 0
+        var attempts = 0
+        var lost = 0
+        calibStatus = "清 Dec 回差：北向 %dms/步，连续 3 次同向 ≥%.1fpx 才算咬合（最多 %d 次）"
+            .format(stepMs, expected, maxPulses)
+        onMessage(calibStatus)
+        while (accepted < 3) {
+            if (attempts >= maxPulses || cumDist >= CAL_DISTANCE) {
+                if (cumDist >= BL_MIN_CLEARING_DISTANCE) {
+                    onMessage(
+                        "清回差用满 %d 步但累计已走 %.1fpx（≥%.1fpx）：照 PHD2 用当前位置继续往北校准"
+                            .format(attempts, cumDist, BL_MIN_CLEARING_DISTANCE)
+                    )
+                    return cur
+                }
+                calibFail = "清 Dec 回差失败：星点几乎没动（累计 %.1fpx < %.1fpx），检查回差/齿轮啮合/导星档位"
+                    .format(cumDist, BL_MIN_CLEARING_DISTANCE)
+                calibStatus = calibFail
+                return null
+            }
+            if (!pulsePaused('n', stepMs, "（清回差）")) {
+                calibFail = "清 Dec 回差失败：赤道仪对脉冲没有应答（北向），检查串口/USB 线"
+                calibStatus = calibFail
+                return null
+            }
+            attempts++
+            val next = measureStarRobust(cur, 3)
+            if (next == null) {
+                lost++
+                calibStatus = "清回差中丢星（第 %d 次），继续发脉冲重新搜索…".format(lost)
+                onMessage(calibStatus)
+                if (lost >= 4) {
+                    calibFail = Msg.starLostInCalib("北(清回差)")
+                    calibStatus = calibFail
+                    return null
+                }
+                delay(max(300, prefs.exposureMs.toLong()))
+                continue
+            }
+            lost = 0
+            val stepDist = hypot(next.x - prev.x, next.y - prev.y)
+            cumDist = hypot(next.x - start.x, next.y - start.y)
+            // PHD2：本步走够预期且（刚开始 或 累计距离还在增加）才计一次有效；方向反了重置
+            if (stepDist >= expected) {
+                if (accepted == 0 || cumDist > lastCum) accepted++ else accepted = 0
+            } else if (cumDist < lastCum) {
+                accepted = 0
+            }
+            lastCum = cumDist
+            prev = next
+            cur = next
+            calibStatus = "清回差：第 %d 步走 %.1fpx（预期 ≥%.1fpx），有效 %d/3，累计 %.1fpx"
+                .format(attempts, stepDist, expected, accepted, cumDist)
+            onMessage(calibStatus)
+        }
+        onMessage("清回差完成：%d 步后连续 3 次同向有效（累计 %.1fpx）".format(attempts, cumDist))
+        return cur
+    }
+
+    /**
+     * 按 PHD2 时序发一段脉冲：暂停出帧 → 发脉冲 → 等它走完 + 机械稳定 → 恢复出帧。
+     * 这样随后 [measureStar] 拿到的一定是「脉冲结束后才开始曝光」的新帧，不会量到脉冲拖影。
+     */
+    private suspend fun pulsePaused(
+        dir: Char, ms: Int, tag: String = "", settleMs: Int = prefs.settleMs
+    ): Boolean {
+        if (ms <= 0) return true
+        FrameHub.pausePublishing()
+        return try {
+            val t0 = System.currentTimeMillis()
+            val ok = pulseCmd(dir, ms, tag)
+            val remain = ms.toLong() - (System.currentTimeMillis() - t0)
+            if (remain > 0) delay(remain)
+            if (ok && settleMs > 0) delay(settleMs.coerceIn(0, 2000).toLong())
+            ok
+        } finally {
+            FrameHub.resumePublishing()
+        }
+    }
+
     private suspend fun calibLeg(
         dir: Char, name: String, start: Star, stepMs0: Int = calStepMs(),
         targetPx: Double = CAL_DISTANCE
@@ -831,14 +969,13 @@ class GuideEngine(
                     }
                 }
             }
-            val acked = pulseCmd(dir, stepMs, "（$name 校准）")
+            val acked = pulsePaused(dir, stepMs, "（$name 校准）")
             if (!acked) {
                 calibFail = "校准失败：赤道仪对脉冲没有应答（%s 轴），检查串口/USB 线".format(name)
                 calibStatus = calibFail
                 return null
             }
             totalMs += stepMs
-            delay(stepMs.toLong() + prefs.settleMs)
             calibStatus = "%s校准：第 %d 步打完（%dms），等星点稳定，正在量…".format(name, steps + 1, stepMs)
             val next = measureStarRobust(cur, 3)
             if (next == null) {
@@ -887,17 +1024,19 @@ class GuideEngine(
      * 每一针不超过「限长」，分批发完，最后量一次星点位置。
      * 回不来（星点丢了）返回 null，调用方按 PHD2 的做法只提示、不中止校准。
      */
-    private suspend fun calibRecenter(dir: Char, name: String, from: Star, totalMs: Double): Star? {
+    private suspend fun calibRecenter(
+        dir: Char, name: String, from: Star, totalMs: Double, axisMaxPulseMs: Int = prefs.maxRaPulseMs
+    ): Star? {
         var cur = from
         var remain = totalMs
         var guard = 0
-        val chunkMax = max(prefs.maxRaPulseMs.toDouble(), 1000.0)
+        // 回位脉冲同样受该轴限长约束（PHD2：recenterDuration ≤ 该轴 maxDuration）
+        val chunkMax = axisMaxPulseMs.coerceAtLeast(50).toDouble()
         calibStatus = "%s：反向打 %.0fms 回去".format(name, totalMs)
         onMessage(calibStatus)
-        while (remain >= 20.0 && guard < 16) {
+        while (remain >= 20.0 && guard < 64) {
             val chunk = min(remain, chunkMax).toInt()
-            if (!pulseCmd(dir, chunk, "（$name）")) return null
-            delay(chunk.toLong() + prefs.settleMs)
+            if (!pulsePaused(dir, chunk, "（$name）")) return null
             remain -= chunk
             guard++
             cur = measureStarRobust(cur, 2) ?: return null
@@ -926,16 +1065,16 @@ class GuideEngine(
             if (abs(det) < 1e-9) return cur
             val wMs = (dx * vn[1] - dy * vn[0]) / det      // >0 表示要往西打
             val nMs = (vw[0] * dy - vw[1] * dx) / det      // >0 表示要往北打
-            val maxMs = max(prefs.maxRaPulseMs.toDouble(), prefs.maxDecPulseMs.toDouble())
-            val wClamped = wMs.coerceIn(-maxMs, maxMs)
-            val nClamped = nMs.coerceIn(-maxMs, maxMs)
+            // 两轴各用各的限长（之前共用一个 max，maxDec 比 maxRa 小时 DEC 会被打超）
+            val maxW = prefs.maxRaPulseMs.coerceAtLeast(50).toDouble()
+            val maxN = prefs.maxDecPulseMs.coerceAtLeast(50).toDouble()
+            val wClamped = wMs.coerceIn(-maxW, maxW)
+            val nClamped = nMs.coerceIn(-maxN, maxN)
             if (abs(wClamped) >= 20.0) {
-                pulseCmd(if (wClamped > 0) 'w' else 'e', abs(wClamped).toInt(), "(回中)")
-                delay(abs(wClamped).toLong() + prefs.settleMs)
+                pulsePaused(if (wClamped > 0) 'w' else 'e', abs(wClamped).toInt(), "(回中)")
             }
             if (abs(nClamped) >= 20.0) {
-                pulseCmd(if (nClamped > 0) 'n' else 's', abs(nClamped).toInt(), "(回中)")
-                delay(abs(nClamped).toLong() + prefs.settleMs)
+                pulsePaused(if (nClamped > 0) 'n' else 's', abs(nClamped).toInt(), "(回中)")
             }
             cur = measureStarRobust(cur, 2) ?: return null
         }
@@ -1214,6 +1353,7 @@ class GuideEngine(
                 var pierSide = runCatching { readPierSide() }.getOrNull()
                 var slowCheckMs = System.currentTimeMillis()
                 var outputWarned = !prefs.guideOutput
+                var massWarnMs = 0L
                 if (decDeg != 0.0) {
                     val calDec0 = calibInfo?.calDecDeg ?: 0.0
                     val ratio0 = runCatching {
@@ -1303,6 +1443,26 @@ class GuideEngine(
                         onMessage("已重新锁定主星，继续导星")
                     }
 
+                    // PHD2 MassChecker：云/露水/遮挡导致星点质量突变时，这一帧直接丢弃
+                    // （等同 PHD2 的 STAR_MASSCHANGE 丢帧：不动参考点、不出修正，下一帧继续量）
+                    if (res.massRejected) {
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - massWarnMs > 15_000) {
+                            massWarnMs = nowMs
+                            onMessage(
+                                "星点质量突变（%.0f，窗口质量中位 %.0f，容差 ±%.0f%%）：按 PHD2 MassChecker 丢弃本帧、不出脉冲"
+                                    .format(res.rejectedMass, res.medianMass, prefs.massChangePct)
+                            )
+                        }
+                        publishMonitor(stars, frame.seq, res)
+                        onStars(
+                            stars,
+                            tracker.primary?.let { Star(it.x, it.y, it.snr, 0, it.hfd, it.mass) }
+                        )
+                        delay(max(150, prefs.exposureMs.toLong()))
+                        continue
+                    }
+
                     val p = tracker.primary
                     val matched = Star(
                         p?.x ?: 0.0, p?.y ?: 0.0, p?.snr ?: 0.0, 0,
@@ -1376,28 +1536,50 @@ class GuideEngine(
                             outputWarned = true
                             onMessage("导星输出已关闭：只计算误差，不向赤道仪发脉冲（参数页可打开）")
                         }
+                    } else if (raMsInt == 0 && decMsInt == 0) {
+                        pulseFail = 0
                     } else {
-                        var anyPulse = false
+                        // PHD2 的曝光/脉冲时序：一帧量完 → 出脉冲 → 下一帧曝光，脉冲绝不在曝光进行中打。
+                        // 先暂停发布新帧（相机照常收帧，但不更新 latest/seq），脉冲走完并等机械稳定后再恢复；
+                        // 恢复后重新取基准序号，下一帧一定是在脉冲结束后才开始曝光的新帧。
                         var ackOk = true
-                        if (raMsInt != 0) {
-                            anyPulse = true
-                            val dir = if (raMsInt > 0) 'w' else 'e'
-                            if (!pulseCmd(dir, abs(raMsInt))) ackOk = false
-                        }
-                        if (decMsInt != 0) {
-                            anyPulse = true
-                            val dirNow = if (decMsInt > 0) 1 else -1
-                            var extra = 0
-                            if (lastDirDec != 0 && dirNow != lastDirDec && prefs.decBacklashMs > 0) {
-                                extra = prefs.decBacklashMs
+                        val settling = prefs.settleMs.coerceIn(0, 1000).toLong()
+                        FrameHub.pausePublishing()
+                        try {
+                            val tPulse = System.currentTimeMillis()
+                            if (raMsInt != 0) {
+                                val dir = if (raMsInt > 0) 'w' else 'e'
+                                if (!pulseCmd(dir, abs(raMsInt))) ackOk = false
                             }
-                            lastDirDec = dirNow
-                            val dir = if (decMsInt > 0) 'n' else 's'
-                            if (!pulseCmd(dir, abs(decMsInt) + extra)) ackOk = false
+                            if (decMsInt != 0) {
+                                val dirNow = if (decMsInt > 0) 1 else -1
+                                var extra = 0
+                                if (lastDirDec != 0 && dirNow != lastDirDec && prefs.decBacklashMs > 0) {
+                                    extra = prefs.decBacklashMs
+                                }
+                                val dir = if (decMsInt > 0) 'n' else 's'
+                                val ok = pulseCmd(dir, abs(decMsInt) + extra)
+                                if (ok) {
+                                    // PHD2 GuideBacklashCompensation：只有赤道仪确认接受的脉冲才更新「上次方向」，
+                                    // 脉冲失败/链路断了不能把方向记成已换向（否则下次反向会漏补回差）
+                                    lastDirDec = dirNow
+                                } else {
+                                    ackOk = false
+                                }
+                            }
+                            // RA/DEC 脉冲是并发执行的：等最长的那个走完，再等机械稳定，才恢复出帧
+                            val pulseRun = max(abs(raMsInt), abs(decMsInt)).toLong()
+                            val remain = pulseRun - (System.currentTimeMillis() - tPulse)
+                            if (remain > 0) delay(remain)
+                            if (ackOk && settling > 0) delay(settling)
+                        } finally {
+                            FrameHub.resumePublishing()
                         }
+                        // 丢弃暂停期间可能过时的帧序号：下一帧必须是恢复发布之后的新帧
+                        lastSeq = FrameHub.latest?.seq ?: frame.seq
                         // 赤道仪连续不回脉冲 = 链路断了（USB 掉了/赤道仪断电）：继续空转只会越导越偏，
                         // PHD2 在这种情况下状态栏也会报 "PulseGuide command to mount has failed"
-                        if (!anyPulse || ackOk) {
+                        if (ackOk) {
                             pulseFail = 0
                         } else {
                             pulseFail++
@@ -1422,10 +1604,8 @@ class GuideEngine(
                         )
                     )
 
-                    // 一个循环的目标周期是曝光间隔，脉冲耗时从里面扣掉
-                    val used = abs(raMsInt) + abs(decMsInt)
-                    val rest = prefs.exposureMs - used
-                    delay(max(150, rest).toLong())
+                    // PHD2 周期：脉冲（含稳定期）之后才开始下一帧曝光，所以恢复出帧后整整等 exposureMs
+                    delay(max(150, prefs.exposureMs.toLong()))
 
                     // 相机体检：到帧率跟不跟得上导星节奏（每 10 秒看一次，报警 30 秒最多一次）
                     val nowCheck = System.currentTimeMillis()
@@ -1487,6 +1667,7 @@ class GuideEngine(
                 onMessage("导星停止：${e.message}")
                 setState(GuideState.ERROR)
             } finally {
+                FrameHub.resumePublishing()
                 FrameHub.consumerActive = false
             }
         }
@@ -1626,6 +1807,7 @@ class GuideEngine(
                 onFinish(null)
             } finally {
                 assistantRemainingSec = 0
+                FrameHub.resumePublishing()
                 FrameHub.consumerActive = false
             }
         }
@@ -1700,21 +1882,12 @@ class GuideEngine(
      * 校准后：把相机误差投影到两条校准得到的单位向量上（PHD2 的轴变换）。
      * 没校准：假设相机 X=RA、Y=Dec 且方向一致。
      */
-    private fun toAxisCorrection(ex: Double, ey: Double): DoubleArray {
-        val w = wVec
-        val n = nVec
-        if (w != null && n != null) {
-            val lw = max(1e-9, hypot(w[0], w[1]))
-            val ln = max(1e-9, hypot(n[0], n[1]))
-            val ux = w[0] / lw
-            val uy = w[1] / lw
-            val vx = n[0] / ln
-            val vy = n[1] / ln
-            // 误差沿 +w 方向多出来多少，就要往 -w 方向推多少
-            return doubleArrayOf(-(ex * ux + ey * uy), -(ex * vx + ey * vy))
-        }
-        return doubleArrayOf(-ex, -ey)
-    }
+    /**
+     * 相机像素误差 → (RA 轴修正量, Dec 轴修正量)，下游乘以 1/轴长 得到脉冲毫秒。
+     * 解 2×2 线性方程（见 [projectErrorToAxes]），两轴不正交时也不会串轴。
+     */
+    private fun toAxisCorrection(ex: Double, ey: Double): DoubleArray =
+        projectErrorToAxes(wVec, nVec, ex, ey, AXIS_ORTHO_MIN)
 
     /** RA 轴：一像素该打多少毫秒 */
     private fun msPerPxRa(): Double {
@@ -2081,4 +2254,40 @@ class GuideEngine(
         }
         return best
     }
+}
+
+/**
+ * 相机像素误差 (ex, ey) → 两轴修正量（算法输入，单位「像素·轴长」：下游除以轴长 |w|/|n| 得到毫秒）。
+ *
+ * 照 PHD2/靛空台 `projectError` 的做法解 2×2 线性方程 `e = a·w + b·n`：
+ *   - w = 西向校准向量（px/ms），n = 北向校准向量（px/ms），e = 星点相对锁定点的像素偏移；
+ *   - a、b 就是抵消 e 需要的西/北脉冲毫秒数（符号取反）；
+ *   - 之前是把 e 点积到两条单位向量上（正交近似）：两轴不是严格 90° 时会串轴
+ *     （RA 误差漏进 Dec、Dec 误差漏进 RA），线性解能把两轴分量干净分开。
+ *
+ * 退化保护：`|det| / (|w||n|) < minOrtho`（夹角 < 约 11.5°，与靛空台一致）时退回单位向量投影。
+ */
+internal fun projectErrorToAxes(
+    w: DoubleArray?,
+    n: DoubleArray?,
+    ex: Double,
+    ey: Double,
+    minOrtho: Double = 0.2,
+): DoubleArray {
+    if (w != null && n != null) {
+        val lw = hypot(w[0], w[1])
+        val ln = hypot(n[0], n[1])
+        if (lw > 1e-9 && ln > 1e-9) {
+            val det = w[0] * n[1] - w[1] * n[0]
+            if (abs(det) / (lw * ln) >= minOrtho) {
+                val a = (ex * n[1] - ey * n[0]) / det
+                val b = (w[0] * ey - w[1] * ex) / det
+                return doubleArrayOf(-a * lw, -b * ln)
+            }
+            // 两轴接近共线：退回各自单位向量投影，至少不会因除以小 det 放大成巨脉冲
+            return doubleArrayOf(-(ex * w[0] + ey * w[1]) / lw, -(ex * n[0] + ey * n[1]) / ln)
+        }
+    }
+    // 没校准：假设相机 X=RA、Y=Dec 且方向一致
+    return doubleArrayOf(-ex, -ey)
 }

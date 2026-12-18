@@ -46,6 +46,12 @@ data class TrackResult(
     val starsTotal: Int,
     val secondariesLost: Int,
     val refined: Boolean,
+    /** PHD2 MassChecker 判定质量突变，本帧被丢弃（不出修正、不动参考点） */
+    val massRejected: Boolean = false,
+    /** 被拒绝那一帧的星点质量 */
+    val rejectedMass: Double = 0.0,
+    /** 判定时的窗口质量中位数（给日志看） */
+    val medianMass: Double = 0.0,
 )
 
 /**
@@ -79,6 +85,13 @@ class MultiStarTracker {
     /** 主星误差超过这个倍数 σ 就进入稳定期（PHD2 DEFAULT_STABILITY_SIGMAX = 5） */
     var stabilitySigmaX = 5.0
 
+    /** 质量突变检测（PHD2 guider_multistar.cpp:963-990 的 MassChecker）；阈值是比例，默认 0.5 = ±50% */
+    var massCheckEnabled = true
+    var massThreshold = 0.5
+    var exposureMs = 2000
+
+    private val massChecker = MassChecker()
+
     val stars = ArrayList<GuideStarRef>()
 
     var starsUsed = 1
@@ -98,6 +111,7 @@ class MultiStarTracker {
         lastStarsUsed = 0
         stabilizing = false
         distStats.clear()
+        massChecker.reset()
     }
 
     /**
@@ -164,6 +178,32 @@ class MultiStarTracker {
             p.mass = 0.0
             for (s in stars) s.used = false
             return TrackResult(false, 0.0, 0.0, 0, stars.size, 0, false)
+        }
+
+        // PHD2 MassChecker（guider_multistar.cpp:963-990）：先拿本帧质量跟最近 45s 的中位数/高低水位比。
+        // 云、露水、遮挡造成质量突变时，PHD2 把这一帧当丢帧（STAR_MASSCHANGE）丢弃：
+        // 不更新参考点、不出修正，只把这次质量记进窗口等中位数恢复。
+        if (massCheckEnabled) {
+            massChecker.setExposure(exposureMs, false)
+            val nowMs = System.currentTimeMillis()
+            val limits = DoubleArray(4)
+            if (massChecker.checkMass(found.mass, massThreshold, limits, nowMs)) {
+                massChecker.append(found.mass, nowMs)
+                for (s in stars) s.used = false
+                return TrackResult(
+                    primaryFound = true,
+                    offsetX = 0.0,
+                    offsetY = 0.0,
+                    starsUsed = 0,
+                    starsTotal = stars.size,
+                    secondariesLost = 0,
+                    refined = false,
+                    massRejected = true,
+                    rejectedMass = found.mass,
+                    medianMass = limits[1],
+                )
+            }
+            massChecker.append(found.mass, nowMs)
         }
 
         p.wasLost = false
@@ -319,6 +359,8 @@ class MultiStarTracker {
         p.hfd = found.hfd
         p.mass = found.mass
         p.wasLost = false
+        // 重新捕获后质量基准重新建立，免得云散后旧中位数一直把新帧判成突变
+        massChecker.reset()
         for (i in 1 until stars.size) {
             val s = stars[i]
             s.wasLost = true
@@ -343,6 +385,82 @@ class MultiStarTracker {
             }
         }
         return best
+    }
+}
+
+/**
+ * 星点质量突变检测（PHD2 guider_multistar.cpp:52-176 的 MassChecker 移植）。
+ * 只看最近 45s（PHD2 时间窗 22500ms × 2）的样本：
+ *   - 低于历史低水位 ×(1−容差)、高于高水位 ×(1+容差)、或高于中位数 ×(1+2×容差) 都拒绝；
+ *   - 低水位每帧向中位数漂 5%，云散后能慢慢恢复；样本不足 5 个不判定。
+ */
+private class MassChecker {
+    private val times = ArrayDeque<Long>()
+    private val masses = ArrayDeque<Double>()
+    private var highMass = 0.0
+    private var lowMass = 9e99
+    private var exposure = 0
+    private var autoExposure = false
+
+    fun reset() {
+        times.clear()
+        masses.clear()
+        highMass = 0.0
+        lowMass = 9e99
+    }
+
+    fun setExposure(ms: Int, auto: Boolean) {
+        if (auto != autoExposure) {
+            autoExposure = auto
+            exposure = ms
+            reset()
+        } else if (ms != exposure) {
+            exposure = ms
+            if (!autoExposure) reset()
+        }
+    }
+
+    private fun adjusted(mass: Double): Double =
+        if (autoExposure && exposure > 0) mass / exposure else mass
+
+    private fun prune(nowMs: Long) {
+        val oldest = nowMs - TIME_WINDOW_MS
+        while (times.isNotEmpty() && times.first() < oldest) {
+            times.removeFirst()
+            masses.removeFirst()
+        }
+    }
+
+    fun append(mass: Double, nowMs: Long) {
+        prune(nowMs)
+        times.addLast(nowMs)
+        masses.addLast(adjusted(mass))
+        while (times.size > MAX_SAMPLES) {
+            times.removeFirst()
+            masses.removeFirst()
+        }
+    }
+
+    fun checkMass(mass: Double, threshold: Double, limits: DoubleArray, nowMs: Long): Boolean {
+        prune(nowMs)
+        if (masses.size < 5) return false
+        val sorted = ArrayList(masses).apply { sort() }
+        val median = sorted[sorted.size / 2]      // PHD2 nth_element(mid)：偶数个取上中位数
+        if (median > highMass) highMass = median
+        if (median < lowMass) lowMass = median
+        // 低水位向中位数慢漂：间歇云层把中位数拉低后还能恢复上去
+        lowMass += 0.05 * (median - lowMass)
+        limits[0] = lowMass * (1.0 - threshold)
+        limits[1] = median
+        limits[2] = highMass * (1.0 + threshold)
+        limits[3] = median * (1.0 + 2.0 * threshold)
+        val v = adjusted(mass)
+        return v < limits[0] || v > limits[2] || v > limits[3]
+    }
+
+    private companion object {
+        const val TIME_WINDOW_MS = 45_000L
+        const val MAX_SAMPLES = 512
     }
 }
 

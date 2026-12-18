@@ -144,6 +144,17 @@ class ZFilterAlgorithm(
         reset()
     }
 
+    /**
+     * 等效曝光倍数变了就重建滤波器系数并复位状态（PHD2 BuildFilter 随 exposureFactor 变化重算）。
+     * 保持一致时什么都不做（不重置内部历史）。返回 true 表示确实重建了。
+     */
+    fun updateExpFactor(v: Double): Boolean {
+        if (abs(v - expFactor) < 1e-9) return false
+        expFactor = v
+        buildFilter()
+        return true
+    }
+
     override fun reset() {
         xv = DoubleArray(xc.size)
         yv = DoubleArray(yc.size)
@@ -168,6 +179,9 @@ class ZFilterAlgorithm(
         sumCorr += dReturn
         return dReturn
     }
+
+    /** 自测/调试用：当前滤波器阶数（Bessel/Butterworth 4 阶 → 5 个系数） */
+    internal fun coefficientCount(): Int = xc.size
 
     override fun summary(): String =
         "ZFilter %s-4 阶 等效曝光%.1f× 最小移动%.2fpx".format(designName, expFactor, minMove)

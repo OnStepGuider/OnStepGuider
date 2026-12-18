@@ -2,7 +2,7 @@
  * 地平线上 · Stellarium Web 精简适配层
  * ------------------------------------------------------------------
  * 只调用原版 Stellarium Web Engine 的公开 API（window.StelWebEngine），
- * 不含靛空台 MercStelMap 胶水层。Kotlin 侧通过 window.BeichenSky 调用，
+ * 不含IndigoObservatory MercStelMap 胶水层。Kotlin 侧通过 window.BeichenSky 调用，
  * 引擎状态/交互通过 window.AndroidSky 回调。
  *
  * 原版引擎 API 参考（stellarium-web-engine.js 导出）：
@@ -32,7 +32,7 @@
   var followMount = false;
   // 【赤道仪跟随流畅度核心】串口只能 ~6Hz 读到赤道仪位置，若 lookAt(vec, 0) 瞬间跳变，
   // 星图就会"跳一格停一下"形成顿挫。引擎 lookAt(v, duration) 带 duration 时会逐帧
-  // 平滑插值（靛空台 centerOnRaDec 用 0.6s 即此原理），把离散采样变成连续运动。
+  // 平滑插值（IndigoObservatory centerOnRaDec 用 0.6s 即此原理），把离散采样变成连续运动。
   // duration 略大于读取周期，保证相邻动画首尾相接、无"到位后静止等待"的卡顿。
   var MOUNT_FOLLOW_LOOK_S = 0.26;   // 跟随中每次位置更新的插值时长（秒）
   var MOUNT_FOLLOW_LOCK_S = 0.45;   // 刚开启跟随时首次对准的插值时长（秒）
@@ -69,7 +69,7 @@
   var pendingDssVisible = false;   // 深空影像默认关闭；开启后才按需下载 HiPS 瓦片
   var dssSourceAdded = false;
   var overlayPending = false;      // 合并引擎 change 回调，一帧最多刷新一次叠加层
-  // 靛空台同款网格/星座开关；在引擎 ready 后统一应用。
+  // IndigoObservatory同款网格/星座开关；在引擎 ready 后统一应用。
   var pendingSkyAppearance = {
     equatorialGrid: true,
     azimuthalGrid: true,
@@ -115,7 +115,7 @@
 
   /**
    * 网格采样读回引擎绘制的像素，统计亮点数（仅供主动诊断，不在主循环里跑）。
-   * 靛空台路径下引擎拥有 WebGL context；这里从 canvas 现场取同一个 context。
+   * IndigoObservatory路径下引擎拥有 WebGL context；这里从 canvas 现场取同一个 context。
    */
   function probePixels() {
     var gl = null;
@@ -152,7 +152,7 @@
   }
 
   /**
-   * 移植自靛空台：修复引擎触摸状态机残留“手指”的问题。
+   * 移植自IndigoObservatory：修复引擎触摸状态机残留“手指”的问题。
    * touchend/mouseup 被吞掉后，引擎内部仍认为有触点未抬起，导致后续拖动/缩放失效。
    * 这里对已经消失的触点补发一次 up 事件，恢复交互。
    */
@@ -190,7 +190,7 @@
   }
 
   /**
-   * 靛空台同款：只同步 CSS 尺寸，drawing buffer 交给引擎自己管理。
+   * IndigoObservatory同款：只同步 CSS 尺寸，drawing buffer 交给引擎自己管理。
    * 之前手动设 canvas.width/height + 预建 preserveDrawingBuffer context 与引擎冲突，
    * 是黑屏与卡顿的共同根源，现全部移除。
    */
@@ -271,7 +271,7 @@
     try { engine.zoomTo(pendingFov, 0); } catch (e) { /* 忽略 */ }
   }
 
-  /** 靛空台同款：按 id 设置引擎 lines 子网格显隐。 */
+  /** IndigoObservatory同款：按 id 设置引擎 lines 子网格显隐。 */
   function setChildVisible(parent, id, visible) {
     if (!parent || !parent[id]) return;
     try { parent[id].visible = Boolean(visible); } catch (e) { /* 引擎版本可能无此网格 */ }
@@ -323,7 +323,7 @@
 
   /**
    * JNOW 赤道坐标 -> OBSERVED 方向，供引擎 lookAt() 使用。
-   * 与靛空台 app.js 的 centerOnRaDec 完全一致：core_lookat() 消费 OBSERVED 方向，
+   * 与IndigoObservatory app.js 的 centerOnRaDec 完全一致：core_lookat() 消费 OBSERVED 方向，
    * 且必须直接传入 convertFrame 的结果，不能取负，否则目标会落到视场背后（看起来没居中）。
    */
   function jnowToLook(raHours, decDeg) {
@@ -339,7 +339,7 @@
     } catch (e) { return null; }
   }
 
-  /** 本引擎 VIEW 光轴实际指向 -Z（靛空台按 observer yaw/pitch 动态判断，写法保持一致）。
+  /** 本引擎 VIEW 光轴实际指向 -Z（IndigoObservatory按 observer yaw/pitch 动态判断，写法保持一致）。
    *  【性能】这是坐标系固有属性（VIEW 光轴落在 +Z 还是 -Z），与 yaw/pitch 无关，
    *  实测恒为 -1。之前每次 viewToScreen/northAngle/publishView 都重算一次跨 WASM 的
    *  s2c+convertFrame（拖动星图时高频），现在只算一次并缓存，引擎 reload 时重置。 */
@@ -375,7 +375,7 @@
         Math.abs(v.azimuthDeg - lastAppliedAz) < PHONE_MIN_MOVE_DEG &&
         Math.abs(v.altitudeDeg - lastAppliedAlt) < PHONE_MIN_MOVE_DEG) return false;
     try {
-      // OBSERVED 系方向 = s2c(方位角, 高度角)；靛空台实测此路径不取负即为设备指向。
+      // OBSERVED 系方向 = s2c(方位角, 高度角)；IndigoObservatory实测此路径不取负即为设备指向。
       var look = engine.s2c(v.azimuthDeg * engine.D2R, v.altitudeDeg * engine.D2R);
       engine.lookAt(look, 0);
       lastPhoneLookMs = now;
@@ -444,7 +444,7 @@
       var dx = x - startX, dy = y - startY;
       if (dx * dx + dy * dy < thresholdPx * thresholdPx) return;
       moved = true;
-      // 拖动后停止手机姿态跟随（与靛空台一致：用户主动接管视角）
+      // 拖动后停止手机姿态跟随（与IndigoObservatory一致：用户主动接管视角）
       if (followPhone) stopPhoneFollow();
       if (followMount) {
         followMount = false;
@@ -520,7 +520,7 @@
   }
 
   /**
-   * 取天体别名列表。靛空台/引擎的正确 API 是 designations()；
+   * 取天体别名列表。IndigoObservatory/引擎的正确 API 是 designations()；
    * 旧版 getDesignations() 仅作兼容兜底。
    */
   function objNames(obj) {
@@ -549,7 +549,7 @@
   }
 
   /**
-   * 靛空台同款：从引擎原生选中对象读取 JNOW 坐标和名称。
+   * IndigoObservatory同款：从引擎原生选中对象读取 JNOW 坐标和名称。
    * 引擎在 touchend 时自己设置 core.selection，只需读取，不必手动算角距。
    */
   function selectedTarget() {
@@ -609,7 +609,7 @@
 
   /**
    * 兜底拾取：仅当引擎没有自动选中时，用坐标反查视野内最近天体并设置 core.selection。
-   * 靛空台主路径靠引擎 click 自动选中，这个函数只在引擎不触发时兜底。
+   * IndigoObservatory主路径靠引擎 click 自动选中，这个函数只在引擎不触发时兜底。
    */
   function fallbackPickAt(px, py) {
     if (!engine || !engine.core || !canvas) return false;
@@ -1114,7 +1114,7 @@
         notify("onEngineError", noGl);
         return false;
       }
-      // 靛空台路径：WebGL context 完全交给引擎创建，只同步 CSS 尺寸。
+      // IndigoObservatory路径：WebGL context 完全交给引擎创建，只同步 CSS 尺寸。
       syncCanvasSize();
       setStatus("正在加载 Stellarium Web Engine…", false);
       try {
@@ -1157,18 +1157,18 @@
             applySkyAppearance();
             applyAtmosphereVisibility();
             applyLandscapeVisibility();
-            // 靛空台①：修复引擎触摸状态机残留触点导致的拖动/缩放失效。
+            // IndigoObservatory①：修复引擎触摸状态机残留触点导致的拖动/缩放失效。
             try { installTouchRecovery(stel); } catch (e) {}
             // 用户拖动/缩放星图时暂停姿态跟随，避免手指与传感器抢视角。
             try { installFollowPauseOnPan(); } catch (e) {}
-            // 靛空台②：短按检测走 sky-tap.js；引擎在 touchend 时自己设置 core.selection，
+            // IndigoObservatory②：短按检测走 sky-tap.js；引擎在 touchend 时自己设置 core.selection，
             // 这里延后读取选中并上报，不再手动算角距。
             try {
               if (window.BeichenSkyTap) {
                 window.BeichenSkyTap.install(canvas, function (x, y) { onCanvasTap(x, y); });
               }
             } catch (e) {}
-            // 靛空台③：引擎 change 回调里读 core.selection，点选/搜索/GOTO 全部走同一路径。
+            // IndigoObservatory③：引擎 change 回调里读 core.selection，点选/搜索/GOTO 全部走同一路径。
             // 用 rAF 合并：引擎拖动时一帧可能触发多次 change，只刷新一次叠加层。
             try {
               stel.change(function () {
@@ -1375,7 +1375,7 @@
     },
 
     /**
-     * 靛空台同款网格开关：
+     * IndigoObservatory同款网格开关：
      * equatorialGrid / azimuthalGrid / meridian / constellationLines
      */
     setSkyAppearance: function (equatorialGrid, azimuthalGrid, meridian, constellationLines) {

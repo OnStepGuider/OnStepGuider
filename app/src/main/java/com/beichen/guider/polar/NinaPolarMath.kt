@@ -13,7 +13,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * 靛空台（IndigoObservatory）三点极轴算法主模块 —— 忠实移植自其 Kotlin polar 包 + Rust polar.rs。
+ * IndigoObservatory（IndigoObservatory）三点极轴算法主模块 —— 忠实移植自其 Kotlin polar 包 + Rust polar.rs。
  * 算法源头是 N.I.N.A. Three Point Polar Alignment 插件的 PolarErrorDetermination /
  * ContinuousPolarErrorEstimator / PolarMountRotation。
  *

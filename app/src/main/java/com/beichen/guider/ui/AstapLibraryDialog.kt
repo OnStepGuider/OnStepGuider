@@ -157,7 +157,7 @@ internal fun AstapLibraryDialog(
                         TextButton(onClick = { onSelect(null); onClose() }, enabled = !working) { Text("使用 CSV 解析") }
                         TextButton(onClick = onCsv, enabled = !working) { Text("管理自定义 CSV") }
                     }
-                    Text("内置 11.7 万颗亮星，CSV 解析需要近似坐标。ASTAP 星库来自 SourceForge，D20、D50 优先使用靛空台镜像。下载与导入后均校验 SHA-256。", color = c.textMuted, fontSize = 12.sp)
+                    Text("内置 11.7 万颗亮星，CSV 解析需要近似坐标。ASTAP 星库来自 SourceForge，D20、D50 优先使用镜像下载。下载与导入后均校验 SHA-256。", color = c.textMuted, fontSize = 12.sp)
                     Text("ASTAP CLI · Han Kleijn · MPL 2.0\nhttps://github.com/han-k59/astap", color = c.textMuted, fontSize = 11.sp)
                 }
             }

@@ -4,7 +4,7 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * 角度格式化 —— 移植自靛空台 PolarAngleFormat.kt。
+ * 角度格式化 —— 移植自IndigoObservatory PolarAngleFormat.kt。
  * 先在角秒位一次性四舍五入，避免进位把显示的「分/秒」变成 60。
  */
 object PolarAngleFormat {

@@ -71,7 +71,7 @@ object PlateSolveMath {
     }
 
     /**
-     * 简化 WCS：由「切平面 ↔ 像素」相似变换构成，供靛空台风格的校正几何把
+     * 简化 WCS：由「切平面 ↔ 像素」相似变换构成，供IndigoObservatory风格的校正几何把
      * 参考星与拧螺丝后的目标位置投影回图像。
      */
     class Wcs(val center: RaDec, val sim: Transform, val width: Int, val height: Int) {

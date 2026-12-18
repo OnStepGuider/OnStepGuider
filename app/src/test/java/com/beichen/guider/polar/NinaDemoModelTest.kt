@@ -4,8 +4,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * 验证「误差注入 → 三点合成 → 靛空台求解」闭环，以及连续估计器对旋钮运动的回收。
- * 测试构造完全对照靛空台 ContinuousPolarErrorEstimatorTest。
+ * 验证「误差注入 → 三点合成 → IndigoObservatory求解」闭环，以及连续估计器对旋钮运动的回收。
+ * 测试构造完全对照IndigoObservatory ContinuousPolarErrorEstimatorTest。
  */
 class NinaDemoModelTest {
     private val site = NinaAstro.Site(48.0, 7.0, 250.0)
@@ -25,7 +25,7 @@ class NinaDemoModelTest {
         assertEquals(injectAz, d.initial.azimuthErrorArcMin, 0.5)
     }
 
-    /** 按靛空台 createDetermination 构造：三点绕已知误差极轴旋转，referenceFrame = 最后一点 */
+    /** 按IndigoObservatory createDetermination 构造：三点绕已知误差极轴旋转，referenceFrame = 最后一点 */
     private fun createDetermination(initAz: Double, initAlt: Double): NinaPolarMath.Determination {
         val northern = site.latitudeDeg > 0.0
         val poleAlt = kotlin.math.abs(site.latitudeDeg)
@@ -42,7 +42,7 @@ class NinaDemoModelTest {
         return NinaPolarMath.determine(points, site, refr, true, points.last())!!
     }
 
-    /** 按靛空台 createCurrentFrame：用旋钮运动学把参考视场投到给定残余误差处 */
+    /** 按IndigoObservatory createCurrentFrame：用旋钮运动学把参考视场投到给定残余误差处 */
     private fun currentFrame(d: NinaPolarMath.Determination, resAz: Double, resAlt: Double, atEpoch: Long): NinaPolarMath.SolvePoint {
         val topo = NinaContinuousEstimator.topoForResidual(
             d.referenceFrame, d.initial.azimuthErrorDeg, d.initial.altitudeErrorDeg,

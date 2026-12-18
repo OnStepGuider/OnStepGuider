@@ -1,7 +1,7 @@
 package com.beichen.guider.polar
 
 /**
- * 采样失败诊断 —— 移植自靛空台 PolarSampleFailure.kt，并适配地平线上的中文提示语。
+ * 采样失败诊断 —— 移植自IndigoObservatory PolarSampleFailure.kt，并适配地平线上的中文提示语。
  * 把 plate solve / 采样的原始失败信息归类，给出用户可执行的中文建议。
  */
 enum class PolarSampleAdvice { CAPTURE, OPTICS, STARS, DATABASE, TIMEOUT, SOLVE }

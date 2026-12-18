@@ -1,7 +1,7 @@
 package com.beichen.guider.polar
 
 /**
- * 校正几何 —— 移植自靛空台 PolarCorrectionGeometry.kt（适配地平线上的 NinaPolarMath / SolveWcs）。
+ * 校正几何 —— 移植自IndigoObservatory PolarCorrectionGeometry.kt（适配地平线上的 NinaPolarMath / SolveWcs）。
  *
  * 跟踪视场里的一颗参考星，把「拧完方位/高度螺丝后它会移动到哪里」投影回图像：
  *   - reference：参考星当前像素位置（十字）

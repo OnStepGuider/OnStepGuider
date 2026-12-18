@@ -7,7 +7,7 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * 连续极轴误差估计器 —— 忠实移植自靛空台 ContinuousPolarErrorEstimator.kt（源自 NINA TPPA）。
+ * 连续极轴误差估计器 —— 忠实移植自IndigoObservatory ContinuousPolarErrorEstimator.kt（源自 NINA TPPA）。
  *
  * 三点法只测初始误差。之后用户拧螺丝，每来一帧新解析就回答反问题：
  * 「当前还剩多少方位/高度误差？」——用阻尼 Gauss-Newton 迭代，前向模型是

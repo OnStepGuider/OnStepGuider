@@ -1,6 +1,6 @@
 # 地平线上（OnStepGuider）
 
-> 当前开发版本为 **V1.5.1**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
+> 当前开发版本为 **V1.5.2**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
 
 > **发版版本号约定（务必遵守）**：每次发版必须递增版本号，绝不能下一版还显示旧号。
 > 唯一版本号来源是 `app/build.gradle.kts` 里的 `versionName`（语义化 `MAJOR.MINOR.PATCH`）与
@@ -91,7 +91,7 @@
 
 ### 6. 三点极轴对准（TPPA）
 
-在 **工具中心 → 三点极轴** 打开。流程参考 [N.I.N.A. 三点极轴插件](https://github.com/isbeorn/nina.plugin.polaralignment/blob/master/PolarAlignment/FAQ.md) 和 [靛空台 Android 采样流程](https://github.com/Indigo2233/IndigoObservatory/blob/main/docs/POLAR_ALIGNMENT_DIAGNOSTICS.md)。不需要看见北极星。
+在 **工具中心 → 三点极轴** 打开。流程参考 [N.I.N.A. 三点极轴插件](https://github.com/isbeorn/nina.plugin.polaralignment/blob/master/PolarAlignment/FAQ.md) 和 [IndigoObservatory Android 采样流程](https://github.com/Indigo2233/IndigoObservatory/blob/main/docs/POLAR_ALIGNMENT_DIAGNOSTICS.md)。不需要看见北极星。
 
 1. 停止导星和拍摄计划，先粗调极轴、对焦并校准手机时间。选高度超过 15°、远离正东正西及天顶的星区。检查转轴全程的线缆、限位、翻转和碰撞风险。
 2. 打开导星相机，或在进入页面前连接能回传原图 JPEG 的主相机。按实际相机设置焦距、像元尺寸和硬件合并倍率。内置星表需要近似指向及至少 4 颗可匹配的星，窄视场或星少时可换星区或使用更深的星表。
@@ -113,7 +113,7 @@
 | G05 | 3° 到 20° | 102 MB |
 | W08 | 20° 以上 | 327 KB |
 
-推荐表优先考虑下载体积。选中星库后点击 **下载并启用**，中断后可以继续下载。也可以从 [ASTAP 官方目录](https://sourceforge.net/projects/astap-program/files/star_databases/) 获取对应的原始 ZIP，点击 **导入 ZIP**。请勿解压或重新打包。D20、D50 优先尝试[靛空台镜像](https://github.com/Indigo2233/IndigoObservatory/blob/main/app/src/main/java/com/indigo/mobileobservatory/astrometry/PlateSolveModels.kt)。通过 SHA-256 校验并完成解压后可离线使用。星库和交互星图的数据相互独立。
+推荐表优先考虑下载体积。选中星库后点击 **下载并启用**，中断后可以继续下载。也可以从 [ASTAP 官方目录](https://sourceforge.net/projects/astap-program/files/star_databases/) 获取对应的原始 ZIP，点击 **导入 ZIP**。请勿解压或重新打包。D20、D50 优先尝试[IndigoObservatory镜像](https://github.com/Indigo2233/IndigoObservatory/blob/main/app/src/main/java/com/indigo/mobileobservatory/astrometry/PlateSolveModels.kt)。通过 SHA-256 校验并完成解压后可离线使用。星库和交互星图的数据相互独立。
 
 - **附近解析** 使用约 8° 搜索半径，适合已知大致指向的架台。
 - **首点全天盲解** 允许在未知起点坐标时测量，仍需正确的视场参数。后续按上一点和转轴角预测位置，使用附近解析。手动模式无需连接架台。自动转轴仍需有效的 OnStep 状态及坐标反馈。

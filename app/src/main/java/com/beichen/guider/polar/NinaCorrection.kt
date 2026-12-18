@@ -8,7 +8,7 @@ import kotlin.math.hypot
 import kotlin.math.pow
 
 /**
- * 靛空台极轴修正阶段的辅助：误差瞄准镜 + 螺丝方向 + 容差自动完成流程。
+ * IndigoObservatory极轴修正阶段的辅助：误差瞄准镜 + 螺丝方向 + 容差自动完成流程。
  * 移植自 PolarErrorReticle.kt / PolarAdjustmentDirections.kt / PolarAlignmentWorkflow.kt。
  */
 object NinaCorrection {

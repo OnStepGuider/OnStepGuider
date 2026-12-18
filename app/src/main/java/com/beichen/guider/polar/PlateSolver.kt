@@ -59,7 +59,7 @@ data class SolveResult(
 }
 
 /**
- * 演示模式解析器 —— 已改用靛空台/NINA 的旋钮运动学模型（与真实求解器同一套前向模型）。
+ * 演示模式解析器 —— 已改用 NINA TPPA 的旋钮运动学模型（与真实求解器同一套前向模型）。
  *
  * 模型：望远镜极轴带 (高度, 方位) 误差 → 极轴向量倾斜；视场绕倾斜极轴旋转即画出极轴圆。
  * - 测量模式：第 i 点 = 起始视场绕倾斜极轴转 i·间隔；
@@ -70,7 +70,7 @@ class DemoPlateSolver(
     var altErrorArcmin: Double = 12.0,
     var azErrorArcmin: Double = 8.0,
 ) : PlateSolver {
-    override val displayName = "演示合成（靛空台模型）"
+    override val displayName = "演示合成（运动学模型）"
 
     enum class Mode { MEASURE, CORRECT }
 
@@ -146,7 +146,7 @@ class DemoPlateSolver(
             center = noisy,
             confidence = 0.98,
             elapsedMs = 120,
-            note = "靛空台模型合成视场中心（演示）",
+            note = "运动学模型合成视场中心（演示）",
             imageWidth = width,
             imageHeight = height,
             wcs = wcs,

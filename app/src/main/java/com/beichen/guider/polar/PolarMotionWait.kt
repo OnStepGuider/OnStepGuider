@@ -4,7 +4,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 赤道仪转动等待 —— 移植自靛空台 PolarMotionWait.kt。
+ * 赤道仪转动等待 —— 移植自IndigoObservatory PolarMotionWait.kt。
  * 等待赤道仪进入 / 结束「正在转动」状态，超时分级返回，避免个别固件无响应把流程卡死。
  */
 enum class PolarMoveOutcome { COMPLETE, NOT_STARTED, TIMED_OUT }

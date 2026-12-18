@@ -4,7 +4,7 @@ import java.math.BigDecimal
 import kotlin.math.round
 
 /**
- * 曝光硬件步进校验 —— 移植自靛空台 PolarExposure.kt。
+ * 曝光硬件步进校验 —— 移植自IndigoObservatory PolarExposure.kt。
  * 相机 SDK 会把曝光量化到硬件步进，旧设置若读回不符必须显式失败，避免「设 2s 实际拍 10s」。
  */
 object PolarExposure {

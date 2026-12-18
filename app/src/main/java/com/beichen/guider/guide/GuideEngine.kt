@@ -763,7 +763,7 @@ class GuideEngine(
         var totalMs = 0.0
         var dist = 0.0
         var lostStreak = 0
-        calibStatus = "%s校准：正在打第一针 %dms（等星点移动）".format(name, stepMs)
+        calibStatus = "%s校准：第 1 步，施加 %dms 脉冲，等待星点移动".format(name, stepMs)
         onMessage(calibStatus)
         while (steps < CAL_MAX_STEPS) {
             if (dist >= targetPx) break

@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * 采样会话 —— 移植自靛空台 PolarSampleSession.kt（适配地平线上的 SolveResult）。
+ * 采样会话 —— 移植自IndigoObservatory PolarSampleSession.kt（适配地平线上的 SolveResult）。
  *
  * 5 个采样槽：0~2 为三点测量，4 为实时预览/修正帧。采样状态与界面解耦，
  * 跳转页面或重组时仍保留每个点的解析结果与失败原因，供缩略图与失败诊断使用。

@@ -7,7 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 移植自靛空台 PolarErrorDeterminationTest / ContinuousPolarErrorEstimatorTest /
+ * 移植自IndigoObservatory PolarErrorDeterminationTest / ContinuousPolarErrorEstimatorTest /
  * PolarMountRotationTest 的黄金回归测试。参考值来自 NINA TPPA + Astropy。
  */
 class NinaPolarMathTest {
@@ -20,7 +20,7 @@ class NinaPolarMathTest {
         s1: Pair<Double, Double>, s2: Pair<Double, Double>, s3: Pair<Double, Double>,
         correct: Boolean,
     ): NinaPolarMath.Determination? {
-        // 靛空台测试里 points = listOf(s3, s2, s1)，referenceFrame = s1
+        // IndigoObservatory测试里 points = listOf(s3, s2, s1)，referenceFrame = s1
         val pts = listOf(s3, s2, s1).map { NinaPolarMath.SolvePoint(it.first, it.second, epoch) }
         return NinaPolarMath.determine(pts, site, refr, correct, NinaPolarMath.SolvePoint(s1.first, s1.second, epoch))
     }

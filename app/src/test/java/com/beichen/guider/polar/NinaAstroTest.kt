@@ -5,7 +5,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 移植自靛空台 astro.rs 的 ERFA 黄金校验值。
+ * 移植自IndigoObservatory astro.rs 的 ERFA 黄金校验值。
  * 这些数值来自 NINA TPPA / Astropy / ERFA 参考实现，确保视位置归算链路正确。
  */
 class NinaAstroTest {

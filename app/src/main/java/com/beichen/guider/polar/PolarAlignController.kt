@@ -41,7 +41,7 @@ class PolarAlignController(
         val result: PolarAlignSolver.Result? = null,
         val liveError: PolarAlignSolver.Result? = null,
         val measuredPoints: List<PolarAlignSolver.SkyPoint> = emptyList(),
-        /** 靛空台移植：误差瞄准镜（1-2-5-10 阶梯） */
+        /** IndigoObservatory移植：误差瞄准镜（1-2-5-10 阶梯） */
         val reticle: NinaCorrection.Reticle? = null,
         /** 修正视场靠近正东/正西（方位螺丝几乎不动，残差不可靠） */
         val nearEastWest: Boolean = false,
@@ -49,14 +49,14 @@ class PolarAlignController(
         val autoCompleted: Boolean = false,
         /** 连续估计不稳定（病态/无解） */
         val unstable: Boolean = false,
-        /** 靛空台校正几何：参考星 / 方位目标 / 总目标 / 高度目标 在画面上的投影 */
+        /** IndigoObservatory校正几何：参考星 / 方位目标 / 总目标 / 高度目标 在画面上的投影 */
         val geometry: PolarCorrectionGeometry? = null,
         /** 暂停并等待用户确认移动或在当前点重拍。 */
         val action: Action? = null,
         val frameSeq: Long? = null,
     )
 
-    /** 靛空台采样会话：3 个测量槽 + 1 个实时预览槽，保留每点解析结果与失败原因 */
+    /** IndigoObservatory采样会话：3 个测量槽 + 1 个实时预览槽，保留每点解析结果与失败原因 */
     val sampleSession = PolarSampleSession()
 
     var latitudeDeg: Double = 30.0
@@ -78,7 +78,7 @@ class PolarAlignController(
     var prepareGuideCamera: (suspend (Int) -> Unit)? = null
     var mainCameraProvider: (suspend () -> FrameHub.Frame?)? = null
 
-    // ---- 靛空台 / NINA TPPA 移植参数 ----
+    // ---- IndigoObservatory / NINA TPPA 移植参数 ----
     /** 真极(true)/折射极(false)：true 以几何天极为参考，false 以折射抬升后的天极为参考 */
     var correctForRefraction: Boolean = true
     /** 大气折射参数（气压/温度/湿度/波长），默认标准大气 */
@@ -452,7 +452,7 @@ class PolarAlignController(
         }
     }
 
-    /** 把靛空台/NINA 误差结果转换成 UI 既有的 PolarAlignSolver.Result 形态 */
+    /** 把IndigoObservatory/NINA 误差结果转换成 UI 既有的 PolarAlignSolver.Result 形态 */
     private fun toLegacyResult(r: NinaPolarMath.AlignmentResult): PolarAlignSolver.Result {
         // 拟合出的极轴：由「天极 + (高度误差, 方位误差)」得到观测地平位置，再转回赤道坐标
         val axisAlt = r.axisAltitudeDeg

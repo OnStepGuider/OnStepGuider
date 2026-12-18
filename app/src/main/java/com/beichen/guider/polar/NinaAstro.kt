@@ -13,7 +13,7 @@ import kotlin.math.sqrt
 import kotlin.math.tan
 
 /**
- * 完整天文视位置归算 —— 移植自靛空台（IndigoObservatory）Rust 领域层 astro.rs。
+ * 完整天文视位置归算 —— 移植自IndigoObservatory（IndigoObservatory）Rust 领域层 astro.rs。
  *
  * 与原有 PolarAlignSolver 的「纯赤道几何」不同，这里实现了 J2000 → 观测历元视位置的
  * 完整链路：儒略日/UTC→TT、ERA、GMST+章动、IAU1980 章动（49 项）、
@@ -157,7 +157,7 @@ object NinaAstro {
 
     private fun centuries_tt(ms: Long) = centuriesTt(ms)
 
-    // IAU1980 章动：49 项（从靛空台 astro.rs 逐字提取，未做任何近似）
+    // IAU1980 章动：49 项（从IndigoObservatory astro.rs 逐字提取，未做任何近似）
     private val NUT_ARGS = intArrayOf(
         0, 0, 0, 0, 1, -2, 0, 0, 2, 2, 0, 0, 0, 2, 2,
         0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0,

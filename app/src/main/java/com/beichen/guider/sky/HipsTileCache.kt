@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * DSS 深空影像 HiPS 瓦片缓存（移植自靛空台 IndigoObservatory）。
+ * DSS 深空影像 HiPS 瓦片缓存（移植自IndigoObservatory IndigoObservatory）。
  *
  * 星图 WebView 只访问 https://beichen.sky/，本类把 /hips/dss/... 的瓦片请求
  * 映射到应用私有缓存；命中缺失时联网从 CDS 拉取并落盘。引擎因此能像访问本地

@@ -1,5 +1,5 @@
 /*
- * 短按检测（移植自靛空台 IndigoObservatory 的 sky-tap.js）
+ * 短按检测（移植自IndigoObservatory IndigoObservatory 的 sky-tap.js）
  * ------------------------------------------------------------------
  * 只识别「完成的短按」，把拖动/缩放手势排除掉。引擎会在 touchend/mouseup
  * 时自行处理选中，所以这里延迟一帧再回调，让引擎先把 core.selection 设好。

@@ -7,7 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
 
-/** 靛空台三点极轴移植模块：角度格式化 / 曝光校验 / 采样会话 / 失败诊断 / 校正几何。 */
+/** IndigoObservatory三点极轴移植模块：角度格式化 / 曝光校验 / 采样会话 / 失败诊断 / 校正几何。 */
 class PolarPortTest {
 
     @Test

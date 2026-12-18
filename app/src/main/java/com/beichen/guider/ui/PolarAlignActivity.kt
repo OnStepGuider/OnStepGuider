@@ -345,12 +345,10 @@ private fun PolarAlignScreen(
     var exposureText by remember { mutableStateOf((controller.exposureMs / 1000.0).toString()) }
     var toleranceText by remember { mutableStateOf(controller.toleranceArcMin.toString()) }
     var refractedPole by remember { mutableStateOf(!controller.correctForRefraction) }
-    var latText by remember { mutableStateOf("") }
-    var lonText by remember { mutableStateOf("") }
     var pressureText by remember { mutableStateOf("1013.25") }
     var tempText by remember { mutableStateOf("15") }
     var binText by remember { mutableStateOf(controller.bin.toString()) }
-    var showParams by remember { mutableStateOf(false) }          // 靛空台「参数」折叠面板
+    var showParams by remember { mutableStateOf(false) }          // 「参数」折叠面板
     var azText by remember { mutableStateOf("180.0") }
     var altText by remember { mutableStateOf("45.0") }
     var showHelp by remember { mutableStateOf(false) }
@@ -395,20 +393,8 @@ private fun PolarAlignScreen(
     fun warn(message: String) = Toast.makeText(context, message, Toast.LENGTH_LONG).show()
 
     fun validSite(): Boolean {
-        if (latText.isBlank() && lonText.isBlank() && (isDemo || Core.client.isReady())) {
-            controller.manualSite = false
-            return true
-        }
-        val lat = latText.toDoubleOrNull()
-        val lon = lonText.toDoubleOrNull()
-        if (lat == null || lon == null || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
-            showParams = true
-            warn("请同时填写站点纬度和经度，东经为正")
-            return false
-        }
-        controller.manualSite = true
-        controller.latitudeDeg = lat
-        controller.longitudeDeg = lon
+        // 站点经纬度统一由控制器在 start 时从赤道仪 :Gt/:Gg 读取（演示模式用默认值），界面不提供手动填写
+        controller.manualSite = false
         return true
     }
 
@@ -469,7 +455,7 @@ private fun PolarAlignScreen(
             bin == null || bin !in listOf(1, 2, 4) || pressure == null || pressure !in 0.0..1200.0 ||
             temp == null || temp !in -60.0..60.0) {
             showParams = true
-            warn("请检查焦距、像元、合并倍率（1、2、4）、气压和温度")
+            warn("请检查焦距、像元、合并倍率（1、2、4）")
             return
         }
         controller.manual = manual
@@ -613,8 +599,8 @@ private fun PolarAlignScreen(
                     direction = if (it) SweepDirection.WEST else SweepDirection.EAST
                 }
                 if (manual) {
-                    Text(if (blindStart) "首点无需输入指向。请保持恒星跟踪、锁定赤纬，无架台时填写站点。"
-                        else "请保持恒星跟踪并锁定赤纬。无架台读数时需输入近似坐标和站点。转轴后点确认。",
+                    Text(if (blindStart) "首点无需输入指向。请保持恒星跟踪、锁定赤纬。"
+                        else "请保持恒星跟踪并锁定赤纬。无架台读数时需输入近似坐标。转轴后点确认。",
                         color = c.textSecondary, fontSize = 12.sp)
                     if (!blindStart) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         KeypadInput("起点赤经（°）", hintRa, Modifier.weight(1f)) { hintRa = it }
@@ -646,9 +632,9 @@ private fun PolarAlignScreen(
                     }
                 }
 
-                // 靛空台「参数」折叠面板：站点与环境 / 光学 / 赤道仪轴 / 解算
+                // 「参数」折叠面板：光学 / 天极参考（站点经纬度统一从赤道仪读取）
                 TextButton(onClick = { showParams = !showParams }, modifier = Modifier.fillMaxWidth()) {
-                    Text("参数（站点 / 光学 / 解算）", modifier = Modifier.weight(1f), color = c.textPrimary)
+                    Text("参数（光学 / 天极参考）", modifier = Modifier.weight(1f), color = c.textPrimary)
                     Icon(
                         if (showParams) Icons.Rounded.Close else Icons.Rounded.Tune,
                         contentDescription = null,
@@ -661,16 +647,6 @@ private fun PolarAlignScreen(
                             .background(c.surface).padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("站点与环境（经纬度留空时读取架台）", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.accent)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            KeypadInput("纬度（°）", latText, Modifier.weight(1f)) { latText = it }
-                            KeypadInput("经度（°）", lonText, Modifier.weight(1f)) { lonText = it }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            KeypadInput("气压（hPa）", pressureText, Modifier.weight(1f)) { pressureText = it }
-                            KeypadInput("温度（℃）", tempText, Modifier.weight(1f)) { tempText = it }
-                        }
-                        Spacer(Modifier.height(2.dp))
                         Text("光学", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             KeypadInput("焦距 mm", focal, Modifier.weight(1f)) { focal = it }
@@ -688,7 +664,7 @@ private fun PolarAlignScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                if (refractedPole) "含大气折射抬升，低高度更贴合实际指向" else "几何天极（靛空台/NINA 默认）",
+                                if (refractedPole) "含大气折射抬升，低高度更贴合实际指向" else "几何天极",
                                 fontSize = 11.sp, color = c.textMuted, modifier = Modifier.weight(1f),
                             )
                         }
@@ -835,7 +811,7 @@ private fun PolarAlignScreen(
             },
             text = {
                 Text(
-                    "靛空台三点极轴从赤道仪当前指向开始。当前没能从赤道仪读到赤经/赤纬（:GR/:GD）。\n\n" +
+                    "三点极轴从赤道仪当前指向开始。当前没能从赤道仪读到赤经/赤纬（:GR/:GD）。\n\n" +
                         "请确认赤道仪已连接并等待指向更新，或切换到手动采点并输入近似坐标。" +
                         "演示模式请稍等读数刷新。",
                     fontSize = 14.sp, lineHeight = 21.sp, color = c.textPrimary,
@@ -1215,7 +1191,7 @@ private fun CameraPreviewCard(
 }
 
 /**
- * 靛空台校正几何叠加：⊕ 参考星、A 方位落点、◎ 目标位置、高度落点及虚线调整路径。
+ * IndigoObservatory校正几何叠加：⊕ 参考星、A 方位落点、◎ 目标位置、高度落点及虚线调整路径。
  * 按 ContentScale.Fit 把图像像素映射到预览区域。
  */
 private fun DrawScope.drawCorrectionGeometry(geometry: PolarCorrectionGeometry) {
@@ -1399,7 +1375,7 @@ private fun ResultCard(
             Text(reticle?.let { polarDirections(it.eastArcMin, it.upArcMin) } ?: shown.advice(),
                 fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Medium, color = c.accent)
         }
-        // 靛空台误差瞄准镜：1-2-5-10 阶梯刻度，把当前误差点画在「东/上」坐标里，移向圆心即校准
+        // IndigoObservatory误差瞄准镜：1-2-5-10 阶梯刻度，把当前误差点画在「东/上」坐标里，移向圆心即校准
         if (reticle != null && !unstable && !nearEastWest) {
             Text("误差瞄准镜（把点移向圆心 · 正东向右/正上向上）", fontSize = 12.sp, color = c.textSecondary)
             Spacer(Modifier.height(6.dp))

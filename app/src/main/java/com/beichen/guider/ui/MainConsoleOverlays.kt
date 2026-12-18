@@ -1065,7 +1065,6 @@ private fun MainSettingsSheetBody(
         keypadOnSave = onSave
     }
 
-    val algoNames = listOf("不修正", "滞后", "低通", "低通2", "抵抗切换", "预测PEC", "ZFilter")
     val decModeNames = listOf("双向", "仅北", "仅南", "关闭")
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1378,9 +1377,7 @@ private fun MainSettingsSheetBody(
                                     cb = algoCb,
                                 )
                             }
-                            SectionHeader(title = "双轴导星算法")
-                            ChoiceRow("RA 算法", algoNames, state.raAlgo) { state.raAlgo = it }
-                            ChoiceRow("DEC 算法", algoNames, state.decAlgo) { state.decAlgo = it }
+                            SectionHeader(title = "导星方向与高级")
                             ChoiceRow("DEC 方向", decModeNames, state.decGuideMode) { state.decGuideMode = it }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

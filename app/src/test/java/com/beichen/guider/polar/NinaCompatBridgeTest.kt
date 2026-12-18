@@ -5,7 +5,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 /**
- * 验证新 DemoPlateSolver（靛空台模型）合成的点，能被新求解器精确回收注入误差。
+ * 验证新 DemoPlateSolver（IndigoObservatory模型）合成的点，能被新求解器精确回收注入误差。
  * 这是演示模式「模拟拧螺丝 → 实时误差跟随」正确性的关键闭环。
  */
 class NinaCompatBridgeTest {

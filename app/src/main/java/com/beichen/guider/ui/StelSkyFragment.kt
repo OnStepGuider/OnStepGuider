@@ -128,7 +128,7 @@ import kotlin.math.abs
  * 星图页（Stellarium Web 引擎版）。
  *
  * 只用原版 Stellarium Web Engine（stellarium-web-engine.js/.wasm + skydata），
- * 通过自写的精简适配层 beichen-app.js 调用引擎公开 API，不引入靛空台 MercStelMap 胶水。
+ * 通过自写的精简适配层 beichen-app.js 调用引擎公开 API，不引入IndigoObservatory MercStelMap 胶水。
  * WebView 通过拦截 https://beichen.sky/ 从 assets 提供全部资源，零额外依赖。
  *
  * 复用本项目的 Core.client（OnStep）与 SkyMath；保留被极轴依赖的 SkyMath 不删。
@@ -728,7 +728,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     /**
-     * 靛空台同款渲染路径：WebView 直接显示引擎 WebGL 画面，不再用 ImageView 覆盖层
+     * IndigoObservatory同款渲染路径：WebView 直接显示引擎 WebGL 画面，不再用 ImageView 覆盖层
      * 和 readPixels 帧推送（那是黑屏/卡顿的根源）。触摸与短按拾取全部交给引擎 +
      * JS sky-tap.js 处理，原生层不再拦截。
      */
@@ -1236,7 +1236,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 }
             }
 
-            // 显示设置：靛空台同款网格/星座开关 + 跟随赤道仪
+            // 显示设置：IndigoObservatory同款网格/星座开关 + 跟随赤道仪
             if (settingsOpen) {
                 Column(
                     Modifier

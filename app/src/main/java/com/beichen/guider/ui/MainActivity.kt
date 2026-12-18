@@ -457,7 +457,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             isCompactLand -> 17f
             else -> 19f
         }
-        // 校准进度那行文字很长（「西校准：正在打第一针 750ms」），用小字避免省略号
+        // 校准进度那行文字很长（「西校准：第 1 步，施加 750ms 脉冲，等待星点移动」），用小字避免省略号
         applyRmsSize(lastGuideState == GuideState.CALIBRATING)
         val graphPad = dp(if (!portrait && dpH < 300) 3 else 8)
         b.graphPanel.setPaddingRelative(b.graphPanel.paddingStart, graphPad, b.graphPanel.paddingEnd, graphPad)
@@ -1814,6 +1814,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             setText("20")
             inputType = InputType.TYPE_CLASS_NUMBER
             setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+            // 点击由应用内数字键盘接管（见 showWithMountStop），不让系统软键盘弹出占满横屏
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isCursorVisible = false
+            showSoftInputOnFocus = false
         }
         val status = TextView(this).apply {
             textSize = 13f
@@ -1840,14 +1845,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             addView(status)
             addView(enableBox)
             addView(TextView(this@MainActivity).apply {
-                text = "拍摄张数（建议 15–30 张，中值合成抑制热像素）："
+                text = "拍摄张数"
                 textSize = 12f
                 setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
                 setPadding(0, dp(12), 0, 0)
             })
             addView(countInput)
             addView(TextView(this@MainActivity).apply {
-                text = "请先盖住望远镜/镜头完全遮光，再点「开始拍摄」。曝光、增益需与导星时一致。"
+                text = "建议 15–30 张，中值合成抑制热像素。请先盖住望远镜/镜头完全遮光，再点「开始拍摄」；曝光、增益需与导星时一致。"
                 textSize = 11.5f
                 setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
                 setPadding(0, dp(10), 0, 0)
@@ -1870,7 +1875,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 toast("已清除当前暗场")
             })
             .setNegativeButton("取消", null)
-            .show()
+            .showWithMountStop()
     }
 
     private fun buildDarkStatusText(

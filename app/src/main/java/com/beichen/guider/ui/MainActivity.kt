@@ -4785,15 +4785,22 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             },
             onSelectAlgo = { forRa, idx ->
                 val clamped = idx.coerceIn(0, algoNames.lastIndex)
+                // PHD2 / 靛空台：预测 PEC 只用于 RA；DEC 不提供，选到也回退抵抗切换
+                val decPecRejected = !forRa && clamped == 5
+                val target = if (decPecRejected) 4 else clamped
                 if (forRa) {
-                    prefs.raAlgo = clamped
-                    overlayState.raAlgo = clamped
+                    prefs.raAlgo = target
+                    overlayState.raAlgo = target
                 } else {
-                    prefs.decAlgo = clamped
-                    overlayState.decAlgo = clamped
+                    prefs.decAlgo = target
+                    overlayState.decAlgo = target
                 }
                 refreshAlgoStrip()
-                appendLog("${if (forRa) "RA" else "DEC"} 算法改为 ${algoNames[clamped]}")
+                if (decPecRejected) {
+                    appendLog("DEC 不支持预测 PEC（PHD2 的 PPEC 仅用于 RA），已改为 抵抗切换")
+                } else {
+                    appendLog("${if (forRa) "RA" else "DEC"} 算法改为 ${algoNames[target]}")
+                }
             },
             onSelectDecMode = { idx ->
                 val labels = arrayOf("自动（双向修正）", "仅北", "仅南", "关闭")

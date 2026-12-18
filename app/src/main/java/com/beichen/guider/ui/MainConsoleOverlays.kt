@@ -909,6 +909,7 @@ fun MainConsoleOverlayHost(
                 AlgoPickerDialog(
                     title = if (forRa) "RA 导星算法" else "DEC 导星算法",
                     selectedIndex = currentAlgo.coerceIn(0, 6),
+                    forRa = forRa,
                     onSelect = { idx ->
                         if (forRa) state.raAlgo = idx else state.decAlgo = idx
                         cb.onSelectAlgo(forRa, idx)
@@ -2784,20 +2785,22 @@ private fun ThemePeriodSlotCard(
 private fun AlgoPickerDialog(
     title: String,
     selectedIndex: Int,
+    forRa: Boolean,
     onSelect: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val c = Beichen.colors
-    val options = remember {
+    // 预测 PEC 只给 RA 用：DEC 弹窗里直接不提供这一项（PHD2 / 靛空台同样只允许 RA 选 PPEC）
+    val options = remember(forRa) {
         listOf(
-            "不修正" to "仅监测误差，不输出该轴脉冲",
-            "滞后" to "经典 Hysteresis，平滑抗视宁抖动（RA 推荐）",
-            "低通" to "一阶低通滤波，抑制高频误差",
-            "低通2" to "二阶低通滤波，响应更平滑",
-            "抵抗切换" to "抑制反复换向，抗赤纬空程（DEC 推荐）",
-            "预测PEC（DEC极少甚至不使用）" to "实时学习蜗轮周期误差并提前预测修正",
-            "ZFilter" to "等效曝光低通滤波，适合长曝光导星",
-        )
+            0 to ("不修正" to "仅监测误差，不输出该轴脉冲"),
+            1 to ("滞后" to "经典 Hysteresis，平滑抗视宁抖动（RA 推荐）"),
+            2 to ("低通" to "一阶低通滤波，抑制高频误差"),
+            3 to ("低通2" to "二阶低通滤波，响应更平滑"),
+            4 to ("抵抗切换" to "抑制反复换向，抗赤纬空程（DEC 推荐）"),
+            5 to ("预测PEC（仅 RA 可用）" to "实时学习蜗轮周期误差并提前预测修正"),
+            6 to ("ZFilter" to "等效曝光低通滤波，适合长曝光导星"),
+        ).filter { forRa || it.first != 5 }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -2819,7 +2822,8 @@ private fun AlgoPickerDialog(
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                 )
-                options.forEachIndexed { idx, (name, desc) ->
+                options.forEach { (idx, label) ->
+                    val (name, desc) = label
                     val active = idx == selectedIndex
                     Surface(
                         modifier = Modifier

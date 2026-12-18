@@ -11,6 +11,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -178,9 +179,6 @@ class GuideEngine(
         /** 手机端步数硬上限（PHD2 是 60，scope.cpp:56；我们限 20 免得校准拖太久） */
         /** 校准步数上限：PHD2 的 MAX_CALIBRATION_STEPS = 60（scope.cpp:56） */
         private const val CAL_MAX_STEPS = 60
-
-        /** 测空程时每段走够多少像素（一次 500ms 走 0.5px 根本量不出来） */
-        private const val BACKLASH_TARGET_PX = 8.0
 
         /** 显式指定的锁定点最多认多久（10 分钟），过期就当没设过，改以星点自身位置为参考 */
         private const val LOCK_TTL_MS = 10 * 60 * 1000L
@@ -435,8 +433,10 @@ class GuideEngine(
      * （PHD2 也是每个算法单独一份 profile 参数，切算法就换成那个算法自己的默认值）。
      */
     private fun makeAlgorithm(index: Int, axis: String): GuideAlgorithm {
-        val mm = AlgoSpecs.minMove(prefs, axis, index)
-        return when (index) {
+        // 预测 PEC（PHD2 Predictive PEC）只用于 RA；DEC 选到 5 一律回退抵抗切换
+        val idx = if (axis == "DEC" && index == 5) 4 else index
+        val mm = AlgoSpecs.minMove(prefs, axis, idx)
+        return when (idx) {
             0 -> IdentityAlgorithm()
             1 -> HysteresisAlgorithm(
                 mm,
@@ -1108,15 +1108,11 @@ class GuideEngine(
         if (ms <= 0) return true
         val command = OnStepCmd.pulseGuide(dir, ms)
         if (pulseAckMode == 2) {
-            // 已知这台不回 :MG：照样发，按毫秒等它走完，不再浪费一次超时
-            return try {
-                client.cmd(command, ms.toLong() + 2500L)
-                true
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                linkAlive()
-            }
+            // 已知这台不回 :MG：只写出命令、不等回执（fire 不期待应答），
+            // 脉冲时长由 pulsePaused 按 ms 等待，不再白等 ms+2500ms 超时再加一次 :GU 探活
+            val wrote = client.fire(command)
+            if (!wrote) onMessage("脉冲 $command${tag} 写不出去：链路可能断了（查蓝牙/串口线）")
+            return wrote
         }
         // 导星脉冲绝不能重发：:MG 即使回执丢了，脉冲通常也已经执行。
         // 重发会让星点朝同一方向多走一针（校准时直接让 px/ms 翻倍 → 全程过冲）。
@@ -1763,10 +1759,9 @@ class GuideEngine(
                 val decRms = sqrt(rd / ts.size)
                 val meanSnr = if (snrN > 0) snrSum / snrN else 0.0
 
-                // Dec 空程：北 → 南 → 南，第一次往南的位移会比往北小，差值就是空程
-                onMessage("开始测 Dec 空程（往北 / 往南 / 往南，每段走够 %.0fpx）".format(BACKLASH_TARGET_PX))
-                val pulseMs = calStepMs()
-                val back = measureBacklash(expected, pulseMs)
+                // Dec 空程：照 PHD2 BacklashTool 流程（清回差 → 北向固定脉冲列 → 南向同数量脉冲）
+                onMessage("开始测 Dec 空程（PHD2 BacklashTool：先清回差，再北/南等量脉冲对比）")
+                val back = measureBacklash(expected, slopeX, slopeY)
                 val backlashPx = back?.first ?: 0.0
                 val backlashMs = back?.second ?: 0
 
@@ -1814,31 +1809,184 @@ class GuideEngine(
     }
 
     /**
-     * 返回 (空程像素, 空程毫秒)。
-     * 用「累计多步走够 8px」的方式测，而不是一次固定脉冲：0.25× 档位下一次 500ms 只走 0.5px，
-     * 和质心噪声同量级，测出来的空程基本是噪声。
+     * PHD2 BacklashTool（backlash_comp.cpp）流程测 Dec 空程，返回 (空程 px, 空程 ms)；失败返回 null。
+     *
+     * 旧实现北/南①/南②三段都朝「相对本段起点 ≥8px」走，北和南①位移都≈8px，差值恒为 0，
+     * 属于实锤 bug。现在照 PHD2：
+     *   1. 清回差：往北打固定短脉冲，直到连续 3 次同向移动 ≥4px（或累计 >40px 也放行）；
+     *   2. 往北连打固定脉冲（≥500ms、累计至少 8s），记录每步位移求中位数与实测北向速率；
+     *   3. 往南打同样数量脉冲，找连续 2 步有效南移，按「到位步数×期望位移 − 实际南移」算空程；
+     *   4. 把星点按实测速率推回起始位置附近。
+     *
+     * [driftXPxPerSec]/[driftYPxPerSec] 是助手漂移拟合的相机 X/Y 漂移速度，会投影到北向扣漂移。
      */
-    private suspend fun measureBacklash(expected: Star, pulseMs: Int): Pair<Double, Int>? {
-        val a = measureStar(expected) ?: return null
-        val north = calibLeg('n', "北(空程)", a, pulseMs, BACKLASH_TARGET_PX) ?: return null
-        val b = north.end
-        val dNorth = north.dist
-        val south1 = calibLeg('s', "南①(空程)", b, pulseMs, BACKLASH_TARGET_PX) ?: return null
-        val c = south1.end
-        val dSouth1 = south1.dist
-        val south2 = calibLeg('s', "南②(空程)", c, pulseMs, BACKLASH_TARGET_PX) ?: return null
-        val d = south2.end
-        val dSouth2 = south2.dist
+    private suspend fun measureBacklash(
+        start: Star,
+        driftXPxPerSec: Double,
+        driftYPxPerSec: Double,
+    ): Pair<Double, Int>? {
+        // 北向单位向量：有校准用 nVec（北向脉冲在相机里的像素位移方向）；
+        // 没校准时在清回差过程中用第一次足够大的位移方向反推（助手仍不强制先校准）。
+        var unit: DoubleArray? = nVec?.let {
+            val len = hypot(it[0], it[1])
+            if (len > 1e-9) doubleArrayOf(it[0] / len, it[1] / len) else null
+        }
+        fun project(s: Star): Double {
+            val u = unit ?: return 0.0
+            return (s.x - start.x) * u[0] + (s.y - start.y) * u[1]
+        }
 
-        val rate = max(dNorth, dSouth2) / max(1.0, south2.ms)      // px/ms
-        if (rate < 1e-3) return null
-        val backlashPx = max(0.0, dNorth - dSouth1)
-        val backlashMs = (backlashPx / rate).toInt().coerceIn(0, 2000)
-        onMessage(
-            "空程：北 %.1fpx、南① %.1fpx、南② %.1fpx → 空程 %.1fpx ≈ %dms"
-                .format(dNorth, dSouth1, dSouth2, backlashPx, backlashMs)
+        var cur = start
+        var lastPulseFailed = false
+        suspend fun pulseMeasure(dir: Char, ms: Int, tag: String): Star? {
+            if (!pulsePaused(dir, ms, tag)) {
+                lastPulseFailed = true
+                return null
+            }
+            lastPulseFailed = false
+            val s = measureStarRobust(cur, 3)
+            if (s != null) cur = s
+            return s
+        }
+        fun failMsg(where: String): Pair<Double, Int>? {
+            onMessage(
+                if (lastPulseFailed)
+                    "测空程：$where 时赤道仪对脉冲没有应答（链路/供电？），空程按 0 处理"
+                else
+                    "测空程：$where 时星点跟丢了，空程按 0 处理（把星点放画面中心、检查对焦后重试）"
+            )
+            return null
+        }
+
+        // 清回差脉冲：目标单步约 5px（PHD2 4px×1.25），未校准用名义 ms/px 换算；
+        // 低档位/粗像元时 5px 可能要 2s+，上限放到 2400ms（仍低于默认 maxDecPulseMs 2500）
+        val msPerPx = msPerPxDec()
+        val clearMs = (5.0 * msPerPx).toInt().coerceIn(100, 2400)
+        // 单步预期位移不足 5px（被上限截断或速率极慢）时，阈值跟着按 0.8 缩放，避免永远达不到 4px
+        val clearExpectedPx = clearMs / max(1e-9, msPerPx)
+        val clearThreshold = min(
+            BacklashConst.EXPECTED_DISTANCE_PX,
+            max(0.5, clearExpectedPx * 0.8)
         )
-        return backlashPx to backlashMs
+        onMessage("测 Dec 空程：清回差（北向每步 %dms，预期单步 %.1fpx，阈值 %.1fpx）"
+            .format(clearMs, clearExpectedPx, clearThreshold))
+
+        val measured = ArrayList<Star>()
+        measured.add(start)
+        var clearAttempts = 0
+        var cleared = false
+        val clearStart = System.currentTimeMillis()
+        while (clearAttempts < BacklashConst.MAX_CLEARING_STEPS) {
+            if (System.currentTimeMillis() - clearStart > BacklashConst.CLEAR_TIMEOUT_MS) break
+            val next = pulseMeasure('n', clearMs, "（清回差）") ?: return failMsg("清回差")
+            clearAttempts++
+            measured.add(next)
+            if (unit == null) {
+                val prev = measured[measured.size - 2]
+                val dx = next.x - prev.x
+                val dy = next.y - prev.y
+                val len = hypot(dx, dy)
+                if (len >= 0.8) unit = doubleArrayOf(dx / len, dy / len)
+            }
+            if (unit != null) {
+                // PHD2 CLEAR_NORTH：按每步投影位移数连续同向有效步（≥4px），反向清零
+                val proj = measured.map { project(it) }
+                var acc = 0
+                var lastDelta = 0.0
+                for (i in 1 until proj.size) {
+                    val d = proj[i] - proj[i - 1]
+                    if (abs(d) >= clearThreshold) {
+                        if (acc == 0 || lastDelta * d > 0) {
+                            acc++
+                            lastDelta = d
+                        } else {
+                            acc = 0
+                        }
+                    }
+                }
+                val cum = abs(proj.last())
+                if (acc >= BacklashConst.MIN_COUNT || cum > BacklashConst.EXEMPTION_DISTANCE_PX) {
+                    cleared = true
+                    onMessage("清回差完成：%d 步，累计 %.1fpx，北向已咬合".format(clearAttempts, cum))
+                    break
+                }
+            }
+            if (clearAttempts % 10 == 0) {
+                onMessage("清回差中：已打 %d 步（北向累计位移还不足以确认咬合）".format(clearAttempts))
+            }
+        }
+        if (!cleared) {
+            onMessage(
+                "清回差未完成（打了 %d 步还没连续 %d 次 ≥%.1fpx 的同向移动）：空程按 0 处理，检查回差/导星档位"
+                    .format(clearAttempts, BacklashConst.MIN_COUNT, clearThreshold)
+            )
+            return null
+        }
+        val u = unit ?: return null
+        val driftN = driftXPxPerSec * u[0] + driftYPxPerSec * u[1]
+
+        // 北/南测试脉冲宽度：PHD2 max(NORTH_PULSE_SIZE=500, 校准步长)
+        val testMs = max(BacklashConst.NORTH_PULSE_MS, calStepMs()).coerceIn(200, 2000)
+        val clearedMs = clearAttempts * clearMs.toDouble()
+        val northCount = max(
+            ceil(BacklashConst.MAX_NORTH_MS.toDouble() / testMs).toInt(),
+            ceil(clearedMs * 1.5 / testMs).toInt(),
+        ).coerceAtLeast(3)
+        onMessage("测空程：往北 $northCount 步 × ${testMs}ms，再往南同样 $northCount 步")
+
+        val northMoves = ArrayList<Double>()
+        var prevPos = project(cur)
+        var i = 0
+        while (i < northCount) {
+            val next = pulseMeasure('n', testMs, "（北向测试）") ?: return failMsg("北向测试")
+            val p = project(next)
+            northMoves.add(p - prevPos)
+            prevPos = p
+            i++
+            if (i % 5 == 0) onMessage("北向测试 $i/$northCount（每步中位数 %.2fpx）".format(medianOf(northMoves)))
+        }
+
+        val southPositions = ArrayList<Double>()
+        southPositions.add(prevPos)
+        i = 0
+        while (i < northCount) {
+            val next = pulseMeasure('s', testMs, "（南向测试）") ?: return failMsg("南向测试")
+            southPositions.add(project(next))
+            i++
+            if (i % 5 == 0) onMessage("南向测试 $i/$northCount")
+        }
+
+        val res = computeBacklashFromTraces(northMoves, southPositions, testMs, driftN)
+        onMessage(
+            "空程结果：%.2fpx ≈ %dms（北向每步中位数 %.2fpx，%s）".format(
+                res.backlashPx, res.backlashMs, medianOf(northMoves),
+                if (res.valid) "测量有效" else res.note
+            )
+        )
+        if (res.note.isNotEmpty() && res.valid) onMessage("空程提醒：${res.note}")
+
+        // 回位：测试结束时星点在起点北侧约「空程」处，按实测北向速率往南推回去
+        if (res.northRatePxPerMs > 1e-5) {
+            try {
+                var guard = 0
+                while (guard < 8) {
+                    val off = project(cur)
+                    if (abs(off) <= 2.0) break
+                    val ms = (abs(off) / res.northRatePxPerMs).toInt()
+                        .coerceIn(20, min(prefs.maxDecPulseMs, 1500))
+                    val dir = if (off > 0) 's' else 'n'
+                    if (!pulsePaused(dir, ms, "(回位)")) break
+                    val next = measureStarRobust(cur, 2) ?: break
+                    cur = next
+                    guard++
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+        if (!res.valid) return null
+        return res.backlashPx to res.backlashMs
     }
 
     /** 最小二乘拟合 y = a*x + b */
@@ -1889,18 +2037,21 @@ class GuideEngine(
     private fun toAxisCorrection(ex: Double, ey: Double): DoubleArray =
         projectErrorToAxes(wVec, nVec, ex, ey, AXIS_ORTHO_MIN)
 
-    /** RA 轴：一像素该打多少毫秒 */
+    /**
+     * RA 轴：一像素该打多少毫秒。
+     * 与 PHD2 `Calibration::xRate` / 靛空台一样直接用校准实测值，不再夹到「理论值 ×0.5–2.0」：
+     * 以前校准/物理参数明显不对时会被硬掰回半对，掩盖故障；实测偏差校准结束已对比理论值告警
+     * （calibrateNow 里 ratio <0.7 或 >1.4 的提醒）。
+     */
     private fun msPerPxRa(): Double {
         val w = wVec ?: return nominalMsPerPx()
-        val measured = 1.0 / max(1e-9, hypot(w[0], w[1]))
-        return measured.coerceIn(nominalMsPerPx() * 0.5, nominalMsPerPx() * 2.0)
+        return 1.0 / max(1e-9, hypot(w[0], w[1]))
     }
 
-    /** Dec 轴：一像素该打多少毫秒 */
+    /** Dec 轴：一像素该打多少毫秒（同 [msPerPxRa]，用校准实测值不夹取） */
     private fun msPerPxDec(): Double {
         val n = nVec ?: return nominalMsPerPx()
-        val measured = 1.0 / max(1e-9, hypot(n[0], n[1]))
-        return measured.coerceIn(nominalMsPerPx() * 0.5, nominalMsPerPx() * 2.0)
+        return 1.0 / max(1e-9, hypot(n[0], n[1]))
     }
 
     /** 没校准时的物理换算：1px 对应的角秒 ÷ 每毫秒角秒 */

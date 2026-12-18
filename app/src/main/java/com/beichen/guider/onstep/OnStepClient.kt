@@ -244,21 +244,21 @@ class OnStepClient {
      * 没连接、或者写到一半断了，都只记日志不抛异常——这条命令本来就是「发了就算」，
      * 抛出去会把后台协程直接炸掉（之前 stop_capture 就是这么崩的）。
      */
-    suspend fun fire(command: String) {
+    suspend fun fire(command: String): Boolean {
         if (demoMode) {
             com.beichen.guider.demo.DemoHarness.handle(command)
             onLog?.invoke("→ $command（模拟）")
             txCount++
             onIo?.invoke("→ $command    （模拟赤道仪，这类命令本来就不回应答）")
-            return
+            return true
         }
         val l = link
         if (l == null) {
             onLog?.invoke("! 未连接赤道仪，忽略 $command")
             onIo?.invoke("✖ $command    未连接，没发出去")
-            return
+            return false
         }
-        mutex.withLock {
+        return mutex.withLock {
             onLog?.invoke("→ $command")
             txCount++
             onIo?.invoke("→ $command    （不期待应答，只看有没有写成功）")
@@ -267,9 +267,11 @@ class OnStepClient {
                     l.write((command + "#").toByteArray(Charsets.US_ASCII))
                 }
                 onIo?.invoke("✔ $command    已写出到链路（这类命令固件不回应答）")
+                true
             } catch (e: Exception) {
                 onLog?.invoke("! ${e.message}")
                 onIo?.invoke("✖ $command 写失败：${e.message}")
+                false
             }
         }
     }

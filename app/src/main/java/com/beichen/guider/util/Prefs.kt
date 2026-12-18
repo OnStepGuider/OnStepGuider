@@ -239,10 +239,16 @@ class Prefs(context: Context) {
         get() = sp.getInt("ra_algo2", 1).coerceIn(0, 6)
         set(v) = sp.edit().putInt("ra_algo2", v.coerceIn(0, 6)).apply()
 
-    /** Dec 算法（默认 4 = 抵抗切换） */
+    /** Dec 算法（默认 4 = 抵抗切换；5 预测PEC 仅 RA 可用，读写入都回退到 4） */
     var decAlgo: Int
-        get() = sp.getInt("dec_algo2", 4).coerceIn(0, 6)
-        set(v) = sp.edit().putInt("dec_algo2", v.coerceIn(0, 6)).apply()
+        get() {
+            val v = sp.getInt("dec_algo2", 4).coerceIn(0, 6)
+            return if (v == 5) 4 else v
+        }
+        set(v) {
+            val clamped = v.coerceIn(0, 6)
+            sp.edit().putInt("dec_algo2", if (clamped == 5) 4 else clamped).apply()
+        }
 
     /** Dec 导星方向：0=双向 1=仅北 2=仅南 3=关闭 */
     var decGuideMode: Int

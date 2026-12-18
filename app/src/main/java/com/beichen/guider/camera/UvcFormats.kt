@@ -92,13 +92,17 @@ object UvcFormats {
         supportedForFormat: List<Pair<Int, Int>>,
     ): List<Pair<Int, Int>> {
         if (w > 0 && h > 0) {
-            if (supportedForFormat.isEmpty() || supportedForFormat.contains(w to h)) return listOf(w to h)
-            val wantPixels = w.toLong() * h
-            val nearest = supportedForFormat.minByOrNull { kotlin.math.abs(it.first.toLong() * it.second - wantPixels) }
-            return listOfNotNull(nearest)
+            if (supportedForFormat.isNotEmpty()) {
+                if (supportedForFormat.contains(w to h)) return listOf(w to h)
+                val wantPixels = w.toLong() * h
+                val nearest = supportedForFormat.minByOrNull { kotlin.math.abs(it.first.toLong() * it.second - wantPixels) }
+                return listOfNotNull(nearest)
+            }
+            // 相机没报出该格式的尺寸表：先试请求值，再退回最常用的两档保底，避免直接启动失败
+            return listOf(w to h, 640 to 480, 320 to 240).distinct()
         }
         val auto = CameraModes.pickAuto(supportedForFormat)
-        return listOf(auto ?: (640 to 480))
+        return if (auto != null) listOf(auto) else listOf(640 to 480, 320 to 240)
     }
 
     /**

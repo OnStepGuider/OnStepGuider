@@ -1177,7 +1177,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         appendLog("一键连接：等待出帧中，第 ${attempt / 4} 次强制重开 UVC")
                         withContext(Dispatchers.Main) {
                             val f = uvcFragment()
-                            if (f != null) f.retryPreview(force = true) else rebuildUvcFragment()
+                            if (f != null) {
+                                // 只在相机还没开起来时温和地重新枚举/请求授权；已经开着的相机绝不强制关掉重开，
+                                // 否则等首帧期间每 4 秒 close/open 一次会把正常启动的相机也折腾崩。
+                                if (!f.opened()) f.retryPreview(force = false)
+                            } else {
+                                rebuildUvcFragment()
+                            }
                         }
                     }
                     attempt++
@@ -2549,9 +2555,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         ) {
             maybeShowDeviceWizard()
         }
-        // AUSBC 的 USBMonitor 只在初始化时枚举一次设备表：相机是 App 起来之后才插上的话，
-        // 旧 Fragment 根本不认识这个设备。先重建一次（重订广播、重扫 deviceList），再开预览。
-        if (uvcFragment()?.opened() != true) rebuildUvcFragment()
+        // 新引擎的 USBMonitor 从 App 启动起就常驻监听，插上设备会自动枚举；只有页面丢失时才需要重建。
+        // 旧逻辑「没出帧就重建」会在授权弹窗还没点确定时把旧 Fragment/旧 Monitor 销毁重建，
+        // 授权广播和重开交错，是连接瞬间闪退的来源之一。
+        if (uvcFragment() == null) rebuildUvcFragment()
         if (uvcFragment() == null) {
             // 重建把页面弄丢了（极少数 ROM 上 replace 容器会失败）→ 退回系统相机通道，别把画面彻底搞没
             appendLog("UVC 页面没挂上，先退回系统相机通道")
@@ -2641,17 +2648,31 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val want = prefs.camWidth to prefs.camHeight
         val wantFmt = prefs.uvcFormat
         val sizes = f.supportedSizes(wantFmt)
-        val target = if (want.first > 0 && want.second > 0) want else CameraModes.pickAuto(sizes)
+        var target = if (want.first > 0 && want.second > 0) want else CameraModes.pickAuto(sizes)
         if (target == null) {
             appendLog("相机没报可用尺寸，先按当前模式跑")
             return
         }
         if (sizes.isNotEmpty() && !sizes.contains(target)) {
-            appendLog(
-                "相机在 ${UvcFormats.modeShort(wantFmt)} 下不支持 ${target.first}×${target.second}，可用：" +
-                    sizes.joinToString("、") { "${it.first}×${it.second}" }
-            )
-            return
+            // 之前切换时存下的分辨率在当前格式下不被相机支持（例如上一次闪退前留下的 1920×1080）：
+            // 直接清回自动，避免每次插上相机都拿一个非法尺寸去启动而反复失败/闪退。
+            val auto = CameraModes.pickAuto(sizes)
+            if ((want.first > 0 || want.second > 0) && auto != null) {
+                appendLog(
+                    "相机在 ${UvcFormats.modeShort(wantFmt)} 下不支持 ${target.first}×${target.second}，已改回自动（${auto.first}×${auto.second}）"
+                )
+                prefs.camWidth = 0
+                prefs.camHeight = 0
+                overlayState.camSelW = 0
+                overlayState.camSelH = 0
+                target = auto
+            } else {
+                appendLog(
+                    "相机在 ${UvcFormats.modeShort(wantFmt)} 下不支持 ${target.first}×${target.second}，可用：" +
+                        sizes.joinToString("、") { "${it.first}×${it.second}" }
+                )
+                return
+            }
         }
         val cur = f.currentSize()
         val fmtOk = f.formatSatisfied(wantFmt)

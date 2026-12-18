@@ -75,9 +75,9 @@ class UvcFormatsTest {
             listOf(1920 to 1080),
             UvcFormats.sizeCandidates(1920, 1080, mjpegSizes),
         )
-        // 描述符没解析出列表时，按请求尺寸直接试
+        // 描述符没解析出列表时，先试请求尺寸，再给 640×480 / 320×240 两档保底
         assertEquals(
-            listOf(800 to 600),
+            listOf(800 to 600, 640 to 480, 320 to 240),
             UvcFormats.sizeCandidates(800, 600, emptyList()),
         )
     }
@@ -99,9 +99,9 @@ class UvcFormatsTest {
             listOf(1280 to 720),
             UvcFormats.sizeCandidates(0, 0, listOf(1920 to 1080, 1280 to 720)),
         )
-        // 完全没列表 → 兜底 640×480
+        // 完全没列表 → 兜底 640×480，再留 320×240 最后一档
         assertEquals(
-            listOf(640 to 480),
+            listOf(640 to 480, 320 to 240),
             UvcFormats.sizeCandidates(0, 0, emptyList()),
         )
     }

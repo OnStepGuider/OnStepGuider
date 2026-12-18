@@ -2162,21 +2162,23 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 )
             }
 
-            SectionHeader(title = "连续间隔拍摄", subtitle = "最小间隔 2 秒，避免相机写入堵塞")
-            BeichenSwitchRow(
-                title = "启用连续拍摄模式",
-                subtitle = "开启后点击下方「开始连续拍摄」或定时到点时按间隔持续拍摄",
-                checked = burstEnabled,
-                onCheckedChange = { burstEnabled = it },
-            )
             KeypadValueField(
                 label = "连拍间隔（秒，≥ 2）",
                 value = burstGapInput,
                 unit = "s",
                 onClick = {
-                    keypadReq = KeypadReq("连拍间隔（秒）", burstGapInput) {
-                        burstGapInput = it
-                        savePrefs()
+                    keypadReq = KeypadReq("连拍间隔（秒）", burstGapInput) { raw ->
+                        val v = raw.trim().toDoubleOrNull()
+                        if (v == null || v < MIN_BURST_GAP_SEC) {
+                            androidx.appcompat.app.AlertDialog.Builder(requireContext())
+                                .setTitle("连拍间隔")
+                                .setMessage("真的不可以啊，缓存压力山大")
+                                .setPositiveButton("知道了", null)
+                                .showWithMountStop()
+                        } else {
+                            burstGapInput = raw
+                            savePrefs()
+                        }
                     }
                 },
             )

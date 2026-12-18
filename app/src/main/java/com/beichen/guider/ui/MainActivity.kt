@@ -64,6 +64,8 @@ import com.beichen.guider.guide.GuideEngine
 import com.beichen.guider.guide.GuideSample
 import com.beichen.guider.guide.GuideServer
 import com.beichen.guider.guide.GuideState
+import com.beichen.guider.guide.parseAssistantReport
+import com.beichen.guider.guide.toJson
 import com.beichen.guider.guide.Star
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.onstep.MountCmd
@@ -74,6 +76,7 @@ import com.beichen.guider.util.Prefs
 import com.beichen.guider.util.ScreenInfo
 import com.beichen.guider.util.moveGearLabel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -4257,6 +4260,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun updateGuideState(st: GuideState) {
         val p = BeichenThemeState.currentPalette()
+        if (st != GuideState.ASSISTANT) {
+            assistantTickerJob?.cancel()
+            assistantTickerJob = null
+        }
         when (st) {
             GuideState.IDLE -> {
                 b.btnGuide.text = "开始导星"
@@ -4283,8 +4290,16 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
             GuideState.ASSISTANT -> {
                 b.btnGuide.text = "停止测量"
-                b.tvState.text = "助手测量中…"
+                b.tvState.text = assistantStateText()
                 b.tvState.setTextColor(p.accent.toAndroidInt())
+                if (assistantTickerJob?.isActive != true) {
+                    assistantTickerJob = lifecycleScope.launch {
+                        while (isActive && engine.state == GuideState.ASSISTANT) {
+                            b.tvState.text = assistantStateText()
+                            delay(200)
+                        }
+                    }
+                }
             }
             GuideState.STAR_LOST -> {
                 b.btnGuide.text = "停止导星"
@@ -4318,6 +4333,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private var lastGuideState: GuideState = GuideState.IDLE
+    private var assistantTickerJob: Job? = null
+
+    private fun assistantStateText(): String {
+        val remain = engine.assistantRemainingSec.coerceAtLeast(0)
+        return if (remain > 0) "助手测量中 剩余 ${remain}s" else "助手测量中…"
+    }
 
     /** 误差栏基准字号（横竖屏/字体缩放各不同）；校准进度那行改用小字避免省略号 */
     private var rmsBaseSize = 19f
@@ -5240,7 +5261,26 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             toast("没有相机画面，助手测不了星点")
             return
         }
-        AlertDialog.Builder(this)
+        var choiceDialog: AlertDialog? = null
+        val lastBtn = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "上一次导星助手数据"
+            isAllCaps = false
+            setOnClickListener {
+                choiceDialog?.dismiss()
+                val last = parseAssistantReport(prefs.lastAssistantReport)
+                if (last == null) toast("还没有保存的导星助手数据") else showAssistantReport(last)
+            }
+        }
+        val lastBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(4), dp(24), 0)
+            addView(lastBtn, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        val dlg = AlertDialog.Builder(this)
             .setTitle("导星助手")
             .setMessage(
                 "会做三件事：\n" +
@@ -5250,17 +5290,25 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     "最后给一套建议参数，可以一键写进设置。\n\n" +
                     "测量期间不要碰赤道仪，视野里最好只有这一颗目标星。"
             )
+            .setView(lastBox)
             .setPositiveButton("60 秒（推荐）") { _, _ -> runAssistant(60) }
             .setNeutralButton("30 秒（快测）") { _, _ -> runAssistant(30) }
             .setNegativeButton("120 秒（更准）") { _, _ -> runAssistant(120) }
-            .showWithMountStop()
+            .create()
+        choiceDialog = dlg
+        dlg.showWithMountStop()
     }
 
     private fun runAssistant(seconds: Int) {
         appendLog("导星助手开始，${seconds}s")
         engine.startAssistant(seconds) { report ->
             runOnUiThread {
-                if (report == null) toast("助手没有测到有效数据，看日志") else showAssistantReport(report)
+                if (report == null) {
+                    toast("助手没有测到有效数据，看日志")
+                } else {
+                    prefs.lastAssistantReport = report.toJson()
+                    showAssistantReport(report)
+                }
             }
         }
     }

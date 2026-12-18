@@ -19,7 +19,7 @@ import com.beichen.guider.ui.theme.Beichen
 
 internal enum class GuideStep { CAMERA, MOUNT, STAR, START, ACTIVE }
 internal enum class GuideEntry(val label: String) {
-    INTRO("新手引导"), CAMERA("选择相机"), MOUNT("连接赤道仪"), START("开始导星")
+    INTRO("使用引导"), CAMERA("选择相机"), MOUNT("连接赤道仪"), START("开始导星")
 }
 
 internal data class GuideIntro(
@@ -99,7 +99,7 @@ internal fun GuideIntroBody(status: GuideIntro, onAction: () -> Unit, onDemo: ()
                 Text(status.instruction, fontSize = 13.sp, lineHeight = 20.sp, color = c.textSecondary)
             }
             Text(if (status.demo) "当前为演示模式。可在「设置 → 显示」关闭。"
-                else "引导可随时关闭，之后从「工具中心 → 新手引导」继续。", color = c.textMuted, fontSize = 12.sp)
+                else "引导可随时关闭，之后从「工具中心 → 使用引导」继续。", color = c.textMuted, fontSize = 12.sp)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {

@@ -172,8 +172,8 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     private enum class NavTab(val label: String, val icon: ImageVector) {
         SITE_STATUS("站点", Icons.Rounded.MyLocation),
         MERIDIAN_LIMITS("限位", Icons.Rounded.SyncAlt),
-        HOME_PARK("停放", Icons.Rounded.Home),
-        FOCUSER_ROTATOR("配件", Icons.Rounded.CenterFocusStrong),
+        HOME_PARK("停放/零位", Icons.Rounded.Home),
+        FOCUSER_ROTATOR("调焦/旋转", Icons.Rounded.CenterFocusStrong),
     }
 
     private val embedded: Boolean
@@ -1202,7 +1202,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 )
                 IconChipButton(
                     icon = Icons.Rounded.Settings,
-                    contentDescription = "赤道仪高级设置（站点/限位/停放/配件）",
+                    contentDescription = "赤道仪高级设置（站点/限位/停放与零位/调焦与旋转）",
                     active = settingsSheetOpen,
                     size = 34.dp,
                     onClick = { settingsSheetOpen = true },
@@ -1395,7 +1395,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    // ------------------------------------------------------------------ 二级高级设置抽屉（完整保留 站点/限位/停放/配件）
+    // ------------------------------------------------------------------ 二级高级设置抽屉（完整保留 站点/限位/停放与零位/调焦与旋转）
 
     @Composable
     private fun MountAdvancedSettingsSheetBody() {
@@ -1543,29 +1543,6 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                                             )
                                         }
                                     }
-                                }
-
-                                BeichenCard(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    padding = PaddingValues(14.dp),
-                                ) {
-                                    SectionHeader(
-                                        title = "GOTO 速度",
-                                        trailing = {
-                                            Text(
-                                                text = speedNote,
-                                                color = c.textMuted,
-                                                style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
-                                            )
-                                        },
-                                    )
-                                    Spacer(Modifier.height(10.dp))
-                                    BeichenSegmentedControl(
-                                        items = listOf("最快", "较快", "默认", "较慢", "最慢"),
-                                        selectedIndex = (speedPreset - 1).coerceIn(-1, 4),
-                                        onSelect = { idx -> setSpeed((idx + 1).toString()) },
-                                        height = 38.dp,
-                                    )
                                 }
                             }
 

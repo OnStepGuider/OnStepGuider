@@ -679,7 +679,7 @@ fun MainConsoleOverlayHost(
 
             BeichenSideSheet(
                 visible = state.introOpen,
-                title = "新手引导 · 首次导星",
+                title = "使用引导 · 首次导星",
                 width = 430.dp,
                 onDismiss = { state.introOpen = false },
             ) {
@@ -1377,9 +1377,6 @@ private fun MainSettingsSheetBody(
                                     cb = algoCb,
                                 )
                             }
-                            SectionHeader(title = "导星方向与高级")
-                            ChoiceRow("DEC 方向", decModeNames, state.decGuideMode) { state.decGuideMode = it }
-
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 KeypadValueField(
                                     label = "Dec 空程",
@@ -2798,7 +2795,7 @@ private fun AlgoPickerDialog(
             "低通" to "一阶低通滤波，抑制高频误差",
             "低通2" to "二阶低通滤波，响应更平滑",
             "抵抗切换" to "抑制反复换向，抗赤纬空程（DEC 推荐）",
-            "预测PEC" to "实时学习蜗轮周期误差并提前预测修正",
+            "预测PEC（DEC极少甚至不使用）" to "实时学习蜗轮周期误差并提前预测修正",
             "ZFilter" to "等效曝光低通滤波，适合长曝光导星",
         )
     }

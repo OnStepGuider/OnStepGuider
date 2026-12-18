@@ -15,6 +15,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
+import org.json.JSONObject
 
 enum class GuideState { IDLE, ACQUIRING, CALIBRATING, GUIDING, STAR_LOST, ASSISTANT, ERROR }
 
@@ -80,6 +81,47 @@ data class AssistantReport(
     val raDriftArcMin: Double get() = raDriftPxPerMin * pixelScale
     val decDriftArcMin: Double get() = decDriftPxPerMin * pixelScale
     val totalRmsPx: Double get() = sqrt(raRmsPx * raRmsPx + decRmsPx * decRmsPx)
+}
+
+/** 导星助手报告 JSON 编解码：用于保存/回看「上一次导星助手数据」。 */
+fun AssistantReport.toJson(): String = JSONObject().apply {
+    put("durationSec", durationSec)
+    put("samples", samples)
+    put("raDriftPxPerMin", raDriftPxPerMin)
+    put("decDriftPxPerMin", decDriftPxPerMin)
+    put("raRmsPx", raRmsPx)
+    put("decRmsPx", decRmsPx)
+    put("meanSnr", meanSnr)
+    put("backlashMs", backlashMs)
+    put("backlashPx", backlashPx)
+    put("raMinMove", raMinMove)
+    put("decMinMove", decMinMove)
+    put("raAggr", raAggr)
+    put("decAggr", decAggr)
+    put("pixelScale", pixelScale)
+}.toString()
+
+fun parseAssistantReport(raw: String?): AssistantReport? {
+    if (raw.isNullOrBlank()) return null
+    return runCatching {
+        val o = JSONObject(raw)
+        AssistantReport(
+            durationSec = o.getInt("durationSec"),
+            samples = o.getInt("samples"),
+            raDriftPxPerMin = o.getDouble("raDriftPxPerMin"),
+            decDriftPxPerMin = o.getDouble("decDriftPxPerMin"),
+            raRmsPx = o.getDouble("raRmsPx"),
+            decRmsPx = o.getDouble("decRmsPx"),
+            meanSnr = o.getDouble("meanSnr"),
+            backlashMs = o.getInt("backlashMs"),
+            backlashPx = o.getDouble("backlashPx"),
+            raMinMove = o.getDouble("raMinMove"),
+            decMinMove = o.getDouble("decMinMove"),
+            raAggr = o.getDouble("raAggr"),
+            decAggr = o.getDouble("decAggr"),
+            pixelScale = o.getDouble("pixelScale"),
+        )
+    }.getOrNull()
 }
 
 data class GuideSample(
@@ -219,6 +261,11 @@ class GuideEngine(
 
     @Volatile
     var state: GuideState = GuideState.IDLE
+        private set
+
+    /** 导星助手剩余秒数（供顶栏状态实时显示倒计时） */
+    @Volatile
+    var assistantRemainingSec: Int = 0
         private set
 
     /** 校准结果：每毫秒推进的像素向量（西向 / 北向） */
@@ -1460,6 +1507,7 @@ class GuideEngine(
         job = scope.launch(Dispatchers.Default) {
             try {
                 FrameHub.consumerActive = true
+                assistantRemainingSec = seconds
                 setState(GuideState.ASSISTANT)
                 refreshGuideRate()
                 syncDetectorParams()
@@ -1484,6 +1532,8 @@ class GuideEngine(
                 // 会每帧都误报「相机没有新帧」，导致采样数远低于实际。
                 val assistantFrameWaitMs = max(2500L, prefs.exposureMs.toLong() + 1200L)
                 while (System.currentTimeMillis() - t0 < seconds * 1000L && isActive) {
+                    assistantRemainingSec = ((seconds * 1000L - (System.currentTimeMillis() - t0)) / 1000L)
+                        .toInt().coerceIn(0, seconds)
                     val frame = awaitFrame(lastSeq, assistantFrameWaitMs)
                     if (frame == null) { delay(300); continue }
                     lastSeq = frame.seq
@@ -1575,6 +1625,7 @@ class GuideEngine(
                 setState(GuideState.ERROR)
                 onFinish(null)
             } finally {
+                assistantRemainingSec = 0
                 FrameHub.consumerActive = false
             }
         }

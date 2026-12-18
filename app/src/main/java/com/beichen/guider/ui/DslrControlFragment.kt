@@ -2135,8 +2135,16 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     value = delayClockInput.ifEmpty { "22:00" },
                     modifier = Modifier.weight(1f),
                     onClick = {
-                        keypadReq = KeypadReq("定时时刻 (HH:mm)", delayClockInput, allowDecimal = false, extraSymbol = ":") {
-                            delayClockInput = it
+                        keypadReq = KeypadReq("定时时刻 (HH:mm)", delayClockInput, allowDecimal = false, extraSymbol = ":") { raw ->
+                            if (parseClock(raw) == null) {
+                                androidx.appcompat.app.AlertDialog.Builder(requireContext())
+                                    .setTitle("定时时刻")
+                                    .setMessage("你也认为时间管理局的人都退休了?")
+                                    .setPositiveButton("知道了", null)
+                                    .showWithMountStop()
+                            } else {
+                                delayClockInput = raw
+                            }
                         }
                     },
                 )
@@ -2187,9 +2195,18 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 value = if (burstTargetInput == "0") "不限" else burstTargetInput,
                 unit = "张",
                 onClick = {
-                    keypadReq = KeypadReq("拍照张数（0 = 不限）", burstTargetInput) {
-                        burstTargetInput = (it.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0).toString()
-                        savePrefs()
+                    keypadReq = KeypadReq("拍照张数（0 = 不限）", burstTargetInput) { raw ->
+                        val count = raw.trim().toIntOrNull()
+                        if (count == null || count < 0) {
+                            androidx.appcompat.app.AlertDialog.Builder(requireContext())
+                                .setTitle("拍照张数")
+                                .setMessage("给你拍半张照片，你要不要吧？")
+                                .setPositiveButton("知道了", null)
+                                .showWithMountStop()
+                        } else {
+                            burstTargetInput = count.toString()
+                            savePrefs()
+                        }
                     }
                 },
             )

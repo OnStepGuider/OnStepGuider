@@ -1367,7 +1367,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 // 0) 太阳观测安全声明为全局锁定窗：只能点「取消/我已知晓」，返回键一律吞掉
-                if (solarWarningDialogShowing) return
+                if (solarWarningDialogShowing || siteCheckDialogShowing) return
                 // 1) 优先关闭主控台抽屉/弹窗
                 if (closeMainOverlaysIfOpen()) return
                 // 2) 其次关闭当前嵌入页内部浮层（指令日志抽屉 / 星图搜索与图层抽屉 / 选中目标卡）
@@ -2794,6 +2794,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var solarWarnShownForConnection = false
     /** 太阳观测声明弹窗是否正在显示（全局锁定：返回键不可关闭） */
     private var solarWarningDialogShowing = false
+    /** 时间/坐标核对弹窗是否正在显示（全局锁定：返回键不可关闭，只能点底部两个按钮） */
+    private var siteCheckDialogShowing = false
     /** 定位权限申请下来后是否要继续做一键同步 */
     private var siteSyncAfterPermission = false
 
@@ -2906,7 +2908,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setMessage(msg)
             .setNeutralButton("不校准，我已知", null)
             .setPositiveButton("一键定位同步", null)
+            // 全局锁定：点外部、按返回键都不能取消，只能点底部两个按钮
+            .setCancelable(false)
             .create()
+        siteCheckDialogShowing = true
+        dlg.setOnDismissListener { siteCheckDialogShowing = false }
         dlg.setOnShowListener {
             dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 dlg.dismiss()

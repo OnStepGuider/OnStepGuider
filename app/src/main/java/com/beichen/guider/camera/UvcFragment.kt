@@ -552,7 +552,19 @@ class UvcFragment : Fragment() {
         val holder = surfaceView?.holder ?: return false
         if (!surfaceReady) return false
         var needStop = previewing
-        for ((idx, fmt) in UvcFormats.frameTryOrder(mode).withIndex()) {
+        val baseOrder = UvcFormats.frameTryOrder(mode)
+        // 用户明确指定了分辨率（如默认 1920×1080）时，优先尝试「精确支持这一档」的格式：
+        // 否则自动模式下 MJPEG 先挑了个面积接近的 1280×720 并启动成功，就永远轮不到
+        // 能出 1920×1080 的 YUYV，用户选的默认分辨率被悄悄降档。
+        val ordered = if (w > 0 && h > 0) {
+            baseOrder.sortedByDescending { fmt ->
+                val sup = if (fmt == UvcFormats.FRAME_MJPEG) sizesMjpeg else sizesYuyv
+                sup.contains(w to h)
+            }
+        } else {
+            baseOrder
+        }
+        for ((idx, fmt) in ordered.withIndex()) {
             if (idx > 0 && !UvcFormats.allowsFallback(mode)) continue
             val supported = if (fmt == UvcFormats.FRAME_MJPEG) sizesMjpeg else sizesYuyv
             val candidates = UvcFormats.sizeCandidates(w, h, supported)
@@ -581,7 +593,7 @@ class UvcFragment : Fragment() {
                     vOpened = true
                     previewing = true
                     acceptFrames = true
-                    if (fmt != UvcFormats.frameTryOrder(mode).first() && mode != UvcFormats.AUTO) {
+                    if (fmt != baseOrder.first() && mode != UvcFormats.AUTO) {
                         notifyUi("${UvcFormats.modeShort(mode)} 不可用，已自动回退到 ${UvcFormats.formatLabel(fmt)}")
                     }
                     return true

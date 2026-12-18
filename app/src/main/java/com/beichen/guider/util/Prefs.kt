@@ -205,20 +205,50 @@ class Prefs(context: Context) {
     /**
      * 相机预览分辨率；0×0 = 自动（在 640×480 以内挑最合适的那一档）。
      *
-     * 为什么卡在 640×480：USB2 的 UVC 摄像头在 1920×1080 上几乎必然掉帧 + 加重压缩，
-     * 导星只要几十个像素的星点，分辨率越大越吃亏（见 UvcFragment 里的说明）。
+     * V1.5.15 起默认 1920×1080（用户明确要求默认大分辨率），不再默认自动；
+     * 如果相机在当前传输格式下不支持 1920×1080，applyCamSize 会自动回退到自动档。
      */
     var camWidth: Int
-        get() = sp.getInt("cam_w", 0).coerceIn(0, 4096)
+        get() = sp.getInt("cam_w", DEFAULT_UVC_WIDTH).coerceIn(0, 4096)
         set(v) = sp.edit().putInt("cam_w", v.coerceIn(0, 4096)).apply()
 
     var camHeight: Int
-        get() = sp.getInt("cam_h", 0).coerceIn(0, 4096)
+        get() = sp.getInt("cam_h", DEFAULT_UVC_HEIGHT).coerceIn(0, 4096)
         set(v) = sp.edit().putInt("cam_h", v.coerceIn(0, 4096)).apply()
+
+    /**
+     * 老版本存下来的「自动（0×0）」一次性迁移到默认 1920×1080。
+     * 只跑一次（uvc_default_1080_v1 标记），之后用户再手动选「自动」不会被覆盖。
+     */
+    fun ensureUvcDefault1080() {
+        if (sp.getBoolean(KEY_UVC_DEFAULT_1080, false)) return
+        val w = sp.getInt("cam_w", DEFAULT_UVC_WIDTH)
+        val h = sp.getInt("cam_h", DEFAULT_UVC_HEIGHT)
+        val ed = sp.edit().putBoolean(KEY_UVC_DEFAULT_1080, true)
+        if (w <= 0 || h <= 0) {
+            val oldFp = calibrationFingerprint()
+            ed.putInt("cam_w", DEFAULT_UVC_WIDTH).putInt("cam_h", DEFAULT_UVC_HEIGHT)
+            ed.apply()
+            // 分辨率写入指纹：把旧校准记录里的指纹前缀同步成新值，避免升级时白丢一次校准
+            val rec = calibrationRecord
+            if (rec.isNotEmpty() && rec.startsWith("$oldFp,")) {
+                val newFp = calibrationFingerprint()
+                if (newFp != oldFp) calibrationRecord = newFp + rec.substring(oldFp.length)
+            }
+            return
+        }
+        ed.apply()
+    }
 
     /** 相机分辨率标签（设置页显示用） */
     fun camModeText(): String =
         if (camWidth <= 0 || camHeight <= 0) "自动（≤640×480）" else "${camWidth}×${camHeight}"
+
+    companion object {
+        const val DEFAULT_UVC_WIDTH = 1920
+        const val DEFAULT_UVC_HEIGHT = 1080
+        private const val KEY_UVC_DEFAULT_1080 = "uvc_default_1080_v1"
+    }
 
     /**
      * UVC 传输格式（仅 UVC 免驱模式）：0 = 自动（MJPEG 优先，失败回退 YUYV，保持旧行为）、

@@ -654,6 +654,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         setContentView(b.root)
         b.previewBox.clipToOutline = true
         prefs = Prefs(this)
+        // V1.5.15：UVC 默认分辨率 1920×1080（老版本存的「自动 0×0」一次性迁移过来）
+        prefs.ensureUvcDefault1080()
         // 限位全局告警：初始化并启动后台 :GU 轮询（限位错误码 1/2/6 会拉起全屏锁定页）
         com.beichen.guider.ui.LimitAlarm.init(this)
         com.beichen.guider.ui.LimitAlarm.startPolling(Core.client, lifecycleScope)
@@ -824,6 +826,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         UvcFragment.onCameraStateChanged = { opened, msg ->
             runOnUiThread {
+                // 分辨率窗口只属于 UVC：相机断开/切换时复位「本次连接是否已自动弹窗」
+                if (!opened) uvcResWindowPrompted = false
                 if (!opened) {
                     b.tvCameraHint.visibility = View.VISIBLE
                     // 相机没了：清掉过期的星点图/锁定点，靶心回画面中心
@@ -833,6 +837,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     b.starImage.updateInfo("", false)
                 }
                 if (msg != null) appendLog("相机：$msg")
+                // UVC 真正出首帧（已连接并开始传输）后，主动弹一次「设置分辨率」窗口；
+                // 只有接入 UVC 相机才走这里，系统相机/天文 SDK/演示模式都不会出现该窗口。
+                if (opened && msg?.startsWith("UVC 首帧") == true && useUvc && !uvcResWindowPrompted) {
+                    uvcResWindowPrompted = true
+                    b.root.postDelayed({
+                        if (!isFinishing && !isDestroyed && useUvc && !prefs.demoMode &&
+                            FrameHub.isCameraFresh() && uvcFragment() != null
+                        ) {
+                            showUvcResolutionWindow(auto = true)
+                        }
+                    }, 500L)
+                }
                 updateButtons()
             }
         }
@@ -2631,6 +2647,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** AUSBC 切分辨率是 500ms 异步重开；这段时间内重复下发会并发 close/open 导致 native 闪退 */
     private var lastCamSizeApplyMs = 0L
+    /** 本次 UVC 连接是否已自动弹过分辨率窗口（断开/切换相机时复位） */
+    private var uvcResWindowPrompted = false
+    /** 相机描述符没报出尺寸列表时，分辨率窗口里给的常用档位兜底 */
+    private val fallbackUvcSizes = listOf(
+        1920 to 1080, 1280 to 720, 1024 to 768, 640 to 480, 320 to 240,
+    )
     /** 冷却期内用户又选了新尺寸：延迟补下发用 */
     private val pendingSizeApply = Runnable {
         if (!isDestroyed && !isFinishing) applyCamSize(force = true)
@@ -2707,32 +2729,64 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     /**
-     * 画面左下角「640×480」分辨率胶囊：点一下直接选分辨率，选中即生效。
-     * 复用参数页同一套 applyCamSize()，不再需要先进设置页找「UVC 相机分辨率」。
+     * 画面左下角「分辨率」胶囊入口（仅 UVC 相机连接时可见）→ 打开统一的 UVC 分辨率窗口。
      */
-    private fun showResolutionQuickPicker() {
-        val f = uvcFragment()
-        if (f == null) {
-            toast("相机还没连接，先接上 UVC 相机")
+    private fun showResolutionQuickPicker() = showUvcResolutionWindow(auto = false)
+
+    /**
+     * 「UVC 相机分辨率」窗口：直接点选分辨率，选中立即生效（不用进设置页）。
+     *
+     * 使用条件：只有接入 UVC 相机（useUvc 且 UVC 页面存在）时才能打开/自动弹出；
+     * 系统相机、天文 SDK、演示模式都不会出现。窗口列出当前传输格式下相机报告的分辨率
+     * （从高到低，1920×1080 默认在最上面），并带「传输格式」按钮切 MJPEG / YUYV / 自动。
+     *
+     * @param auto=true 为 UVC 首次出帧后自动弹出（每次连接弹一次）。
+     */
+    private fun showUvcResolutionWindow(auto: Boolean = false) {
+        if (!useUvc || prefs.demoMode) {
+            if (!auto) toast("分辨率窗口仅支持 UVC 相机，请先接入 UVC 相机")
             return
         }
-        val sizes = runCatching { f.supportedSizes() }.getOrDefault(emptyList())
-        val options = mutableListOf<Pair<Int, Int>?>(null) // null = 自动（≤640×480）
-        options.addAll(sizes)
+        val f = uvcFragment()
+        if (f == null) {
+            if (!auto) toast("UVC 相机还没连接，先接上 UVC 相机")
+            return
+        }
+        val supported = runCatching { f.supportedSizes(prefs.uvcFormat) }.getOrDefault(emptyList())
+        val sizes = supported
+            .distinct()
+            .sortedWith(compareByDescending<Pair<Int, Int>> { it.first.toLong() * it.second })
+            .ifEmpty { fallbackUvcSizes }
+        val curSize = prefs.camWidth to prefs.camHeight
+        val actual = lastActualW to lastActualH
+        // 选项：相机支持的各档（高→低）+ 末尾「自动」（0×0）
+        val options: List<Pair<Int, Int>> = sizes + (0 to 0)
         val labels = options.map { sz ->
-            if (sz == null) "自动" else CameraModes.label(sz)
+            if (sz.first <= 0 || sz.second <= 0) {
+                "自动（≤640×480 挑最大档）"
+            } else {
+                val tag = when {
+                    actual.first > 0 && actual == sz -> "　✓ 当前画面"
+                    curSize == sz -> "　✓ 已选"
+                    else -> ""
+                }
+                CameraModes.label(sz) + tag
+            }
         }.toTypedArray()
-        val cur = prefs.camWidth to prefs.camHeight
-        val checked = options.indexOfFirst { sz -> sz != null && sz == cur }.let { if (it >= 0) it else 0 }
+        val checked = options.indexOf(curSize).let { if (it >= 0) it else 0 }
+        val actualText = if (actual.first > 0) "${actual.first}×${actual.second}" else "未出帧"
+        val fmtText = UvcFormats.formatLabel(f.currentFormat())
+        val msg = "当前画面 $actualText · $fmtText\n选择后立即切换；仅接入 UVC 相机时可用"
         AlertDialog.Builder(this)
-            .setTitle("相机分辨率 · ${UvcFormats.modeShort(prefs.uvcFormat)}")
+            .setTitle("UVC 相机分辨率 · ${UvcFormats.modeShort(prefs.uvcFormat)}")
+            .setMessage(msg)
             .setSingleChoiceItems(labels, checked) { d, which ->
                 d.dismiss()
-                val sz = options[which]
-                applyResolutionNow(sz?.first ?: 0, sz?.second ?: 0)
+                val sz = options.getOrNull(which) ?: (0 to 0)
+                applyResolutionNow(sz.first, sz.second)
             }
             .setNeutralButton("传输格式") { _, _ -> showUvcFormatQuickPicker() }
-            .setNegativeButton("取消", null)
+            .setNegativeButton("关闭", null)
             .showWithMountStop()
     }
 
@@ -2789,6 +2843,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             } else {
                 applyCamSize(force = true)
             }
+        } else if (w > 0 && h > 0 && (lastActualW != w || lastActualH != h)) {
+            // 设置值没变但实际画面不是这一档（相机降档/启动没按请求来）：重新下发一次
+            appendLog("实际画面 ${lastActualW}×${lastActualH}，重新下发 ${w}×${h}")
+            applyCamSize(force = true)
         } else {
             appendLog("相机分辨率未变（${w}×${h}）")
         }

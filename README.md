@@ -1,6 +1,6 @@
 # 地平线上（OnStepGuider）
 
-> 当前开发版本为 **V1.5.14**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
+> 当前开发版本为 **V1.5.15**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
 
 > **发版版本号约定（务必遵守）**：每次发版必须递增版本号，绝不能下一版还显示旧号。
 > 唯一版本号来源是 `app/build.gradle.kts` 里的 `versionName`（语义化 `MAJOR.MINOR.PATCH`）与
@@ -125,7 +125,7 @@
 
 ```text
 app/src/main/java/com/beichen/guider/
-├── camera/   UVC（libuvc 串行引擎，V1.5.13 起；V1.5.14 加固）、Camera2 相机取流、帧中转与渲染
+├── camera/   UVC（libuvc 串行引擎，V1.5.13 起；V1.5.14 加固；V1.5.15 默认 1080p + 分辨率窗口）、Camera2 相机取流、帧中转与渲染
 ├── guide/    星点检测、多星追踪、PHD2 导星算法、校准矩阵、监控视图与 GuideServer
 ├── link/     WiFi TCP / USB 串口 / 蓝牙 SPP / 蓝牙 BLE 与单反 USB PTP 链路
 ├── onstep/   OnStep LX200 协议指令集、历元岁差转换（Epoch）与客户端封装
@@ -148,6 +148,7 @@ app/src/main/java/com/beichen/guider/
 > - 工程路径请使用纯英文/数字目录（Windows 下 AGP 不支持含中文路径）。
 > - UVC 相机引擎（V1.5.13 起）：`UvcFragment` 直接驱动 libuvc 的 `USBMonitor` + `UVCCamera`，所有 native 开关/切分辨率/切格式操作都串行在一条专用线程上（替代 AUSBC `CameraClient` 的异步 close/open 重开模型），修复「连接 UVC 即闪退」「改分辨率瞬间闪退」；`libausbc 3.2.3` 仍作为原生库载体保留，其 POM 把 `libuvc` 标为 runtime，需在 `app/build.gradle.kts` 显式声明 `libuvc:3.2.3` 才能编译期可见。
 > - UVC 连接/切换加固（V1.5.14）：预览面改用 `SurfaceView`（surface 销毁前同步停流，避免 native 持有失效窗口）；ui 启动不再重复重建 `UvcFragment`；`getSupportedSizeList()` 前先调 `getSupportedSize()` 拿到描述符尺寸表；切分辨率/格式失败不再自动 destroy+重开；保存的分辨率若在当前格式下不支持会自动回退「自动（≤640×480）」。
+> - **UVC 默认 1920×1080 + 分辨率窗口（V1.5.15）**：首次安装/升级后默认分辨率 1920×1080（旧版「自动 0×0」一次性迁移，校准指纹同步不丢校准）；接入 UVC 相机真正出首帧后自动弹出「UVC 相机分辨率」窗口（每次连接弹一次），列出相机支持的各档（高→低）并可直接切换分辨率与传输格式，选中立即生效；画面左下角「分辨率」胶囊仍可随时再次打开。该窗口仅在接入 UVC 相机时存在/弹出，系统相机、天文 SDK 与演示模式不可用；相机不支持 1920×1080 时仍会自动回退到自动档。
 > - **UVC 传输格式可选**：设置 → 光学 → 「UVC 相机画面」或画面左下角分辨率胶囊 →「传输格式」，可选 自动（MJPEG 优先、失败回退 YUYV）/ MJPEG（压缩、省带宽）/ YUYV（未压缩、星点质心更稳），启动识别/旋转时会自动回退到可选格式并提示。
 > - UVC 相机依赖固定在 `AUSBC 3.2.3`（`libausbc` / `libuvc` / `libnative` 同步锁定，避免 JitPack 上 3.3.x 原生模块缺失问题）。
 > - 因 AUSBC 3.2.x 内部 `USBMonitor` 构造 `PendingIntent` 未附带 `FLAG_IMMUTABLE`，`targetSdk` 刻意保持 `30` 以确保 Android 12+ 侧载安装后 UVC 相机正常注册。

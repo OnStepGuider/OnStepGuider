@@ -80,6 +80,11 @@ class UvcFormatsTest {
             listOf(800 to 600, 640 to 480, 320 to 240),
             UvcFormats.sizeCandidates(800, 600, emptyList()),
         )
+        // V1.5.15 默认 1920×1080：列表缺失时也必须先试 1080p，再退 640×480 / 320×240
+        assertEquals(
+            listOf(1920 to 1080, 640 to 480, 320 to 240),
+            UvcFormats.sizeCandidates(1920, 1080, emptyList()),
+        )
     }
 
     @Test

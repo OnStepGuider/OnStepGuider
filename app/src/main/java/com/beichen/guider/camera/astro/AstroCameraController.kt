@@ -5,15 +5,22 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
 import android.util.Log
+import com.beichen.guider.camera.FrameGate
 import com.beichen.guider.camera.FrameHub
 
 /**
  * 统一天文导星相机控制器（ZWO ASI / Player One / ToupTek / QHY）：
  * - 负责 USB 枚举扫描、权限检查、UsbDeviceConnection 生命周期托管；
  * - 根据 [AstroVendorRegistry] 自动创建对应厂商驱动并将 8-bit 亮度帧直推 [FrameHub]；
- * - 支持在线调整真实硬件曝光（ms -> us）与增益，无需中断导星闭环。
+ * - 支持在线调整真实硬件曝光（ms -> us）与增益，无需中断导星闭环；
+ * - 作为 [FrameGate] 接入导星脉冲的「硬停采 → 脉冲 → 重启采集」时序：
+ *   ZWO / Player One / ToupTek 驱动实现了真停采（停流/停曝光 + 采集线程退出），
+ *   QHY 未实现时 stopCapture 返回 false，由 FrameHub 软闸门（暂停发布）兜底。
  */
-class AstroCameraController(private val appCtx: Context) {
+class AstroCameraController(private val appCtx: Context) : FrameGate {
+
+    override val label: String
+        get() = "天文相机${activeCaps?.vendor?.let { "（${it.shortTag}）" } ?: ""}"
 
     companion object {
         private const val TAG = "AstroCamCtrl"
@@ -153,7 +160,26 @@ class AstroCameraController(private val appCtx: Context) {
             Log.i(TAG, summary)
             onStateChanged?.invoke(true, caps, summary)
         }
+        // 硬停采闸门：QHY 驱动未实现停采/重启（stopCaptureHard 默认 false），注册也无害，
+        // 脉冲时上层会拿到 false 并退回软闸门
+        FrameHub.setFrameGate(this)
         return true
+    }
+
+    @Synchronized
+    override fun stopCapture(): Boolean {
+        val cam = activeCamera ?: return false
+        val ok = runCatching { cam.stopCaptureHard() }.getOrDefault(false)
+        Log.i(TAG, "pulse hard-stop ${if (ok) "OK" else "fallback(soft)"} (${activeCaps?.vendor?.shortTag ?: "?"})")
+        return ok
+    }
+
+    @Synchronized
+    override fun startCapture(): Boolean {
+        val cam = activeCamera ?: return false
+        val ok = runCatching { cam.startCaptureAfterPulse() }.getOrDefault(false)
+        Log.i(TAG, "pulse restart-capture ${if (ok) "OK" else "FAILED"} (${activeCaps?.vendor?.shortTag ?: "?"})")
+        return ok
     }
 
     @Synchronized
@@ -191,6 +217,8 @@ class AstroCameraController(private val appCtx: Context) {
     private fun closeInternal(notify: Boolean) {
         val hadCamera = activeCamera != null
         val cam = activeCamera
+        // 先注销本控制器的硬停采闸门，再关相机，避免导星侧在关设备过程中再发停采/重启
+        FrameHub.clearFrameGate(this)
         activeCamera = null
         activeDevice = null
         activeCaps = null

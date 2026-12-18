@@ -548,8 +548,9 @@ class GuideEngine(
         job?.cancel()
         job = null
         FrameHub.consumerActive = false
-        // 停止/取消可能落在脉冲暂停窗口里：一定要把帧发布恢复回来，否则相机画面/检星全被冻住
-        FrameHub.resumePublishing()
+        // 停止/取消可能落在脉冲暂停/硬停采窗口里：一定要把相机源重启采集 + 帧发布恢复回来，
+        // 否则画面/检星全被冻死（forceResume 会处理硬停采后的重启）
+        FrameHub.forceResume()
         starLost = false
         calibStatus = ""
         // 回执能力探测结果只在「本次连接/这台赤道仪」内有效，不能跨会话残留：
@@ -558,6 +559,7 @@ class GuideEngine(
         // stop() 是所有导星/校准会话的统一出口（startGuiding/startCalibration/手动停止/
         // onDestroy 都会调），在这里清零即可覆盖断线重连与换赤道仪场景。
         pulseAckMode = 0
+        pulseGateNoted = false
         setState(GuideState.IDLE)
     }
 
@@ -1051,15 +1053,26 @@ class GuideEngine(
         onMessage(text)
     }
 
+    /** 每个导星/校准/助手会话只提示一次本次脉冲走的停采方式（硬停采 / 软闸门） */
+    private var pulseGateNoted = false
+
+    private fun notePulseGate() {
+        if (pulseGateNoted) return
+        pulseGateNoted = true
+        onMessage("脉冲期间停采：${FrameHub.lastGateNote}")
+    }
+
     /**
-     * 按 PHD2 时序发一针校准脉冲：暂停发布新帧 → 发脉冲 → 等脉冲走完 + 机械稳定 → 恢复发布。
-     * 随后 measureStar 拿到的是脉冲结束后才开始曝光的新帧，不会量到拖影。
+     * 按 PHD2 时序发一针校准脉冲：硬停采（停流/停曝光并确认）→ 发脉冲 → 等脉冲走完 + 机械稳定 → 重启采集。
+     * 随后 measureStar 拿到的是重启后才开始曝光的新帧：既没有「在曝光进行中打脉冲」的拖影，
+     * 也不会量到停采前就卡在 SDK 缓冲里的旧帧。相机源不支持硬停采时由软件闸门（暂停发布）兜底。
      */
     private suspend fun pulsePaused(
         dir: Char, ms: Int, tag: String = "", settleMs: Int = prefs.settleMs
     ): Boolean {
         if (ms <= 0) return true
-        FrameHub.pausePublishing()
+        FrameHub.stopCaptureForPulse()
+        notePulseGate()
         return try {
             val t0 = System.currentTimeMillis()
             val ok = pulseCmd(dir, ms, tag)
@@ -1068,7 +1081,7 @@ class GuideEngine(
             if (ok && settleMs > 0) delay(settleMs.coerceIn(0, 2000).toLong())
             ok
         } finally {
-            FrameHub.resumePublishing()
+            FrameHub.restartCaptureAfterPulse()
         }
     }
 
@@ -1692,12 +1705,14 @@ class GuideEngine(
                     } else if (raMsInt == 0 && decMsInt == 0) {
                         pulseFail = 0
                     } else {
-                        // PHD2 的曝光/脉冲时序：一帧量完 → 出脉冲 → 下一帧曝光，脉冲绝不在曝光进行中打。
-                        // 先暂停发布新帧（相机照常收帧，但不更新 latest/seq），脉冲走完并等机械稳定后再恢复；
-                        // 恢复后重新取基准序号，下一帧一定是在脉冲结束后才开始曝光的新帧。
+                        // PHD2 的曝光/脉冲时序：一帧量完 → 停采 → 发脉冲 → 重启采集 → 下一帧曝光。
+                        // 支持硬停采的相机源在脉冲期间真正停流/停曝光（传感器不再曝光），脉冲走完并等机械
+                        // 稳定后才重启采集，重启前就曝光/缓冲的旧帧在驱动层丢弃；不支持硬停采的相机源退回
+                        // 软件闸门（暂停发布），恢复后重新取基准序号，下一帧必须是恢复之后的新帧。
                         var ackOk = true
                         val settling = prefs.settleMs.coerceIn(0, 1000).toLong()
-                        FrameHub.pausePublishing()
+                        FrameHub.stopCaptureForPulse()
+                        notePulseGate()
                         try {
                             val tPulse = System.currentTimeMillis()
                             if (raMsInt != 0) {
@@ -1726,9 +1741,9 @@ class GuideEngine(
                             if (remain > 0) delay(remain)
                             if (ackOk && settling > 0) delay(settling)
                         } finally {
-                            FrameHub.resumePublishing()
+                            FrameHub.restartCaptureAfterPulse()
                         }
-                        // 丢弃暂停期间可能过时的帧序号：下一帧必须是恢复发布之后的新帧
+                        // 丢弃暂停/停采期间可能过时的帧序号：下一帧必须是重启采集之后的新帧
                         lastSeq = FrameHub.latest?.seq ?: frame.seq
                         // 赤道仪连续不回脉冲 = 链路断了（USB 掉了/赤道仪断电）：继续空转只会越导越偏，
                         // PHD2 在这种情况下状态栏也会报 "PulseGuide command to mount has failed"
@@ -1820,7 +1835,7 @@ class GuideEngine(
                 onMessage("导星停止：${e.message}")
                 setState(GuideState.ERROR)
             } finally {
-                FrameHub.resumePublishing()
+                FrameHub.forceResume()
                 FrameHub.consumerActive = false
             }
         }
@@ -1959,7 +1974,7 @@ class GuideEngine(
                 onFinish(null)
             } finally {
                 assistantRemainingSec = 0
-                FrameHub.resumePublishing()
+                FrameHub.forceResume()
                 FrameHub.consumerActive = false
             }
         }

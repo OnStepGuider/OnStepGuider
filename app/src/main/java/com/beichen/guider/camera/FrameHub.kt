@@ -69,6 +69,109 @@ object FrameHub {
 
     fun resumePublishing() { publishPaused = false }
 
+    // ---------------- 硬停采/重启（PHD2：停采 → 脉冲 → 重启采集 → 丢旧帧）
+
+    /** 当前相机源注册的硬停采闸门；null = 只能走软件闸门（UVC / QHY / Camera2 等） */
+    @Volatile
+    var frameGate: FrameGate? = null
+        private set
+
+    /** 本次脉冲是否已确认硬停采（true 时 restartCaptureAfterPulse 必须重启相机源） */
+    @Volatile
+    private var captureStoppedForPulse: Boolean = false
+
+    /** 最近一次硬停采/重启的结果说明（诊断用：走了哪条路、有没有重启失败） */
+    @Volatile
+    var lastGateNote: String = ""
+        private set
+
+    /** 相机源启动采集成功后注册硬停采闸门（演示相机 / 天文 SDK 相机） */
+    fun setFrameGate(g: FrameGate) {
+        frameGate = g
+    }
+
+    /** 相机源关闭时注销；只清自己注册的那一个，避免误清新的相机源 */
+    fun clearFrameGate(g: FrameGate) {
+        if (frameGate === g) frameGate = null
+    }
+
+    /**
+     * 脉冲前停采：先关软件发布闸门（任何情况下都生效），再请相机源真正停采并确认。
+     *
+     * @return true = 已确认硬停采（传感器不再曝光，脉冲结束后会重启采集）；
+     *         false = 没有闸门或停采失败，脉冲期间由软件闸门兜底（不发布新帧）
+     */
+    @Synchronized
+    fun stopCaptureForPulse(): Boolean {
+        publishPaused = true
+        val g = frameGate
+        if (g == null) {
+            captureStoppedForPulse = false
+            lastGateNote = "软闸门（相机源未接硬停采）"
+            return false
+        }
+        val ok = runCatching { g.stopCapture() }.getOrDefault(false)
+        captureStoppedForPulse = ok
+        lastGateNote = if (ok) "硬停采已确认：${g.label}" else "软闸门（${g.label} 停采失败/不支持）"
+        return ok
+    }
+
+    /**
+     * 脉冲结束（含稳定等待）后重启采集并恢复发布。
+     * 之前若硬停采成功，这里会重启相机源；重启后到达的旧帧由相机源丢弃，发布闸门要等重启指令发出后才打开。
+     *
+     * @return true = 硬停采链路正常（无需重启，或重启成功）；false = 重启失败（已写进 [lastError]）
+     */
+    @Synchronized
+    fun restartCaptureAfterPulse(): Boolean {
+        val needRestart = captureStoppedForPulse
+        captureStoppedForPulse = false
+        var ok = true
+        if (needRestart) {
+            val g = frameGate
+            ok = g != null && runCatching { g.startCapture() }.getOrDefault(false)
+            if (!ok) {
+                val msg = "${g?.label ?: "相机"} 停采后重启采集失败，请检查 USB 线/供电（必要时重连相机）"
+                lastError = msg
+                lastGateNote = "重启失败：${g?.label ?: "相机"}"
+            } else {
+                lastGateNote = "已重启采集：${g?.label ?: "相机"}"
+            }
+        }
+        publishPaused = false
+        return ok
+    }
+
+    /**
+     * 强制回到「采集 + 发布」状态（导星停止/异常/切换页面兜底）：
+     * 不管当前是硬停采中还是软件暂停中，都必须把相机源拉回来并打开发布闸门，不能把画面冻死。
+     */
+    @Synchronized
+    fun forceResume() {
+        if (captureStoppedForPulse) {
+            restartCaptureAfterPulse()
+        }
+        captureStoppedForPulse = false
+        publishPaused = false
+    }
+
+    /** 单测用：清掉推送节流时间，让下一次 push 立刻生效 */
+    internal fun resetPushThrottleForTest() {
+        lastPushMs = 0L
+    }
+
+    /** 单测用：清掉闸门与暂停状态（不触碰相机源） */
+    internal fun resetGateStateForTest() {
+        frameGate = null
+        captureStoppedForPulse = false
+        publishPaused = false
+        lastPushMs = 0L
+        latest = null
+        lastFrameAt = 0
+        lastError = null
+        lastGateNote = ""
+    }
+
     @Volatile
     var lastFrameAt: Long = 0L
         private set

@@ -3,7 +3,9 @@ package com.beichen.guider.camera.astro
 import android.content.Context
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
+import android.os.SystemClock
 import android.util.Log
+import com.beichen.guider.camera.PulseCapture
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -29,6 +31,15 @@ class ToupTekGuideCamera : AstroGuideCamera {
 
     @Volatile
     private var currentExposureUs: Long = 1_000_000L
+
+    private var frameBufCap: Int = 640 * 480
+
+    /** 首次启动/硬停采后重启共用的回调与代次（见 [launchWorker]） */
+    private var frameSink: ((ByteArray, Int, Int, Double) -> Unit)? = null
+    private var errorSink: ((String) -> Unit)? = null
+
+    @Volatile
+    private var captureGen: Int = 0
 
     override val isOpen: Boolean get() = handle != 0L
     override val capabilities: AstroCameraCapabilities? get() = caps
@@ -108,25 +119,45 @@ class ToupTekGuideCamera : AstroGuideCamera {
             return false
         }
 
+        frameBufCap = (c.sensorWidth * c.sensorHeight).coerceAtLeast(640 * 480)
+        frameSink = onFrame
+        errorSink = onError
         running.set(true)
-        val bufCap = (c.sensorWidth * c.sensorHeight).coerceAtLeast(640 * 480)
+        launchWorker(++captureGen, freshAtMs = 0L)
+        return true
+    }
+
+    /**
+     * 按当前 ROI/曝光起一条采集线程（首次启动与硬停采后重启共用）。
+     * [freshAtMs] > 0 时，早于该时刻取回的帧一律当作「重启前就已经在曝光/缓冲」的旧帧丢弃。
+     */
+    private fun launchWorker(gen: Int, freshAtMs: Long) {
+        val h = handle
+        val onFrame = frameSink ?: return
+        val onError = errorSink ?: return
+        if (h == 0L) return
+        val bufCap = frameBufCap
+        fun active(): Boolean = running.get() && captureGen == gen && handle == h
         val worker = Thread({
             val rawBuf = ByteArray(bufCap)
             val dims = IntArray(2)
             var consecutiveTimeouts = 0
-            while (running.get() && handle == h) {
+            while (active()) {
                 val waitMs = ((currentExposureUs / 1000L) + 800L).coerceIn(500L, 4000L).toInt()
                 val n = try {
                     ToupcamGuideJni.nativeWaitGrey8(h, waitMs, rawBuf, dims)
                 } catch (t: Throwable) {
-                    if (running.get()) onError("ToupTek 取帧异常：${t.message}")
+                    if (active()) onError("ToupTek 取帧异常：${t.message}")
                     break
                 }
+                if (!active()) break
                 if (n > 0 && dims[0] > 0 && dims[1] > 0) {
                     consecutiveTimeouts = 0
+                    val arriveMs = SystemClock.elapsedRealtime()
+                    if (arriveMs < freshAtMs) continue  // 重启前就已曝光/缓冲的旧帧
                     // libtoupcam 已输出 8-bit 灰度帧（彩机自动去拜耳），仅对超大分辨率做 2x2 降采样
                     val conv = AstroFrameConverter.raw8ToLuma(rawBuf, dims[0], dims[1], isColor = false)
-                    if (conv.width > 0 && conv.height > 0) {
+                    if (active() && conv.width > 0 && conv.height > 0) {
                         onFrame(conv.luma, conv.width, conv.height, conv.lsbScale)
                     }
                 } else if (n == 0) {
@@ -136,7 +167,7 @@ class ToupTekGuideCamera : AstroGuideCamera {
                         consecutiveTimeouts = 0
                     }
                 } else {
-                    if (running.get()) {
+                    if (active()) {
                         onError("ToupTek 帧读取错误 ($n)")
                     }
                     break
@@ -147,6 +178,36 @@ class ToupTekGuideCamera : AstroGuideCamera {
             start()
         }
         captureThread = worker
+    }
+
+    /**
+     * 硬停采：Toupcam_Stop + 采集线程代次失效（旧线程返回后只会退出，不再回调 onFrame）。
+     */
+    @Synchronized
+    override fun stopCaptureHard(): Boolean {
+        val h = handle
+        if (h == 0L || frameSink == null || errorSink == null || !running.get()) return false
+        captureGen++
+        running.set(false)
+        runCatching { ToupcamGuideJni.nativeStop(h) }
+        val t = captureThread
+        captureThread = null
+        if (t != null && t !== Thread.currentThread()) runCatching { t.join(800) }
+        return true
+    }
+
+    /** 重启采集（硬停采成功后）：Toupcam_StartPullModeWithCallback + 新采集线程，重启窗口内的旧帧丢弃 */
+    @Synchronized
+    override fun startCaptureAfterPulse(): Boolean {
+        val h = handle
+        if (h == 0L || frameSink == null || errorSink == null || running.get()) return false
+        if (!ToupcamGuideJni.nativeStartPull(h)) {
+            errorSink?.invoke("ToupTek 重启拉流失败，请检查 USB 线/供电")
+            return false
+        }
+        val freshAt = SystemClock.elapsedRealtime() + PulseCapture.staleWindowMs(currentExposureUs)
+        running.set(true)
+        launchWorker(++captureGen, freshAtMs = freshAt)
         return true
     }
 
@@ -173,6 +234,7 @@ class ToupTekGuideCamera : AstroGuideCamera {
     }
 
     private fun stopCaptureThread() {
+        captureGen++
         running.set(false)
         val h = handle
         if (h != 0L) {
@@ -187,6 +249,8 @@ class ToupTekGuideCamera : AstroGuideCamera {
 
     override fun close() {
         stopCaptureThread()
+        frameSink = null
+        errorSink = null
         val h = handle
         handle = 0L
         caps = null

@@ -1,6 +1,7 @@
 package com.beichen.guider.demo
 
 import android.graphics.Bitmap
+import com.beichen.guider.camera.FrameGate
 import com.beichen.guider.camera.FrameHub
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -294,6 +295,22 @@ object DemoHarness {
         return bmp
     }
 
+    /** 演示相机的硬停采闸门：脉冲期间合成循环真的停采（不造帧/不推送/不刷新预览），重启后下一帧才是脉冲后新帧 */
+    @Volatile
+    private var capturePaused = false
+
+    private val demoGate = object : FrameGate {
+        override val label: String = "演示相机"
+        override fun stopCapture(): Boolean {
+            capturePaused = true
+            return true
+        }
+        override fun startCapture(): Boolean {
+            capturePaused = false
+            return true
+        }
+    }
+
     /**
      * 启动演示：每 250ms 造一帧塞进 FrameHub（和 UVC 走同一个入口），并把图像回调出去做预览。
      * 帧率定成 4fps 是故意的：导星本身就是 2 秒一帧，画得太快只会白烧 CPU。
@@ -303,15 +320,19 @@ object DemoHarness {
         // 但 running 还留着 true —— 这时必须重新起一条协程，否则画面就空白一片
         if (running && job?.isActive == true) return
         running = true
+        capturePaused = false
+        FrameHub.setFrameGate(demoGate)
         startedAt = System.currentTimeMillis()
         job = scope.launch(Dispatchers.Default) {
             val rnd = Random(2026)
             while (isActive) {
-                val t = System.currentTimeMillis() - startedAt
-                val frame = renderFrame(t, rnd)
-                FrameHub.push(frame, W, H)
-                val bmp = toBitmap(frame)
-                withContext(Dispatchers.Main) { onFrame(bmp) }
+                if (!capturePaused) {
+                    val t = System.currentTimeMillis() - startedAt
+                    val frame = renderFrame(t, rnd)
+                    FrameHub.push(frame, W, H)
+                    val bmp = toBitmap(frame)
+                    withContext(Dispatchers.Main) { onFrame(bmp) }
+                }
                 delay(250)
             }
         }
@@ -319,6 +340,8 @@ object DemoHarness {
 
     fun stop() {
         running = false
+        capturePaused = false
+        FrameHub.clearFrameGate(demoGate)
         job?.cancel()
         job = null
     }

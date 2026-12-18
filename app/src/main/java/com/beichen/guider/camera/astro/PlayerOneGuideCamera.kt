@@ -3,7 +3,9 @@ package com.beichen.guider.camera.astro
 import android.content.Context
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
+import android.os.SystemClock
 import android.util.Log
+import com.beichen.guider.camera.PulseCapture
 import com.playeroneastronomy.camera.ConfigValue
 import com.playeroneastronomy.camera.PlayerOneCamera
 import com.playeroneastronomy.camera.PlayerOneCameraSdk
@@ -44,6 +46,19 @@ class PlayerOneGuideCamera : AstroGuideCamera {
 
     @Volatile
     private var currentBin: Int = 1
+
+    @Volatile
+    private var activeRoiW: Int = 0
+
+    @Volatile
+    private var activeRoiH: Int = 0
+
+    /** 首次启动/硬停采后重启共用的回调与代次（见 [launchWorker]） */
+    private var frameSink: ((ByteArray, Int, Int, Double) -> Unit)? = null
+    private var errorSink: ((String) -> Unit)? = null
+
+    @Volatile
+    private var captureGen: Int = 0
 
     override val isOpen: Boolean get() = camera != null
     override val capabilities: AstroCameraCapabilities? get() = caps
@@ -155,56 +170,115 @@ class PlayerOneGuideCamera : AstroGuideCamera {
             }
 
             // false = 连续视频模式，低延迟持续出图
+            activeRoiW = roiW
+            activeRoiH = roiH
+            frameSink = onFrame
+            errorSink = onError
             cam.startExposure(false)
             running.set(true)
-
-            val frameBytes = roiW * roiH
-            val worker = Thread({
-                val directBuf = ByteBuffer.allocateDirect(frameBytes)
-                val copyBuf = ByteArray(frameBytes)
-                var consecutiveTimeouts = 0
-                while (running.get() && camera === cam) {
-                    val waitMs = ((currentExposureUs / 1000L) * 2L + 500L).coerceIn(600L, 8000L).toInt()
-                    try {
-                        directBuf.clear()
-                        cam.getImageData(directBuf, waitMs)
-                        consecutiveTimeouts = 0
-                        directBuf.rewind()
-                        directBuf.get(copyBuf, 0, frameBytes)
-                        val needBayerMerge = c.isColor && currentBin == 1
-                        val conv = AstroFrameConverter.raw8ToLuma(copyBuf, roiW, roiH, isColor = needBayerMerge)
-                        if (conv.width > 0 && conv.height > 0) {
-                            onFrame(conv.luma, conv.width, conv.height, conv.lsbScale)
-                        }
-                    } catch (e: PoaException) {
-                        val err = runCatching { e.error }.getOrNull()
-                        if (err == PoaError.TIMEOUT) {
-                            consecutiveTimeouts++
-                            if (consecutiveTimeouts >= 6) {
-                                onError("Player One 取帧连续超时，请检查 OTG 供电")
-                                consecutiveTimeouts = 0
-                            }
-                        } else {
-                            if (running.get()) {
-                                onError("Player One 采图错误：${e.message ?: err?.name ?: "未知"}")
-                            }
-                            break
-                        }
-                    } catch (t: Throwable) {
-                        if (running.get()) onError("Player One 取帧异常：${t.message}")
-                        break
-                    }
-                }
-            }, "PlayerOneGuideCapture").apply {
-                isDaemon = true
-                start()
-            }
-            captureThread = worker
+            launchWorker(++captureGen, freshAtMs = 0L)
             true
         } catch (t: Throwable) {
             onError("Player One 启动失败：${t.message}")
             false
         }
+    }
+
+    /**
+     * 按当前 ROI/曝光起一条采集线程（首次启动与硬停采后重启共用）。
+     * [freshAtMs] > 0 时，早于该时刻取回的帧一律当作「重启前就已经在曝光/缓冲」的旧帧丢弃。
+     */
+    private fun launchWorker(gen: Int, freshAtMs: Long) {
+        val cam = camera ?: return
+        val c = caps ?: return
+        val onFrame = frameSink ?: return
+        val onError = errorSink ?: return
+        val frameBytes = activeRoiW * activeRoiH
+        val needBayerMerge = c.isColor && currentBin == 1
+        fun active(): Boolean = running.get() && captureGen == gen && camera === cam
+        val worker = Thread({
+            val directBuf = ByteBuffer.allocateDirect(frameBytes)
+            val copyBuf = ByteArray(frameBytes)
+            var consecutiveTimeouts = 0
+            while (active()) {
+                val waitMs = ((currentExposureUs / 1000L) * 2L + 500L).coerceIn(600L, 8000L).toInt()
+                try {
+                    directBuf.clear()
+                    cam.getImageData(directBuf, waitMs)
+                    // 停采后从 getImageData 返回的残留帧直接丢，不能拿旧曝光去算脉冲后的位移
+                    if (!active()) break
+                    val arriveMs = SystemClock.elapsedRealtime()
+                    consecutiveTimeouts = 0
+                    directBuf.rewind()
+                    directBuf.get(copyBuf, 0, frameBytes)
+                    if (arriveMs < freshAtMs) continue  // 重启前就已曝光/缓冲的旧帧
+                    val conv = AstroFrameConverter.raw8ToLuma(copyBuf, activeRoiW, activeRoiH, isColor = needBayerMerge)
+                    if (active() && conv.width > 0 && conv.height > 0) {
+                        onFrame(conv.luma, conv.width, conv.height, conv.lsbScale)
+                    }
+                } catch (e: PoaException) {
+                    val err = runCatching { e.error }.getOrNull()
+                    if (err == PoaError.TIMEOUT) {
+                        consecutiveTimeouts++
+                        if (consecutiveTimeouts >= 6) {
+                            onError("Player One 取帧连续超时，请检查 OTG 供电")
+                            consecutiveTimeouts = 0
+                        }
+                    } else {
+                        if (active()) {
+                            onError("Player One 采图错误：${e.message ?: err?.name ?: "未知"}")
+                        }
+                        break
+                    }
+                } catch (t: Throwable) {
+                    if (active()) onError("Player One 取帧异常：${t.message}")
+                    break
+                }
+            }
+        }, "PlayerOneGuideCapture").apply {
+            isDaemon = true
+            start()
+        }
+        captureThread = worker
+    }
+
+    /**
+     * 硬停采：stopExposure + 采集线程代次失效（旧线程返回后只会退出，不再回调 onFrame）。
+     * SDK 抛异常时立刻把采集拉回来，返回 false 让上层用软闸门兜底。
+     */
+    @Synchronized
+    override fun stopCaptureHard(): Boolean {
+        val cam = camera ?: return false
+        if (frameSink == null || errorSink == null || !running.get()) return false
+        captureGen++
+        running.set(false)
+        val stopRc = runCatching { cam.stopExposure() }
+        val t = captureThread
+        captureThread = null
+        if (t != null && t !== Thread.currentThread()) runCatching { t.join(800) }
+        if (stopRc.isFailure) {
+            Log.w(TAG, "stopExposure 失败（${stopRc.exceptionOrNull()?.message}），退回连续采集")
+            running.set(true)
+            launchWorker(++captureGen, freshAtMs = 0L)
+            return false
+        }
+        return true
+    }
+
+    /** 重启采集（硬停采成功后）：startExposure + 新采集线程，重启窗口内的旧帧丢弃 */
+    @Synchronized
+    override fun startCaptureAfterPulse(): Boolean {
+        val cam = camera ?: return false
+        if (frameSink == null || errorSink == null || running.get()) return false
+        val rc = runCatching { cam.startExposure(false) }
+        if (rc.isFailure) {
+            errorSink?.invoke("Player One 重启采集失败：${rc.exceptionOrNull()?.message ?: "异常"}")
+            return false
+        }
+        val freshAt = SystemClock.elapsedRealtime() + PulseCapture.staleWindowMs(currentExposureUs)
+        running.set(true)
+        launchWorker(++captureGen, freshAtMs = freshAt)
+        return true
     }
 
     override fun updateExposureUs(exposureUs: Long): Boolean {
@@ -234,6 +308,7 @@ class PlayerOneGuideCamera : AstroGuideCamera {
     }
 
     private fun stopCaptureThread() {
+        captureGen++
         running.set(false)
         val cam = camera
         if (cam != null) {
@@ -248,6 +323,8 @@ class PlayerOneGuideCamera : AstroGuideCamera {
 
     override fun close() {
         stopCaptureThread()
+        frameSink = null
+        errorSink = null
         val cam = camera
         camera = null
         caps = null

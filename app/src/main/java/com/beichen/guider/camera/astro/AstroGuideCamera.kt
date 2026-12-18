@@ -66,6 +66,19 @@ interface AstroGuideCamera {
     /** 更新 Binning（范围由 supportedBins 指定） */
     fun updateBin(bin: Int): Boolean
 
+    /**
+     * 硬停采（PHD2 脉冲时序：停采 → 脉冲 → 重启采集 → 丢旧帧）：
+     * 停止采集并让当前采集线程失效，确认停采后返回 true，调用方必须在脉冲结束后调用 [startCaptureAfterPulse]。
+     * 返回 false = 本驱动不支持或停流失败，此时必须保证采集仍在/已恢复运行（上层退回软件闸门兜底）。
+     */
+    fun stopCaptureHard(): Boolean = false
+
+    /**
+     * 重启采集（仅在 [stopCaptureHard] 返回 true 后调用）。
+     * 重启后必须丢弃重启前就已曝光/缓冲的旧帧，返回 true 表示已重新开始出帧。
+     */
+    fun startCaptureAfterPulse(): Boolean = false
+
     /** 停止采集并释放相机句柄 */
     fun close()
 }

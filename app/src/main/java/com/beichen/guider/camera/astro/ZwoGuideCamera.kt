@@ -3,7 +3,9 @@ package com.beichen.guider.camera.astro
 import android.content.Context
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
+import android.os.SystemClock
 import android.util.Log
+import com.beichen.guider.camera.PulseCapture
 import com.zwo.ASICameraProperty
 import com.zwo.ASIConstants
 import com.zwo.ASIControlCap
@@ -67,6 +69,13 @@ class ZwoGuideCamera : AstroGuideCamera {
 
     @Volatile
     private var activeImgType: Int = ASIConstants.ASI_IMG_TYPE.ASI_IMG_RAW8
+
+    /** 首次启动/硬停采后重启共用的回调与代次（见 [launchWorker]） */
+    private var frameSink: ((ByteArray, Int, Int, Double) -> Unit)? = null
+    private var errorSink: ((String) -> Unit)? = null
+
+    @Volatile
+    private var captureGen: Int = 0
 
     override val isOpen: Boolean get() = camera != null
     override val capabilities: AstroCameraCapabilities? get() = caps
@@ -197,6 +206,8 @@ class ZwoGuideCamera : AstroGuideCamera {
             runCatching { cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_MONO_BIN, 1L, 0) }
         }
 
+        frameSink = onFrame
+        errorSink = onError
         val startRc = cam.startVideoCapture()
         if (startRc.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
             onError("ZWO 启动采图失败：${ASIConstants.ASI_ERROR_CODE.getErrorString(startRc.intVal)}")
@@ -204,29 +215,48 @@ class ZwoGuideCamera : AstroGuideCamera {
         }
 
         running.set(true)
-        val frameBytes = roiW * roiH
+        launchWorker(++captureGen, freshAtMs = 0L)
+        return true
+    }
+
+    /**
+     * 按当前 ROI/曝光起一条采集线程（首次启动与硬停采后重启共用）。
+     * [freshAtMs] > 0 时，早于该时刻取回的帧一律当作「重启前就已经在曝光/缓冲」的旧帧丢弃。
+     */
+    private fun launchWorker(gen: Int, freshAtMs: Long) {
+        val cam = camera ?: return
+        val c = caps ?: return
+        val onFrame = frameSink ?: return
+        val onError = errorSink ?: return
+        val frameBytes = activeRoiW * activeRoiH
+        val needBayerMerge = c.isColor && activeBin == 1
+        fun active(): Boolean = running.get() && captureGen == gen && camera === cam
         val worker = Thread({
             val nativeBuf = ASIImageBuffer.allocate(frameBytes)
             val copyBuf = ByteArray(frameBytes)
             var consecutiveTimeouts = 0
-            while (running.get() && camera === cam) {
+            while (active()) {
                 val waitMs = ((currentExposureUs / 1000L) * 2L + 500L).coerceIn(600L, 8000L).toInt()
                 val rc = try {
                     cam.getVideoData(nativeBuf, frameBytes, waitMs)
                 } catch (t: Throwable) {
-                    if (running.get()) onError("ZWO 取帧异常：${t.message}")
+                    if (active()) onError("ZWO 取帧异常：${t.message}")
                     break
                 }
+                // 停采后从 getVideoData 返回的残留帧直接丢，不能拿旧曝光去算脉冲后的位移
+                if (!active()) break
                 when (rc.intVal) {
                     ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS -> {
                         consecutiveTimeouts = 0
+                        val arriveMs = SystemClock.elapsedRealtime()
                         val bb = nativeBuf.getmByteBuffer()
                         bb.rewind()
                         bb.get(copyBuf, 0, frameBytes)
+                        // 重启前就已曝光/卡在缓冲里的旧帧
+                        if (arriveMs < freshAtMs) continue
                         // 若彩色相机已走 MONO_BIN 硬件合并则无需再降采样，否则 2x2 消拜耳纹
-                        val needBayerMerge = c.isColor && activeBin == 1
-                        val conv = AstroFrameConverter.raw8ToLuma(copyBuf, roiW, roiH, isColor = needBayerMerge)
-                        if (conv.width > 0 && conv.height > 0) {
+                        val conv = AstroFrameConverter.raw8ToLuma(copyBuf, activeRoiW, activeRoiH, isColor = needBayerMerge)
+                        if (active() && conv.width > 0 && conv.height > 0) {
                             onFrame(conv.luma, conv.width, conv.height, conv.lsbScale)
                         }
                     }
@@ -239,11 +269,11 @@ class ZwoGuideCamera : AstroGuideCamera {
                     }
                     ASIConstants.ASI_ERROR_CODE.ASI_ERROR_CAMERA_REMOVED,
                     ASIConstants.ASI_ERROR_CODE.ASI_ERROR_CAMERA_CLOSED -> {
-                        if (running.get()) onError("ZWO 相机已断开")
+                        if (active()) onError("ZWO 相机已断开")
                         break
                     }
                     else -> {
-                        if (running.get()) {
+                        if (active()) {
                             onError("ZWO 采图错误：${ASIConstants.ASI_ERROR_CODE.getErrorString(rc.intVal)}")
                         }
                         runCatching { Thread.sleep(150) }
@@ -255,6 +285,46 @@ class ZwoGuideCamera : AstroGuideCamera {
             start()
         }
         captureThread = worker
+    }
+
+    /**
+     * 硬停采：stopVideoCapture + 采集线程代次失效（线程即使还卡在 getVideoData 里，返回后也只会退出，
+     * 不会再回调 onFrame）。SDK 停流失败时立刻把采集拉回来，返回 false 让上层用软闸门兜底。
+     */
+    @Synchronized
+    override fun stopCaptureHard(): Boolean {
+        val cam = camera ?: return false
+        if (frameSink == null || errorSink == null || !running.get()) return false
+        captureGen++
+        running.set(false)
+        val stopRc = runCatching { cam.stopVideoCapture() }.getOrNull()
+        val t = captureThread
+        captureThread = null
+        if (t != null && t !== Thread.currentThread()) runCatching { t.join(800) }
+        if (stopRc?.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
+            val why = stopRc?.intVal?.let { ASIConstants.ASI_ERROR_CODE.getErrorString(it) } ?: "异常"
+            Log.w(TAG, "stopVideoCapture 失败（$why），退回连续采集")
+            running.set(true)
+            launchWorker(++captureGen, freshAtMs = 0L)
+            return false
+        }
+        return true
+    }
+
+    /** 重启采集（硬停采成功后）：startVideoCapture + 新采集线程，重启窗口内的旧帧丢弃 */
+    @Synchronized
+    override fun startCaptureAfterPulse(): Boolean {
+        val cam = camera ?: return false
+        if (frameSink == null || errorSink == null || running.get()) return false
+        val rc = runCatching { cam.startVideoCapture() }.getOrNull()
+        if (rc?.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
+            val why = rc?.intVal?.let { ASIConstants.ASI_ERROR_CODE.getErrorString(it) } ?: "异常"
+            errorSink?.invoke("ZWO 重启采集失败：$why")
+            return false
+        }
+        val freshAt = SystemClock.elapsedRealtime() + PulseCapture.staleWindowMs(currentExposureUs)
+        running.set(true)
+        launchWorker(++captureGen, freshAtMs = freshAt)
         return true
     }
 
@@ -282,6 +352,7 @@ class ZwoGuideCamera : AstroGuideCamera {
     }
 
     private fun stopCaptureThread() {
+        captureGen++
         running.set(false)
         val cam = camera
         if (cam != null) {
@@ -296,6 +367,8 @@ class ZwoGuideCamera : AstroGuideCamera {
 
     override fun close() {
         stopCaptureThread()
+        frameSink = null
+        errorSink = null
         val cam = camera
         camera = null
         caps = null

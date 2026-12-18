@@ -799,11 +799,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         reportTracking()
                     }
                     // 最高优先级：一连上赤道仪就弹「太阳观测安全声明」（锁定窗，只能点两个按钮），
-                    // 用户确认/取消后再进入时间坐标核对；每次连接只弹一次。
+                    // 用户点「我已知晓，将严格遵守」关闭后，才进入时间坐标核对；每次连接只弹一次。
+                    // 注意：连接就绪回调可能重复触发，警告窗还在显示时绝不能提前弹核对窗。
                     if (!solarWarnShownForConnection && !prefs.demoMode && !Core.client.demoMode) {
                         solarWarnShownForConnection = true
                         showSolarSafetyWarning { onMountConnectedSiteCheck() }
-                    } else {
+                    } else if (!solarWarningDialogShowing && !siteCheckDialogShowing) {
                         onMountConnectedSiteCheck()
                     }
                 } else {
@@ -2814,7 +2815,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /** 赤道仪连接成功时调用：读取内部时间/坐标，与手机对比并按项告警 */
     private fun onMountConnectedSiteCheck() {
         if (prefs.demoMode || Core.client.demoMode) return
-        if (siteCheckShownForConnection) return
+        // 顺序约束：太阳警告窗未确认关闭前不弹核对窗，只由它的关闭回调触发
+        if (solarWarningDialogShowing) return
+        if (siteCheckShownForConnection || siteCheckDialogShowing) return
         siteCheckShownForConnection = true
         lifecycleScope.launch {
             val mount = readMountSiteSnapshot()
@@ -2897,6 +2900,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         result: SiteTimeSync.CompareResult,
         coord: Pair<Double, Double>?,
     ) {
+        // 防重/顺序兜底：警告窗还在显示或核对窗已打开时，不叠加弹窗
+        if (solarWarningDialogShowing) {
+            siteCheckShownForConnection = false
+            return
+        }
+        if (siteCheckDialogShowing) return
         val msg = buildString {
             append(siteWarningText(result)).append("\n\n")
             append("【时间】").append(result.timeNote).append("\n")
@@ -2982,6 +2991,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
      * 全局锁定：不可点外部/按返回键取消，只能点该确认按钮；关闭后执行 [onClosed]。
      */
     private fun showSolarSafetyWarning(onClosed: () -> Unit = {}) {
+        // 已有警告窗在显示时不叠弹第二个；后续流程由已显示窗口的关闭回调统一触发
+        if (solarWarningDialogShowing) return
         val p = BeichenThemeState.currentPalette()
         val yellow = getColor(com.beichen.guider.R.color.warn)
         val red = p.danger.toAndroidInt()
@@ -3043,8 +3054,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setPositiveButton("我已知晓，将严格遵守", null)
             .create()
         solarWarningDialogShowing = true
+        var closed = false
         dlg.setOnDismissListener {
+            if (closed) return@setOnDismissListener
+            closed = true
             solarWarningDialogShowing = false
+            // 关闭/确认后才继续后续流程（时间坐标核对），保证弹窗严格先后出现
             onClosed()
         }
         dlg.showWithMountStop()

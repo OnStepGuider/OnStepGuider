@@ -19,8 +19,8 @@ android {
         targetSdk = 30
         val propVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull()
         val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 132
-        versionName = propVersionName ?: "1.5.12"
+        versionCode = propVersionCode ?: 133
+        versionName = propVersionName ?: "1.5.13"
 
         // ToupTek 原生 JNI 桥接仅编译 arm64-v8a（与 ZWO ASI SDK 保持一致，避免 x86/x86_64 膨胀）
         externalNativeBuild {
@@ -112,8 +112,11 @@ dependencies {
     // USB serial: CH340 / CP210x / FTDI / CDC-ACM
     implementation("com.github.mik3y:usb-serial-for-android:3.8.1")
 
-    // UVC camera engine (AUSBC). libuvc/libnative are pulled in by it.
+    // UVC camera engine: libuvc core (USBMonitor + UVCCamera) directly.
+    // libausbc 3.2.3's POM marks libuvc as runtime scope, so it must be declared explicitly
+    // to be visible at compile time. AUSBC remains as the carrier of the native libs.
     implementation("com.github.jiangdongguo.AndroidUSBCamera:libausbc:3.2.3")
+    implementation("com.github.jiangdongguo.AndroidUSBCamera:libuvc:3.2.3")
 
     // 主流天文导星相机官方 Android SDK（ZWO ASI / Player One；ToupTek 通过 jniLibs + CMake JNI 接入）
     implementation(files("libs/zwocamera.jar"))

@@ -1,6 +1,6 @@
 # 地平线上（OnStepGuider）
 
-> 当前开发版本为 **V1.5.12**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
+> 当前开发版本为 **V1.5.13**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
 
 > **发版版本号约定（务必遵守）**：每次发版必须递增版本号，绝不能下一版还显示旧号。
 > 唯一版本号来源是 `app/build.gradle.kts` 里的 `versionName`（语义化 `MAJOR.MINOR.PATCH`）与
@@ -125,7 +125,7 @@
 
 ```text
 app/src/main/java/com/beichen/guider/
-├── camera/   UVC (AUSBC) 与 Camera2 相机取流、帧中转与渲染
+├── camera/   UVC（libuvc 串行引擎，V1.5.13 起）、Camera2 相机取流、帧中转与渲染
 ├── guide/    星点检测、多星追踪、PHD2 导星算法、校准矩阵、监控视图与 GuideServer
 ├── link/     WiFi TCP / USB 串口 / 蓝牙 SPP / 蓝牙 BLE 与单反 USB PTP 链路
 ├── onstep/   OnStep LX200 协议指令集、历元岁差转换（Epoch）与客户端封装
@@ -146,6 +146,8 @@ app/src/main/java/com/beichen/guider/
 
 > **依赖与目标版本说明**：
 > - 工程路径请使用纯英文/数字目录（Windows 下 AGP 不支持含中文路径）。
+> - UVC 相机引擎（V1.5.13 起）：`UvcFragment` 直接驱动 libuvc 的 `USBMonitor` + `UVCCamera`，所有 native 开关/切分辨率/切格式操作都串行在一条专用线程上（替代 AUSBC `CameraClient` 的异步 close/open 重开模型），修复「连接 UVC 即闪退」「改分辨率瞬间闪退」；`libausbc 3.2.3` 仍作为原生库载体保留，其 POM 把 `libuvc` 标为 runtime，需在 `app/build.gradle.kts` 显式声明 `libuvc:3.2.3` 才能编译期可见。
+> - **UVC 传输格式可选**：设置 → 光学 → 「UVC 相机画面」或画面左下角分辨率胶囊 →「传输格式」，可选 自动（MJPEG 优先、失败回退 YUYV）/ MJPEG（压缩、省带宽）/ YUYV（未压缩、星点质心更稳），启动识别/旋转时会自动回退到可选格式并提示。
 > - UVC 相机依赖固定在 `AUSBC 3.2.3`（`libausbc` / `libuvc` / `libnative` 同步锁定，避免 JitPack 上 3.3.x 原生模块缺失问题）。
 > - 因 AUSBC 3.2.x 内部 `USBMonitor` 构造 `PendingIntent` 未附带 `FLAG_IMMUTABLE`，`targetSdk` 刻意保持 `30` 以确保 Android 12+ 侧载安装后 UVC 相机正常注册。
 

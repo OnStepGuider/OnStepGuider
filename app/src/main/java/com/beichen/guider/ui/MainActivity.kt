@@ -32,6 +32,7 @@ import com.beichen.guider.camera.CameraModes
 import com.beichen.guider.camera.ExtCam
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.UsbScan
+import com.beichen.guider.camera.UvcFormats
 import com.beichen.guider.camera.UvcFragment
 import com.beichen.guider.camera.astro.ActiveCameraProfile
 import com.beichen.guider.camera.astro.AstroCameraController
@@ -2564,7 +2565,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         b.uvcHost.postDelayed({ uvcFragment()?.let { f ->
             val ok = f.retryPreview()
-            appendLog(if (ok) "UVC 重开一次（AUSBC）" else "UVC 重开失败")
+            appendLog(if (ok) "UVC 重开一次" else "UVC 重开失败")
             // 画面起来后把设置里的分辨率真正下发一次（自动模式按支持列表挑）
             if (ok) b.uvcHost.postDelayed({ applyCamSize() }, 1500)
         } }, 1200)
@@ -2629,9 +2630,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun applyCamSize(force: Boolean = false) {
-        // 冷却 2 秒：切分辨率后 AUSBC 要 close + 500ms 重开 + 首帧稳定，
-        // 期间 onActualFrameSize / 按钮 / 设置页可能再次触发，直接吞掉，防止并发重开崩溃。
-        // force=true 用于冷却结束后补下发用户最后选定的尺寸。
+        // 冷却 2 秒：切分辨率/格式后相机要停流、重配、再起流，期间 onActualFrameSize /
+        // 按钮 / 设置页可能再次触发，直接吞掉，避免来回拉锯。force=true 用于冷却结束后补下发。
         if (!force && System.currentTimeMillis() - lastCamSizeApplyMs < 2_000L) return
         val f = uvcFragment()
         if (f == null) {
@@ -2639,7 +2639,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             return
         }
         val want = prefs.camWidth to prefs.camHeight
-        val sizes = f.supportedSizes()
+        val wantFmt = prefs.uvcFormat
+        val sizes = f.supportedSizes(wantFmt)
         val target = if (want.first > 0 && want.second > 0) want else CameraModes.pickAuto(sizes)
         if (target == null) {
             appendLog("相机没报可用尺寸，先按当前模式跑")
@@ -2647,25 +2648,41 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         if (sizes.isNotEmpty() && !sizes.contains(target)) {
             appendLog(
-                "相机不支持 ${target.first}×${target.second}，可用：" +
+                "相机在 ${UvcFormats.modeShort(wantFmt)} 下不支持 ${target.first}×${target.second}，可用：" +
                     sizes.joinToString("、") { "${it.first}×${it.second}" }
             )
             return
         }
         val cur = f.currentSize()
-        if (cur == target) {
-            appendLog("相机分辨率已是 ${target.first}×${target.second}")
+        val fmtOk = f.formatSatisfied(wantFmt)
+        if (cur == target && fmtOk) {
+            appendLog("相机画面已是 ${target.first}×${target.second} ${UvcFormats.formatLabel(f.currentFormat())}")
             return
         }
-        if (!f.applySize(target.first, target.second)) {
-            // 可能是上一次切换还没走完（UvcFragment 内置防重入），属正常保护，不刷屏
-            appendLog("分辨率切换被抑制（上一次还在重开），稍后再试")
+        if (!f.applyConfig(target.first, target.second, wantFmt)) {
+            appendLog("相机引擎正在关闭，稍后再试")
             return
         }
         lastCamSizeApplyMs = System.currentTimeMillis()
         FrameHub.resetStats()
         val autoTag = if (want.first <= 0) "（自动）" else ""
-        appendLog("相机分辨率 → ${target.first}×${target.second}${autoTag}，预览正在重开")
+        appendLog("相机画面 → ${target.first}×${target.second}${autoTag} · ${UvcFormats.modeShort(wantFmt)}，正在切换")
+    }
+
+    /**
+     * 设置页里切换 UVC 传输格式时（尚未保存）立刻刷新可选分辨率列表；
+     * 原分辨率在新格式下不支持就回到「自动」，避免保存后下发一个不存在的组合。
+     */
+    private fun onUvcFormatDraftChanged(mode: Int) {
+        val m = mode.coerceIn(UvcFormats.AUTO, UvcFormats.YUYV)
+        overlayState.camFormat = m
+        val sizes = runCatching { uvcFragment()?.supportedSizes(m) ?: emptyList() }.getOrDefault(emptyList())
+        overlayState.camSupportedSizes = sizes
+        val sel = overlayState.camSelW to overlayState.camSelH
+        if (sel.first > 0 && sel.second > 0 && sizes.isNotEmpty() && !sizes.contains(sel)) {
+            overlayState.camSelW = 0
+            overlayState.camSelH = 0
+        }
     }
 
     /**
@@ -2687,11 +2704,42 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val cur = prefs.camWidth to prefs.camHeight
         val checked = options.indexOfFirst { sz -> sz != null && sz == cur }.let { if (it >= 0) it else 0 }
         AlertDialog.Builder(this)
-            .setTitle("相机分辨率")
+            .setTitle("相机分辨率 · ${UvcFormats.modeShort(prefs.uvcFormat)}")
             .setSingleChoiceItems(labels, checked) { d, which ->
                 d.dismiss()
                 val sz = options[which]
                 applyResolutionNow(sz?.first ?: 0, sz?.second ?: 0)
+            }
+            .setNeutralButton("传输格式") { _, _ -> showUvcFormatQuickPicker() }
+            .setNegativeButton("取消", null)
+            .showWithMountStop()
+    }
+
+    /** 画面胶囊 → 传输格式：MJPEG（省带宽）/ YUYV（未压缩，星点质心更稳）/ 自动 */
+    private fun showUvcFormatQuickPicker() {
+        val modes = intArrayOf(UvcFormats.AUTO, UvcFormats.MJPEG, UvcFormats.YUYV)
+        val labels = modes.map { UvcFormats.modeLabel(it) }.toTypedArray()
+        val checked = modes.indexOf(prefs.uvcFormat).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("UVC 传输格式")
+            .setSingleChoiceItems(labels, checked) { d, which ->
+                d.dismiss()
+                val mode = modes[which]
+                if (mode == prefs.uvcFormat) return@setSingleChoiceItems
+                prefs.uvcFormat = mode
+                // 原分辨率在新格式下不支持就回到自动，避免下发一个不存在的组合
+                val sizes = runCatching { uvcFragment()?.supportedSizes(mode) ?: emptyList() }.getOrDefault(emptyList())
+                val sel = prefs.camWidth to prefs.camHeight
+                if (sel.first > 0 && sel.second > 0 && sizes.isNotEmpty() && !sizes.contains(sel)) {
+                    prefs.camWidth = 0
+                    prefs.camHeight = 0
+                    appendLog("原分辨率 ${sel.first}×${sel.second} 在 ${UvcFormats.modeShort(mode)} 下不支持，已改回自动")
+                }
+                sizeSyncTries = 0
+                appendLog("UVC 传输格式 → ${UvcFormats.modeLabel(mode)}")
+                applyCamSize(force = true)
+                refreshExpoChip()
+                DeviceStore.syncCurrent(this, prefs)
             }
             .setNegativeButton("取消", null)
             .showWithMountStop()
@@ -2745,7 +2793,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             } else {
                 append("当前模式：")
                 append(cur?.let { "${it.first}×${it.second}" } ?: "还没开成")
-                append("　　设置：${prefs.camModeText()}\n")
+                if (cur != null) append(" · ${UvcFormats.formatLabel(f?.currentFormat() ?: UvcFormats.FRAME_UNKNOWN)}")
+                append("　　设置：${prefs.camModeText()} · ${UvcFormats.modeShort(prefs.uvcFormat)}\n")
                 if (sizes.isNotEmpty()) {
                     append("相机支持：")
                     append(sizes.joinToString("、") { "${it.first}×${it.second}" })
@@ -4681,6 +4730,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             },
             onShowRateHelp = { showRateHelp() },
             onSaveSettings = { s -> saveSettingsFromOverlay(s) },
+            onUvcFormatChanged = { mode -> onUvcFormatDraftChanged(mode) },
             onToggleDemoQuick = { enabled ->
                 if (prefs.demoMode != enabled) {
                     prefs.demoMode = enabled
@@ -5535,7 +5585,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         s.camSelW = prefs.camWidth
         s.camSelH = prefs.camHeight
-        s.camSupportedSizes = runCatching { uvcFragment()?.supportedSizes() ?: emptyList() }.getOrDefault(emptyList())
+        s.camFormat = prefs.uvcFormat
+        s.camSupportedSizes = runCatching { uvcFragment()?.supportedSizes(prefs.uvcFormat) ?: emptyList() }.getOrDefault(emptyList())
         s.camActualSize = lastActualW to lastActualH
         syncActiveCameraProfile()
         syncOverlayRate()
@@ -5603,9 +5654,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         sizeSyncTries = 0
         val oldCam = prefs.camWidth to prefs.camHeight
         val newCam = s.camSelW to s.camSelH
+        val oldFmt = prefs.uvcFormat
+        val newFmt = s.camFormat.coerceIn(UvcFormats.AUTO, UvcFormats.YUYV)
         prefs.camWidth = newCam.first
         prefs.camHeight = newCam.second
-        if (oldCam != newCam) applyCamSize()
+        prefs.uvcFormat = newFmt
+        if (oldCam != newCam || oldFmt != newFmt) applyCamSize(force = true)
 
         prefs.raAlgo = s.raAlgo
         prefs.decAlgo = s.decAlgo

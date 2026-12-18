@@ -90,6 +90,7 @@ import android.hardware.usb.UsbDevice
 import com.beichen.guider.ui.components.ConsoleDialog as Dialog
 import com.beichen.guider.camera.CameraModes
 import com.beichen.guider.camera.ExtCam
+import com.beichen.guider.camera.UvcFormats
 import com.beichen.guider.camera.UsbScan
 import com.beichen.guider.camera.astro.ActiveCameraProfile
 import com.beichen.guider.camera.astro.AstroVendor
@@ -199,6 +200,8 @@ class MainOverlayState {
 
     var camSelW by mutableIntStateOf(0)
     var camSelH by mutableIntStateOf(0)
+    /** UVC 传输格式：0 自动(MJPEG 优先) / 1 MJPEG / 2 YUYV，对应 Prefs.uvcFormat */
+    var camFormat by mutableIntStateOf(UvcFormats.AUTO)
     var camSupportedSizes by mutableStateOf<List<Pair<Int, Int>>>(emptyList())
     var camActualSize by mutableStateOf(0 to 0)
     var rateText by mutableStateOf("1.00×（15.04″/s）")
@@ -249,6 +252,8 @@ data class MainOverlayCallbacks(
     val onDisconnectGuideCamera: () -> Unit = {},
     val onSelectAlgo: (forRa: Boolean, algoIdx: Int) -> Unit = { _, _ -> },
     val onSelectDecMode: (modeIdx: Int) -> Unit = {},
+    /** 设置页里切换 UVC 传输格式时回调（刷新该格式下可选分辨率） */
+    val onUvcFormatChanged: (Int) -> Unit = {},
 )
 
 /**
@@ -1293,7 +1298,7 @@ private fun MainSettingsSheetBody(
                                 )
                             }
 
-                            // 仅在使用 UVC 免驱相机时才展示 UVC 专属分辨率选择（避免接入 ZWO/玩家一号/图谱时误导）
+                            // 仅在使用 UVC 免驱相机时才展示 UVC 专属画面设置（避免接入 ZWO/玩家一号/图谱时误导）
                             if (profile.supportsUvcResolution) {
                                 val camText = buildString {
                                     if (state.camSelW > 0 && state.camSelH > 0) {
@@ -1306,7 +1311,7 @@ private fun MainSettingsSheetBody(
                                         append("  (${state.camActualSize.first}×${state.camActualSize.second})")
                                     }
                                 }
-                                SectionHeader(title = "UVC 相机分辨率（仅 UVC 免驱模式）")
+                                SectionHeader(title = "UVC 相机画面（仅 UVC 免驱模式）")
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1323,6 +1328,28 @@ private fun MainSettingsSheetBody(
                                             text = camText,
                                             color = c.textPrimary,
                                             style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text("分辨率 ▾", color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { camPickerOpen = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = c.surfaceInput,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "传输格式  ${UvcFormats.modeLabel(state.camFormat)}",
+                                            color = c.textPrimary,
+                                            style = TextStyle(fontSize = 11.sp),
                                             modifier = Modifier.weight(1f),
                                         )
                                         Text("选择 ▾", color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
@@ -1546,9 +1573,35 @@ private fun MainSettingsSheetBody(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text("选择 UVC 相机分辨率", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("UVC 相机画面", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("传输格式", color = c.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    listOf(UvcFormats.AUTO, UvcFormats.MJPEG, UvcFormats.YUYV).forEach { m ->
+                        val active = state.camFormat == m
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    if (state.camFormat != m) {
+                                        state.camFormat = m
+                                        cb.onUvcFormatChanged(m)
+                                    }
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (active) c.surfaceHighest else c.surfaceElevated,
+                        ) {
+                            Text(
+                                text = UvcFormats.modeLabel(m),
+                                color = if (active) c.accent else c.textPrimary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text("分辨率（${UvcFormats.modeShort(state.camFormat)} 下相机支持）", color = c.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     val options = buildList {
-                        add((0 to 0) to "自动")
+                        add((0 to 0) to "自动（≤640×480 挑一档）")
                         state.camSupportedSizes.forEach { add(it to CameraModes.label(it)) }
                     }
                     options.forEach { (sz, label) ->

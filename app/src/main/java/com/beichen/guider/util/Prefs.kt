@@ -220,6 +220,22 @@ class Prefs(context: Context) {
     fun camModeText(): String =
         if (camWidth <= 0 || camHeight <= 0) "自动（≤640×480）" else "${camWidth}×${camHeight}"
 
+    /**
+     * UVC 传输格式（仅 UVC 免驱模式）：0 = 自动（MJPEG 优先，失败回退 YUYV，保持旧行为）、
+     * 1 = 仅 MJPEG（压缩流，省带宽）、2 = 仅 YUYV（未压缩原始流，星点质心更稳）。
+     * 说明见 camera/UvcFormats.kt。
+     */
+    var uvcFormat: Int
+        get() = sp.getInt("uvc_format", 0).coerceIn(0, 2)
+        set(v) = sp.edit().putInt("uvc_format", v.coerceIn(0, 2)).apply()
+
+    /** 传输格式标签（设置页显示用） */
+    fun uvcFormatText(): String = when (uvcFormat) {
+        1 -> "MJPEG（压缩，带宽小）"
+        2 -> "YUYV（未压缩，质心稳）"
+        else -> "自动（MJPEG 优先）"
+    }
+
     /** 发完脉冲后的静置时间，毫秒 */
     var settleMs: Int
         get() = sp.getInt("settle_ms", 700)

@@ -4,11 +4,11 @@ package com.beichen.guider.camera
  * 相机分辨率的取舍规则（导星用 UVC 摄像头）。
  *
  * 依据：
- *  - AUSBC 3.2.3 的 CameraUvcStrategy.realStartPreview() 里写死了
- *    mUVCCamera.setPreviewSize(w, h, 10, 60, 1, 1.0f)：mode=1 即 MJPEG
- *    （UVCCamera.FRAME_FORMAT_MJPEG = 1），带宽按 1.0 申请。
+ *  - 裸帧率与分辨率：UVC 免驱相机（libuvc，见 UvcFragment）的传输格式默认 MJPEG 优先、
+ *    失败回退 YUYV（模式可在设置里改，见 UvcFormats）；MJPEG 压缩流会劣化星点质心，
+ *    1920×1080 这类大分辨率尤其明显，导星优先 640×480 以内的小档。
  *  - 这套 libuvc 只开放 gain / gamma / brightness / 白平衡，**没有曝光接口**，
- *    曝光完全由相机自己的 AE 决定；我们唯一能控制的是「分辨率 + 取帧节奏」。
+ *    曝光完全由相机自己的 AE 决定；我们唯一能控制的是「分辨率 + 传输格式 + 取帧节奏」。
  *  - 分辨率越大：USB2 带宽、MJPEG 解码、AE 每帧可用曝光时长三项同时恶化，
  *    亚像素质心抖动随之变大——这就是小分辨率导星曲线更稳的原因。
  */

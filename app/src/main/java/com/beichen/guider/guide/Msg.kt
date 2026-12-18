@@ -62,11 +62,11 @@ object Msg {
 
     /** scope.cpp:1276 "RA Calibration Failed: star did not move enough" */
     fun calRaFailed(dist: Double, target: Double, steps: Int, max: Int) =
-        "RA 校准失败：星点移动不足（%.1fpx / 目标 %.0fpx，已走 %d/%d 步）。检查导星速率档位、线缆是否缠住、赤道仪是否在跟踪"
+        "RA 校准失败：星点移动不足（%.1fpx / 目标 %.0fpx，已走 %d 步，上限 %d 步）。检查导星速率档位、线缆是否缠住、赤道仪是否在跟踪"
             .format(dist, target, steps, max)
     /** scope.cpp:1550 "DEC Calibration Failed: star did not move enough" */
     fun calDecFailed(dist: Double, target: Double, steps: Int, max: Int) =
-        "DEC 校准失败：星点移动不足（%.1fpx / 目标 %.0fpx，已走 %d/%d 步）。多半是 Dec 空程太大或减速比/导星速率不对"
+        "DEC 校准失败：星点移动不足（%.1fpx / 目标 %.0fpx，已走 %d 步，上限 %d 步）。多半是 Dec 空程太大或减速比/导星速率不对"
             .format(dist, target, steps, max)
     /** scope.cpp:1501 "Backlash Clearing Failed: star did not move enough" */
     val CAL_BACKLASH_FAILED = "清除回差失败：星点几乎没动（PHD2 同判据：走不到 3px 就判失败）"

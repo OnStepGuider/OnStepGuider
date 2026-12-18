@@ -11,10 +11,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.atan2
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 import org.json.JSONObject
 
@@ -44,6 +48,8 @@ data class CalibrationInfo(
     val calDecDeg: Double = 0.0,
     /** 校准那会儿有没有读到真实赤纬（没读到就只能当 0° 近似，并在日志里说明） */
     val calDecKnown: Boolean = false,
+    /** 校准时的像元比例（″/px）：PHD2 SanityCheck「与上次校准比较」要求两次 image scale 差 < 0.1″/px */
+    val imageScaleAtCal: Double = 0.0,
 ) {
     val wTotalMs: Int get() = pulseMs * wSteps
     val nTotalMs: Int get() = pulseMs * nSteps
@@ -61,6 +67,19 @@ data class CalibrationInfo(
     val raPxPerMs: Double get() = hypot(wDx, wDy)
     val decPxPerMs: Double get() = hypot(nDx, nDy)
 }
+
+/** 校准过程中 PHD2 风格的提示（失败 / advisory / 完成后的 SanityCheck 提醒），界面用弹窗如实告知 */
+enum class CalibAlertLevel { FAILURE, ADVISORY, SANITY }
+
+data class CalibAlert(
+    val level: CalibAlertLevel,
+    val title: String,
+    val message: String,
+    /** 次级说明（PHD2 的 GuideLog 细节：步数、距离、角度、费率比等） */
+    val detail: String = "",
+    /** PHD2 SanityCheck 的提醒框带「Details...」按钮，这里对应「校准详情…」 */
+    val showCalibDetailsButton: Boolean = false,
+)
 
 /** 导星助手跑完一份测量报告 */
 data class AssistantReport(
@@ -163,11 +182,13 @@ class GuideEngine(
     private val onState: (GuideState) -> Unit,
     /** 校准存盘之后的通知：界面拿它把新校准回写进「当前设备」（设备配置功能） */
     private val onCalibrationSaved: (() -> Unit)? = null,
+    /** 校准失败 / advisory / SanityCheck 提醒：界面弹 PHD2 风格 AlertDialog */
+    private val onCalibrationAlert: ((CalibAlert) -> Unit)? = null,
 ) {
 
     companion object {
         private const val SEARCH_RADIUS_PX = 45.0
-        private const val CAL_PULSE_MS = 600
+        private const val CAL_PULSE_MS = 750
         private const val RMS_WINDOW = 40
 
         /** 校准目标累计位移（px）＝ PHD2 CalstepDialog::DEFAULT_DISTANCE（calstep_dialog.h:77） */
@@ -216,6 +237,18 @@ class GuideEngine(
 
         /** PHD2 scope.cpp:58 CAL_ALERT_ORTHOGONALITY_TOLERANCE：RA/DEC 轴偏离 90° 超过 12.5° 就提示 */
         private const val CAL_ALERT_ORTHOGONALITY_TOLERANCE_DEG = 12.5
+
+        /** PHD2 scope.cpp:57-59 SanityCheckCalibration 的其余阈值 */
+        private const val CAL_ALERT_MINSTEPS = 4
+        private const val CAL_ALERT_AXISRATES_TOLERANCE = 0.20
+        private const val CAL_ALERT_DECRATE_DIFFERENCE = 0.20
+
+        /** PHD2 scope.cpp:64-65 / BL_BACKLASH_MIN_COUNT：南向微调与清回差阈值 */
+        private const val MAX_NUDGES = 3
+        private const val NUDGE_TOLERANCE_PX = 2.0
+        private const val NUDGE_ANGLE_TOLERANCE_DEG = 40.0
+        private const val SOUTH_ANGLE_TOLERANCE_DEG = 30.0
+        private const val BL_BACKLASH_MIN_COUNT = 3
 
         /** 轴变换判退化下限（与靛空台 projectError 一致：|sinθ| < 0.2 视为无法可靠分离两轴） */
         private const val AXIS_ORTHO_MIN = 0.2
@@ -647,277 +680,380 @@ class GuideEngine(
             setState(GuideState.CALIBRATING)
             refreshGuideRate()
             syncDetectorParams()
-            calibStatus = "准备：先量一颗星"
-
-                // PHD2 的校准模型（不是一次脉冲量一下，是反复打同一步长直到走够距离）：
-                //   scope.cpp:1272-1291：dist < GetCalibrationDistance() 就继续打，最后 rate = dist /(步数×步长)
-                //   calstep_dialog.h:76-77：DEFAULT_STEPS = 12、DEFAULT_DISTANCE = 25px
-                //   scope.cpp:56：MAX_CALIBRATION_STEPS = 60（我们手机端限 20 步，超了就判失败，省时间）
-                val pxPerSec = prefs.guideArcsecPerMs * 1000.0 / max(0.1, prefs.pixelScale)
-                val stepMs = calStepMs()
-                onMessage(
-                    "校准开始：步长 %dms，目标累计 %.0fpx（约 %d 步）；当前速率 %.2fpx/s%s\n" +
-                        "整段校准要反复量星，预计 1～2 分钟，别碰镜筒。"
-                        .format(
-                            stepMs, CAL_DISTANCE, CAL_STEPS, pxPerSec,
-                            if (stepMs >= 2000) "（已顶到 2000ms 上限，步数会多）" else ""
-                        )
+            calibStatus = "校准：准备，先量一颗星"
+            val prevCal = calibInfo
+            val stepMs = calStepMs()
+            val distCrit = calibrationDistancePx()
+            val pxPerSec = prefs.guideArcsecPerMs * 1000.0 / max(0.1, prefs.pixelScale)
+            onMessage(
+                ("校准开始（PHD2 状态机：西→东回位→清 Dec 回差→北→南回位→南微调）：" +
+                    "固定步长 %d ms，目标累计 %.0f px，每段最多 %d 步；当前速率 %.2f px/s").format(
+                    stepMs, distCrit, CAL_MAX_STEPS, pxPerSec
                 )
+            )
 
-                val p0 = measureStar(null) ?: run {
-                    onMessage(Msg.CAL_CANNOT_START + "（画面里没找到可用星点：调焦/曝光后再试）")
-                    return false
-                }
-
-                // 校准时的赤纬：后面算赤纬补偿要用（mount.cpp:1398 的 cos(calDec)/cos(nowDec)）
-                val calDec = runCatching { readDecDeg() }.getOrNull()
-                onMessage(
-                    if (calDec != null) "校准赤纬 %.1f°（补偿按 cos(校准时)/cos(当前) 换算）".format(calDec)
-                    else "读不到当前赤纬（:GD 无应答）：赤纬补偿只能按 0° 近似，高赤纬会偏"
+            val p0 = measureStar(null) ?: run {
+                return calibFailAlert(
+                    Msg.CAL_CANNOT_START + "（画面里没找到可用星点：调焦/曝光后再试）",
+                    "PHD2 校准从锁定星点开始；当前画面没有可用的导星。"
                 )
-                if (prefs.moveGearSelect >= 3) {
-                    onMessage(
-                        "提醒：手动档位现在是 ${prefs.moveGearText()}。OnStepX 的 :MG 用哪个速率取决于固件编译项 " +
-                            "GUIDE_SEPARATE_PULSE_RATE：为 OFF 时脉冲会按这个档走，750ms 就能走几百角秒、星点直接飞出视野。" +
-                            "校准前建议把「档位」调到 0.25× 或 1×"
-                    )
-                }
+            }
 
-                // ---- 第 1 段：向西（scope.cpp:1274 「West step」）----
-                val west = calibLeg('w', "西", p0, stepMs) ?: run {
-                    onMessage(calibFail.ifEmpty { Msg.CAL_CANNOT_START })
-                    return false
-                }
-                val p1 = west.end
-                val vw = doubleArrayOf((p1.x - p0.x) / west.ms, (p1.y - p0.y) / west.ms)
-
-                // ---- 第 2 段：向东打回起点（scope.cpp:1341 「East step」）----
-                // PHD2 西段走完立刻进 GO_EAST，把西段的总时长原样反向打回去，回到校准起点；
-                // 回来得不对（几乎没动或方向跟西的相反）就只给一条 advisory（scope.cpp:1370-1385）。
-                val east = calibRecenter('e', "东（回位）", p1, west.ms, prefs.maxRaPulseMs) ?: run {
-                    onMessage(calibFail.ifEmpty { Msg.CAL_CANNOT_START })
-                    return false
-                }
-                val eastDist = hypot(east.x - p1.x, east.y - p1.y)
-                if (eastDist < 0.25 * west.dist) {
-                    onMessage(
-                        "提醒：东向几乎没动（%.1fpx，西走了 %.1fpx）。照 PHD2 的说法，导星线/档位有问题时常常这样，"
-                            .format(eastDist, west.dist) + "单轴（RA 只往一个方向推）会让导星精度变差"
-                    )
-                } else {
-                    onMessage("东回位：星点从西端退回 %.1fpx（起点还差 %.1fpx）"
-                        .format(eastDist, hypot(east.x - p0.x, east.y - p0.y)))
-                }
-
-                // ---- 第 2.5 段：清 Dec 回差（scope.cpp:1424-1536 的 CLEAR_BACKLASH）----
-                // PHD2 在正式往北测速率之前，先往北短打几步把回差吃掉，等连续 3 次同向有效移动才开测；
-                // 否则高回差赤道仪头几步都在「空走」，量出的北向速率偏小、DEC 导星永远欠补。
-                val cleared = clearDecBacklash(east, stepMs, west.dist / max(1.0, west.ms)) ?: run {
-                    onMessage(calibFail.ifEmpty { Msg.CAL_CANNOT_START })
-                    return false
-                }
-
-                // ---- 第 3 段：向北（scope.cpp:1539 「North step」）----
-                val north = calibLeg('n', "北", cleared, stepMs) ?: run {
-                    onMessage(calibFail.ifEmpty { Msg.CAL_CANNOT_START })
-                    return false
-                }
-                val p2 = north.end
-                val vn = doubleArrayOf((p2.x - cleared.x) / north.ms, (p2.y - cleared.y) / north.ms)
-
-                // ---- 第 4 段：向南打回起点（scope.cpp:1642 的 GO_SOUTH）----
-                val south = calibRecenter('s', "南（回位）", p2, north.ms, prefs.maxDecPulseMs)
-                val endStar: Star = if (south == null) {
-                    onMessage("提醒：南向回位时星点跟丢了，不影响校准结果，导星会自己重新找星")
-                    p2
-                } else {
-                    onMessage("南回位：星点离最初起点 %.1fpx"
-                        .format(hypot(south.x - p0.x, south.y - p0.y)))
-                    south
-                }
-
-                val wSteps = west.steps
-                val nSteps = north.steps
-                val wTotalMs = west.ms
-                val nTotalMs = north.ms
-                val lenW = west.dist
-                val lenN = north.dist
-                val theoryW = prefs.guideArcsecPerMs * wTotalMs / max(0.1, prefs.pixelScale)
-                val theoryN = prefs.guideArcsecPerMs * nTotalMs / max(0.1, prefs.pixelScale)
-                val theoryPx = (theoryW + theoryN) / 2.0
+            // 校准时的赤纬：SanityCheckCalibration 的速率比校验（xRate/yRate≈cos(dec)）与赤纬补偿都要用
+            val calDec = runCatching { readDecDeg() }.getOrNull()
+            onMessage(
+                if (calDec != null) "校准赤纬 %.1f°（速率比校验与赤纬补偿按 cos(校准)/cos(当前) 换算）".format(calDec)
+                else "读不到当前赤纬（:GD 无应答）：赤纬补偿按 0° 近似，SanityCheck 跳过速率比校验"
+            )
+            if (prefs.moveGearSelect >= 3) {
                 onMessage(
-                    "理论：西 %.1fpx / 北 %.1fpx（%.3f″/ms ÷ %.2f″/px），实测：西 %.1fpx（%d 步 / %dms）/ 北 %.1fpx（%d 步 / %dms）"
-                        .format(
-                            theoryW, theoryN, prefs.guideArcsecPerMs, prefs.pixelScale,
-                            lenW, wSteps, wTotalMs.toInt(), lenN, nSteps, nTotalMs.toInt()
-                        )
+                    "提醒：手动档位现在是 ${prefs.moveGearText()}。OnStepX 的 :MG 用哪个速率取决于固件编译项 " +
+                        "GUIDE_SEPARATE_PULSE_RATE：为 OFF 时脉冲会按这个档走，750ms 就能走几百角秒、星点直接飞出视野。" +
+                        "校准前建议把「档位」调到 0.25× 或 1×"
                 )
-                val ratio = ((lenW / max(0.1, theoryW)) + (lenN / max(0.1, theoryN))) / 2.0
-                if (ratio < 0.7 || ratio > 1.4) {
-                    onMessage("实测/理论 = %.2f，偏差偏大：核对导星档位、焦距和像元尺寸是否填对".format(ratio))
-                }
-                if (lenW < 2.0 || lenN < 2.0) {
-                    onMessage(
-                        if (lenW < 2.0) Msg.calRaFailed(lenW, CAL_DISTANCE, wSteps, CAL_MAX_STEPS)
-                        else Msg.calDecFailed(lenN, CAL_DISTANCE, nSteps, CAL_MAX_STEPS)
-                    )
-                    return false
-                }
-                val lwCal = hypot(vw[0], vw[1])
-                val lnCal = hypot(vn[0], vn[1])
-                val sinAxis = abs(vw[0] * vn[1] - vw[1] * vn[0]) / max(1e-9, lwCal * lnCal)
-                if (sinAxis < AXIS_ORTHO_MIN) {
-                    onMessage(
-                        "两条轴向量几乎共线（夹角 %.1f°）：校准失败，无法分离 RA/DEC。检查导星速率档位和是否两个方向都真的动了"
-                            .format(Math.toDegrees(kotlin.math.asin(sinAxis.coerceIn(0.0, 1.0))))
-                    )
-                    return false
-                }
-                // PHD2 scope.cpp:912-921 SanityCheckCalibration：RA/Dec 轴偏离 90° 超过 12.5° 要给用户提示
-                val axisAngleDeg = Math.toDegrees(kotlin.math.asin(sinAxis.coerceIn(0.0, 1.0)))
-                if (abs(axisAngleDeg - 90.0) > CAL_ALERT_ORTHOGONALITY_TOLERANCE_DEG) {
-                    onMessage(
-                        "提醒（PHD2 SanityCheckCalibration）：RA/DEC 轴不正交——夹角 %.1f°，偏离 90° 达 %.1f°（容差 %.1f°）。" +
-                            "导星轴角可疑、精度可能受影响：检查回差/导星档位/星点是否被拉偏"
-                            .format(
-                                axisAngleDeg, abs(axisAngleDeg - 90.0),
-                                CAL_ALERT_ORTHOGONALITY_TOLERANCE_DEG
-                            )
-                    )
-                }
+            }
 
-                wVec = vw
-                nVec = vn
+            // 校准的初始位置（PHD2 BeginCalibration 的 m_calibrationInitialLocation，南微调的目标点）
+            val initialLoc = p0
+
+            // ================= GO_WEST（scope.cpp:1271-1336）=================
+            // 固定步长反复打，直到累计位移 ≥ 25px；步数用满 60 判 RA 校准失败
+            val westStart = p0
+            var cur = p0
+            var westSteps = 0
+            var westDist = 0.0
+            while (true) {
+                if (westDist >= distCrit) break
+                // PHD2 scope.cpp:1274 是 `if (m_calibrationSteps++ > MAX_CALIBRATION_STEPS)`（后置自增）：
+                // 当前步数 > 60 才失败，也就是最多能发出第 61 针；照抄这个边界
+                if (westSteps > CAL_MAX_STEPS) {
+                    return calibFailAlert(
+                        Msg.calRaFailed(westDist, distCrit, westSteps, CAL_MAX_STEPS),
+                        "PHD2: RA Calibration Failed: star did not move enough（West step %d, dist=%.1f px）"
+                            .format(westSteps, westDist)
+                    )
+                }
+                westSteps++
+                calibStepStatus("西校准 第 %3d 步 · 距离 %4.1f px".format(westSteps, westDist))
+                cur = calibPulseMeasure('w', stepMs, "西校准", cur) ?: return false
+                westDist = starDistance(cur, westStart)
+            }
+            val westTotalMs = westSteps * stepMs
+            val xRate = westDist / westTotalMs.toDouble()
+            val wdx = (cur.x - westStart.x) / westTotalMs.toDouble()
+            val wdy = (cur.y - westStart.y) / westTotalMs.toDouble()
+            val xAngleMotion = atan2(wdy, wdx) // 西向脉冲造成的星点移动方向
+            onMessage("西向完成：%d 步 × %dms，距离 %.2fpx，速率 %.4f px/ms".format(westSteps, stepMs, westDist, xRate))
+
+            // ================= GO_EAST（scope.cpp:1341-1390）=================
+            // 按西段总时长原样反向打回；fast recenter 的单针时长 = floor(MaxMovePixels / xRate)，
+            // 夹在 [校准步长, 该轴最大脉冲] 内，分 ceil(总时长/单针时长) 针发完（DIV_ROUND_UP）
+            val eastStart = cur
+            var eastRemain = westTotalMs
+            var eastStepMs = kotlin.math.floor(maxMovePixels() / xRate).toInt()
+            if (eastStepMs > prefs.maxRaPulseMs) eastStepMs = prefs.maxRaPulseMs
+            if (eastStepMs < stepMs) eastStepMs = stepMs
+            var eastStepsLeft = (eastRemain + eastStepMs - 1) / eastStepMs
+            while (eastRemain > 0) {
+                val duration = min(eastStepMs, eastRemain)
+                calibStepStatus("东回位 第 %3d 步 · 距离 %4.1f px".format(eastStepsLeft, starDistance(cur, westStart)))
+                eastRemain -= duration
+                eastStepsLeft--
+                cur = calibPulseMeasure('e', duration, "东回位", cur) ?: return false
+            }
+            val eastDist = starDistance(cur, eastStart)
+            onMessage("东回位完成：星点从西端退回 %.1fpx（距起点 %.1fpx）".format(eastDist, starDistance(cur, westStart)))
+            // PHD2 scope.cpp:1367-1384 的「东回位几乎没动」advisory 只在 !CanPulseGuide()（ST-4 相机口脉冲）
+            // 时检查；本机发的是赤道仪本身的脉冲导星命令（:MG），等价于 CanPulseGuide()==true，按 PHD2 不弹。
+
+            // ================= DEC_NONE：跳过 Dec 校准（scope.cpp:1391-1400）=================
+            if (decMode() == DecGuideMode.OFF) {
+                onMessage("Dec 导星模式为 OFF（PHD2 DEC_NONE）：跳过清回差与 Dec 校准，yAngle 取与 RA 轴垂直 90°")
+                // PHD2: yAngle = norm_angle(xAngle + π/2)；xAngle 指向东（= 西向移动方向 + π）
+                val yAngleDummy = normAngle(xAngleMotion - Math.PI / 2.0)
+                val ndx = cos(yAngleDummy) * xRate
+                val ndy = sin(yAngleDummy) * xRate
+                val theoryW = prefs.guideArcsecPerMs * westTotalMs / max(0.1, prefs.pixelScale)
+                wVec = doubleArrayOf(wdx, wdy)
+                nVec = doubleArrayOf(ndx, ndy)
                 val ci = CalibrationInfo(
-                    wDx = vw[0], wDy = vw[1],
-                    nDx = vn[0], nDy = vn[1],
-                    pulseMs = (wTotalMs / max(1, wSteps)).toInt(),
-                    lenWpx = lenW,
-                    lenNpx = lenN,
-                    theoryPx = theoryPx,
-                    atMs = System.currentTimeMillis(),
-                    wSteps = wSteps,
-                    nSteps = nSteps,
+                    wDx = wdx, wDy = wdy, nDx = ndx, nDy = ndy,
+                    pulseMs = stepMs, lenWpx = westDist, lenNpx = 0.0,
+                    theoryPx = theoryW, atMs = System.currentTimeMillis(),
+                    wSteps = westSteps, nSteps = 0,
                     rateArcsecPerMs = prefs.guideArcsecPerMs,
-                    calDecDeg = calDec ?: 0.0,
-                    calDecKnown = calDec != null,
+                    calDecDeg = calDec ?: 0.0, calDecKnown = calDec != null,
+                    imageScaleAtCal = prefs.pixelScale,
                 )
                 calibInfo = ci
                 persistCalibration(ci)
-                onMessage("校准已存盘：设备/导星速率不变的话，下次开机直接接着导星，不用再校")
-                onMessage(
-                    Msg.CAL_COMPLETE + "：W 轴 %.1fpx/%dms（%d 步），N 轴 %.1fpx/%dms（%d 步）"
-                        .format(lenW, wTotalMs.toInt(), wSteps, lenN, nTotalMs.toInt(), nSteps)
+                sanityCheckCalibration(
+                    prev = prevCal, wAngleMotion = xAngleMotion, nAngleMotion = yAngleDummy,
+                    xSteps = westSteps, ySteps = 0, xRate = xRate, yRate = 0.0,
+                    calDec = calDec ?: 0.0, calDecKnown = calDec != null,
+                    newImageScale = prefs.pixelScale,
                 )
-                // 四段走完星点基本已经回到起点，这里只收尾最后几像素的残差
-                val back = recenterAfterCalib(p0, endStar, vw, vn)
-                if (back != null) {
-                    onMessage("回中完成：星点离锁定点 %.1fpx".format(hypot(back.x - p0.x, back.y - p0.y)))
-                } else {
-                    onMessage("回中失败：星点跟丢了，导星会自己重新找星")
-                }
-                // 校准时星点被推走了 25px，旧的登记（参考点 + 副星）已经失效，清掉让空闲检星重新选一次
+                onMessage(
+                    Msg.CAL_COMPLETE + "（Dec 已跳过）：W 轴 %.1fpx/%dms（%d 步）"
+                        .format(westDist, westTotalMs, westSteps)
+                )
                 tracker.clear()
+                return true
+            }
+
+            // ================= CLEAR_BACKLASH（scope.cpp:1403-1535）=================
+            // 先往北短打把回差吃掉：连续 3 次同向、每次 ≥ 0.6×校准步长预期位移；
+            // 上限 max(8, 60s/步长) 针或累计 25px；用满时累计 ≥3px 照 PHD2 继续，否则判回差清除失败
+            val speedRatio = guideSpeedRatioDecOverRa()
+            val blExpectedStep = xRate * stepMs * 0.6 * speedRatio
+            val blMaxClearingPulses = max(8, BL_MAX_CLEARING_TIME_MS / stepMs)
+            val blStart = cur
+            var blMarker = cur
+            var blSteps = 0
+            var blLastCum = 0.0
+            var blAccepted = 0
+            var northStart: Star = cur
+            var northSteps = 0
+            var northDist = 0.0
+            var blDistanceMoved: Double
+            onMessage(
+                ("清 Dec 回差：期望每步 ≥%.2f px（0.6×步长 %.0fms×速率 %.4f px/ms×速率比 %.2f），" +
+                    "连续 %d 次同向有效；上限 %d 针 / 60s，或累计 %.0fpx")
+                    .format(blExpectedStep, stepMs.toDouble(), xRate, speedRatio, BL_BACKLASH_MIN_COUNT, blMaxClearingPulses, distCrit)
+            )
+            while (true) {
+                if (blSteps == 0) {
+                    // scope.cpp:1433-1442：第一针把空程先吃掉
+                    blSteps = 1
+                    calibStepStatus("清回差 第 %3d 步（第一针，先吃掉空程）".format(blSteps))
+                    cur = calibPulseMeasure('n', stepMs, "清回差", cur) ?: return false
+                    continue
+                }
+                val blDelta = starDistance(cur, blMarker)
+                val blCum = starDistance(cur, blStart)
+                if (blDelta >= blExpectedStep) {
+                    if (blAccepted == 0 || blCum > blLastCum) {
+                        blAccepted++
+                    } else {
+                        blAccepted = 0
+                    }
+                } else if (blCum < blLastCum) {
+                    blAccepted = 0
+                }
+                if (blAccepted >= BL_BACKLASH_MIN_COUNT) {
+                    // scope.cpp:1508-1525：最后一针已经有效，把它并入北校准第 1 步
+                    blDistanceMoved = starDistance(blMarker, initialLoc)
+                    northStart = blMarker
+                    northSteps = 1
+                    northDist = starDistance(cur, blMarker)
+                    onMessage("清回差完成：%d 针后连续 %d 次同向有效；最后一针 %.2f px 直接作为北校准第 1 步"
+                        .format(blSteps, blAccepted, northDist))
+                    break
+                }
+                if (blSteps < blMaxClearingPulses && blCum < distCrit) {
+                    blMarker = cur
+                    blLastCum = blCum
+                    blSteps++
+                    calibStepStatus(
+                        ("清回差 第 %3d 步 · 本步 %.2f px（期望 ≥%.2f）· 累计 %.2f px · 有效 %d/%d")
+                            .format(blSteps, blDelta, blExpectedStep, blCum, blAccepted, BL_BACKLASH_MIN_COUNT)
+                    )
+                    cur = calibPulseMeasure('n', stepMs, "清回差", cur) ?: return false
+                    continue
+                }
+                blDistanceMoved = starDistance(blMarker, initialLoc)
+                if (blCum >= BL_MIN_CLEARING_DISTANCE) {
+                    // scope.cpp:1485-1495：用满上限但累计 ≥3px，重置起点、照 PHD2 开始北校准
+                    onMessage("清回差用满 %d 针 / 累计 %.1f px（≥%.1f px）：按 PHD2 从当前位置重新开始北校准"
+                        .format(blSteps, blCum, BL_MIN_CLEARING_DISTANCE))
+                    northStart = cur
+                    northSteps = 0
+                    northDist = 0.0
+                    break
+                }
+                return calibFailAlert(
+                    "清除回差失败：星点移动不足（累计 %.1f px < %.1f px）".format(blCum, BL_MIN_CLEARING_DISTANCE),
+                    "PHD2: Backlash Clearing Failed: star did not move enough（%d 针，累计 %.1fpx）".format(blSteps, blCum)
+                )
+            }
+
+            // ================= GO_NORTH（scope.cpp:1537-1636）=================
+            while (true) {
+                if (northDist >= distCrit) break
+                // 同西向：scope.cpp:1548 的 `m_calibrationSteps++ > MAX_CALIBRATION_STEPS` 后置自增
+                if (northSteps > CAL_MAX_STEPS) {
+                    return calibFailAlert(
+                        Msg.calDecFailed(northDist, distCrit, northSteps, CAL_MAX_STEPS),
+                        "PHD2: DEC Calibration Failed: star did not move enough（North step %d, dist=%.1f px）"
+                            .format(northSteps, northDist)
+                    )
+                }
+                northSteps++
+                calibStepStatus("北校准 第 %3d 步 · 距离 %4.1f px".format(northSteps, northDist))
+                cur = calibPulseMeasure('n', stepMs, "北校准", cur) ?: return false
+                northDist = starDistance(cur, northStart)
+            }
+            val northTotalMs = northSteps * stepMs
+            val yRate = northDist / northTotalMs.toDouble()
+            val ndx = (cur.x - northStart.x) / northTotalMs.toDouble()
+            val ndy = (cur.y - northStart.y) / northTotalMs.toDouble()
+            val nAngleMotion = atan2(ndy, ndx)
+            onMessage("北向完成：第 1 步起共 %d 步 × %dms，距离 %.2fpx，速率 %.4f px/ms"
+                .format(northSteps, stepMs, northDist, yRate))
+
+            // ================= GO_SOUTH（scope.cpp:1610-1708）=================
+            // 南向回位：fast recenter 单针 = floor(0.8 × MaxMovePixels / yRate)，夹在
+            // [校准步长, 该轴最大脉冲]，按北段总时长分针打回去
+            val southStart = cur
+            var southRemain = northTotalMs
+            var southStepMs = kotlin.math.floor(0.8 * maxMovePixels() / yRate).toInt()
+            if (southStepMs > prefs.maxDecPulseMs) southStepMs = prefs.maxDecPulseMs
+            if (southStepMs < stepMs) southStepMs = stepMs
+            var southStepsLeft = (southRemain + southStepMs - 1) / southStepMs
+            while (southRemain > 0) {
+                val duration = min(southStepMs, southRemain)
+                calibStepStatus("南回位 第 %3d 步 · 距离 %4.1f px".format(southStepsLeft, starDistance(cur, northStart)))
+                southRemain -= duration
+                southStepsLeft--
+                cur = calibPulseMeasure('s', duration, "南回位", cur) ?: return false
+            }
+            val southDistMoved = starDistance(cur, southStart)
+            val northDistMoved = starDistance(northStart, southStart)
+            val southAngleMotion = atan2(cur.y - southStart.y, cur.x - southStart.x)
+            val southAngleDev = abs(Math.toDegrees(normAngle(southAngleMotion - (nAngleMotion + Math.PI))))
+            if (southDistMoved < 0.25 * northDistMoved || southAngleDev > SOUTH_ANGLE_TOLERANCE_DEG) {
+                // scope.cpp:1661-1700：脉冲导星分支的南向 advisory
+                raiseCalibAlert(
+                    CalibAlert(
+                        level = CalibAlertLevel.ADVISORY,
+                        title = "校准提醒",
+                        message = Msg.CAL_SOUTH_LITTLE_MOVE,
+                        detail = ("PHD2: Advisory: Calibration successful but little south movement was measured, so guiding may " +
+                            "be impaired. This is usually caused by very large Dec backlash or other problems with the " +
+                            "mount mechanics.\n（南向回位移动 %.1fpx / 北向 %.1fpx，方向偏差 %.1f°）")
+                            .format(southDistMoved, northDistMoved, southAngleDev)
+                    )
+                )
+            } else {
+                onMessage("南回位完成：星点向南回走 %.1fpx（北向 %.1fpx）".format(southDistMoved, northDistMoved))
+            }
+
+            // ================= NUDGE_SOUTH（scope.cpp:1715-1790）=================
+            // 只向南微调：目标是初始位置；方向要与「北向反方向」差 180°±40° 内；
+            // 距离在 (2px, 25px + 清回差前北移距离) 窗口内；按 Dec 轴投影算还差多少并用 yRate 换算脉冲，
+            // 单针不超过校准步长。判定条件照源码 m_calibrationSteps <= MAX_NUDGES（字面，最多可发 4 针）。
+            val nUnit = doubleArrayOf(ndx / max(1e-12, hypot(ndx, ndy)), ndy / max(1e-12, hypot(ndx, ndy)))
+            val totalSouthAmt = (southStart.x - cur.x) * nUnit[0] + (southStart.y - cur.y) * nUnit[1]
+            val refX = initialLoc.x - southStart.x
+            val refY = initialLoc.y - southStart.y
+            val refLen = hypot(refX, refY)
+            var nudgeSteps = 0
+            while (true) {
+                val dx = cur.x - initialLoc.x
+                val dy = cur.y - initialLoc.y
+                val nudgeAmt = hypot(dx, dy)
+                // PHD2 MountCoords(cur - initial, xAngle, yAngle).Y：在 Dec 轴上的投影
+                val decAmt = dx * nUnit[0] + dy * nUnit[1]
+                var allowDir = false
+                if (nudgeAmt > 1e-9 && refLen > 1e-9) {
+                    val cosTheta = ((dx * refX + dy * refY) / (nudgeAmt * refLen)).coerceIn(-1.0, 1.0)
+                    val thetaDeg = Math.toDegrees(acos(cosTheta))
+                    allowDir = abs(thetaDeg - 180.0) < NUDGE_ANGLE_TOLERANCE_DEG
+                }
+                if (allowDir && nudgeSteps <= MAX_NUDGES &&
+                    nudgeAmt > NUDGE_TOLERANCE_PX && nudgeAmt < distCrit + blDistanceMoved &&
+                    decAmt * totalSouthAmt > 0.0
+                ) {
+                    var decToGo = abs(decAmt)
+                    decToGo = min(decToGo, maxMovePixels())
+                    var pulseAmt = kotlin.math.floor(decToGo / yRate).toInt()
+                    if (pulseAmt > stepMs) pulseAmt = stepMs
+                    if (pulseAmt <= 0) break
+                    nudgeSteps++
+                    calibStepStatus(
+                        "南微调 第 %3d 步 · 离初始点 %.1f px · 还差 %.1f px → 补打 %d ms"
+                            .format(nudgeSteps, nudgeAmt, decToGo, pulseAmt)
+                    )
+                    cur = calibPulseMeasure('s', pulseAmt, "南微调", cur) ?: return false
+                    continue
+                }
+                break
+            }
+            if (nudgeSteps > 0) {
+                onMessage("南微调结束：%d 针，星点离初始点 %.1fpx".format(nudgeSteps, starDistance(cur, initialLoc)))
+            }
+
+            // ================= COMPLETE（scope.cpp:1797-1825）=================
+            val theoryW = prefs.guideArcsecPerMs * westTotalMs / max(0.1, prefs.pixelScale)
+            val theoryN = prefs.guideArcsecPerMs * northTotalMs / max(0.1, prefs.pixelScale)
+            val theoryPx = (theoryW + theoryN) / 2.0
+            val ratio = ((westDist / max(0.1, theoryW)) + (northDist / max(0.1, theoryN))) / 2.0
+            if (ratio < 0.7 || ratio > 1.4) {
+                onMessage("实测/理论 = %.2f，偏差偏大：核对导星档位、焦距和像元尺寸是否填对".format(ratio))
+            }
+            if (westDist < 2.0 || northDist < 2.0) {
+                onMessage(
+                    if (westDist < 2.0) Msg.calRaFailed(westDist, distCrit, westSteps, CAL_MAX_STEPS)
+                    else Msg.calDecFailed(northDist, distCrit, northSteps, CAL_MAX_STEPS)
+                )
+                return false
+            }
+            wVec = doubleArrayOf(wdx, wdy)
+            nVec = doubleArrayOf(ndx, ndy)
+            val ci = CalibrationInfo(
+                wDx = wdx, wDy = wdy, nDx = ndx, nDy = ndy,
+                pulseMs = stepMs,
+                lenWpx = westDist, lenNpx = northDist,
+                theoryPx = theoryPx,
+                atMs = System.currentTimeMillis(),
+                wSteps = westSteps, nSteps = northSteps,
+                rateArcsecPerMs = prefs.guideArcsecPerMs,
+                calDecDeg = calDec ?: 0.0, calDecKnown = calDec != null,
+                imageScaleAtCal = prefs.pixelScale,
+            )
+            calibInfo = ci
+            persistCalibration(ci)
+            // PHD2 SetCalibration 之后立刻 SanityCheckCalibration（scope.cpp:1806-1807）
+            sanityCheckCalibration(
+                prev = prevCal, wAngleMotion = xAngleMotion, nAngleMotion = nAngleMotion,
+                xSteps = westSteps, ySteps = northSteps, xRate = xRate, yRate = yRate,
+                calDec = calDec ?: 0.0, calDecKnown = calDec != null,
+                newImageScale = prefs.pixelScale,
+            )
+            onMessage(
+                Msg.CAL_COMPLETE + "：W 轴 %.1fpx/%dms（%d 步），N 轴 %.1fpx/%dms（%d 步）"
+                    .format(westDist, westTotalMs, westSteps, northDist, northTotalMs, northSteps)
+            )
+            onMessage("校准已存盘：设备/导星速率不变的话，下次开机直接接着导星，不用再校")
+            // 校准时星点被推走了几十像素，旧的登记（参考点 + 副星）已经失效，清掉让空闲检星重新选一次
+            tracker.clear()
             true
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            onMessage("校准中断：${e.message}")
+            calibFail = "校准中断：${e.message}"
+            calibStatus = calibFail
+            setState(GuideState.ERROR)
+            raiseCalibAlert(
+                CalibAlert(
+                    level = CalibAlertLevel.FAILURE,
+                    title = "校准失败",
+                    message = "校准中断：${e.message}",
+                )
+            )
             false
         } finally {
             calibStatus = ""
         }
     }
 
-    /**
-     * 单轴校准：反复打 [stepMs] 的脉冲，直到累计位移到 [targetPx] 或步数用满。
-     * 返回 (最后一次量到的星、用了几步、累计位移 px)；失败返回 null，原因写在 [calibFail]。
-     *
-     * 丢星的行为照 PHD2 `guider.cpp:1333-1339`：**STATE_CALIBRATING 阶段星点丢了不算失败**，
-     * PHD2 的 Debug 日志原话是 "Star lost during calibration... blundering on"，只把状态栏
-     * 打一句 `star lost`，然后继续发脉冲，等星点回来接着量。之前这里一丢星就 `return null`
-     * 直接中止整段校准，和 PHD2 不一致 —— 演示模式里星点刚被推开一点点就跳「校准中丢星」，
-     * 就是这么来的。现在改成：连续丢几帧先等着继续量，只有一直找不回来才判失败
-     * （失败文案用 scope.cpp:1276/1550 那两条 "star did not move enough"）。
-     */
-    private data class CalibLeg(val end: Star, val steps: Int, val ms: Double, val dist: Double)
-
-    /**
-     * 清 Dec 回差（PHD2 scope.cpp:1424-1536 的 CLEAR_BACKLASH）。
-     * 正式往北测速率之前先往北短打：每步位移 ≥ 0.6×校准步长预期位移算「有效」，
-     * 连续 3 次有效且累计距离没倒退，说明回差已吃掉、齿轮真正咬合。
-     * 上限 max(8, 60000/步长) 次（PHD2 BL_MAX_CLEARING_TIME = 60s）或累计 25px 先到；
-     * 用满上限但累计已走 ≥3px（BL_MIN_CLEARING_DISTANCE）照 PHD2 继续，否则判失败。
-     */
-    private suspend fun clearDecBacklash(start: Star, stepMs: Int, raRatePxPerMs: Double): Star? {
-        calibFail = ""
-        val expected = (raRatePxPerMs * stepMs * 0.6).coerceAtLeast(0.3)
-        val maxPulses = max(8, BL_MAX_CLEARING_TIME_MS / stepMs.coerceAtLeast(50))
-        var cur = start
-        var prev = start
-        var cumDist = 0.0
-        var lastCum = 0.0
-        var accepted = 0
-        var attempts = 0
-        var lost = 0
-        calibStatus = "清 Dec 回差：北向 %dms/步，连续 3 次同向 ≥%.1fpx 才算咬合（最多 %d 次）"
-            .format(stepMs, expected, maxPulses)
-        onMessage(calibStatus)
-        while (accepted < 3) {
-            if (attempts >= maxPulses || cumDist >= CAL_DISTANCE) {
-                if (cumDist >= BL_MIN_CLEARING_DISTANCE) {
-                    onMessage(
-                        "清回差用满 %d 步但累计已走 %.1fpx（≥%.1fpx）：照 PHD2 用当前位置继续往北校准"
-                            .format(attempts, cumDist, BL_MIN_CLEARING_DISTANCE)
-                    )
-                    return cur
-                }
-                calibFail = "清 Dec 回差失败：星点几乎没动（累计 %.1fpx < %.1fpx），检查回差/齿轮啮合/导星档位"
-                    .format(cumDist, BL_MIN_CLEARING_DISTANCE)
-                calibStatus = calibFail
-                return null
-            }
-            if (!pulsePaused('n', stepMs, "（清回差）")) {
-                calibFail = "清 Dec 回差失败：赤道仪对脉冲没有应答（北向），检查串口/USB 线"
-                calibStatus = calibFail
-                return null
-            }
-            attempts++
-            val next = measureStarRobust(cur, 3)
-            if (next == null) {
-                lost++
-                calibStatus = "清回差中丢星（第 %d 次），继续发脉冲重新搜索…".format(lost)
-                onMessage(calibStatus)
-                if (lost >= 4) {
-                    calibFail = Msg.starLostInCalib("北(清回差)")
-                    calibStatus = calibFail
-                    return null
-                }
-                delay(max(300, prefs.exposureMs.toLong()))
-                continue
-            }
-            lost = 0
-            val stepDist = hypot(next.x - prev.x, next.y - prev.y)
-            cumDist = hypot(next.x - start.x, next.y - start.y)
-            // PHD2：本步走够预期且（刚开始 或 累计距离还在增加）才计一次有效；方向反了重置
-            if (stepDist >= expected) {
-                if (accepted == 0 || cumDist > lastCum) accepted++ else accepted = 0
-            } else if (cumDist < lastCum) {
-                accepted = 0
-            }
-            lastCum = cumDist
-            prev = next
-            cur = next
-            calibStatus = "清回差：第 %d 步走 %.1fpx（预期 ≥%.1fpx），有效 %d/3，累计 %.1fpx"
-                .format(attempts, stepDist, expected, accepted, cumDist)
-            onMessage(calibStatus)
-        }
-        onMessage("清回差完成：%d 步后连续 3 次同向有效（累计 %.1fpx）".format(attempts, cumDist))
-        return cur
+    private fun calibStepStatus(text: String) {
+        calibStatus = text
+        onMessage(text)
     }
 
     /**
-     * 按 PHD2 时序发一段脉冲：暂停出帧 → 发脉冲 → 等它走完 + 机械稳定 → 恢复出帧。
-     * 这样随后 [measureStar] 拿到的一定是「脉冲结束后才开始曝光」的新帧，不会量到脉冲拖影。
+     * 按 PHD2 时序发一针校准脉冲：暂停发布新帧 → 发脉冲 → 等脉冲走完 + 机械稳定 → 恢复发布。
+     * 随后 measureStar 拿到的是脉冲结束后才开始曝光的新帧，不会量到拖影。
      */
     private suspend fun pulsePaused(
         dir: Char, ms: Int, tag: String = "", settleMs: Int = prefs.settleMs
@@ -936,149 +1072,158 @@ class GuideEngine(
         }
     }
 
-    private suspend fun calibLeg(
-        dir: Char, name: String, start: Star, stepMs0: Int = calStepMs(),
-        targetPx: Double = CAL_DISTANCE
-    ): CalibLeg? {
-        calibFail = ""
-        var cur = start
-        var last = start
-        var steps = 0
-        var stepMs = stepMs0
-        var totalMs = 0.0
-        var dist = 0.0
-        var lostStreak = 0
-        calibStatus = "%s校准：第 1 步，施加 %dms 脉冲，等待星点移动".format(name, stepMs)
-        onMessage(calibStatus)
-        while (steps < CAL_MAX_STEPS) {
-            if (dist >= targetPx) break
-            // 自适应步长：量了几步之后按「实测 px/ms」反算剩下的步数还差多少步长。
-            // PHD2 是固定步长硬打（scope.cpp:1274 最多 60 步就报 "star did not move enough"）；
-            // 手机端要是一路 750ms 打满 60 步就是 45 秒以上的空转，所以这里按实测速率放大步长，
-            // 上限还是 2000ms（脉冲超时也跟着放大，见 pulseCmd）。
-            if (steps >= 3 && dist > 0.5 && totalMs > 0.0) {
-                val pxPerMs = dist / totalMs
-                val remain = CAL_MAX_STEPS - steps
-                if (pxPerMs > 1e-7 && remain > 0) {
-                    val need = ((targetPx - dist) / remain / pxPerMs).toInt()
-                    if (need > stepMs) {
-                        stepMs = need.coerceIn(stepMs, 2000)
-                        calibStatus = "%s校准：实测 %.3fpx/ms，步长加到 %dms 好走完剩下的 %.1fpx"
-                            .format(name, pxPerMs, stepMs, targetPx - dist)
-                        onMessage(calibStatus)
-                    }
-                }
-            }
-            val acked = pulsePaused(dir, stepMs, "（$name 校准）")
-            if (!acked) {
-                calibFail = "校准失败：赤道仪对脉冲没有应答（%s 轴），检查串口/USB 线".format(name)
-                calibStatus = calibFail
-                return null
-            }
-            totalMs += stepMs
-            calibStatus = "%s校准：第 %d 步打完（%dms），等星点稳定，正在量…".format(name, steps + 1, stepMs)
-            val next = measureStarRobust(cur, 3)
-            if (next == null) {
-                // 和 PHD2 一样：校准中丢一帧不是失败，继续发脉冲重新搜索（status 只打一句 star lost）
-                lostStreak++
-                steps++                       // 也吃掉一步，避免永远循环
-                // totalMs 已在上面 pulseCmd 之后累加过（第 787 行）：这一针的时间已经计进去了。
-                // 这里若再加一次，累计时长会翻倍，px/ms 被算小、后续导星脉冲被算大 → 过冲。
-                calibStatus = "校准中丢星（%s）：第 %d 次，继续发脉冲重新搜索".format(name, lostStreak)
-                onMessage(calibStatus)
-                if (lostStreak >= 4) {
-                    calibFail = Msg.starLostInCalib(name)
-                    calibStatus = calibFail
-                    return null
-                }
-                delay(max(300, prefs.exposureMs.toLong()))
-                continue
-            }
-            lostStreak = 0
-            last = next
-            dist = hypot(next.x - start.x, next.y - start.y)
-            steps++
-            cur = next
-            // 和 PHD2 状态栏同一口径（scope.cpp:1283/1557 的 "West step %3d, dist=%4.1f"）：
-            // 位移还不到 1px 说明脉冲还在吃回差 —— 就是 PHD2 的「清除回差」阶段
-            calibStatus = when {
-                dist >= targetPx -> "%s校准：第 %d 步走够 %.1fpx，转下一段".format(name, steps, dist)
-                dist < 1.0 && steps <= 4 -> "%s校准：第 %d 步——可能还在吃回差（星点几乎没动，累计 %.1fpx）"
-                    .format(name, steps, dist)
-                else -> "%s校准：第 %d 步 · 累计 %.1fpx / %.0fpx".format(name, steps, dist, targetPx)
-            }
-            onMessage(calibStatus)
-        }
-        if (dist < targetPx) {
-            // 步数用满仍未达标：PHD2 也是判失败（scope.cpp:1276 / 1558 的 "star did not move enough"）
-            calibFail = if (dir == 'w') Msg.calRaFailed(dist, targetPx, steps, CAL_MAX_STEPS)
-            else Msg.calDecFailed(dist, targetPx, steps, CAL_MAX_STEPS)
-            calibStatus = calibFail
+    private fun starDistance(a: Star, b: Star): Double = hypot(a.x - b.x, a.y - b.y)
+
+    /** 角度归一到 [-π, π]（PHD2 norm_angle） */
+    private fun normAngle(a: Double): Double = atan2(sin(a), cos(a))
+
+    /** PHD2 GuiderMultiStar::GetMaxMovePixels() = m_searchRegion（搜索区，默认 15px） */
+    private fun maxMovePixels(): Double = prefs.searchRegionPx.toDouble().coerceAtLeast(1.0)
+
+    /**
+     * Dec/RA 导星速率比（PHD2 scope.cpp:1408-1412 用瞄准镜 GetGuideRates 返回的 RASpeed/DecSpeed）。
+     * OnStep 的 :MG 脉冲两轴同速率，这里就是 1.0；保留入口让以后接入不同速率时不用改状态机。
+     */
+    private fun guideSpeedRatioDecOverRa(): Double = 1.0
+
+    private fun raiseCalibAlert(alert: CalibAlert) {
+        onMessage(alert.message)
+        onCalibrationAlert?.invoke(alert)
+    }
+
+    /** 校准失败：按 PHD2 pFrame->Alert() 的做法，写日志/状态栏 → 切 ERROR → 弹失败弹窗；恒返回 false */
+    private fun calibFailAlert(message: String, detail: String = ""): Boolean {
+        calibFail = message
+        calibStatus = message
+        setState(GuideState.ERROR)
+        raiseCalibAlert(CalibAlert(CalibAlertLevel.FAILURE, "校准失败", message, detail))
+        return false
+    }
+
+    /** 发一针校准脉冲，然后按 PHD2 行为等星点重新量到（校准中丢星只等待，不中止） */
+    private suspend fun calibPulseMeasure(dir: Char, ms: Int, name: String, cur: Star): Star? {
+        if (!pulsePaused(dir, ms, "（$name）")) {
+            calibFailAlert(
+                "校准失败：赤道仪对脉冲没有应答（$name），检查串口/USB 线",
+                "PHD2: PulseGuide command to mount has failed（$name 段，%d ms）".format(ms)
+            )
             return null
         }
-        return CalibLeg(last, steps, totalMs, dist)
+        return calibAwaitStar(cur, name)
     }
 
     /**
-     * 反向回位（PHD2 的 GO_EAST / GO_SOUTH 段）：按上一段的**总时长**原样反向打回去，
-     * 每一针不超过「限长」，分批发完，最后量一次星点位置。
-     * 回不来（星点丢了）返回 null，调用方按 PHD2 的做法只提示、不中止校准。
+     * 校准中量星：PHD2 在校准状态机里等 Guider 给星点位置，星点丢了只是日志
+     * "Star lost during calibration... blundering on"，不会判校准失败；这里同样一直等星点回来，
+     * 用户可按「停止校准」取消协程。每 10 帧报一次状态，避免界面看起来卡死。
      */
-    private suspend fun calibRecenter(
-        dir: Char, name: String, from: Star, totalMs: Double, axisMaxPulseMs: Int = prefs.maxRaPulseMs
-    ): Star? {
-        var cur = from
-        var remain = totalMs
-        var guard = 0
-        // 回位脉冲同样受该轴限长约束（PHD2：recenterDuration ≤ 该轴 maxDuration）
-        val chunkMax = axisMaxPulseMs.coerceAtLeast(50).toDouble()
-        calibStatus = "%s：反向打 %.0fms 回去".format(name, totalMs)
-        onMessage(calibStatus)
-        while (remain >= 20.0 && guard < 64) {
-            val chunk = min(remain, chunkMax).toInt()
-            if (!pulsePaused(dir, chunk, "（$name）")) return null
-            remain -= chunk
-            guard++
-            cur = measureStarRobust(cur, 2) ?: return null
-            calibStatus = "%s：已回 %.0f / %.0fms".format(name, totalMs - remain, totalMs)
-            onMessage(calibStatus)
+    private suspend fun calibAwaitStar(near: Star, name: String): Star {
+        var lost = 0
+        while (true) {
+            val s = measureStarRobust(near, 1)
+            if (s != null) {
+                if (lost > 0) onMessage("$name：星点重新锁定，继续校准")
+                return s
+            }
+            lost++
+            if (lost == 1) {
+                calibStatus = "$name：star lost（丢星）——按 PHD2 继续等待重新锁定，不中止校准"
+                onMessage(calibStatus)
+            } else if (lost % 10 == 0) {
+                calibStepStatus("$name：仍在等星点回来（已丢 %d 帧）".format(lost))
+            }
+            delay(max(300, prefs.exposureMs.toLong()))
         }
-        return cur
     }
 
     /**
-     * 校准回中：用刚量出来的两轴向量（px/ms）反解出把星点从 [start] 拉回 [target] 需要的
-     * 西/北脉冲毫秒数，打出去再量一次，最多 3 轮。对应 PHD2 的 fast recenter。
+     * PHD2 Scope::SanityCheckCalibration（scope.cpp:890-1040）逐条移植，顺序也一样：
+     *   1. 步数太少（<4 步）→ CI_Steps
+     *   2. 轴不正交（偏离 90° > 12.5°）→ CI_Angle
+     *   3. 赤纬补偿开启且 |dec|≤60° 时 xRate/yRate 应接近 cos(dec)（容差 0.20）→ CI_Rates
+     *   4. 与上一次校准差异过大（image scale 差 <0.1、xAngle 差 <5°，但 Dec 速率比偏离 >20%）→ CI_Different
+     * 只报优先级最高的一条；弹窗带「校准详情…」按钮（PHD2 的 Details... 按钮）。
      */
-    private suspend fun recenterAfterCalib(
-        target: Star, start: Star, vw: DoubleArray, vn: DoubleArray
-    ): Star? {
-        var cur = start
-        repeat(3) {
-            val dx = target.x - cur.x
-            val dy = target.y - cur.y
-            val dist = hypot(dx, dy)
-            if (dist < 3.0) return cur
-            calibStatus = "回中：星点偏离锁定点 %.1fpx，正在打反向脉冲拉回去…".format(dist)
-            onMessage(calibStatus)
-            val det = vw[0] * vn[1] - vn[0] * vw[1]
-            if (abs(det) < 1e-9) return cur
-            val wMs = (dx * vn[1] - dy * vn[0]) / det      // >0 表示要往西打
-            val nMs = (vw[0] * dy - vw[1] * dx) / det      // >0 表示要往北打
-            // 两轴各用各的限长（之前共用一个 max，maxDec 比 maxRa 小时 DEC 会被打超）
-            val maxW = prefs.maxRaPulseMs.coerceAtLeast(50).toDouble()
-            val maxN = prefs.maxDecPulseMs.coerceAtLeast(50).toDouble()
-            val wClamped = wMs.coerceIn(-maxW, maxW)
-            val nClamped = nMs.coerceIn(-maxN, maxN)
-            if (abs(wClamped) >= 20.0) {
-                pulsePaused(if (wClamped > 0) 'w' else 'e', abs(wClamped).toInt(), "(回中)")
+    private fun sanityCheckCalibration(
+        prev: CalibrationInfo?,
+        wAngleMotion: Double,
+        nAngleMotion: Double,
+        xSteps: Int,
+        ySteps: Int,
+        xRate: Double,
+        yRate: Double,
+        calDec: Double,
+        calDecKnown: Boolean,
+        newImageScale: Double,
+    ) {
+        var issue: String? = null
+        var detail = ""
+        var diag = ""
+        val nonOrtho = abs(abs(Math.toDegrees(normAngle(wAngleMotion - nAngleMotion))) - 90.0)
+        if (xSteps < CAL_ALERT_MINSTEPS || (ySteps < CAL_ALERT_MINSTEPS && ySteps > 0)) {
+            issue = "steps"
+            detail = "实际校准步数：RA = %d，Dec = %d（PHD2 要求每个参与轴 ≥ %d 步）"
+                .format(xSteps, ySteps, CAL_ALERT_MINSTEPS)
+        } else if (nonOrtho > CAL_ALERT_ORTHOGONALITY_TOLERANCE_DEG) {
+            issue = "angle"
+            detail = "RA/DEC 轴不正交：偏离 90° %.2f°（容差 %.1f°）"
+                .format(nonOrtho, CAL_ALERT_ORTHOGONALITY_TOLERANCE_DEG)
+        } else if (calDecKnown && abs(calDec) <= DEC_COMP_LIMIT_DEG && prefs.decCompensation && ySteps > 0 && yRate > 0) {
+            val speedRatio = guideSpeedRatioDecOverRa()
+            val expectedRatio = cos(Math.toRadians(calDec))
+            val actualRatio = xRate * speedRatio / yRate
+            if (abs(expectedRatio - actualRatio) > CAL_ALERT_AXISRATES_TOLERANCE) {
+                issue = "rates"
+                detail = ("赤纬 %.1f° 时预期 xRate·速率比/yRate = cos(dec) = %.3f，实测 %.3f（容差 ±%.2f）；" +
+                    "常见于 Dec 回差很大或两轴导星速率不一致").format(
+                    calDec, expectedRatio, actualRatio, CAL_ALERT_AXISRATES_TOLERANCE
+                )
+            } else {
+                diag = "速率比 %.3f（预期 %.3f）"
             }
-            if (abs(nClamped) >= 20.0) {
-                pulsePaused(if (nClamped > 0) 'n' else 's', abs(nClamped).toInt(), "(回中)")
-            }
-            cur = measureStarRobust(cur, 2) ?: return null
         }
-        return cur
+        if (issue == null && prev != null && prev.imageScaleAtCal > 0.0 &&
+            abs(prev.imageScaleAtCal - newImageScale) < 0.1
+        ) {
+            // PHD2: |degrees(oldCal.xAngle - newCal.xAngle)| < 5.0；xAngle 是「东向 = 西向运动 + π」，
+            // 两者都加 π 不改变夹角，所以直接用西向运动方向比较
+            val oldWMotion = atan2(prev.wDy, prev.wDx)
+            val angleDiff = abs(Math.toDegrees(normAngle(oldWMotion - wAngleMotion)))
+            if (angleDiff < 5.0 && ySteps > 0 && yRate > 0.0 && prev.nSteps > 0 && prev.decPxPerMs > 0.0) {
+                val oldYRate = prev.decPxPerMs
+                if (abs(1.0 - oldYRate / yRate) > CAL_ALERT_DECRATE_DIFFERENCE) {
+                    issue = "different"
+                    detail = "与上次校准相比 Dec 速率变化 %.1f%%（上次 %.4f / 本次 %.4f px/ms，容差 %.0f%%）"
+                        .format(abs(1.0 - oldYRate / yRate) * 100, oldYRate, yRate, CAL_ALERT_DECRATE_DIFFERENCE * 100)
+                }
+            }
+        }
+        if (issue != null) {
+            val message = when (issue) {
+                "steps" -> "提醒：校准已完成，但用到的校准步数太少，精度存疑"
+                "angle" -> "提醒：校准已完成，但 RA/DEC 轴夹角可疑，导星精度可能受损"
+                "different" -> "提醒：本次校准与上一次差异很大——是否改过设备配置？"
+                else -> "提醒：校准已完成，但 RA 和 Dec 速率差异超出预期（常见于 Dec 回差很大）"
+            }
+            raiseCalibAlert(
+                CalibAlert(
+                    level = CalibAlertLevel.SANITY,
+                    title = "校准提醒",
+                    message = message,
+                    detail = detail,
+                    showCalibDetailsButton = true,
+                )
+            )
+        } else {
+            onMessage(
+                ("校准通过 PHD2 SanityCheck：步数 %d/%d，正交偏差 %.1f°，%s")
+                    .format(
+                        xSteps, ySteps, nonOrtho,
+                        if (diag.isNotEmpty()) diag.format(xRate * guideSpeedRatioDecOverRa() / max(1e-9, yRate), cos(Math.toRadians(calDec)))
+                        else "速率检查跳过（赤纬未知/赤纬补偿关/Dec 未校）"
+                    )
+            )
+        }
     }
 
     /**
@@ -1148,16 +1293,25 @@ class GuideEngine(
      *
      * PHD2 的做法是「用户给一个固定时长，反复打直到走够距离」
      * （scope.cpp:44 DefaultCalibrationDuration = 750，:1272-1291 循环直到 dist ≥ 距离）。
-     * 所以这里优先用「参数 → 校准步长」里填的值；填 0 才退回按导星速率自动反算，
-     * 保持 12 步刚好凑够 25px（CheckCalibrationDuration 的思路）。
+     * 这里优先用「参数 → 校准步长」里填的值；填 0 才退回 PHD2 的自动反算
+     * （CalstepDialog::GetCalibrationStepSize：总时长 = 距离×像元比例÷导星速率，
+     *   每步 = 总时长/12，上限 总时长/6，向上取整到 50ms）。
      */
     private fun calStepMs(): Int {
         val manual = prefs.calDurationMs
         if (manual in 100..4000) return manual
-        val pxPerSec = prefs.guideArcsecPerMs * 1000.0 / max(0.1, prefs.pixelScale)
-        return if (pxPerSec > 0.05) {
-            (CAL_DISTANCE / (CAL_STEPS * pxPerSec) * 1000.0).toInt().coerceIn(150, 2000)
-        } else CAL_PULSE_MS
+        val scale = prefs.pixelScale
+        if (scale <= 0.0 || prefs.guideArcsecPerMs <= 0.0) return CAL_PULSE_MS
+        val totalMs = calibrationDistancePx() * scale / prefs.guideArcsecPerMs
+        // 对应 PHD2 GetCalibrationStepSize：Pulse = total/DesiredSteps，MaxPulse = total/MIN_STEPS(6)
+        val pulse = min(totalMs / CAL_STEPS, totalMs / 6.0)
+        return (ceil(pulse / 50.0) * 50.0).toInt().coerceIn(100, 4000)
+    }
+
+    /** PHD2 CalstepDialog::GetCalibrationDistance：max(25px, 20″/像元比例)，向上取整；像元比例≤0.8″ 时距离会大于 25px */
+    private fun calibrationDistancePx(): Double {
+        val scale = prefs.pixelScale
+        return ceil(max(CAL_DISTANCE, 20.0 / scale.coerceAtLeast(0.01)))
     }
 
     // ---------------------------------------------------------- 校准存盘 / 读回
@@ -1171,9 +1325,9 @@ class GuideEngine(
         // 注意：指纹自己就带 '|'，所以字段之间用 ',' 分隔，否则一 split 指纹就被切碎了
         val rec = listOf(
             prefs.calibrationFingerprint(),
-            ci.wDx, ci.wDy, ci.nDx, ci.nDy, ci.pulseMs, ci.lenWpx, ci.lenNpx,
+            ci.wDx, ci.wDy, ci.nDx, ci.nDy, ci.pulseMs,             ci.lenWpx, ci.lenNpx,
             ci.theoryPx, ci.atMs, ci.wSteps, ci.nSteps, ci.rateArcsecPerMs,
-            ci.calDecDeg, if (ci.calDecKnown) 1 else 0
+            ci.calDecDeg, if (ci.calDecKnown) 1 else 0, ci.imageScaleAtCal
         ).joinToString(",")
         prefs.calibrationRecord = rec
         onCalibrationSaved?.invoke()
@@ -1204,6 +1358,8 @@ class GuideEngine(
             nVec = doubleArrayOf(d[2], d[3])
             val calDec = d.getOrNull(12) ?: 0.0
             val calDecKnown = (d.getOrNull(13) ?: 0.0) > 0.5
+            // 第 16 字段（2026-12 起）：校准时像元比例；老记录没有就记 0（SanityCheck 跳过与上次比较）
+            val imgScale = d.getOrNull(14) ?: 0.0
             if (!calDecKnown) {
                 onMessage("这份校准是老版本存的，没记校准时赤纬：赤纬补偿按 0° 近似（高赤纬建议重校一次）")
             }
@@ -1213,6 +1369,7 @@ class GuideEngine(
                 atMs = d[8].toLong(), wSteps = d[9].toInt(), nSteps = d[10].toInt(),
                 rateArcsecPerMs = d[11],
                 calDecDeg = calDec, calDecKnown = calDecKnown,
+                imageScaleAtCal = imgScale,
             )
             true
         }.getOrElse {
@@ -1262,7 +1419,7 @@ class GuideEngine(
                 // PHD2 的做法（guider.cpp Guider::StartGuiding → if (!IsCalibrated()) Calibrate()）：
                 // 没校准就先自动校准，校完不停，直接接着导星。界面上不再有单独的校准按钮。
                 if (!calibrated) {
-                    onMessage("还没有校准数据：先自动校准（西→北各走 %.0fpx），校完接着导星，不用再点一次".format(CAL_DISTANCE))
+                    onMessage("还没有校准数据：先自动校准（西→北各走 %.0fpx），校完接着导星，不用再点一次".format(calibrationDistancePx()))
                     if (!calibrateNow()) return@launch
                     onMessage("自动校准完成，接着导星")
                 } else {

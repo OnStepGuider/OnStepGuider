@@ -60,6 +60,7 @@ import com.beichen.guider.ui.theme.toAndroidInt
 import com.beichen.guider.guide.AlgoParam
 import com.beichen.guider.guide.AlgoSpecs
 import com.beichen.guider.guide.AssistantReport
+import com.beichen.guider.guide.CalibAlert
 import com.beichen.guider.guide.GuideEngine
 import com.beichen.guider.guide.GuideSample
 import com.beichen.guider.guide.GuideServer
@@ -738,6 +739,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             onState = { st -> runOnUiThread { updateGuideState(st) } },
             // 校准存盘后回写「当前设备」：设备表里那一份才不会跟运行状态脱节
             onCalibrationSaved = { DeviceStore.syncCurrent(this, prefs) },
+            // 校准失败 / advisory / SanityCheck 提醒：照 PHD2 弹 AlertDialog
+            onCalibrationAlert = { alert -> runOnUiThread { showCalibAlert(alert) } },
         )
         Core.engine = engine
 
@@ -5221,6 +5224,41 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun copyToClipboard(text: String) {
         val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
         cm.setPrimaryClip(android.content.ClipData.newPlainText("地平线上 USB 诊断", text))
+    }
+
+    // ---------------------------------------------------------------- 校准弹窗（PHD2 Alert 复刻）
+
+    private val calibAlertQueue = java.util.ArrayDeque<CalibAlert>()
+    private var calibAlertDialog: AlertDialog? = null
+
+    /**
+     * 校准失败 / advisory / SanityCheck 提醒：按 PHD2 的 pFrame->Alert() 用模态弹窗如实告知；
+     * 一次校准可能先后弹多条（如南回位 advisory + SanityCheck），排队逐条显示，关掉一条再出下一条。
+     */
+    private fun showCalibAlert(alert: CalibAlert) {
+        if (isFinishing || isDestroyed) return
+        calibAlertQueue.addLast(alert)
+        drainCalibAlerts()
+    }
+
+    private fun drainCalibAlerts() {
+        if (calibAlertDialog?.isShowing == true) return
+        val alert = calibAlertQueue.pollFirst() ?: return
+        val full = if (alert.detail.isBlank()) alert.message else alert.message + "\n\n" + alert.detail
+        val builder = AlertDialog.Builder(this)
+            .setTitle(alert.title)
+            .setMessage(full)
+            .setPositiveButton("关闭", null)
+        if (alert.showCalibDetailsButton) {
+            builder.setNeutralButton("校准详情…") { _, _ -> showCalibrationData() }
+        }
+        val dlg = builder.create()
+        calibAlertDialog = dlg
+        dlg.setOnDismissListener {
+            calibAlertDialog = null
+            drainCalibAlerts()
+        }
+        dlg.show()
     }
 
     private fun showCalibrationData() {

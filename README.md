@@ -1,6 +1,6 @@
 # 地平线上（OnStepGuider）
 
-> 当前开发版本为 **V1.5.6**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
+> 当前开发版本为 **V1.5.7**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
 
 > **发版版本号约定（务必遵守）**：每次发版必须递增版本号，绝不能下一版还显示旧号。
 > 唯一版本号来源是 `app/build.gradle.kts` 里的 `versionName`（语义化 `MAJOR.MINOR.PATCH`）与

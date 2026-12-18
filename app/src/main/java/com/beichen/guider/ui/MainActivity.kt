@@ -5293,42 +5293,103 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             toast("没有相机画面，助手测不了星点")
             return
         }
-        var choiceDialog: AlertDialog? = null
-        val lastBtn = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = "上一次导星助手数据"
-            isAllCaps = false
-            setOnClickListener {
-                choiceDialog?.dismiss()
-                val last = parseAssistantReport(prefs.lastAssistantReport)
-                if (last == null) toast("还没有保存的导星助手数据") else showAssistantReport(last)
+        val pal = BeichenThemeState.currentPalette()
+        val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
+        val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
+        lateinit var dlg: AlertDialog
+
+        fun compactButton(label: String, primary: Boolean, sizeSp: Float, onClick: () -> Unit) =
+            com.google.android.material.button.MaterialButton(
+                this, null,
+                if (primary) 0 else com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = label
+                isAllCaps = false
+                textSize = sizeSp
+                minHeight = 0
+                minimumHeight = 0
+                insetTop = 0
+                insetBottom = 0
+                setPadding(dp(6), 0, dp(6), 0)
+                setOnClickListener { onClick() }
             }
+
+        // 标题行：标题左对齐 + 「上一次导星助手数据」做成紧凑按钮，避免底部按钮挤压正文
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
         }
-        val lastBox = LinearLayout(this).apply {
+        val titleTv = TextView(this).apply {
+            text = "导星助手"
+            setTextColor(pal.textPrimary.toAndroidInt())
+            textSize = 19f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        titleRow.addView(titleTv, LinearLayout.LayoutParams(0, WRAP, 1f))
+        val lastBtn = compactButton("上一次导星助手数据", primary = false, sizeSp = 11f) {
+            dlg.dismiss()
+            val last = parseAssistantReport(prefs.lastAssistantReport)
+            if (last == null) toast("还没有保存的导星助手数据") else showAssistantReport(last)
+        }
+        titleRow.addView(lastBtn, LinearLayout.LayoutParams(WRAP, dp(34)))
+
+        // 正文放进 ScrollView：无论屏幕多矮都能滚动看全，不会被裁切
+        val msgTv = TextView(this).apply {
+            text = "会做三件事：\n" +
+                "1) 不导星，盯着同一颗星记录漂移（RA/DEC 每分钟漂移量）\n" +
+                "2) 去掉漂移后的残差 = 抖动 RMS，作为 minMove 依据\n" +
+                "3) 往北打一次、往南打两次，量 Dec 空程\n" +
+                "最后给一套建议参数，可以一键写进设置。\n\n" +
+                "测量期间不要碰赤道仪，视野里最好只有这一颗目标星。"
+            setTextColor(pal.textPrimary.toAndroidInt())
+            textSize = 14f
+            setLineSpacing(0f, 1.18f)
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            addView(msgTv, android.widget.FrameLayout.LayoutParams(MATCH, WRAP))
+        }
+
+        // 底部三个时长按钮固定显示，始终可点
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        listOf(
+            Triple("30 秒（快测）", 30, false),
+            Triple("60 秒（推荐）", 60, true),
+            Triple("120 秒（更准）", 120, false),
+        ).forEachIndexed { idx, (label, seconds, primary) ->
+            val btn = compactButton(label, primary, 12f) {
+                dlg.dismiss()
+                runAssistant(seconds)
+            }
+            actionRow.addView(btn, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                if (idx > 0) marginStart = dp(6)
+            })
+        }
+
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(4), dp(24), 0)
-            addView(lastBtn, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            addView(titleRow, LinearLayout.LayoutParams(MATCH, WRAP))
+            addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f).apply { topMargin = dp(8) })
+            addView(actionRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
         }
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("导星助手")
-            .setMessage(
-                "会做三件事：\n" +
-                    "1) 不导星，盯着同一颗星记录漂移（RA/DEC 每分钟漂移量）\n" +
-                    "2) 去掉漂移后的残差 = 抖动 RMS，作为 minMove 依据\n" +
-                    "3) 往北打一次、往南打两次，量 Dec 空程\n" +
-                    "最后给一套建议参数，可以一键写进设置。\n\n" +
-                    "测量期间不要碰赤道仪，视野里最好只有这一颗目标星。"
-            )
-            .setView(lastBox)
-            .setPositiveButton("60 秒（推荐）") { _, _ -> runAssistant(60) }
-            .setNeutralButton("30 秒（快测）") { _, _ -> runAssistant(30) }
-            .setNegativeButton("120 秒（更准）") { _, _ -> runAssistant(120) }
+
+        // 限制内容区高度，扣掉 STOP 胶囊与弹窗外边距，保证小屏横屏也能完整显示全部按钮
+        val dm = resources.displayMetrics
+        val maxContentH = (dm.heightPixels - dp(116)).coerceIn(dp(220), dp(430))
+        dlg = AlertDialog.Builder(this)
+            .setView(root)
             .create()
-        choiceDialog = dlg
         dlg.showWithMountStop()
+        // 横屏时把弹窗适度加宽（最大 460dp），正文行数更少、按钮不挤
+        val dialogW = minOf(dm.widthPixels - dp(32), dp(460)).coerceAtLeast(dp(280))
+        dlg.window?.setLayout(dialogW, ViewGroup.LayoutParams.WRAP_CONTENT)
+        root.layoutParams = android.widget.FrameLayout.LayoutParams(MATCH, maxContentH)
+        root.requestLayout()
     }
 
     private fun runAssistant(seconds: Int) {

@@ -2995,24 +2995,35 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         )
         title.append("⚠️")
 
-        // 正文：两处危险词红色加粗
+        // 正文：按用户要求对关键词做颜色/加粗/倾斜标注
         val body = SpannableStringBuilder()
-        fun highlight(text: String) {
+        fun styled(text: String, color: Int? = null, style: Int? = null) {
             val s = body.length
             body.append(text)
-            body.setSpan(ForegroundColorSpan(red), s, body.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-            body.setSpan(
-                android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-                s, body.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-            )
+            if (color != null) {
+                body.setSpan(ForegroundColorSpan(color), s, body.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (style != null) {
+                body.setSpan(
+                    android.text.style.StyleSpan(style),
+                    s, body.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
         }
-        body.append("本应用不会阻止、也不会替你判断望远镜是否指向或扫掠太阳。GOTO 等功能可将望远镜指向天空任意目标，包括太阳。\n\n")
-        body.append("太阳会瞬间造成")
-        highlight("永久失明")
-        body.append("，以及相机传感器、目镜等器材的")
-        highlight("不可逆损毁")
-        body.append("。使用望远镜观测太阳（含寻星镜、目镜、取景器、相机取景）时，必须全程加装合格的专业太阳观测滤镜（如巴德膜），且滤镜须完好并置于光路前端。\n\n")
-        body.append("请严格遵守太阳观测安全流程。未配备专业滤镜时，切勿将望远镜对准太阳。因违规操作造成的人身伤害与设备损失，由操作者自行承担。")
+        body.append("本应用不会替用户判断望远镜是否指向、扫掠太阳。所以，用户")
+        styled("必须", color = yellow)
+        body.append("知晓")
+        styled("风险", color = red, style = android.graphics.Typeface.BOLD)
+        body.append("：望远镜一旦指向、扫掠太阳，就会使得用户")
+        styled(
+            "眼睛瞬间永久失明",
+            color = red,
+            style = android.graphics.Typeface.BOLD_ITALIC,
+        )
+        body.append("。相机、目镜等器材也会")
+        styled("瞬间烧毁", color = yellow)
+        body.append("！请务必正确使用合规的专业太阳滤镜。\n\n")
+        body.append("本应用需要用户自行提前判断子午线翻转（过中天翻转）、GOTO、追踪等操作，是否会发生碾压人员、器材等行为，请用户熟知赤道仪或经纬仪等设备安全操作守则。")
 
         // 正文较长，用 ScrollView 包裹，横竖屏都可滚动，不会遮挡按钮
         val tv = TextView(this).apply {

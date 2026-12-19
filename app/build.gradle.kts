@@ -19,8 +19,8 @@ android {
         targetSdk = 30
         val propVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull()
         val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 135
-        versionName = propVersionName ?: "1.5.15"
+        versionCode = propVersionCode ?: 137
+        versionName = propVersionName ?: "1.5.17"
 
         // ToupTek 原生 JNI 桥接仅编译 arm64-v8a（与 ZWO ASI SDK 保持一致，避免 x86/x86_64 膨胀）
         externalNativeBuild {

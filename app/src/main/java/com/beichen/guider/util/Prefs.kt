@@ -1,6 +1,7 @@
 ﻿package com.beichen.guider.util
 
 import android.content.Context
+import com.beichen.guider.camera.UvcConfig
 
 /**
  * 轻量参数存储。全部是非敏感参量，用 SharedPreferences 就够，不引 DataStore。
@@ -206,7 +207,7 @@ class Prefs(context: Context) {
      * 相机预览分辨率；0×0 = 自动（在 640×480 以内挑最合适的那一档）。
      *
      * V1.5.15 起默认 1920×1080（用户明确要求默认大分辨率），不再默认自动；
-     * 如果相机在当前传输格式下不支持 1920×1080，applyCamSize 会自动回退到自动档。
+     * 如果相机在当前传输格式下不支持 1920×1080，UVC 引擎会自动回退到自动档。
      */
     var camWidth: Int
         get() = sp.getInt("cam_w", DEFAULT_UVC_WIDTH).coerceIn(0, 4096)
@@ -238,6 +239,30 @@ class Prefs(context: Context) {
             return
         }
         ed.apply()
+    }
+
+    internal fun uvcStartupConfig(interrupted: Boolean): UvcConfig {
+        val saved = UvcConfig(camWidth, camHeight, uvcFormat)
+        // 旧版点选即写盘，无法判断自选档是否曾出帧。首次接入时从自动档恢复。
+        val legacy = !sp.getBoolean("uvc_verified", false) &&
+            saved != UvcConfig(DEFAULT_UVC_WIDTH, DEFAULT_UVC_HEIGHT, 0)
+        return saved.startup(interrupted, legacy)
+    }
+
+    // 仅在 uvc-engine 线程上同步落盘。按 VID/PID 隔离异常记录，避免影响其他型号。
+    internal fun interruptedUvc(device: String): Set<String> =
+        sp.getStringSet("uvc_pending_$device", null).orEmpty().toSet()
+
+    internal fun markUvcPending(device: String, streams: Set<String>): Boolean =
+        sp.edit().putStringSet("uvc_pending_$device", streams).commit()
+
+    internal fun confirmUvc(device: String, config: UvcConfig): Boolean = sp.edit()
+        .putInt("cam_w", config.width).putInt("cam_h", config.height)
+        .putInt("uvc_format", config.mode)
+        .putBoolean("uvc_verified", true).remove("uvc_pending_$device").commit()
+
+    internal fun cancelUvcPending(device: String, interrupted: Set<String>) {
+        sp.edit().putStringSet("uvc_pending_$device", interrupted.ifEmpty { null }).apply()
     }
 
     /** 相机分辨率标签（设置页显示用） */

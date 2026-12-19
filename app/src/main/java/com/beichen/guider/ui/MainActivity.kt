@@ -946,7 +946,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         oneTapWatchJob?.isActive != true
                     ) {
                         val f = uvcFragment()
-                        if (f != null) f.retryPreview(force = true)
+                        if (f != null && !f.opened()) f.retryPreview()
                     }
                     // 兜底：有些 ROM 根本不广播 USB_DEVICE_ATTACHED（或者被弹窗抢走），
                     // 那就定期看一眼 USB 里有没有视频类设备 —— 有、但画面没起来，就按识别策略自动切 UVC
@@ -1165,18 +1165,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         toast("未发现相机：请插上 UVC 导星相机后再点一次，或到「高级」里手动识别")
     }
 
-    /**
-     * UVC 专用跟帧：useUvcPreview() 之后启动。USBMonitor 授权 future 卡住时会开不出画面，
-     * 这里持续强制重开（close→open 走完整授权流程），直到真的出帧或超时。
-     */
+    /** 授权未完成时只重新枚举，切换与超时恢复都由 UVC 引擎管理。 */
     private fun startUvcWaitForFrame() {
+        uvcFragment()?.retryPreview(userInitiated = true)
         watchCameraUntilFrame("UVC 相机", uvc = true)
     }
 
-    /**
-     * 盯着 FrameHub 直到真实出帧；期间每 [retryEveryMs] 对 UVC 强制重开一次。
-     * 只认 isCameraFresh()，不再相信 AUSBC 的 isCameraOpened()——后者会在没出帧时也返回 true。
-     */
     private fun watchCameraUntilFrame(label: String, uvc: Boolean = false) {
         oneTapWatchJob?.cancel()
         overlayState.cameraConnectProgress = "正在等待 $label 出画面…"
@@ -1188,15 +1182,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             try {
                 while (isActive && !FrameHub.isCameraFresh()) {
                     if (System.currentTimeMillis() >= deadline) break
-                    // UVC 才需要强制重开：天文 SDK / Camera2 有自己的重试
+                    // UVC 连接检查：天文 SDK / Camera2 有自己的重试
                     if (uvc && attempt > 0 && attempt % 4 == 0) {
-                        appendLog("一键连接：等待出帧中，第 ${attempt / 4} 次强制重开 UVC")
+                        appendLog("一键连接：等待出帧中，第 ${attempt / 4} 次检查 UVC 连接")
                         withContext(Dispatchers.Main) {
                             val f = uvcFragment()
                             if (f != null) {
                                 // 只在相机还没开起来时温和地重新枚举/请求授权；已经开着的相机绝不强制关掉重开，
                                 // 否则等首帧期间每 4 秒 close/open 一次会把正常启动的相机也折腾崩。
-                                if (!f.opened()) f.retryPreview(force = false)
+                                if (!f.opened()) f.retryPreview()
                             } else {
                                 rebuildUvcFragment()
                             }
@@ -1552,13 +1546,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
-    /**
-     * 插上相机后把画面拉起来。
-     *
-     * AUSBC 的 USBMonitor 只在初始化时枚举一次 `UsbManager.deviceList`，运行中被插入的设备它看不见，
-     * 所以这里不指望它自己发现 —— 直接把 UVC Fragment 重建一遍（退订旧广播、重新注册、重新枚举），
-     * 然后走 [useUvcPreview] 那条路重开预览。
-     */
+    /** 热插拔后复用当前 UVC 页面及 USBMonitor。 */
     private fun onCameraPluggedIn() {
         if (prefs.demoMode) {
             appendLog("现在是演示模式，先关掉演示模式再用真相机")
@@ -1570,7 +1558,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 appendLog("画面已经在跑，不用重开")
                 return@postDelayed
             }
-            // useUvcPreview 里会先判断「旧 Fragment 没开成」就重建一次（重新枚举 USB 设备）
             useUvcPreview()
         }, 1200)
     }
@@ -2586,36 +2573,34 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             updateCameraHint()
             return
         }
-        b.uvcHost.postDelayed({ uvcFragment()?.let { f ->
-            val ok = f.retryPreview()
-            appendLog(if (ok) "UVC 重开一次" else "UVC 重开失败")
-            // 画面起来后把设置里的分辨率真正下发一次（自动模式按支持列表挑）
-            if (ok) b.uvcHost.postDelayed({ applyCamSize() }, 1500)
-        } }, 1200)
+        uvcFragment()?.retryPreview()
         updateCameraHint()
     }
 
-    /** 相机真实出帧尺寸变了（相机可能自己降档，也可能按我们的设置切了） */
+    /** 仅在本次 UVC 流连续出帧、偏好已确认后同步设备档案，不再延时回写旧尺寸。 */
     private fun onActualFrameSize(w: Int, h: Int) {
-        val want = prefs.camWidth to prefs.camHeight
-        appendLog("实际出帧 ${w}×${h}（设置 ${prefs.camModeText()}）")
+        if (!useUvc || prefs.demoMode || isDestroyed) return
+        if (lastActualW > 0 && (lastActualW != w || lastActualH != h)) {
+            engine.clearStars()
+            b.overlay.clearLock()
+            b.starImage.update(null, null)
+        }
+        if (prefs.calibrationRecord.isNotEmpty() &&
+            prefs.calibrationRecord.substringBefore(',') != prefs.calibrationFingerprint()
+        ) {
+            engine.clearCalibration()
+            appendLog("分辨率已改变，下次导星需要重新校准")
+        }
         lastActualW = w
         lastActualH = h
         overlayState.camActualSize = w to h
+        overlayState.camSelW = prefs.camWidth
+        overlayState.camSelH = prefs.camHeight
+        overlayState.camFormat = prefs.uvcFormat
+        overlayState.camSupportedSizes = uvcFragment()?.supportedSizes().orEmpty()
         camResBtn?.text = camResBtnText()
         syncActiveCameraProfile()
-        // 设置和实际不一致：相机没按我们的要求开（常见于 App 先启动、相机后插/后授权）。
-        // 隔一会儿重下发一次，最多试 3 次，避免跟相机的 AE 换档来回拉锯。
-        // 刚下发过分辨率、AUSBC 还在 500ms 重开窗口内时，不安排自动重下发：
-        // 这时的「实际尺寸」多半是过渡帧，重下发会和正在进行的重开撞车导致 native 闪退。
-        val cooling = System.currentTimeMillis() - lastCamSizeApplyMs < 2_500L
-        if (!cooling && want.first > 0 && want.second > 0 && want != (w to h) && sizeSyncTries < 3) {
-            sizeSyncTries++
-            b.uvcHost.postDelayed({
-                appendLog("实际 ${w}×${h} ≠ 设置 ${want.first}×${want.second}，重新下发一次（第 ${sizeSyncTries} 次）")
-                applyCamSize()
-            }, 800)
-        }
+        DeviceStore.syncCurrent(this, prefs)
     }
 
     /** 参数页「相机分辨率」按钮上那行字：设置值 + 实际出帧值 */
@@ -2627,7 +2612,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             "自动（≤640×480）$actualTag" else "${prefs.camWidth}×${prefs.camHeight}$actualTag"
     }
 
-    /** 把设置里的相机分辨率下发到 UVC 预览；自动模式按相机报告的尺寸挑 640×480 以内最合适的一档 */
     /** 实际出帧尺寸（由 UvcFragment 的帧尺寸回调刷新） */
     private var lastActualW = 0
     private var lastActualH = 0
@@ -2639,77 +2623,31 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var uiScale = 1.0f
     private var traceBaseH = 0
 
-    /** 「实际 ≠ 设置」时重下发分辨率的次数上限，防止和相机 AE 换档拉锯 */
-    private var sizeSyncTries = 0
-
     /** 参数页里那个「相机分辨率」按钮，实际尺寸变了要就地刷新它的字 */
     private var camResBtn: android.widget.TextView? = null
 
-    /** AUSBC 切分辨率是 500ms 异步重开；这段时间内重复下发会并发 close/open 导致 native 闪退 */
-    private var lastCamSizeApplyMs = 0L
     /** 本次 UVC 连接是否已自动弹过分辨率窗口（断开/切换相机时复位） */
     private var uvcResWindowPrompted = false
     /** 相机描述符没报出尺寸列表时，分辨率窗口里给的常用档位兜底 */
     private val fallbackUvcSizes = listOf(
         1920 to 1080, 1280 to 720, 1024 to 768, 640 to 480, 320 to 240,
     )
-    /** 冷却期内用户又选了新尺寸：延迟补下发用 */
-    private val pendingSizeApply = Runnable {
-        if (!isDestroyed && !isFinishing) applyCamSize(force = true)
-    }
 
-    private fun applyCamSize(force: Boolean = false) {
-        // 冷却 2 秒：切分辨率/格式后相机要停流、重配、再起流，期间 onActualFrameSize /
-        // 按钮 / 设置页可能再次触发，直接吞掉，避免来回拉锯。force=true 用于冷却结束后补下发。
-        if (!force && System.currentTimeMillis() - lastCamSizeApplyMs < 2_000L) return
+    private fun applyCamSize(
+        w: Int = prefs.camWidth, h: Int = prefs.camHeight, mode: Int = prefs.uvcFormat,
+    ) {
+        if (!useUvc || prefs.demoMode) return
+        if (engine.state != GuideState.IDLE && engine.state != GuideState.ERROR) {
+            toast("请先停止导星或校准，再切换相机画面")
+            return
+        }
         val f = uvcFragment()
-        if (f == null) {
-            appendLog("相机还没挂上，分辨率 ${prefs.camModeText()} 先存着，UVC 出画面后自动生效")
+        if (f == null || !f.applyConfig(w, h, mode)) {
+            appendLog("UVC 相机未就绪，保留原设置")
             return
         }
-        val want = prefs.camWidth to prefs.camHeight
-        val wantFmt = prefs.uvcFormat
-        val sizes = f.supportedSizes(wantFmt)
-        var target = if (want.first > 0 && want.second > 0) want else CameraModes.pickAuto(sizes)
-        if (target == null) {
-            appendLog("相机没报可用尺寸，先按当前模式跑")
-            return
-        }
-        if (sizes.isNotEmpty() && !sizes.contains(target)) {
-            // 之前切换时存下的分辨率在当前格式下不被相机支持（例如上一次闪退前留下的 1920×1080）：
-            // 直接清回自动，避免每次插上相机都拿一个非法尺寸去启动而反复失败/闪退。
-            val auto = CameraModes.pickAuto(sizes)
-            if ((want.first > 0 || want.second > 0) && auto != null) {
-                appendLog(
-                    "相机在 ${UvcFormats.modeShort(wantFmt)} 下不支持 ${target.first}×${target.second}，已改回自动（${auto.first}×${auto.second}）"
-                )
-                prefs.camWidth = 0
-                prefs.camHeight = 0
-                overlayState.camSelW = 0
-                overlayState.camSelH = 0
-                target = auto
-            } else {
-                appendLog(
-                    "相机在 ${UvcFormats.modeShort(wantFmt)} 下不支持 ${target.first}×${target.second}，可用：" +
-                        sizes.joinToString("、") { "${it.first}×${it.second}" }
-                )
-                return
-            }
-        }
-        val cur = f.currentSize()
-        val fmtOk = f.formatSatisfied(wantFmt)
-        if (cur == target && fmtOk) {
-            appendLog("相机画面已是 ${target.first}×${target.second} ${UvcFormats.formatLabel(f.currentFormat())}")
-            return
-        }
-        if (!f.applyConfig(target.first, target.second, wantFmt)) {
-            appendLog("相机引擎正在关闭，稍后再试")
-            return
-        }
-        lastCamSizeApplyMs = System.currentTimeMillis()
-        FrameHub.resetStats()
-        val autoTag = if (want.first <= 0) "（自动）" else ""
-        appendLog("相机画面 → ${target.first}×${target.second}${autoTag} · ${UvcFormats.modeShort(wantFmt)}，正在切换")
+        val size = if (w == 0) "自动" else "${w}×${h}"
+        appendLog("请求 UVC 画面 $size · ${UvcFormats.modeShort(mode)}，出帧后保存")
     }
 
     /**
@@ -2776,14 +2714,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val checked = options.indexOf(curSize).let { if (it >= 0) it else 0 }
         val actualText = if (actual.first > 0) "${actual.first}×${actual.second}" else "未出帧"
         val fmtText = UvcFormats.formatLabel(f.currentFormat())
-        val msg = "当前画面 $actualText · $fmtText\n选择后立即切换；仅接入 UVC 相机时可用"
         AlertDialog.Builder(this)
-            .setTitle("UVC 相机分辨率 · ${UvcFormats.modeShort(prefs.uvcFormat)}")
-            .setMessage(msg)
+            .setTitle("UVC 相机分辨率 · ${UvcFormats.modeShort(prefs.uvcFormat)}\n当前 $actualText · $fmtText")
             .setSingleChoiceItems(labels, checked) { d, which ->
                 d.dismiss()
                 val sz = options.getOrNull(which) ?: (0 to 0)
-                applyResolutionNow(sz.first, sz.second)
+                applyCamSize(sz.first, sz.second)
             }
             .setNeutralButton("传输格式") { _, _ -> showUvcFormatQuickPicker() }
             .setNegativeButton("关闭", null)
@@ -2801,57 +2737,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 d.dismiss()
                 val mode = modes[which]
                 if (mode == prefs.uvcFormat) return@setSingleChoiceItems
-                prefs.uvcFormat = mode
-                // 原分辨率在新格式下不支持就回到自动，避免下发一个不存在的组合
-                val sizes = runCatching { uvcFragment()?.supportedSizes(mode) ?: emptyList() }.getOrDefault(emptyList())
-                val sel = prefs.camWidth to prefs.camHeight
-                if (sel.first > 0 && sel.second > 0 && sizes.isNotEmpty() && !sizes.contains(sel)) {
-                    prefs.camWidth = 0
-                    prefs.camHeight = 0
-                    appendLog("原分辨率 ${sel.first}×${sel.second} 在 ${UvcFormats.modeShort(mode)} 下不支持，已改回自动")
-                }
-                sizeSyncTries = 0
-                appendLog("UVC 传输格式 → ${UvcFormats.modeLabel(mode)}")
-                applyCamSize(force = true)
-                refreshExpoChip()
-                DeviceStore.syncCurrent(this, prefs)
+                val sizes = uvcFragment()?.supportedSizes(mode).orEmpty()
+                val auto = sizes.isNotEmpty() && (prefs.camWidth to prefs.camHeight) !in sizes
+                if (auto) applyCamSize(0, 0, mode) else applyCamSize(mode = mode)
             }
             .setNegativeButton("取消", null)
             .showWithMountStop()
-    }
-
-    /** 从画面胶囊直接改分辨率：写偏好 + 立即下发 + 校准指纹校验 + 刷新胶囊 */
-    private fun applyResolutionNow(w: Int, h: Int) {
-        val old = prefs.camWidth to prefs.camHeight
-        val newCam = w to h
-        if (prefs.calibrationRecord.isNotEmpty() &&
-            prefs.calibrationRecord.substringBefore(',') != prefs.calibrationFingerprint()
-        ) {
-            prefs.calibrationRecord = ""
-            engine.clearCalibration()
-            appendLog("相机分辨率改过，上次校准已作废，下次导星会重新校准")
-        }
-        sizeSyncTries = 0
-        prefs.camWidth = w
-        prefs.camHeight = h
-        if (old != newCam) {
-            if (System.currentTimeMillis() - lastCamSizeApplyMs < 2_000L) {
-                // 上一次切换还在进行：先记下目标尺寸，2.1 秒后补下发用户最后选的这一档，
-                // 既不并发重开，也不会让"设置值"和"实际值"脱节。
-                b.uvcHost.removeCallbacks(pendingSizeApply)
-                b.uvcHost.postDelayed(pendingSizeApply, 2_100L)
-            } else {
-                applyCamSize(force = true)
-            }
-        } else if (w > 0 && h > 0 && (lastActualW != w || lastActualH != h)) {
-            // 设置值没变但实际画面不是这一档（相机降档/启动没按请求来）：重新下发一次
-            appendLog("实际画面 ${lastActualW}×${lastActualH}，重新下发 ${w}×${h}")
-            applyCamSize(force = true)
-        } else {
-            appendLog("相机分辨率未变（${w}×${h}）")
-        }
-        refreshExpoChip()
-        DeviceStore.syncCurrent(this, prefs)
     }
 
     /** 相机诊断：实测到帧率 / 间隔 / 尺寸 + 判定 + 一键改回自动分辨率 */
@@ -2912,9 +2803,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setMessage(msg)
             .setPositiveButton("关闭", null)
             .setNeutralButton("改成自动分辨率") { _, _ ->
-                prefs.camWidth = 0
-                prefs.camHeight = 0
-                applyCamSize()
+                applyCamSize(0, 0)
             }
             .showWithMountStop()
     }
@@ -3299,7 +3188,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     override fun onDestroy() {
-        b.uvcHost.removeCallbacks(pendingSizeApply)
         BeichenThemeState.removeListener(themeListener)
         trackDotBlinkJob?.cancel()
         trackDotBlinkJob = null
@@ -5730,15 +5618,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             appendLog("光学/相机参数改过，上次的校准已作废，下次导星会重新校准")
         }
 
-        sizeSyncTries = 0
-        val oldCam = prefs.camWidth to prefs.camHeight
-        val newCam = s.camSelW to s.camSelH
-        val oldFmt = prefs.uvcFormat
         val newFmt = s.camFormat.coerceIn(UvcFormats.AUTO, UvcFormats.YUYV)
-        prefs.camWidth = newCam.first
-        prefs.camHeight = newCam.second
-        prefs.uvcFormat = newFmt
-        if (oldCam != newCam || oldFmt != newFmt) applyCamSize(force = true)
+        if (s.camSelW != prefs.camWidth || s.camSelH != prefs.camHeight || newFmt != prefs.uvcFormat) {
+            applyCamSize(s.camSelW, s.camSelH, newFmt)
+        }
 
         prefs.raAlgo = s.raAlgo
         prefs.decAlgo = s.decAlgo

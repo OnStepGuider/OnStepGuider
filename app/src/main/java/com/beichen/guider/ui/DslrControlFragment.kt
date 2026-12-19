@@ -47,16 +47,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -121,7 +117,6 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
-import com.beichen.guider.link.CameraAperture
 import com.beichen.guider.link.PtpCameraLink
 import com.beichen.guider.link.SonyRemote
 import com.beichen.guider.ui.components.BeichenButton
@@ -207,8 +202,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var singleCaptureJob: Job? = null
     private var keepAliveJob: Job? = null
     private var previewLoadJob: Job? = null
-    private var apertureJob: Job? = null
-    private var apertureRevision = 0
     @Volatile
     private var captureInFlight: Boolean = false
     @Volatile
@@ -229,7 +222,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var landPanelMode by mutableStateOf(LandPanelMode.SHUTTER)
 
     private var shutterReadout by mutableStateOf("—")
-    private var apertureReadout by mutableStateOf("—")
     private var isoReadout by mutableStateOf("—")
     private var batteryReadout by mutableStateOf("—")
 
@@ -285,7 +277,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     // 弹窗状态
     private var keypadReq by mutableStateOf<KeypadReq?>(null)
     private var deviceChooser by mutableStateOf<List<UsbDevice>?>(null)
-    private var apertureChooser by mutableStateOf<CameraAperture.Options?>(null)
     private var shutterWarnSec by mutableStateOf<Double?>(null)
     private var isoWarnVal by mutableStateOf<Int?>(null)
     private var photoDialogOpen by mutableStateOf(false)
@@ -405,7 +396,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         timerJob = null
         timerRunning = false
         timerButtonLabel = "开始定时"
-        resetAperture()
         keepAliveJob?.cancel(); keepAliveJob = null
         liveJob?.cancel(); liveJob = null
         burstJob?.cancel(); burstJob = null
@@ -459,7 +449,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             focusOpen -> { closeFocus(); return true }
             keypadReq != null -> { keypadReq = null; return true }
             deviceChooser != null -> { deviceChooser = null; return true }
-            apertureChooser != null -> { apertureChooser = null; return true }
             shutterWarnSec != null -> { shutterWarnSec = null; return true }
             isoWarnVal != null -> { isoWarnVal = null; return true }
             photoDialogOpen -> { photoDialogOpen = false; return true }
@@ -475,7 +464,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     override fun onDestroy() {
-        resetAperture()
         keepAliveJob?.cancel()
         timerJob?.cancel()
         burstJob?.cancel()
@@ -504,7 +492,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val c = Beichen.colors
         if (!embedded) {
             BackHandler(
-                enabled = keypadReq == null && deviceChooser == null && apertureChooser == null && shutterWarnSec == null &&
+                enabled = keypadReq == null && deviceChooser == null && shutterWarnSec == null &&
                     isoWarnVal == null && !photoDialogOpen && diagDialogText == null
             ) {
                 if (!handleBackPress()) activity?.switchBeichenTab(BeichenTab.DSLR, BeichenTab.GUIDER)
@@ -675,8 +663,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 onDismiss = { deviceChooser = null },
             )
         }
-
-        apertureChooser?.let { options -> ApertureDialog(options) }
 
         shutterWarnSec?.let { sec ->
             ShutterWarningDialog(
@@ -1234,7 +1220,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 LandPanelMode.NONE -> Unit
             }
 
-            // 4. 无框悬浮专业参数类别列（对齐示意图右侧 WB / AF / EV / S / ISO 悬浮列）
+            // 4. 横屏参数栏
             Column(
                 modifier = Modifier
                     .width((48 + 24 * androidx.compose.ui.platform.LocalDensity.current.fontScale).dp)
@@ -1259,12 +1245,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     onClick = {
                         landPanelMode = if (landPanelMode == LandPanelMode.ISO) LandPanelMode.NONE else LandPanelMode.ISO
                     },
-                )
-                LandCategoryCell(
-                    label = if (connected) "光圈 ▾" else "F 光圈",
-                    value = apertureReadout.removeSuffix(".0"),
-                    active = apertureChooser != null,
-                    onClick = { adjustAperture() },
                 )
                 LandCategoryCell(
                     label = "存储",
@@ -1713,7 +1693,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    /** 曝光页：点击选择类别（快门 / ISO / 光圈）+ 横向滑动精密刻度尺 + 存储/进度条 */
+    /** 曝光页：点击选择类别（快门 / ISO）+ 横向滑动精密刻度尺 + 存储/进度条 */
     @Composable
     private fun ExposureTab() {
         val c = Beichen.colors
@@ -1729,7 +1709,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 1. 三列大号参数类别选择条（对齐图 1：快门 60s ▾ | ISO 100 ▾ | 光圈 —）
+            // 1. 快门与 ISO 平分曝光参数栏
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1739,8 +1719,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     valueMain = shutterNum,
                     valueUnit = shutterUnit,
                     selected = activeExposureParam == ExposureParam.SHUTTER,
-                    showChevron = true,
-                    modifier = Modifier.weight(1.1f),
+                    modifier = Modifier.weight(1f),
                     onClick = {
                         if (activeExposureParam == ExposureParam.SHUTTER) {
                             openShutterKeypad()
@@ -1760,9 +1739,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     valueMain = isoInput,
                     valueUnit = "",
                     selected = activeExposureParam == ExposureParam.ISO,
-                    showChevron = true,
                     modifier = Modifier
-                        .weight(1.1f)
+                        .weight(1f)
                         .padding(start = 12.dp),
                     onClick = {
                         if (activeExposureParam == ExposureParam.ISO) {
@@ -1771,23 +1749,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                             activeExposureParam = ExposureParam.ISO
                         }
                     },
-                )
-                Box(
-                    modifier = Modifier
-                        .width(0.8.dp)
-                        .height(38.dp)
-                        .background(c.borderSubtle)
-                )
-                ExposureCategoryColumn(
-                    label = "光圈",
-                    valueMain = apertureReadout.removeSuffix(".0"),
-                    valueUnit = "",
-                    selected = apertureChooser != null,
-                    showChevron = connected,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(start = 8.dp),
-                    onClick = { adjustAperture() },
                 )
             }
 
@@ -1888,7 +1849,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         valueMain: String,
         valueUnit: String,
         selected: Boolean,
-        showChevron: Boolean,
         modifier: Modifier = Modifier,
         onClick: () -> Unit,
     ) {
@@ -1931,16 +1891,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         modifier = Modifier.padding(bottom = 3.dp),
                     )
                 }
-                if (showChevron) {
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = "编辑",
-                        tint = if (selected) c.accent.copy(alpha = 0.85f) else c.textMuted,
-                        modifier = Modifier
-                            .padding(bottom = 4.dp)
-                            .size(16.dp),
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "编辑",
+                    tint = if (selected) c.accent.copy(alpha = 0.85f) else c.textMuted,
+                    modifier = Modifier
+                        .padding(bottom = 4.dp)
+                        .size(16.dp),
+                )
             }
         }
     }
@@ -2301,68 +2259,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     @Composable
-    private fun ApertureDialog(options: CameraAperture.Options) {
-        val c = Beichen.colors
-        val cellWidth = (58 * androidx.compose.ui.platform.LocalDensity.current.fontScale).coerceAtLeast(68f).dp
-        Dialog(
-            onDismissRequest = { apertureChooser = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            Surface(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).widthIn(max = 632.dp),
-                shape = RoundedCornerShape(18.dp),
-                color = c.surface,
-                border = BorderStroke(1.dp, c.border),
-            ) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("选择光圈", Modifier.weight(1f), color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        BeichenButton("取消", variant = BeichenButtonVariant.Ghost, onClick = { apertureChooser = null })
-                    }
-                    if (options.relative) {
-                        Text("当前 ${options.current?.let(CameraAperture::label)} · 按机身拨轮逐档调整", color = c.textSecondary, fontSize = 13.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            for (direction in listOf(-1, 1)) {
-                                BeichenButton(if (direction < 0) "F 值 −" else "F 值 +", {
-                                    adjustAperture(direction, relative = true)
-                                }, Modifier.weight(1f))
-                            }
-                        }
-                    } else if (options.values.isEmpty()) {
-                        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(options.hint, color = c.textSecondary, fontSize = 13.sp)
-                            BeichenButton("打开对焦工具", { apertureChooser = null; openFocus() })
-                        }
-                    } else LazyVerticalGrid(
-                        columns = GridCells.Adaptive(cellWidth),
-                        modifier = Modifier.weight(1f, fill = false).heightIn(max = 360.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(options.values, key = { it }) { value ->
-                            val selected = value == options.current
-                            Surface(
-                                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable {
-                                    apertureChooser = null
-                                    if (!selected) adjustAperture(value)
-                                },
-                                color = if (selected) c.accentSoft else c.surfaceElevated,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, if (selected) c.accent else c.borderSubtle),
-                            ) {
-                                Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
-                                    Text(CameraAperture.label(value).removeSuffix(".0"),
-                                        color = if (selected) c.accent else c.textPrimary, fontSize = 15.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @Composable
     private fun SimpleChoiceDialog(
         title: String,
         items: List<String>,
@@ -2644,8 +2540,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             return
         }
         if (ptp.isConnected) {
-            resetAperture()
-            keepAliveJob?.cancel(); timerJob?.cancel(); burstJob?.cancel(); singleCaptureJob?.cancel(); previewLoadJob?.cancel()
+                keepAliveJob?.cancel(); timerJob?.cancel(); burstJob?.cancel(); singleCaptureJob?.cancel(); previewLoadJob?.cancel()
             keepAliveJob = null; timerJob = null; burstJob = null; singleCaptureJob = null; previewLoadJob = null
             timerRunning = false; burstRunning = false; captureInFlight = false; singleCapturing = false; bulbExposing = false
             bulbProgressText = ""
@@ -2707,8 +2602,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             val result = withContext(Dispatchers.IO) { ptp.connect(dev) }
             connecting = false
             if (result.startsWith("OK:")) {
-                resetAperture()
-                previewBitmap = null
+                        previewBitmap = null
                 previewFault = null
                 lastPhotoPath = null
                 lastPhotoBytes = null
@@ -2743,7 +2637,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun refreshAll() {
-        val revision = apertureRevision
         lifecycleScope.launch {
             if (!connected || !ptp.isConnected) return@launch
             statusText = "读取参数…"
@@ -2760,7 +2653,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 if (s.iso.toIntOrNull() != null) isoInput = s.iso
             }
             shutterReadout = s.shutter
-            if (revision == apertureRevision && apertureJob?.isActive != true) apertureReadout = s.aperture
             isoReadout = s.iso
             batteryReadout = if (s.battery > 0) "${s.battery}%" else "—"
 
@@ -2771,7 +2663,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             isoSupported = snap.isoValues
             shutterCapText = "常规快门 ${fmtSec(shutterMinSec)}~${fmtSec(shutterMaxSec)} · >${fmtSec(shutterMaxSec)} 自动 B 门"
             if (sonyConnected && !range.supportsBulb) shutterCapText = "索尼 · B 门未声明，请检查机身 M 档"
-            log("参数：快门 ${s.shutter} / 光圈 ${s.aperture} / ISO ${s.iso} / 电量 ${s.battery}%")
+            log("参数：快门 ${s.shutter} / ISO ${s.iso} / 电量 ${s.battery}%")
             log("能力：常规快门 ${fmtSec(shutterMinSec)}~${fmtSec(shutterMaxSec)}（$shutterCapSource），B门=${if (range.supportsBulb) "支持" else "未声明"}，ISO ${isoSupported.size} 档")
         }
     }
@@ -2827,69 +2719,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     log("快门写入失败（请确认相机转盘处于 M/S 档，可点诊断查看详情）")
                     toast(if (sonyConnected) "请在机身调节快门并刷新，或检查 M/S 档" else "快门写入失败，请检查相机是否为 M/S 档")
                 }
-            }
-        }
-    }
-
-    private fun resetAperture() {
-        apertureRevision++
-        apertureJob?.cancel()
-        apertureChooser = null
-        apertureReadout = "—"
-    }
-
-    private fun adjustAperture(target: Int? = null, relative: Boolean = false) {
-        if (!connected || !ptp.isConnected) {
-            toast("请先连接相机")
-            return
-        }
-        if (focusBusy || ptp.isCaptureActive) {
-            toast("曝光中，请结束后再调光圈")
-            return
-        }
-        if (apertureJob?.isActive == true) return
-        val revision = ++apertureRevision
-        apertureJob = lifecycleScope.launch {
-            statusText = if (target == null) "读取光圈…" else "写入光圈…"
-            try {
-                if (target == null) {
-                    val state = withContext(Dispatchers.IO) { ptp.apertureOptions() }
-                    if (!connected || !ptp.isConnected || revision != apertureRevision) return@launch
-                    apertureReadout = state.current?.let(CameraAperture::label) ?: "—"
-                    if (state.hint.isNotBlank()) log(state.hint)
-                    if (state.manual != null && state.current != null) {
-                        val limits = "${state.manual.first / 100.0}–${state.manual.last / 100.0}"
-                        keypadReq = KeypadReq("输入光圈 F 值（$limits）", (state.current / 100.0).toString()) { text ->
-                            val raw = runCatching { text.toBigDecimal().movePointRight(2).intValueExact() }.getOrNull()
-                            when {
-                                revision != apertureRevision -> toast("设备状态已变化，请重新读取光圈")
-                                raw == null || raw !in state.manual -> toast("光圈值超出可用范围或步长")
-                                else -> adjustAperture(raw)
-                            }
-                        }
-                    } else apertureChooser = state
-                    return@launch
-                }
-                suspend fun send() = withContext(Dispatchers.IO) { ptp.setAperture(target, relative) }
-                var result = send()
-                if (result.retryAfterLive && liveRunning && !captureInFlight && ptp.isConnected) {
-                    log("暂停取景后重试光圈 · ${result.detail}")
-                    stopLiveViewInternal()
-                    try {
-                        if (!captureInFlight && ptp.isConnected) result = send()
-                    } finally {
-                        if (isActive && connected && ptp.isConnected && !captureInFlight && !liveRunning) toggleLive()
-                    }
-                }
-                if (!connected || !ptp.isConnected || revision != apertureRevision) return@launch
-                apertureReadout = result.actual?.let(CameraAperture::label) ?: "—"
-                if (relative && apertureChooser?.relative == true) {
-                    apertureChooser = result.actual?.let { apertureChooser?.copy(current = it) }
-                }
-                log("光圈 ${result.detail} · ${result.message}")
-                toast(result.message)
-            } finally {
-                if (connected && revision == apertureRevision) statusText = "已连接"
             }
         }
     }
@@ -3315,7 +3144,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private suspend fun doCapture(loadPreview: Boolean): Boolean {
         closeFocus()
-        apertureChooser = null
         val sonyShot = sonyConnected
         captureCancelRequested = false
         previewLoadJob?.cancel()

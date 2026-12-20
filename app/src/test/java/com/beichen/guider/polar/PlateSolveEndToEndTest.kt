@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -50,15 +51,50 @@ class PlateSolveEndToEndTest {
         return catPts to pxPerRad
     }
 
-    private fun drawStar(luma: ByteArray, cx: Int, cy: Int, peak: Int) {
+    private fun drawStar(luma: ByteArray, cx: Int, cy: Int, peak: Int, width: Int = W, height: Int = H) {
         val r = 3
         for (dy in -r..r) for (dx in -r..r) {
             val x = cx + dx; val y = cy + dy
-            if (x < 0 || x >= W || y < 0 || y >= H) continue
+            if (x < 0 || x >= width || y < 0 || y >= height) continue
             val d2 = dx * dx + dy * dy
             val v = (peak * kotlin.math.exp(-d2 / 2.0)).toInt()
-            val i = y * W + x
+            val i = y * width + x
             if (v > (luma[i].toInt() and 0xFF)) luma[i] = v.coerceAtMost(255).toByte()
+        }
+    }
+
+    @Test
+    fun bundledCatalogFindsStarsEvenWithBrighterStarsOutsideFrame() {
+        val catalog = StarCatalog.load(File("src/main/assets/catalog/stars_compact.csv"), magLimit = 9.0)
+        assertTrue(catalog.size > 110_000)
+        CatalogPlateSolver.injectForTest(catalog)
+        try {
+            for (center in listOf(PlateSolveMath.RaDec(80.0, 45.0), PlateSolveMath.RaDec(359.8, 45.0))) {
+                val w = 960
+                val h = 540
+                val luma = ByteArray(w * h)
+                val scale = 200_000.0 / (3.75 * 2)
+                val stars = catalog.query(center.raDeg, center.decDeg, 1.2, 100)
+                var drawn = 0
+                for (s in stars) {
+                    val xy = PlateSolveMath.project(center, s.raDeg, s.decDeg)
+                    val x = (w / 2 + scale * xy.x).toInt()
+                    val y = (h / 2 - scale * xy.y).toInt()
+                    if (x !in 14 until w - 14 || y !in 14 until h - 14) continue
+                    drawStar(luma, x, y, 230 - drawn * 8, w, h)
+                    if (++drawn == 10) break
+                }
+                assertTrue("Insufficient reference stars: $drawn", drawn >= 6)
+                val solver = CatalogPlateSolver()
+                val result = checkNotNull(solver.solve(luma, w, h, 200.0, 3.75, 2,
+                    (center.raDeg + 0.35) % 360, center.decDeg - 0.12)) {
+                    "$center, $drawn stars: ${solver.lastNote}"
+                }
+                assertEquals(center.raDeg, result.center.raDeg, 0.004)
+                assertEquals(center.decDeg, result.center.decDeg, 0.004)
+            }
+        } finally {
+            CatalogPlateSolver.injectForTest(null)
         }
     }
 

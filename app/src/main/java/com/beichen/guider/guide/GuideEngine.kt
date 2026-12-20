@@ -304,7 +304,7 @@ class GuideEngine(
     var state: GuideState = GuideState.IDLE
         private set
 
-    /** 导星助手剩余秒数（供顶栏状态实时显示倒计时） */
+    /** 漂移采样剩余秒数。助手运行中为 0 表示已转入空程测量。 */
     @Volatile
     var assistantRemainingSec: Int = 0
         private set
@@ -1881,8 +1881,8 @@ class GuideEngine(
                 // 会每帧都误报「相机没有新帧」，导致采样数远低于实际。
                 val assistantFrameWaitMs = max(2500L, prefs.exposureMs.toLong() + 1200L)
                 while (System.currentTimeMillis() - t0 < seconds * 1000L && isActive) {
-                    assistantRemainingSec = ((seconds * 1000L - (System.currentTimeMillis() - t0)) / 1000L)
-                        .toInt().coerceIn(0, seconds)
+                    assistantRemainingSec = ((seconds * 1000L - (System.currentTimeMillis() - t0) + 999L) / 1000L)
+                        .toInt().coerceIn(1, seconds)
                     val frame = awaitFrame(lastSeq, assistantFrameWaitMs)
                     if (frame == null) { delay(300); continue }
                     lastSeq = frame.seq
@@ -1932,6 +1932,7 @@ class GuideEngine(
                 val meanSnr = if (snrN > 0) snrSum / snrN else 0.0
 
                 // Dec 空程：照 PHD2 BacklashTool 流程（清回差 → 北向固定脉冲列 → 南向同数量脉冲）
+                assistantRemainingSec = 0
                 onMessage("开始测 Dec 空程（PHD2 BacklashTool：先清回差，再北/南等量脉冲对比）")
                 val back = measureBacklash(expected, slopeX, slopeY)
                 val backlashPx = back?.first ?: 0.0

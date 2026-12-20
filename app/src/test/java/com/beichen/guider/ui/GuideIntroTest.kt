@@ -43,4 +43,16 @@ class GuideIntroTest {
             assertNull(status.entry)
         }
     }
+
+    @Test fun assistantRequiresLiveEquipmentButSelectsItsOwnStar() {
+        val ready = GuideIntro(camera = true, mount = true)
+        assertTrue(ready.canMeasure)
+        assertTrue(ready.copy(selected = true).canMeasure)
+        assertTrue(ready.copy(state = GuideState.ERROR).canMeasure)
+        assertFalse(ready.copy(camera = false).canMeasure)
+        assertFalse(ready.copy(mount = false).canMeasure)
+        for (state in GuideState.entries - setOf(GuideState.IDLE, GuideState.ERROR)) {
+            assertFalse(ready.copy(state = state).canMeasure)
+        }
+    }
 }

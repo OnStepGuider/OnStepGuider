@@ -13,90 +13,64 @@ import kotlin.math.max
 /**
  * 真实星图解析器：从一帧灰度图提取星点，用内置星表做三角形匹配，反解视场中心赤道坐标。
  *
- * 星表来源（二选一，优先级从高到低）：
- *  1. 用户通过下载按钮安装到私有目录的星表（[StarCatalogManager]）；
- *  2. APK 内置的亮星表 assets/catalog/stars_compact.csv（mag≤9，约 11.7 万颗）——开箱即用。
+ * 默认使用随包亮星表。已安装自定义 CSV 时优先使用它，用户也可指定只使用内置星表。
  *
  * 算法（见 [PlateSolveMath]）：小视场里相机平面与星表切平面只差一个相似变换，
  * 三角形边长比对相似变换不变，据此建立对应并解出变换，把图像中心反投影回天球。
  */
 class CatalogPlateSolver : PlateSolver {
 
-    override val displayName = "星表匹配（内置亮星表）"
+    override val displayName get() = "星表匹配（$catalogName）"
 
     /** 最近一次求解的诊断信息（供 UI 显示为什么失败/成功） */
     @Volatile
     var lastNote: String = "未初始化"
         private set
 
+    data class CatalogStatus(val name: String, val count: Int, val note: String) {
+        val ready get() = count >= 10
+    }
+
     companion object {
         private const val ASSET_CATALOG = "catalog/stars_compact.csv"
-        @Volatile
-        private var cachedCatalog: StarCatalog? = null
-        @Volatile
-        private var cachedKey: String = ""
+        private const val BUILTIN = "内置亮星表"
+        private const val CUSTOM = "自定义 CSV 星表"
 
-        /** 星表是否可用（必须在后台 prepare 完成后才为 true） */
-        val isReady: Boolean get() = (cachedCatalog?.size ?: 0) >= 10
+        private data class Loaded(val stars: StarCatalog?, val status: CatalogStatus)
+        @Volatile private var cached = Loaded(null, CatalogStatus(BUILTIN, 0, "未加载"))
 
-        /** 加载状态，供 UI 显示"星表加载中"而不是卡住主线程 */
-        @Volatile
-        var loading: Boolean = false
-            private set
-
-        @Volatile
-        var loadNote: String = "未加载"
-            private set
-
-        /**
-         * 在后台线程预热星表。优先用用户下载的自定义星表（更深），
-         * 否则用 APK 内置的亮星表。这是 suspend 函数，绝不能在主线程直接调用。
-         *
-         * 旧实现先用 ArrayList<String> 存下 11.7 万行，再对每行 split(',') 生成
-         * 三个临时字符串，模拟器上会阻塞主线程 5 秒以上触发 ANR（已实测）。
-         * 现在改为流式解析 + 预分配 FloatArray，不再产生 35 万个临时字符串。
-         */
-        suspend fun prepare(context: Context) = withContext(Dispatchers.IO) {
-            loading = true
-            loadNote = "正在加载星表…"
-            try {
-                prepareBlocking(context.applicationContext)
-            } finally {
-                loading = false
-            }
-        }
+        /** 只在后台解析 CSV。切换来源时不能沿用上一个星表的缓存。 */
+        suspend fun prepare(context: Context, useCustom: Boolean = true, reload: Boolean = false) =
+            withContext(Dispatchers.IO) { prepareBlocking(context.applicationContext, useCustom, reload) }
 
         @Synchronized
-        private fun prepareBlocking(context: Context) {
-            if (isReady) return
-            // 优先：用户下载的星表
-            try {
-                if (StarCatalogManager.state(context).installed) {
-                    val file = StarCatalogManager.catalogFile(context)
-                    val cat = file.bufferedReader(Charsets.UTF_8, 64 * 1024).use {
+        private fun prepareBlocking(context: Context, useCustom: Boolean, reload: Boolean): CatalogStatus {
+            val custom = useCustom && StarCatalogManager.state(context).installed
+            val wanted = if (custom) CUSTOM else BUILTIN
+            fun loaded(cat: StarCatalog?, name: String, note: String): CatalogStatus {
+                val status = CatalogStatus(name, cat?.size ?: 0, note)
+                cached = Loaded(cat, status)
+                return status
+            }
+            if (!reload && cached.status.name == wanted && cached.status.ready) {
+                return loaded(cached.stars, wanted, "已加载$wanted ${cached.status.count} 颗")
+            }
+            if (custom) {
+                val cat = try {
+                    StarCatalogManager.catalogFile(context).bufferedReader(Charsets.UTF_8, 64 * 1024).use {
                         parseCsv(it, magLimit = 11.0)
                     }
-                    if (cat != null) {
-                        cachedCatalog = cat
-                        cachedKey = "downloaded"
-                        loadNote = "已加载本地星表 ${cat.size} 颗"
-                        return
-                    }
-                }
-            } catch (_: Exception) {
-                // 下载星表损坏则回退内置
+                } catch (_: Exception) { null }
+                if (cat != null) return loaded(cat, CUSTOM, "已加载$CUSTOM ${cat.size} 颗")
             }
-            // 兜底：APK 内置亮星表
-            try {
+            return try {
                 val cat = context.assets.open(ASSET_CATALOG).let {
                     BufferedReader(InputStreamReader(it, Charsets.UTF_8), 64 * 1024)
                 }.use { parseCsv(it, magLimit = 9.0) }
-                cachedCatalog = cat
-                cachedKey = "asset"
-                loadNote = if (cat != null) "已加载内置星表 ${cat.size} 颗" else "星表加载失败"
+                val prefix = if (custom) "自定义 CSV 无效，已切回" else "已加载"
+                loaded(cat, BUILTIN, if (cat != null) "$prefix$BUILTIN ${cat.size} 颗" else "内置亮星表加载失败")
             } catch (e: Exception) {
-                cachedCatalog = null
-                loadNote = "星表加载失败：${e.message}"
+                loaded(null, BUILTIN, "星表加载失败：${e.message}")
             }
         }
 
@@ -119,7 +93,7 @@ class CatalogPlateSolver : PlateSolver {
                     val r = line.substring(0, c1).toFloatOrNull() ?: continue
                     val d = line.substring(c1 + 1, c2).toFloatOrNull() ?: continue
                     val m = line.substring(c2 + 1).toFloatOrNull() ?: continue
-                    if (m > magLimit) continue
+                    if (r !in 0f..360f || d !in -90f..90f || !m.isFinite() || m > magLimit) continue
                     if (n == capacity) {
                         capacity *= 2
                         ra = ra.copyOf(capacity); dec = dec.copyOf(capacity); mag = mag.copyOf(capacity)
@@ -132,20 +106,13 @@ class CatalogPlateSolver : PlateSolver {
             ) else null
         }
 
-        /** 星表变更后（下载/删除）清缓存，下次 solve 前需重新 prepare */
-        fun resetCache() {
-            cachedCatalog = null
-            cachedKey = ""
-            loadNote = "未加载"
-        }
-
         /** 供单元测试注入自定义星表 */
         internal fun injectForTest(cat: StarCatalog?) {
-            cachedCatalog = cat
-            cachedKey = "test"
+            cached = Loaded(cat, CatalogStatus("测试星表", cat?.size ?: 0, "测试"))
         }
     }
 
+    val catalogName get() = cached.status.name
     private val detector = StarDetector()
 
     override fun solve(
@@ -159,9 +126,10 @@ class CatalogPlateSolver : PlateSolver {
         approxDecDeg: Double,
     ): SolveResult? {
         val t0 = System.currentTimeMillis()
-        val cat = cachedCatalog
-        if (cat == null || cat.size < 10) {
-            lastNote = if (loading) "星表加载中，请稍候再测量" else "星表未加载：$loadNote"
+        val (cat, status) = cached
+        val catalogName = status.name
+        if (cat == null || !status.ready) {
+            lastNote = "星表未加载：${status.note}"
             return null
         }
 
@@ -193,36 +161,39 @@ class CatalogPlateSolver : PlateSolver {
         val searchR = (fovDiag / 2.0 + max(1.5, fovDiag)).coerceIn(2.0, 12.0)
 
         val approx = PlateSolveMath.RaDec(approxRaDeg, approxDecDeg)
-        val candidates = cat.query(approxRaDeg, approxDecDeg, searchR, maxStars = 60)
-        if (candidates.size < 4) {
-            lastNote = "视场内星表候选仅 ${candidates.size} 颗（需≥4）"
-            return null
-        }
-        val catPts = candidates.map { s ->
-            val xy = PlateSolveMath.project(approx, s.raDeg, s.decDeg)
-            PlateSolveMath.CatPoint(xy, s.raDeg, s.decDeg, s.mag)
-        }.filter { it.xy.x.isFinite() && it.xy.y.isFinite() }
-        if (catPts.size < 4) {
-            lastNote = "星表投影失败"
-            return null
-        }
-
-        // ---- 3. 三角形匹配（正像 + 镜像各试一次，取匹配多者）----
+        // 匹配只用前 18 颗亮星构造三角形。先按视场筛选再截取，防止视场外
+        // 的亮星占满名额。指向有偏差时逐级扩大，保留原来的最大搜索范围。
         val centerPx = PlateSolveMath.Xy(width / 2.0, height / 2.0)
         val tolPix = (minOf(width, height) * 0.006).coerceIn(3.0, 8.0)
         val expectedScale = 206264.806 / plateScale
-        val best = listOf(false, true).mapNotNull { mirror ->
-            PlateSolveMath.solve(imgPts, catPts, approx, centerPx, tolPix, mirror = mirror,
-                expectedPixelsPerRad = expectedScale)
-        }.maxWithOrNull(compareBy<PlateSolveMath.Solve> { it.matched }.thenByDescending { it.rmsPix })
-
+        val quality = compareBy<PlateSolveMath.Solve> { it.matched }.thenByDescending { it.rmsPix }
+        var previous = emptyList<StarCatalog.Star>()
+        var solution: PlateSolveMath.Solve? = null
+        for (radius in listOf(fovDiag * 0.5, fovDiag * 0.85, searchR).map { minOf(it, searchR) }.distinct()) {
+            val candidates = cat.query(approxRaDeg, approxDecDeg, radius, maxStars = 60)
+            if (candidates == previous) continue
+            previous = candidates
+            if (candidates.size < 4) continue
+            val catPts = candidates.map { s ->
+                val xy = PlateSolveMath.project(approx, s.raDeg, s.decDeg)
+                PlateSolveMath.CatPoint(xy, s.raDeg, s.decDeg, s.mag)
+            }.filter { it.xy.x.isFinite() && it.xy.y.isFinite() }
+            for (mirror in listOf(false, true)) {
+                val match = PlateSolveMath.solve(imgPts, catPts, approx, centerPx, tolPix, mirror = mirror,
+                    expectedPixelsPerRad = expectedScale) ?: continue
+                if (solution == null || quality.compare(match, solution) > 0) solution = match
+            }
+            if ((solution?.matched ?: 0) >= minOf(imgPts.size, max(5, imgPts.size - 1))) break
+        }
+        val best = solution
         if (best == null || best.matched < 4) {
-            lastNote = "匹配不足（最多 ${best?.matched ?: 0} 颗），请核对指向、焦距、像元与合并倍率"
+            lastNote = if (previous.size < 4) "$catalogName 在附近仅有 ${previous.size} 颗候选星（需≥4），请换天区或使用更深星表"
+                else "$catalogName 匹配不足（最多 ${best?.matched ?: 0} 颗），请核对指向、焦距、像元与合并倍率"
             return null
         }
 
         val elapsed = System.currentTimeMillis() - t0
-        lastNote = "匹配 ${best.matched}/${best.totalImage} 颗，RMS ${best.rmsPix.toInt()}px，置信度 %.0f%%".format(
+        lastNote = "$catalogName 匹配 ${best.matched}/${best.totalImage} 颗，RMS ${best.rmsPix.toInt()}px，置信度 %.0f%%".format(
             best.confidence * 100)
         // 简化 WCS：星表切平面以 approxCenter 为原点，best.sim 即「切平面弧度 → 像素」
         val wcs = PlateSolveMath.Wcs(

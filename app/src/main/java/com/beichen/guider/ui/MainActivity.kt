@@ -1373,6 +1373,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         var closed = false
         if (s.toolsOpen) { s.toolsOpen = false; closed = true }
         if (s.introOpen) { s.introOpen = false; closed = true }
+        if (s.assistantOpen) { s.assistantOpen = false; closed = true }
         if (s.settingsOpen) { s.settingsOpen = false; closed = true }
         if (s.cameraSourceOpen) { s.cameraSourceOpen = false; closed = true }
         if (s.trackMenuOpen) { s.trackMenuOpen = false; closed = true }
@@ -1598,7 +1599,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun refreshGuideIntro() {
         if (!::engine.isInitialized) return
         val status = currentIntro()
-        if (overlayState.introOpen) overlayState.intro = status
+        if (overlayState.introOpen || overlayState.toolsOpen || overlayState.assistantOpen) overlayState.intro = status
         renderedEntry = status.entry
         renderedEntry?.let { if (b.btnGuide.text != it.label) b.btnGuide.text = it.label }
     }
@@ -1610,12 +1611,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun followGuideIntro(demo: Boolean) {
+        if (!overlayState.introOpen && !overlayState.assistantOpen) return
         val status = currentIntro()
         if (status.step != overlayState.intro.step || (demo && !status.canTryDemo)) {
             overlayState.intro = status
             return
         }
         overlayState.introOpen = false
+        overlayState.assistantOpen = false
         if (activeTab != BeichenTab.GUIDER) selectTab(BeichenTab.GUIDER)
         hudGesture.expand()
         if (demo) {
@@ -2267,6 +2270,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
      */
     private fun applyDemoMode(autoOpen: Boolean = true) {
         val on = prefs.demoMode
+        // 先结束模拟任务和出帧，避免引导把残留的星场当作已连接的导星相机。
+        if (!on && DemoHarness.running) {
+            if (engine.state != GuideState.IDLE) engine.stop()
+            DemoHarness.stop()
+            FrameHub.reset()
+            engine.clearStars()
+            updateStars(emptyList(), null)
+        }
         Core.client.demoMode = on
         if (on) {
             cancelQhyBoot()
@@ -2305,7 +2316,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             appendLog("演示模式：合成星场（640×480）+ 模拟赤道仪，校准和导星都能直接点")
             appendLog("这是假星星、假赤道仪：用来熟悉流程和看曲线，别拿它当精度依据")
         } else {
-            DemoHarness.stop()
             DemoHarness.reset()
             demoImage?.visibility = View.GONE
             b.tvLinkStatus.text = if (Core.client.connected) Core.activeLinkName else "未连接"
@@ -2745,65 +2755,53 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .showWithMountStop()
     }
 
-    /** 相机诊断：实测到帧率 / 间隔 / 尺寸 + 判定 + 一键改回自动分辨率 */
     private fun showCameraDiag() {
-        val s = FrameHub.stats()
-        val f = uvcFragment()
-        val cur = runCatching { f?.currentSize() }.getOrNull()
-        val sizes = runCatching { f?.supportedSizes() ?: emptyList() }.getOrDefault(emptyList())
-        // 需要多少到帧率 = 1000/间隔；下限 0.5fps，别把 2s 间隔算成「要求 2fps」
-        val needFps = (1000.0 / prefs.exposureMs.coerceAtLeast(100)).coerceAtLeast(0.5)
-        val astroCaps = if (useAstroCam) astroCam?.currentCaps else null
+        syncActiveCameraProfile()
+        val profile = overlayState.activeCameraProfile
+        val stats = FrameHub.stats()
+        val fresh = FrameHub.isCameraFresh()
+        val uvc = if (profile.supportsUvcResolution) uvcFragment() else null
         val msg = buildString {
-            if (astroCaps != null) {
-                append("当前通道：天文相机驱动（${astroCaps.vendor.displayName}）\n")
-                append("型号：${astroCaps.modelName}（${astroCaps.sensorWidth}×${astroCaps.sensorHeight}，像元 %.2fµm，%s）\n"
-                    .format(astroCaps.pixelSizeUm, if (astroCaps.isColor) "彩色" else "黑白"))
-                append("硬件曝光：${prefs.exposureMs} ms　硬件增益：${prefs.astroGain}（${astroCaps.minGain}–${astroCaps.maxGain}）\n")
-            } else {
-                append("当前模式：")
-                append(cur?.let { "${it.first}×${it.second}" } ?: "还没开成")
-                if (cur != null) append(" · ${UvcFormats.formatLabel(f?.currentFormat() ?: UvcFormats.FRAME_UNKNOWN)}")
-                append("　　设置：${prefs.camModeText()} · ${UvcFormats.modeShort(prefs.uvcFormat)}\n")
-                if (sizes.isNotEmpty()) {
-                    append("相机支持：")
-                    append(sizes.joinToString("、") { "${it.first}×${it.second}" })
-                    append("\n")
+            append(cameraDiagnosis(profile, stats, fresh, prefs.exposureMs))
+            if (profile.supportsUvcResolution) {
+                val cur = uvc?.currentSize()
+                append("\n\nUVC 通道 · ")
+                if (cur != null) {
+                    append("${cur.first}×${cur.second} · ${UvcFormats.formatLabel(uvc.currentFormat())}")
+                } else {
+                    append("等待画面")
+                }
+                append("\n设置：${prefs.camModeText()} · ${UvcFormats.modeShort(prefs.uvcFormat)}")
+                append("\n曝光由相机自动控制，导星间隔只决定取帧节奏。")
+            } else if (profile.isConnected) {
+                append("\n\n${profile.viewfinderBadgeText()}\n${profile.sensorSummary}")
+                if (profile.supportsRealExposure) {
+                    append("\n硬件曝光 ${prefs.exposureMs} ms · 增益 ${prefs.astroGain}（${profile.minGain}–${profile.maxGain}）")
                 }
             }
-            append("\n—— 实测 ——\n")
-            if (s.frames <= 0) {
-                append("还没收到任何帧\n")
-            } else {
-                append("收到 %d 帧：平均 %.1f fps，间隔 %.0f ms，最长 %d ms\n"
-                    .format(s.frames, s.fps, s.avgMs, s.maxMs))
-                append("帧尺寸 %d×%d，一帧 %.2f MB%s\n"
-                    .format(
-                        s.width, s.height, s.width * s.height * 1.5 / 1048576.0,
-                        if (s.width * s.height > CameraModes.MAX_PIXELS) "（偏大）" else ""
-                    ))
+            if (fresh && profile.isConnected && stats.frames > 0) {
+                append("\n\n${if (prefs.demoMode) "模拟画面" else "接收画面"} · ${stats.width}×${stats.height} · ${stats.frames} 帧")
+                if (stats.fps > 0) {
+                    append("\n平均 %.2f fps · 平均间隔 %.0f ms · 最长 %d ms".format(stats.fps, stats.avgMs, stats.maxMs))
+                }
+                if (!profile.supportsRealExposure) append("\n导星间隔 ${prefs.exposureMs} ms")
             }
-            append("\n—— 判定 ——\n")
-            append("导星节奏 %d ms 一帧，到帧率 ≥ %.1f fps 就够用\n".format(prefs.exposureMs, needFps))
-            val stallMs = max(800, prefs.exposureMs + 600)
-            append(when {
-                s.frames <= 0 -> "没有帧：拔插一次相机，或在主界面点「用这个出画面」"
-                s.fps < needFps -> "到帧率低于 %.1f fps：优先降分辨率".format(needFps)
-                s.maxMs > stallMs -> "最长间隔 %d ms，有明显卡顿：多半是带宽/解码跟不上".format(s.maxMs)
-                else -> "到帧正常"
-            })
-            if (cur != null && CameraModes.isOversize(cur)) {
-                append("\n分辨率偏大：建议「改成自动」，让它在 640×480 以内挑")
+            if (uvc != null) {
+                val sizes = runCatching { uvc.supportedSizes() }.getOrDefault(emptyList())
+                if (sizes.isNotEmpty()) append("\n\n支持的分辨率\n" + sizes.joinToString("、") { "${it.first}×${it.second}" })
             }
-            append("\n\n曝光/增益：这套 libuvc 只开放 gain、gamma、亮度、白平衡，没有曝光接口；")
-            append("曝光由相机 AE 自己决定，手机端改不了 —— 想要更长曝光只能降分辨率、降低帧率让相机自己延长。")
         }
         AlertDialog.Builder(this)
             .setTitle("相机诊断")
             .setMessage(msg)
             .setPositiveButton("关闭", null)
-            .setNeutralButton("改成自动分辨率") { _, _ ->
-                applyCamSize(0, 0)
+            .apply {
+                when {
+                    uvc != null && prefs.camWidth > 0 ->
+                        setNeutralButton("改成自动分辨率") { _, _ -> applyCamSize(0, 0) }
+                    !prefs.demoMode && (!profile.isConnected || !fresh) ->
+                        setNeutralButton("相机来源") { _, _ -> showUsbScan() }
+                }
             }
             .showWithMountStop()
     }
@@ -3281,7 +3279,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     lifecycleScope.launch { Core.client.fire(OnStepCmd.STOP_ALL) }
                     // OnStep 的 :Q# 只是「停 GOTO / 停导星脉冲」（Guide.command.cpp:87-93 调 stop()），
                     // 恒星时跟踪是另外一回事，不会跟着停。想真停转得发 :Td#
-                    appendLog("已停止导星：赤道仪仍在恒星时跟踪（正常；要停转用 工具→停止跟踪）")
+                    appendLog("已停止导星，赤道仪仍在跟踪。要停转，请点顶栏追踪菜单 → 停止追踪")
                 }
                 else -> {
                     val status = currentIntro()
@@ -3324,19 +3322,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
         }
 
-        val showLinkSummary = View.OnClickListener {
-            overlayState.linkInfoText =
-                "${if (Core.client.isReady()) b.tvLinkStatus.text else "未连接"}\n\n" +
-                    "比例：%.2f″/px（%.0fmm / %.2fµm / bin%d）\n".format(
-                        prefs.pixelScale, prefs.focalMm, prefs.pixelUm, prefs.binning
-                    ) +
-                    "导星速率：${prefs.pulseRateText()}  ${prefs.pulseRateVerdict()}（读自赤道仪）\n" +
-                    "算法：${engine.algorithmText()}\n" +
-                    "校准：${engine.calibrationText}\n" +
-                    "服务器：${if (server.running) "已开启（端口 ${GuideServer.PORT}）" else "未开启"}"
-        }
-        b.tvLog.setOnClickListener(showLinkSummary)
-        b.tvLogPortrait.setOnClickListener(showLinkSummary)
+        b.tvLog.setOnClickListener { showLinkSummary() }
+        b.tvLogPortrait.setOnClickListener { showLinkSummary() }
         b.btnDpadToggle.setOnClickListener {
             if (isPortraitMode()) {
                 dpadPortraitOpen = true
@@ -4388,7 +4375,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun assistantStateText(): String {
         val remain = engine.assistantRemainingSec.coerceAtLeast(0)
-        return if (remain > 0) "助手测量中 剩余 ${remain}s" else "助手测量中…"
+        return if (remain > 0) "漂移采样 剩余 ${remain}s" else "测量赤纬空程"
     }
 
     /** 误差栏基准字号（横竖屏/字体缩放各不同）；校准进度那行改用小字避免省略号 */
@@ -4637,7 +4624,21 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             onCameraSource = { showUsbScan() },
             onStarMonitor = { showStarMonitor() },
             onCalibData = { showCalibrationData() },
-            onAssistant = { showAssistantChoice() },
+            onLinkSummary = ::showLinkSummary,
+            onAssistant = {
+                overlayState.intro = currentIntro()
+                overlayState.lastAssistantReport = parseAssistantReport(
+                    if (prefs.demoMode) prefs.lastDemoAssistantReport else prefs.lastAssistantReport
+                )
+                overlayState.assistantOpen = true
+            },
+            onMeasure = ::runAssistant,
+            onLastReport = {
+                if (overlayState.assistantOpen) {
+                    overlayState.assistantOpen = false
+                    overlayState.lastAssistantReport?.let { showAssistantReport(it, prefs.demoMode) }
+                }
+            },
             onPolarAlign = { startActivity(Intent(this@MainActivity, PolarAlignActivity::class.java)) },
             onDeviceProfiles = { showDeviceProfiles() },
             onRecalibrate = {
@@ -4650,8 +4651,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 }
             },
             onClearCalibration = {
-                engine.clearCalibration()
-                appendLog("校准数据已清除，下次开始导星会自动重新校准")
+                if (currentIntro().step == GuideStep.ACTIVE) {
+                    toast("请先停止当前导星任务，再清除校准数据")
+                } else {
+                    engine.clearCalibration()
+                    appendLog("校准数据已清除，下次开始导星会自动重新校准")
+                }
             },
             onClearStars = {
                 engine.clearStars()
@@ -4665,7 +4670,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 } else {
                     lifecycleScope.launch {
                         Core.client.fire(OnStepCmd.TRACK_OFF)
-                        appendLog("已发 :Td#：恒星时跟踪已关（要恢复用 工具→恢复恒星时跟踪）")
+                        appendLog("已请求停止跟踪。要恢复，请点顶栏追踪菜单 → 启动追踪")
                     }
                 }
             },
@@ -4707,8 +4712,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             },
             onGuideIntro = ::openGuideIntro,
             onIntroAction = ::followGuideIntro,
-            onOpenSettingsFromTools = { showSettings(0) },
-            onOpenAppearanceFromTools = { showSettings(3) },
             onChangeOrientationQuick = { mode ->
                 prefs.orientationMode = mode
                 applyOrientationPreference(mode, forceLock = false)
@@ -4863,10 +4866,25 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun showTools() {
-        overlayState.demoMode = prefs.demoMode
-        overlayState.orientationMode = prefs.orientationMode
+        overlayState.intro = currentIntro()
         overlayState.settingsOpen = false
         overlayState.toolsOpen = true
+    }
+
+    private fun showLinkSummary() {
+        val link = if (Core.client.isReady()) b.tvLinkStatus.text else "未连接"
+        val camera = if (FrameHub.isCameraFresh()) {
+            overlayState.activeCameraProfile.viewfinderBadgeText(lastActualW, lastActualH)
+        } else "暂无画面"
+        overlayState.linkInfoText =
+            "赤道仪：$link\n导星相机：$camera\n\n" +
+                "比例：%.2f″/px（%.0fmm / %.2fµm / bin%d）\n".format(
+                    prefs.pixelScale, prefs.focalMm, prefs.pixelUm, prefs.binning
+                ) +
+                "导星速率：${prefs.pulseRateText()}  ${prefs.pulseRateVerdict()}\n" +
+                "算法：${engine.algorithmText()}\n" +
+                "校准：${engine.calibrationText}\n" +
+                "服务器：${if (server.running) "已开启（端口 ${GuideServer.PORT}）" else "未开启"}"
     }
 
     // ------------------------------------------------------------------ 设备配置
@@ -5041,7 +5059,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
             dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
                 DeviceStore.setWizardDone(this, true)
-                appendLog("先不建设备：之后可以在「工具 → 设备配置」里补上")
+                appendLog("之后可以在「工具中心 → 设备档案」里新建设备")
                 dlg.dismiss()
             }
         }
@@ -5085,7 +5103,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         if (list.isEmpty()) {
             root.addView(TextView(this).apply {
-                text = "还没有设备配置。点「新建设备」把导星镜焦距和相机像元存一套，换设备时一键切回来。"
+                text = "还没有设备档案。点「新建设备」保存导星镜焦距和相机像元，换设备时可直接切换。"
                 textSize = 12f
                 setTextColor(getColor(R.color.text_secondary))
                 setPadding(0, dp(10), 0, dp(10))
@@ -5093,7 +5111,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
 
         val dlg = AlertDialog.Builder(this)
-            .setTitle("设备配置")
+            .setTitle("设备档案")
             .setView(ScrollView(this).apply { addView(root) })
             .setPositiveButton("新建设备") { _, _ -> showDeviceWizard(null) }
             .setNegativeButton("关闭", null)
@@ -5280,16 +5298,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun showCalibrationData() {
         val info = engine.calibInfo
+        val status = currentIntro()
         if (info == null) {
+            val guidance = when {
+                status.state == GuideState.CALIBRATING -> "正在校准，请保持设备稳定。校准完成后重新打开这里，可查看两轴位移和夹角。"
+                status.step == GuideStep.ACTIVE -> "当前任务尚无可用的校准数据，请先查看导星状态。"
+                else -> "还没有校准数据。\n\n连接导星相机和赤道仪，在导星页选星后点「开始导星」。系统会先自动校准，再开始导星。"
+            }
             AlertDialog.Builder(this)
                 .setTitle("校准数据")
-                .setMessage(
-                    "还没有校准数据。\n\n" +
-                        "点工具栏的「校准」，程序会往西、往北各打一次脉冲，" +
-                        "量出星点实际移动的像素向量，然后存到这里。\n\n" +
-                        "现在的换算方式：" + engine.msPerPxText()
-                )
+                .setMessage("$guidance\n\n当前换算：${engine.msPerPxText()}")
                 .setPositiveButton("知道了", null)
+                .setNeutralButton("使用引导") { _, _ -> openGuideIntro() }
                 .showWithMountStop()
             return
         }
@@ -5299,10 +5319,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val rateW = info.lenWpx / max(1, info.wTotalMs)
         val rateN = info.lenNpx / max(1, info.nTotalMs)
         val theoreticalRate = info.theoryPx / max(1, (info.wTotalMs + info.nTotalMs) / 2)
+        val active = status.step == GuideStep.ACTIVE
         val msg = buildString {
+            if (active) append("当前任务正在运行，停止后才可清除校准数据。\n\n")
             append("校准时间：$time\n\n")
-            append("脉冲：单步 ${info.pulseMs} ms，西向 ${info.wSteps} 步（共 ${info.wTotalMs} ms）、北向 ${info.nSteps} 步（共 ${info.nTotalMs} ms）\n")
-            append("（PHD2 的校准是反复打同一步长直到累计走够 25px：scope.cpp:1272-1291、calstep_dialog.h:76-77）\n\n")
+            append("脉冲：单步 ${info.pulseMs} ms，西向 ${info.wSteps} 步（共 ${info.wTotalMs} ms）、北向 ${info.nSteps} 步（共 ${info.nTotalMs} ms）\n\n")
             append("—— 实测向量 ——\n")
             append("· 西向   dx %+.3f  dy %+.3f  px/ms\n".format(info.wDx, info.wDy))
             append("         合计 %.3f px/ms（%.3f″/ms）\n".format(rateW, rateW * prefs.pixelScale))
@@ -5339,142 +5360,46 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setTitle("校准数据")
             .setView(graphView)
             .setPositiveButton("关闭", null)
-            .setNeutralButton("清除校准") { _, _ ->
-                engine.clearCalibration()
-                appendLog("校准数据已清除")
+            .apply {
+                if (!active) setNeutralButton("清除校准") { _, _ -> overlayState.clearCalibConfirm = true }
             }
             .showWithMountStop()
     }
 
-    private fun showAssistantChoice() {
-        if (!Core.client.isReady()) {
-            toast("先连接赤道仪，助手要打脉冲测空程")
-            return
-        }
-        if (!FrameHub.isCameraFresh()) {
-            toast("没有相机画面，助手测不了星点")
-            return
-        }
-        val pal = BeichenThemeState.currentPalette()
-        val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
-        val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
-        lateinit var dlg: AlertDialog
-
-        fun compactButton(label: String, primary: Boolean, sizeSp: Float, onClick: () -> Unit) =
-            com.google.android.material.button.MaterialButton(
-                this, null,
-                if (primary) 0 else com.google.android.material.R.attr.materialButtonOutlinedStyle
-            ).apply {
-                text = label
-                isAllCaps = false
-                textSize = sizeSp
-                minHeight = 0
-                minimumHeight = 0
-                insetTop = 0
-                insetBottom = 0
-                setPadding(dp(6), 0, dp(6), 0)
-                setOnClickListener { onClick() }
-            }
-
-        // 标题行：标题左对齐 + 「上一次导星助手数据」做成紧凑按钮，避免底部按钮挤压正文
-        val titleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = android.view.Gravity.CENTER_VERTICAL
-        }
-        val titleTv = TextView(this).apply {
-            text = "导星助手"
-            setTextColor(pal.textPrimary.toAndroidInt())
-            textSize = 19f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }
-        titleRow.addView(titleTv, LinearLayout.LayoutParams(0, WRAP, 1f))
-        val lastBtn = compactButton("上一次导星助手数据", primary = false, sizeSp = 11f) {
-            dlg.dismiss()
-            val last = parseAssistantReport(prefs.lastAssistantReport)
-            if (last == null) toast("还没有保存的导星助手数据") else showAssistantReport(last)
-        }
-        titleRow.addView(lastBtn, LinearLayout.LayoutParams(WRAP, dp(34)))
-
-        // 正文放进 ScrollView：无论屏幕多矮都能滚动看全，不会被裁切
-        val msgTv = TextView(this).apply {
-            text = "会做三件事：\n" +
-                "1) 不导星，盯着同一颗星记录漂移（RA/DEC 每分钟漂移量）\n" +
-                "2) 去掉漂移后的残差 = 抖动 RMS，作为 minMove 依据\n" +
-                "3) 往北打一次、往南打两次，量 Dec 空程\n" +
-                "最后给一套建议参数，可以一键写进设置。\n\n" +
-                "测量期间不要碰赤道仪，视野里最好只有这一颗目标星。"
-            setTextColor(pal.textPrimary.toAndroidInt())
-            textSize = 14f
-            setLineSpacing(0f, 1.18f)
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = true
-            addView(msgTv, android.widget.FrameLayout.LayoutParams(MATCH, WRAP))
-        }
-
-        // 底部三个时长按钮固定显示，始终可点
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = android.view.Gravity.CENTER_VERTICAL
-        }
-        listOf(
-            Triple("30 秒（快测）", 30, false),
-            Triple("60 秒（推荐）", 60, true),
-            Triple("120 秒（更准）", 120, false),
-        ).forEachIndexed { idx, (label, seconds, primary) ->
-            val btn = compactButton(label, primary, 12f) {
-                dlg.dismiss()
-                runAssistant(seconds)
-            }
-            actionRow.addView(btn, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                if (idx > 0) marginStart = dp(6)
-            })
-        }
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(12))
-            addView(titleRow, LinearLayout.LayoutParams(MATCH, WRAP))
-            addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f).apply { topMargin = dp(8) })
-            addView(actionRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
-        }
-
-        // 限制内容区高度，扣掉 STOP 胶囊与弹窗外边距，保证小屏横屏也能完整显示全部按钮
-        val dm = resources.displayMetrics
-        val maxContentH = (dm.heightPixels - dp(116)).coerceIn(dp(220), dp(430))
-        dlg = AlertDialog.Builder(this)
-            .setView(root)
-            .create()
-        dlg.showWithMountStop()
-        // 横屏时把弹窗适度加宽（最大 460dp），正文行数更少、按钮不挤
-        val dialogW = minOf(dm.widthPixels - dp(32), dp(460)).coerceAtLeast(dp(280))
-        dlg.window?.setLayout(dialogW, ViewGroup.LayoutParams.WRAP_CONTENT)
-        root.layoutParams = android.widget.FrameLayout.LayoutParams(MATCH, maxContentH)
-        root.requestLayout()
-    }
-
     private fun runAssistant(seconds: Int) {
+        if (!overlayState.assistantOpen) return
+        // 在按下开始时再次核对连接与任务，防止中途断开或打断刚启动的导星。
+        val status = currentIntro()
+        if (!status.canMeasure) {
+            overlayState.intro = status
+            return
+        }
+        overlayState.assistantOpen = false
         appendLog("导星助手开始，${seconds}s")
         engine.startAssistant(seconds) { report ->
             runOnUiThread {
                 if (report == null) {
                     toast("助手没有测到有效数据，看日志")
                 } else {
-                    prefs.lastAssistantReport = report.toJson()
-                    showAssistantReport(report)
+                    if (status.demo) prefs.lastDemoAssistantReport = report.toJson()
+                    else prefs.lastAssistantReport = report.toJson()
+                    overlayState.assistantOpen = false
+                    showAssistantReport(report, status.demo)
                 }
             }
         }
     }
 
-    private fun showAssistantReport(r: AssistantReport) {
+    private fun showAssistantReport(r: AssistantReport, demo: Boolean) {
+        val canApply = !demo && currentIntro().canMeasure
         val msg = buildString {
+            if (demo) append("演示数据仅用于熟悉流程，不会写入导星参数。\n\n")
+            else if (!canApply) append("当前仅可查看。连接设备且导星空闲时可应用建议。\n\n")
             append("采样 ${r.samples} 帧 / ${r.durationSec}s，平均 SNR %.1f\n\n".format(r.meanSnr))
             append("—— 漂移 ——\n")
             append("· RA  %+.2f″/min（%.2f px/min）\n".format(r.raDriftArcMin, r.raDriftPxPerMin))
             append("· DEC %+.2f″/min（%.2f px/min）\n".format(r.decDriftArcMin, r.decDriftPxPerMin))
-            append("  DEC 单向漂移大 = 极轴没对准；RA 漂移大 = 转速/周期误差\n\n")
+            append("  DEC 持续漂移时可检查极轴对准，RA 漂移时可检查跟踪速率和周期误差。\n\n")
             append("—— 抖动 ——\n")
             append("· RA RMS  %.3f px\n".format(r.raRmsPx))
             append("· DEC RMS %.3f px\n".format(r.decRmsPx))
@@ -5489,10 +5414,17 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             append("· Dec 空程补偿 %d ms".format(r.backlashMs))
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("导星助手报告")
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (demo) "导星助手报告 · 演示" else "导星助手报告")
             .setMessage(msg)
-            .setPositiveButton("应用建议") { _, _ ->
+            .setNegativeButton(if (canApply) "只看看" else "关闭", null)
+        if (canApply) {
+            dialog.setPositiveButton("应用建议") { _, _ ->
+                val status = currentIntro()
+                if (!status.canMeasure || status.demo) {
+                    toast("请在设备已连接且导星空闲时应用建议")
+                    return@setPositiveButton
+                }
                 prefs.raMinMove = r.raMinMove
                 prefs.decMinMove = r.decMinMove
                 prefs.raAggression = r.raAggr
@@ -5502,8 +5434,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 appendLog("已应用助手建议：MM %.2f/%.2f，攻 %.2f/%.2f，空程 %dms"
                     .format(r.raMinMove, r.decMinMove, r.raAggr, r.decAggr, r.backlashMs))
             }
-            .setNegativeButton("只看看", null)
-            .showWithMountStop()
+        }
+        dialog.showWithMountStop()
     }
 
     // ------------------------------------------------------------------ 参数

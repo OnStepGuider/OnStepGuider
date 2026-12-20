@@ -30,7 +30,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
@@ -38,17 +37,14 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ControlCamera
 import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.DisplaySettings
 import androidx.compose.material.icons.rounded.Explore
-import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.NightlightRound
-import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -57,10 +53,8 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material.icons.rounded.WbTwilight
@@ -98,6 +92,7 @@ import com.beichen.guider.camera.astro.CameraDriverType
 import com.beichen.guider.camera.astro.CameraSourceMode
 import com.beichen.guider.guide.AlgoParam
 import com.beichen.guider.guide.AlgoSpecs
+import com.beichen.guider.guide.AssistantReport
 import com.beichen.guider.guide.GuideServer
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.util.Prefs
@@ -130,10 +125,12 @@ import com.beichen.guider.ui.theme.swatchNameForArgb
 class MainOverlayState {
     var introOpen by mutableStateOf(false)
     internal var intro by mutableStateOf(GuideIntro())
+    var assistantOpen by mutableStateOf(false)
+    var lastAssistantReport by mutableStateOf<AssistantReport?>(null)
     var toolsOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
     var cameraSourceOpen by mutableStateOf(false)
-    /** 外观与主题色弹窗（工具中心「配色 ›」入口，独立弹窗展示完整主题设置） */
+    /** 工具中心 → 外观配色 */
     var themeDialogOpen by mutableStateOf(false)
     var trackMenuOpen by mutableStateOf(false)
     var trackingOn by mutableStateOf(true)
@@ -216,7 +213,10 @@ data class MainOverlayCallbacks(
     val onCameraSource: () -> Unit,
     val onStarMonitor: () -> Unit,
     val onCalibData: () -> Unit,
+    val onLinkSummary: () -> Unit,
     val onAssistant: () -> Unit,
+    val onMeasure: (seconds: Int) -> Unit,
+    val onLastReport: () -> Unit,
     val onPolarAlign: () -> Unit,
     val onDeviceProfiles: () -> Unit,
     val onRecalibrate: () -> Unit,
@@ -234,8 +234,6 @@ data class MainOverlayCallbacks(
     val onToggleDemoQuick: (Boolean) -> Unit,
     val onGuideIntro: () -> Unit = {},
     val onIntroAction: (demo: Boolean) -> Unit = {},
-    val onOpenSettingsFromTools: () -> Unit = {},
-    val onOpenAppearanceFromTools: () -> Unit = {},
     val onChangeOrientationQuick: (Int) -> Unit = {},
     val onToggleTrackingFromMenu: (Boolean) -> Unit = {},
     val onSelectTrackingRate: (OnStepCmd.TrackingRate) -> Unit = {},
@@ -657,7 +655,7 @@ fun MainConsoleOverlayHost(
 ) {
     BeichenTheme {
         BackHandler(
-            enabled = state.introOpen || state.toolsOpen || state.settingsOpen || state.trackMenuOpen ||
+            enabled = state.introOpen || state.assistantOpen || state.toolsOpen || state.settingsOpen || state.trackMenuOpen ||
                 state.themeDialogOpen || state.algoPickerForRa != null || state.decModePickerOpen
         ) {
             when {
@@ -666,6 +664,7 @@ fun MainConsoleOverlayHost(
                 state.decModePickerOpen -> state.decModePickerOpen = false
                 else -> {
                     state.introOpen = false
+                    state.assistantOpen = false
                     state.toolsOpen = false
                     state.settingsOpen = false
                     state.trackMenuOpen = false
@@ -691,17 +690,29 @@ fun MainConsoleOverlayHost(
                 GuideIntroBody(state.intro, onAction = { cb.onIntroAction(false) }, onDemo = { cb.onIntroAction(true) })
             }
 
+            BeichenSideSheet(
+                visible = state.assistantOpen,
+                title = "导星助手",
+                width = 430.dp,
+                compactOnShortScreens = true,
+                onDismiss = { state.assistantOpen = false },
+            ) {
+                GuideAssistantBody(state.intro, state.lastAssistantReport != null,
+                    onNext = { cb.onIntroAction(false) }, onMeasure = cb.onMeasure, onLastReport = cb.onLastReport)
+            }
+
             // 工具抽屉
             BeichenSideSheet(
                 visible = state.toolsOpen,
                 title = "工具中心",
-                width = 370.dp,
+                width = 640.dp,
+                compactOnShortScreens = true,
                 onDismiss = { state.toolsOpen = false },
             ) {
                 MainToolsSheetBody(state, cb)
             }
 
-            // 外观与主题色弹窗（工具中心「配色 ›」入口）
+            // 外观与主题色弹窗（工具中心 → 外观配色）
             if (state.themeDialogOpen) {
                 Dialog(onDismissRequest = { state.themeDialogOpen = false }) {
                     val c = Beichen.colors
@@ -790,7 +801,7 @@ fun MainConsoleOverlayHost(
                         ) {
                             Text("链路与校准总览", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                             Surface(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                                 shape = RoundedCornerShape(12.dp),
                                 color = c.surfaceInput,
                             ) {
@@ -802,7 +813,7 @@ fun MainConsoleOverlayHost(
                                         lineHeight = 17.sp,
                                         fontFeatureSettings = "tnum",
                                     ),
-                                    modifier = Modifier.padding(12.dp),
+                                    modifier = Modifier.verticalScroll(rememberScrollState()).padding(12.dp),
                                 )
                             }
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -935,113 +946,6 @@ fun MainConsoleOverlayHost(
                         state.decModePickerOpen = false
                     },
                     onDismiss = { state.decModePickerOpen = false },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MainToolsSheetBody(
-    state: MainOverlayState,
-    cb: MainOverlayCallbacks,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        // 顶部主入口：三点极轴（原「新手引导」位置）
-        BeichenButton("三点极轴", onClick = { state.toolsOpen = false; cb.onPolarAlign() },
-            modifier = Modifier.fillMaxWidth(), variant = BeichenButtonVariant.Tonal, height = 38.dp)
-
-        // 顺序调整：3 导星与校准 → 2 相机与诊断 → 1 配色
-        SectionHeader(title = "导星与校准")
-        ToolGridRow(
-            ToolItem("星点侦测", "多星质心监视", Icons.Rounded.StarOutline) { state.toolsOpen = false; cb.onStarMonitor() },
-            ToolItem("校准数据", "矢量与正交", Icons.Rounded.GpsFixed) { state.toolsOpen = false; cb.onCalibData() },
-        )
-        ToolGridRow(
-            ToolItem("导星助手", "漂移与空程", Icons.Rounded.AutoGraph) { state.toolsOpen = false; cb.onAssistant() },
-            ToolItem("清除校准数据", "清除已保存的校准", Icons.Rounded.Refresh) { state.toolsOpen = false; state.clearCalibConfirm = true },
-        )
-
-        SectionHeader(title = "相机与诊断")
-        ToolGridRow(
-            ToolItem("相机来源", "USB / Camera2", Icons.Rounded.CameraAlt) { state.toolsOpen = false; cb.onCameraSource() },
-            ToolItem("设备档案", "焦距与像元配置", Icons.Rounded.Devices) { state.toolsOpen = false; cb.onDeviceProfiles() },
-        )
-        ToolGridRow(
-            ToolItem("相机诊断", "帧率与尺寸", Icons.Rounded.BugReport) { state.toolsOpen = false; cb.onCameraDiag() },
-            ToolItem("指令监视", "收发与延迟", Icons.Rounded.Terminal) { state.toolsOpen = false; cb.onCmdMonitor() },
-        )
-
-        HorizonThemeQuickCard(
-            onOpenFullTheme = {
-                state.toolsOpen = false
-                state.themeDialogOpen = true
-            },
-        )
-    }
-}
-
-private data class ToolItem(
-    val title: String,
-    val sub: String,
-    val icon: ImageVector,
-    val danger: Boolean = false,
-    val onClick: () -> Unit,
-)
-
-@Composable
-private fun ToolGridRow(a: ToolItem, b: ToolItem) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        ToolTile(a, Modifier.weight(1f))
-        ToolTile(b, Modifier.weight(1f))
-    }
-}
-
-@Composable
-private fun ToolTile(item: ToolItem, modifier: Modifier = Modifier) {
-    val c = Beichen.colors
-    Surface(
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = item.onClick),
-        shape = RoundedCornerShape(12.dp),
-        color = if (item.danger) c.dangerSoft else c.surfaceElevated,
-        border = BorderStroke(0.8.dp, if (item.danger) c.dangerBorder else c.borderSubtle),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(
-                imageVector = item.icon,
-                contentDescription = null,
-                tint = if (item.danger) c.danger else c.accent,
-                modifier = Modifier.size(18.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.title,
-                    color = if (item.danger) c.danger else c.textPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-                Text(
-                    text = item.sub,
-                    color = c.textMuted,
-                    fontSize = 9.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -2275,133 +2179,6 @@ private fun CameraSourceSheetBody(
                 height = 38.dp,
                 onClick = { cb.onCopyUsbDiagnostics() },
             )
-        }
-    }
-}
-
-/**
- * 工具中心快捷外观卡片：一键在「锁定配色 / 日出日落 / 三时段」三种切换模式之间切换，
- * 并可直达完整时段配色与自定义色板。
- */
-@Composable
-private fun HorizonThemeQuickCard(
-    onOpenFullTheme: () -> Unit,
-) {
-    val c = Beichen.colors
-    val ctx = LocalContext.current
-    val curMode = BeichenThemeState.scheduleMode
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = c.surfaceElevated,
-        border = BorderStroke(0.8.dp, c.borderSubtle),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Palette,
-                        contentDescription = null,
-                        tint = c.accent,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = BeichenThemeState.statusDescription(),
-                        color = c.textPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Text(
-                    text = "配色 ›",
-                    color = c.accent,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onOpenFullTheme)
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                val modes = listOf(
-                    HorizonThemeScheduleMode.LOCKED,
-                    HorizonThemeScheduleMode.DAY_NIGHT,
-                    HorizonThemeScheduleMode.THREE_PERIOD,
-                )
-                modes.forEach { mode ->
-                    val selected = curMode == mode
-                    val previewDots = when (mode) {
-                        HorizonThemeScheduleMode.LOCKED -> listOf(BeichenThemeState.lockedAccentArgb)
-                        HorizonThemeScheduleMode.DAY_NIGHT -> listOf(
-                            BeichenThemeState.twoDayAccentArgb,
-                            BeichenThemeState.twoNightAccentArgb,
-                        )
-                        HorizonThemeScheduleMode.THREE_PERIOD -> listOf(
-                            BeichenThemeState.threeDayAccentArgb,
-                            BeichenThemeState.threeSunsetAccentArgb,
-                            BeichenThemeState.threeNightAccentArgb,
-                        )
-                    }
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .clickable { BeichenThemeState.setScheduleMode(ctx, mode) },
-                        shape = RoundedCornerShape(9.dp),
-                        color = if (selected) c.accentSoft else c.surfaceInput,
-                        border = BorderStroke(
-                            0.8.dp,
-                            if (selected) c.borderAccent.copy(alpha = 0.7f) else c.borderSubtle,
-                        ),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                previewDots.forEach { argb ->
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(argb))
-                                    )
-                                }
-                            }
-                            Text(
-                                text = mode.shortLabel,
-                                color = if (selected) c.accent else c.textSecondary,
-                                fontSize = 10.5.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-            }
         }
     }
 }

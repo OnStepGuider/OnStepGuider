@@ -119,9 +119,6 @@ class PolarAlignActivity : AppCompatActivity() {
 
     private val stateFlow = MutableStateFlow(PolarAlignController.State())
     private val logsFlow = MutableStateFlow<List<String>>(emptyList())
-    /** 星表在 IO 线程加载，加载完成前 UI 显示进度，不阻塞 onCreate（避免模拟器 ANR） */
-    private val catalogReadyFlow = MutableStateFlow(false)
-
     /** 赤道仪当前指向（双坐标系）：赤经°/赤纬° + 高度°/方位°。null=未读到 */
     data class CurrentPointing(
         val raHours: Double, val decDeg: Double, val altDeg: Double, val azDeg: Double,
@@ -136,21 +133,7 @@ class PolarAlignActivity : AppCompatActivity() {
         BeichenThemeState.init(this)
         val prefs = Prefs(this)
         isDemo = Core.client.demoMode
-        // 演示模式用合成解析器跑通全流程；真实模式用内置亮星表的三角形匹配解析器。
-        // 星表已打进 assets（开箱即用），用户也可通过右上角云图标安装更深的自定义星表覆盖。
-        val solver: com.beichen.guider.polar.PlateSolver
-        if (!isDemo) {
-            // 关键：星表 11.7 万行的解析放到 IO 线程。之前同步解析阻塞主线程 >5s，
-            // 模拟器打开本页必现 ANR，用户看到的就是"卡顿然后闪退"。
-            lifecycleScope.launch(Dispatchers.IO) {
-                CatalogPlateSolver.prepare(applicationContext)
-                catalogReadyFlow.value = CatalogPlateSolver.isReady
-            }
-            solver = CatalogPlateSolver()
-        } else {
-            catalogReadyFlow.value = true
-            solver = DemoPlateSolver()
-        }
+        val solver = if (isDemo) DemoPlateSolver() else CatalogPlateSolver()
         com.beichen.guider.ui.LimitAlarm.init(this)
         controller = PolarAlignController(
             client = Core.client,
@@ -160,11 +143,9 @@ class PolarAlignActivity : AppCompatActivity() {
             onLog = { msg -> logsFlow.value = (logsFlow.value + msg).takeLast(40) },
             onLimitTriggered = { reason -> com.beichen.guider.ui.LimitAlarm.trigger(reason) },
         ).apply {
-            // 站点经纬度由控制器在 start 时从赤道仪 :Gt/:Gg 读取并覆盖（演示模式用默认值）
-            latitudeDeg = 30.0
-            longitudeDeg = 118.7
             focalMm = prefs.focalMm.takeIf { it > 0 } ?: 400.0
             pixelUm = prefs.pixelUm.takeIf { it > 0 } ?: 3.75
+            bin = prefs.binning.takeIf { it in listOf(1, 2, 4) } ?: 1
             prepareGuideCamera = { ms -> withContext(Dispatchers.IO) { applyExposure(applicationContext, ms) } }
             exposureMs = prefs.exposureMs.takeIf { it > 0 } ?: 1000
         }
@@ -219,7 +200,6 @@ class PolarAlignActivity : AppCompatActivity() {
                     controller = controller,
                     stateFlow = stateFlow,
                     logsFlow = logsFlow,
-                    catalogReadyFlow = catalogReadyFlow,
                     pointingFlow = pointingFlow,
                     isDemo = isDemo,
                     onBack = { finish() },
@@ -319,7 +299,6 @@ private fun PolarAlignScreen(
     controller: PolarAlignController,
     stateFlow: StateFlow<PolarAlignController.State>,
     logsFlow: StateFlow<List<String>>,
-    catalogReadyFlow: MutableStateFlow<Boolean>,
     pointingFlow: StateFlow<PolarAlignActivity.CurrentPointing?>,
     isDemo: Boolean,
     onBack: () -> Unit,
@@ -327,7 +306,6 @@ private fun PolarAlignScreen(
     val c = Beichen.colors
     val state by stateFlow.collectAsState()
     val logs by logsFlow.collectAsState()
-    val catalogReady by catalogReadyFlow.collectAsState()
     val pointing by pointingFlow.collectAsState()
     val samples by controller.sampleSession.samples.collectAsState()
 
@@ -347,7 +325,10 @@ private fun PolarAlignScreen(
     var refractedPole by remember { mutableStateOf(!controller.correctForRefraction) }
     var pressureText by remember { mutableStateOf("1013.25") }
     var tempText by remember { mutableStateOf("15") }
-    var binText by remember { mutableStateOf(controller.bin.toString()) }
+    // 导星相机沿用设备档案，主相机的原图合并倍率与 JPEG 回传缩放独立。
+    val guideBin = remember { mutableStateOf(controller.bin.toString()) }
+    val mainBin = remember { mutableStateOf("1") }
+    var binText by if (mainCamera) mainBin else guideBin
     var showParams by remember { mutableStateOf(false) }          // 「参数」折叠面板
     var azText by remember { mutableStateOf("180.0") }
     var altText by remember { mutableStateOf("45.0") }
@@ -392,9 +373,22 @@ private fun PolarAlignScreen(
 
     fun warn(message: String) = Toast.makeText(context, message, Toast.LENGTH_LONG).show()
 
+    var siteLat by remember { mutableStateOf("") }
+    var siteLon by remember { mutableStateOf("") }
+
     fun validSite(): Boolean {
-        // 站点经纬度统一由控制器在 start 时从赤道仪 :Gt/:Gg 读取（演示模式用默认值），界面不提供手动填写
         controller.manualSite = false
+        if (isDemo || !manual) return true
+        if (siteLat.isBlank() && siteLon.isBlank() && Core.client.isReady()) return true
+        val lat = siteLat.toDoubleOrNull()
+        val lon = siteLon.toDoubleOrNull()
+        if (lat == null || lat !in -90.0..90.0 || lon == null || lon !in -180.0..180.0) {
+            warn("请填写站点纬度（−90° 至 90°）和经度（−180° 至 180°，东经为正）")
+            return false
+        }
+        controller.latitudeDeg = lat
+        controller.longitudeDeg = lon
+        controller.manualSite = true
         return true
     }
 
@@ -422,9 +416,22 @@ private fun PolarAlignScreen(
     }
     var blind by remember { mutableStateOf(settings.getBoolean("blind", false)) }
     var showLibrary by remember { mutableStateOf(false) }
+    var builtinOnly by remember { mutableStateOf(settings.getBoolean("builtin_only", false)) }
+    var catalogRevision by remember { mutableStateOf(0) }
+    var catalog by remember(database, builtinOnly, catalogRevision) {
+        mutableStateOf<CatalogPlateSolver.CatalogStatus?>(null)
+    }
+    LaunchedEffect(database, builtinOnly, catalogRevision) {
+        if (!isDemo && database == null) {
+            catalog = CatalogPlateSolver.prepare(context, useCustom = !builtinOnly, reload = catalogRevision > 0)
+        }
+    }
+    val solverReady = isDemo || database != null || catalog?.ready == true
+    val solverLabel = if (isDemo) null else database?.let { "ASTAP ${it.name}" } ?: catalog?.name
+    val solverStatus = database?.let { "已启用 ASTAP ${it.name}" } ?: catalog?.note ?: "正在加载星表…"
     val blindStart = database != null && !isDemo && blind
     fun beginMeasurement() {
-        if (busy || !equipmentFree()) return
+        if (busy || !solverReady || !equipmentFree()) return
         if (!isDemo && !mainCamera && !FrameHub.isCameraFresh()) {
             showNoCameraDialog = true
             return
@@ -502,13 +509,13 @@ private fun PolarAlignScreen(
             }
             if (busy) {
                 BeichenButton("STOP 停止", onClick = { controller.stop() }, variant = BeichenButtonVariant.Danger)
-            } else IconButton(onClick = {
+            } else if (!isDemo) IconButton(onClick = {
                 showLibrary = true
             }) {
                 Icon(
                     Icons.Rounded.CloudDownload,
-                    contentDescription = "星表下载",
-                    tint = if (database != null || catalogState.installed) c.ok else c.accent,
+                    contentDescription = "管理星库",
+                    tint = if (solverReady) c.ok else c.accent,
                 )
             }
         }
@@ -552,7 +559,7 @@ private fun PolarAlignScreen(
             state.result?.let { result ->
                 ResultCard(result, state.phase, state.liveError, state.reticle, state.nearEastWest, state.autoCompleted, state.unstable)
                 if (!busy && !state.unstable && !state.nearEastWest &&
-                    result.solverLabel == database?.takeUnless { isDemo }?.let { "ASTAP ${it.name}" } &&
+                    solverReady && result.solverLabel == solverLabel &&
                     mainCamera == (controller.frameProvider != null)) {
                     BeichenButton("继续实时微调", onClick = { if (equipmentFree()) controller.startCorrection() },
                         variant = BeichenButtonVariant.Tonal, modifier = Modifier.fillMaxWidth())
@@ -563,10 +570,6 @@ private fun PolarAlignScreen(
 
         @Composable
         fun controls() {
-            if (!isDemo && database == null && !catalogReady) {
-                Text("星表加载中（11.7 万颗，后台解析）…", fontSize = 12.sp, color = c.accent)
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = c.accent)
-            }
             if (!busy) {
                 SectionHeader(title = "三点极轴参数")
                 @Composable
@@ -580,9 +583,14 @@ private fun PolarAlignScreen(
                 }
                 if (!isDemo) {
                     TextButton(onClick = { showLibrary = true }, modifier = Modifier.fillMaxWidth()) {
-                        Text(database?.let { "解析引擎  ASTAP ${it.name}" } ?: "解析引擎  CSV 亮星表",
-                            color = c.textPrimary, modifier = Modifier.weight(1f))
+                        Text(solverStatus, color = if (solverReady) c.ok else c.warn,
+                            modifier = Modifier.weight(1f), fontSize = 13.sp)
                         Text("管理星库")
+                    }
+                    if (!solverReady && catalog == null) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = c.accent)
+                    } else if (!solverReady) {
+                        TextButton(onClick = { catalogRevision++ }) { Text("重新加载星表") }
                     }
                     if (database != null) {
                         choice("附近解析", "首点全天盲解", blind) {
@@ -605,6 +613,13 @@ private fun PolarAlignScreen(
                     if (!blindStart) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         KeypadInput("起点赤经（°）", hintRa, Modifier.weight(1f)) { hintRa = it }
                         KeypadInput("起点赤纬（°）", hintDec, Modifier.weight(1f)) { hintDec = it }
+                    }
+                    if (!isDemo) {
+                        Text("站点坐标 · 已连接赤道仪时可留空自动读取", fontSize = 12.sp, color = c.textSecondary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            KeypadInput("纬度（北纬为正）", siteLat, Modifier.weight(1f)) { siteLat = it }
+                            KeypadInput("经度（东经为正）", siteLon, Modifier.weight(1f)) { siteLon = it }
+                        }
                     }
                 } else {
                     choice("慢速 48×", "半速 ½ MAX", gear == 8) { gear = if (it) 8 else 7 }
@@ -632,7 +647,7 @@ private fun PolarAlignScreen(
                     }
                 }
 
-                // 「参数」折叠面板：光学 / 天极参考（站点经纬度统一从赤道仪读取）
+                // 「参数」折叠面板：光学 / 天极参考
                 TextButton(onClick = { showParams = !showParams }, modifier = Modifier.fillMaxWidth()) {
                     Text("参数（光学 / 天极参考）", modifier = Modifier.weight(1f), color = c.textPrimary)
                     Icon(
@@ -678,7 +693,7 @@ private fun PolarAlignScreen(
                         icon = Icons.Rounded.Explore,
                         variant = BeichenButtonVariant.Primary,
                         modifier = Modifier.weight(1f),
-                        enabled = state.phase != PolarAlignController.Phase.MEASURING && (catalogReady || database != null),
+                        enabled = state.phase != PolarAlignController.Phase.MEASURING && solverReady,
                     )
                 }
                 Text("每点最多自动尝试 3 次，三点完成后持续更新误差。连续两次达标自动结束，容差填 0 可保持刷新。",
@@ -832,6 +847,13 @@ private fun PolarAlignScreen(
         AstapLibraryDialog(root, available, database,
             frame?.let { (it.height * it.pixelScaleFactor).toInt() } ?: 0,
             focal.toDoubleOrNull() ?: 0.0, pixel.toDoubleOrNull() ?: 0.0, binText.toIntOrNull() ?: 0,
+            solverStatus = solverStatus, solverReady = solverReady, hasCustom = catalogState.installed,
+            onUseCsv = { useBuiltin ->
+                database = null
+                builtinOnly = useBuiltin
+                settings.edit().remove("database").putBoolean("builtin_only", useBuiltin).apply()
+                showLibrary = false
+            },
             onSelect = {
                 database = it
                 settings.edit().putString("database", it?.name).apply()
@@ -864,25 +886,18 @@ private fun PolarAlignScreen(
                     dlMessage = result.message
                     catalogState = StarCatalogManager.state(context)
                     if (result.ok) {
-                        com.beichen.guider.polar.CatalogPlateSolver.resetCache()
-                        catalogReadyFlow.value = false
-                        if (!isDemo) scope.launch(Dispatchers.IO) {
-                            com.beichen.guider.polar.CatalogPlateSolver.prepare(context)
-                            catalogReadyFlow.value = com.beichen.guider.polar.CatalogPlateSolver.isReady
-                        }
+                        builtinOnly = false
+                        settings.edit().putBoolean("builtin_only", false).apply()
+                        catalogRevision++
                     }
                 }
             },
             onDelete = {
-                StarCatalogManager.delete(context)
-                catalogState = StarCatalogManager.state(context)
-                com.beichen.guider.polar.CatalogPlateSolver.resetCache()
-                catalogReadyFlow.value = false
-                if (!isDemo) scope.launch(Dispatchers.IO) {
-                    com.beichen.guider.polar.CatalogPlateSolver.prepare(context)
-                    catalogReadyFlow.value = com.beichen.guider.polar.CatalogPlateSolver.isReady
-                }
-                dlMessage = "已删除本地星表，恢复使用内置亮星表"
+                if (StarCatalogManager.delete(context)) {
+                    catalogState = StarCatalogManager.state(context)
+                    catalogRevision++
+                    dlMessage = "已删除自定义 CSV 星表"
+                } else dlMessage = "删除自定义 CSV 失败"
             },
             onDismiss = { if (!downloading) showCatalog = false },
         )
@@ -1384,7 +1399,8 @@ private fun ResultCard(
         }
         Spacer(Modifier.height(8.dp))
         Text(
-            (shown.solverLabel ?: "最低匹配率 %.0f%%".format(shown.quality * 100)) +
+            (if (shown.quality > 0.0) shown.solverLabel?.let { "$it · " }.orEmpty() +
+                "最低匹配率 %.0f%%".format(shown.quality * 100) else shown.solverLabel.orEmpty()) +
                 "（极轴 RA %.1f° Dec %.1f°）".format(shown.poleRaDeg, shown.poleDecDeg),
             fontSize = 12.sp, color = c.textMuted,
         )

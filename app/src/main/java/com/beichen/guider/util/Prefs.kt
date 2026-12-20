@@ -91,10 +91,14 @@ class Prefs(context: Context) {
         get() = sp.getString("calib_record", "") ?: ""
         set(v) = sp.edit().putString("calib_record", v).apply()
 
-    /** 上一次导星助手报告（JSON），用于「上一次导星助手数据」回看 */
+    /** 上一次导星助手报告（JSON）。新生成的演示报告单独保存，避免覆盖实机记录。 */
     var lastAssistantReport: String
         get() = sp.getString("last_assistant_report", "") ?: ""
         set(v) = sp.edit().putString("last_assistant_report", v).apply()
+
+    var lastDemoAssistantReport: String
+        get() = sp.getString("last_demo_assistant_report", "") ?: ""
+        set(v) = sp.edit().putString("last_demo_assistant_report", v).apply()
 
     /** 校准指纹：焦距、像元、binning、导星速率、相机分辨率任何一项变了，旧校准就不再生效 */
     fun calibrationFingerprint(): String =

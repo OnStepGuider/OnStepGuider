@@ -29,6 +29,7 @@ import java.io.File
 internal fun AstapLibraryDialog(
     root: File, available: Boolean, selected: AstapDatabase?, frameRows: Int,
     focal: Double, pixel: Double, bin: Int, onSelect: (AstapDatabase?) -> Unit,
+    solverStatus: String, solverReady: Boolean, hasCustom: Boolean, onUseCsv: (Boolean) -> Unit,
     onCsv: () -> Unit, onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -84,7 +85,7 @@ internal fun AstapLibraryDialog(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("解析星库", color = c.textPrimary, fontSize = 17.sp)
                     Spacer(Modifier.weight(1f))
-                    Text(selected?.let { "已启用 ASTAP ${it.name}" } ?: "已启用 CSV", color = c.ok, fontSize = 12.sp)
+                    Text(solverStatus, color = if (solverReady) c.ok else c.warn, fontSize = 12.sp)
                     TextButton(onClick = { if (working) job?.cancel() else onClose() }) {
                         Text(if (working) "取消任务" else "完成")
                     }
@@ -93,6 +94,14 @@ internal fun AstapLibraryDialog(
                 if (message.isNotBlank()) Text(message, color = c.accent, fontSize = 12.sp, maxLines = 3)
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row {
+                        TextButton(onClick = { onUseCsv(true) }, enabled = !working) { Text("使用内置星表") }
+                        if (hasCustom) TextButton(onClick = { onUseCsv(false) }, enabled = !working) { Text("使用自定义 CSV") }
+                        TextButton(onClick = onCsv, enabled = !working) { Text("管理自定义 CSV") }
+                    }
+                    Text("内置约 11.7 万颗亮星，可离线解析。需提供近似指向，画面中至少有 4 颗可匹配的星。",
+                        color = c.textSecondary, fontSize = 12.sp)
+                    HorizontalDivider()
                     if (!available) Text("ASTAP 需要 Android 8.0 以上的 ARM64 环境，本机可使用 CSV。", color = c.warn)
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         KeypadInput("图像高度（像素）", rows, Modifier.weight(1f),
@@ -153,11 +162,7 @@ internal fun AstapLibraryDialog(
                     Text("像素高度仅用于推荐，解析时按实际帧计算。选一份星库即可离线使用。",
                         color = c.textSecondary, fontSize = 12.sp)
                     HorizontalDivider()
-                    Row {
-                        TextButton(onClick = { onSelect(null); onClose() }, enabled = !working) { Text("使用 CSV 解析") }
-                        TextButton(onClick = onCsv, enabled = !working) { Text("管理自定义 CSV") }
-                    }
-                    Text("内置 11.7 万颗亮星，CSV 解析需要近似坐标。ASTAP 星库来自 SourceForge，D20、D50 优先使用镜像下载。下载与导入后均校验 SHA-256。", color = c.textMuted, fontSize = 12.sp)
+                    Text("ASTAP 星库来自 SourceForge，D20、D50 优先使用镜像下载。下载与导入后均校验 SHA-256。", color = c.textMuted, fontSize = 12.sp)
                     Text("ASTAP CLI · Han Kleijn · MPL 2.0\nhttps://github.com/han-k59/astap", color = c.textMuted, fontSize = 11.sp)
                 }
             }

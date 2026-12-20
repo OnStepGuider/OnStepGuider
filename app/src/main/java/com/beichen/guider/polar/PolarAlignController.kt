@@ -150,7 +150,7 @@ class PolarAlignController(
         val lat = client.safeCmd(MountCmd.GET_LAT)?.let { MountCmd.parseDec(it.trimEnd('#')) }
         val west = client.safeCmd(MountCmd.GET_LON)?.let { MountCmd.parseDec(it.trimEnd('#')) }
         check(lat != null && lat in -90.0..90.0 && west != null && west in -360.0..360.0) {
-            "未能读取站点，请在参数中填写经纬度"
+            "未能读取站点，请检查赤道仪连接，或在手动采点中填写经纬度"
         }
         latitudeDeg = lat
         longitudeDeg = NinaAstro.normSignedDeg(-west)
@@ -225,7 +225,8 @@ class PolarAlignController(
             timedPoints.add(NinaPolarMath.SolvePoint(solved.center.raDeg, solved.center.decDeg, lastEpoch))
             sampleSession.complete(i, solved, lastEpoch)
             emit(State(Phase.MEASURING, i + 1, message = "第 ${i + 1} 点解析成功"))
-            onLog("第 ${i+1} 点  RA %.3f° Dec %.3f°  ${solved.note}".format(solved.center.raDeg, solved.center.decDeg))
+            // 解析器的置信度包含百分号，不能把诊断文本拼入格式串。
+            onLog("第 %d 点  RA %.3f° Dec %.3f°  %s".format(i + 1, solved.center.raDeg, solved.center.decDeg, solved.note))
         }
 
         val refraction = if (demo) NinaAstro.RefractionParams.GEOMETRIC else refractionParams
@@ -469,7 +470,7 @@ class PolarAlignController(
             altitudeErrorArcmin = r.altitudeErrorArcMin,
             azimuthErrorArcmin = r.azimuthErrorArcMin,
             quality = quality,
-            solverLabel = astap?.label,
+            solverLabel = astap?.label ?: (plateSolver as? CatalogPlateSolver)?.catalogName,
         )
     }
 

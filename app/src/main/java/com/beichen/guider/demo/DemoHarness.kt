@@ -329,7 +329,11 @@ object DemoHarness {
                 if (!capturePaused) {
                     val t = System.currentTimeMillis() - startedAt
                     val frame = renderFrame(t, rnd)
-                    FrameHub.push(frame, W, H)
+                    // 渲染期间可能已经退出演示，不能把最后一帧送进刚重置的实机通道。
+                    synchronized(this@DemoHarness) {
+                        if (!isActive) return@launch
+                        FrameHub.push(frame, W, H)
+                    }
                     val bmp = toBitmap(frame)
                     withContext(Dispatchers.Main) { onFrame(bmp) }
                 }
@@ -338,6 +342,7 @@ object DemoHarness {
         }
     }
 
+    @Synchronized
     fun stop() {
         running = false
         capturePaused = false

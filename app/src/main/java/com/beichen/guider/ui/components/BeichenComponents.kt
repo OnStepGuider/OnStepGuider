@@ -965,6 +965,7 @@ fun BeichenSideSheet(
     title: String,
     onDismiss: () -> Unit,
     width: Dp = 360.dp,
+    compactOnShortScreens: Boolean = false,
     headerActions: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -987,7 +988,11 @@ fun BeichenSideSheet(
                 ),
         ) {
             val isPortraitSheet = maxWidth <= maxHeight
-            val largeType = androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.15f
+            val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+            val largeType = fontScale > 1.15f
+            // 小屏特大字号时收窄空白，保留 STOP 和关闭按钮的原始触控范围。
+            val compactHeader = compactOnShortScreens && maxHeight < 350.dp && fontScale >= 1.5f
+            val dividerGap = if (compactHeader) 2.dp else 10.dp
             val sheetWidth = if (largeType) minOf(maxWidth * 0.86f, maxOf(width, 460.dp))
                 else minOf(maxWidth * 0.75f, width)
             if (isPortraitSheet) {
@@ -1097,7 +1102,7 @@ fun BeichenSideSheet(
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(14.dp)
+                                    .padding(horizontal = 14.dp, vertical = if (compactHeader) 6.dp else 14.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1119,14 +1124,14 @@ fun BeichenSideSheet(
                                         onClick = onDismiss,
                                     )
                                 }
-                                Spacer(Modifier.height(10.dp))
+                                Spacer(Modifier.height(dividerGap))
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(1.dp)
                                         .background(c.borderSubtle)
                                 )
-                                Spacer(Modifier.height(10.dp))
+                                Spacer(Modifier.height(dividerGap))
                                 content()
                             }
                         }

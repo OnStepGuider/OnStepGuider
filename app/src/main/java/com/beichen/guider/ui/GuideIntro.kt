@@ -47,6 +47,8 @@ internal data class GuideIntro(
         else -> GuideEntry.START
     }
     val canTryDemo get() = !demo && !camera && !mount && step == GuideStep.CAMERA
+    // 助手自行锁星，只要求已有画面、赤道仪就绪且没有正在运行的任务。
+    val canMeasure get() = step == GuideStep.STAR || step == GuideStep.START
     val action get() = when (step) {
         GuideStep.CAMERA -> "选择导星相机"
         GuideStep.MOUNT -> "连接赤道仪"
@@ -98,7 +100,7 @@ internal fun GuideIntroBody(status: GuideIntro, onAction: () -> Unit, onDemo: ()
                     fontSize = 16.sp, color = c.textPrimary, fontWeight = FontWeight.Bold)
                 Text(status.instruction, fontSize = 13.sp, lineHeight = 20.sp, color = c.textSecondary)
             }
-            Text(if (status.demo) "当前为演示模式。可在「设置 → 显示」关闭。"
+            Text(if (status.demo) "点顶栏「演示模式」可退出演示。"
                 else "引导可随时关闭，之后从「工具中心 → 使用引导」继续。", color = c.textMuted, fontSize = 12.sp)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),

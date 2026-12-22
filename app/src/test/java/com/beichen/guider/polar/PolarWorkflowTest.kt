@@ -102,6 +102,20 @@ class PolarWorkflowTest {
             NinaAstro.RefractionParams.GEOMETRIC, true))
     }
 
+    @Test fun disconnectedDslrStopsBeforeTrackingOrCapture() = runBlocking {
+        val state = MutableStateFlow(PolarAlignController.State())
+        val control = PolarAlignController(OnStepClient(), CatalogPlateSolver(), this, { state.value = it }, {})
+        control.manualSite = true
+        control.frameProviderName = "单反 · 实时取景"
+        control.cameraReady = { false }
+        control.prepareGuideCamera = { error("不得切换到导星相机") }
+        control.frameProvider = { error("断开后不得拍照") }
+        control.start(140.0, 45.0)
+        val failed = withTimeout(3000) { state.first { it.phase == PolarAlignController.Phase.ERROR } }
+        assertTrue(failed.message, failed.message.contains("实时取景 未就绪"))
+        assertNull(control.previewFrame)
+    }
+
     @Test fun noPhotoPausesWithoutFallingBackToAnotherCamera() = runBlocking {
         val state = MutableStateFlow(PolarAlignController.State())
         var photos = 0
@@ -115,9 +129,18 @@ class PolarWorkflowTest {
         assertEquals(0, paused.step)
         assertEquals(1, photos)
         assertNull(control.previewFrame)
+        control.frameProvider = { photos++; throw PolarCaptureFailure("仅收到 NEF，请选择 JPEG。") }
+        control.advance()
+        val retry = withTimeout(6000) { state.first {
+            it.action == PolarAlignController.Action.RETRY && it.message.contains("仅收到 NEF")
+        } }
+        assertEquals(0, retry.step)
+        assertFalse(retry.message.contains("已保留前面的采点"))
+        assertFalse(retry.message.contains("无新帧"))
+        assertNull(control.previewFrame)
         control.stop()
         withTimeout(1000) { state.first { it.phase == PolarAlignController.Phase.IDLE } }
-        assertEquals(1, photos)
+        assertEquals(2, photos)
     }
 
     @Test fun automaticAndManualMeasurementWithRetryAndLiveCorrection() = runBlocking {

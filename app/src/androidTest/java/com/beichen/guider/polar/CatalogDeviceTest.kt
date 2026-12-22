@@ -1,16 +1,23 @@
 package com.beichen.guider.polar
 
+import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
-import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.onstep.OnStepClient
+import com.beichen.guider.ui.PolarLiveImage
+import com.beichen.guider.ui.decodePolarJpeg
+import com.beichen.guider.ui.nextPolarImage
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import kotlin.math.exp
 
 class CatalogDeviceTest {
@@ -26,7 +33,37 @@ class CatalogDeviceTest {
         return image
     }
 
-    @Test fun packagedStarsSolveManualCaptureWithoutMount() = runBlocking {
+    private fun jpeg(image: ByteArray, fullSize: Boolean): ByteArray {
+        val pixels = IntArray(image.size) { (image[it].toInt() and 255) * 0x010101 or 0xff000000.toInt() }
+        val bitmap = Bitmap.createBitmap(pixels, 960, 540, Bitmap.Config.ARGB_8888)
+        val encoded = if (fullSize) Bitmap.createScaledBitmap(bitmap, 1920, 1080, false) else bitmap
+        val output = ByteArrayOutputStream()
+        check(encoded.compress(Bitmap.CompressFormat.JPEG, 95, output))
+        if (bitmap !== encoded) encoded.recycle()
+        bitmap.recycle()
+        return output.toByteArray()
+    }
+
+    @Test fun packagedStarsSolveManualCaptureWithoutMount() = runBlocking { solveFrames(live = false) }
+
+    @Test fun liveViewSolvesWithoutShutterOrGuideCamera() = runBlocking { solveFrames(live = true) }
+
+    @Test fun liveViewDiscardsFramesRequestedBeforeSettling() = runBlocking {
+        val preview = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        val now = System.currentTimeMillis()
+        val stream = MutableStateFlow<PolarLiveImage?>(PolarLiveImage(byteArrayOf(1), preview, now))
+        val sample = async { stream.nextPolarImage(now) }
+        delay(60)
+        val next = PolarLiveImage(byteArrayOf(2), preview, System.currentTimeMillis())
+        stream.value = next
+        assertEquals(next, sample.await())
+        stream.value = null
+        assertNull(stream.nextPolarImage(now))
+        assertNull(decodePolarJpeg(byteArrayOf(1), now, 0, 1920))
+        preview.recycle()
+    }
+
+    private suspend fun solveFrames(live: Boolean) = coroutineScope {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val status = CatalogPlateSolver.prepare(context, useCustom = false)
         assertTrue(status.note, status.ready && status.count > 110_000)
@@ -54,14 +91,16 @@ class CatalogDeviceTest {
         controller.longitudeDeg = 118.0
         controller.focalMm = 200.0
         controller.pixelUm = 3.75
-        controller.exposureMs = 100
-        var seq = 0L
+        controller.exposureMs = if (live) 0 else 100
+        controller.prepareGuideCamera = { error("不应操作导星相机") }
+        val jpegs = images.map { jpeg(it, fullSize = !live) }
         controller.frameProvider = {
+            val started = System.currentTimeMillis()
             delay(120)
-            val image = images[controller.sampleSession.samples.value.take(3).count {
+            val image = jpegs[controller.sampleSession.samples.value.take(3).count {
                 it.phase == PolarSamplePhase.COMPLETE
             }.coerceAtMost(2)]
-            FrameHub.Frame(image, 960, 540, System.currentTimeMillis(), ++seq, pixelScaleFactor = 2.0)
+            decodePolarJpeg(image, started, controller.exposureMs, if (live) 1920 else null)
         }
         try {
             controller.start(80.35, 44.88)

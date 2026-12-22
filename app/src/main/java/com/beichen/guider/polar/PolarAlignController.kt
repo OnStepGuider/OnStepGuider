@@ -21,6 +21,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
+internal class PolarCaptureFailure(message: String) : Exception(message)
+
 /** 三点极轴测量、同点重拍与实时校正。运行期间只允许一个采样任务。 */
 class PolarAlignController(
     private val client: OnStepClient,
@@ -76,7 +78,7 @@ class PolarAlignController(
     var frameProviderName: String = ""
     var cameraReady: (() -> Boolean)? = null
     var prepareGuideCamera: (suspend (Int) -> Unit)? = null
-    var mainCameraProvider: (suspend () -> FrameHub.Frame?)? = null
+    var cameraFailureHint: String = "请检查相机连接和拍摄状态"
 
     // ---- IndigoObservatory / NINA TPPA 移植参数 ----
     /** 真极(true)/折射极(false)：true 以几何天极为参考，false 以折射抬升后的天极为参考 */
@@ -192,6 +194,9 @@ class PolarAlignController(
         readSite()
         if (!demo && frameProvider == null) prepareGuideCamera?.invoke(exposureMs)
         currentCoroutineContext().ensureActive()
+        if (!demo && frameProvider != null) {
+            check(cameraReady?.invoke() != false) { "$frameProviderName 未就绪，$cameraFailureHint" }
+        }
         enableTracking()
         val site = NinaAstro.Site(latitudeDeg, longitudeDeg)
         if (plateSolver is DemoPlateSolver) {
@@ -289,8 +294,13 @@ class PolarAlignController(
             onLog("第 ${index + 1} 点 · $why")
             attempts++
             if (attempts < 3 && !wrongDistance && slot.failedPhase == PolarSamplePhase.SOLVING) continue
-            val advice = if (wrongDistance) "保持赤纬不变，核对位置后再采点" else sampleSession.adviceFor(index).orEmpty()
-            prompt(index, Action.RETRY, "第 ${index + 1} 点 · $why\n$advice。已保留前面的采点，重拍不会再次转轴。")
+            val advice = when {
+                wrongDistance -> "保持赤纬不变，核对位置后再采点。"
+                slot.failedPhase == PolarSamplePhase.CAPTURING -> ""
+                else -> sampleSession.adviceFor(index).orEmpty()
+            }
+            val retry = if (index == 0) "重拍时请保持当前指向。" else "已保留前面的采点，重拍不会再次转轴。"
+            prompt(index, Action.RETRY, "第 ${index + 1} 点 · $why\n$advice$retry")
             attempts = 0
         }
     }
@@ -373,7 +383,13 @@ class PolarAlignController(
         val start = System.currentTimeMillis()
         val frame = when {
             demo -> FrameHub.Frame(ByteArray(0), 640, 480, start, start)
-            provider != null -> provider()
+            provider != null -> try {
+                provider()
+            } catch (e: PolarCaptureFailure) {
+                currentCoroutineContext().ensureActive()
+                sampleSession.fail(index, PolarSamplePhase.CAPTURING, "$frameProviderName · ${e.message}")
+                return null
+            }
             else -> withTimeoutOrNull(2L * exposureMs + 6000) {
                 var fresh: FrameHub.Frame?
                 do {
@@ -386,7 +402,7 @@ class PolarAlignController(
         currentCoroutineContext().ensureActive()
         if (frame == null || !demo && (!PolarCapture.fresh(frame, lastFrameSeq, start, exposureMs) ||
                 frame.width <= 0 || frame.height <= 0 || frame.data.size < frame.width.toLong() * frame.height)) {
-            val cause = if (provider == null) "请检查连接与曝光设置" else "请检查连接、快门和 JPEG 回传设置"
+            val cause = if (provider == null) "请检查连接与曝光设置" else cameraFailureHint
             sampleSession.fail(index, PolarSamplePhase.CAPTURING, "$frameProviderName 无新帧，$cause")
             return null
         }

@@ -1,0 +1,68 @@
+package com.beichen.guider.link
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** 同一次曝光内只接受新增文件或新事件明确指向的对象。SDRAM 可能反复使用同一编号。 */
+internal class PtpJpegLookup(private val before: Set<Int>?) {
+    private val candidates = linkedSetOf<Int>()
+    private val skipped = mutableSetOf<Int>()
+    private var otherFormat = false
+    private var oversized = false
+
+    fun find(
+        events: List<Int>,
+        handles: () -> List<Int>?,
+        info: (Int) -> ByteArray?,
+        read: (Int) -> ByteArray?,
+    ): ByteArray? {
+        // 同一内存编号也可能先后代表不同的文件，仅在确有新事件时重新检查。
+        skipped.removeAll(events.toSet())
+        candidates.addAll(events)
+        if (before != null && events.isEmpty()) {
+            handles()?.asReversed()?.filterTo(candidates) { it !in before }
+        }
+        for (handle in candidates.filterNot { it in skipped }.take(4)) {
+            val meta = info(handle)
+            if (meta != null && meta.size >= 12) {
+                val buf = ByteBuffer.wrap(meta).order(ByteOrder.LITTLE_ENDIAN)
+                val format = buf.getShort(4).toInt() and 0xffff
+                val bytes = buf.getInt(8)
+                if (format == 0x3001 || nonJpegExtension(meta)) {
+                    if (format != 0x3001) otherFormat = true
+                    skipped.add(handle)
+                    continue
+                }
+                if (bytes > 32 * 1024 * 1024 - 12) {
+                    oversized = true
+                    skipped.add(handle)
+                    continue
+                }
+            }
+            val data = read(handle) ?: continue
+            if (data.size < 4) continue
+            if (data[0] == 0xff.toByte() && data[1] == 0xd8.toByte()) return data
+            // RAW 容器中可能有内嵌缩略图，不能按原片的像素尺度去解算。
+            otherFormat = true
+            skipped.add(handle)
+        }
+        return null
+    }
+
+    fun failure(): String = when {
+        oversized -> "原片超过 32 MB，请在机身选择 JPEG 并降低 JPEG 品质，保持原尺寸。"
+        otherFormat -> "收到非 JPEG 文件，请在机身的「图像品质」选择 JPEG，图像尺寸选 L。"
+        candidates.isNotEmpty() -> "发现新照片，但读取原片超时。请等机身写卡完成并检查 USB 连接。"
+        before == null -> "无法读取机身文件列表，也未收到新照片事件。请检查 USB 拍摄模式。"
+        else -> "已发出快门指令，未检测到新照片。请检查机身是否拍下照片、对焦及写卡状态。"
+    }
+
+    private fun nonJpegExtension(info: ByteArray): Boolean {
+        if (info.size < 53) return false
+        val length = (info[52].toInt() and 255) * 2
+        if (length == 0 || 53 + length > info.size) return false
+        val name = String(info, 53, length, Charsets.UTF_16LE).trimEnd('\u0000')
+        return name.substringAfterLast('.', "").lowercase() in
+            setOf("nef", "nrw", "arw", "cr2", "cr3", "raf", "orf", "dng", "rw2", "hif", "heif", "heic")
+    }
+}

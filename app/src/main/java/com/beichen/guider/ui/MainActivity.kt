@@ -20,6 +20,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.getValue
@@ -98,6 +99,9 @@ import kotlin.math.max
  * 显示项对应 PHD2 菜单勾选：显示工具栏 / 显示图形 / 显示散点图 / 显示星点图 / 靶心线 / 启用服务器模式。
  */
 class MainActivity : AppCompatActivity(), BeichenMainHost {
+    private val polarAlignment = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == PolarAlignActivity.OPEN_DSLR) selectTab(BeichenTab.DSLR, animate = false)
+    }
 
     private lateinit var b: ActivityMainBinding
     private lateinit var prefs: Prefs
@@ -4639,7 +4643,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     overlayState.lastAssistantReport?.let { showAssistantReport(it, prefs.demoMode) }
                 }
             },
-            onPolarAlign = { startActivity(Intent(this@MainActivity, PolarAlignActivity::class.java)) },
+            onPolarAlign = { polarAlignment.launch(Intent(this@MainActivity, PolarAlignActivity::class.java)) },
             onDeviceProfiles = { showDeviceProfiles() },
             onRecalibrate = {
                 if (!Core.client.isReady()) {

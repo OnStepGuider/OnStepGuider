@@ -107,6 +107,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -140,7 +141,7 @@ class PolarAlignActivity : AppCompatActivity() {
             plateSolver = solver,
             scope = lifecycleScope,
             onState = { stateFlow.value = it },
-            onLog = { msg -> logsFlow.value = (logsFlow.value + msg).takeLast(40) },
+            onLog = { msg -> logsFlow.update { (it + msg).takeLast(40) } },
             onLimitTriggered = { reason -> com.beichen.guider.ui.LimitAlarm.trigger(reason) },
         ).apply {
             focalMm = prefs.focalMm.takeIf { it > 0 } ?: 400.0
@@ -148,18 +149,6 @@ class PolarAlignActivity : AppCompatActivity() {
             bin = prefs.binning.takeIf { it in listOf(1, 2, 4) } ?: 1
             prepareGuideCamera = { ms -> withContext(Dispatchers.IO) { applyExposure(applicationContext, ms) } }
             exposureMs = prefs.exposureMs.takeIf { it > 0 } ?: 1000
-        }
-
-        // 相机来源：主相机（PTP）已连接则用它拍摄星点做 plate solve，
-        // 否则退回导星相机/演示模式的 FrameHub 帧。
-        val ptp = Core.sharedPtp
-        if (!isDemo && ptp != null && ptp.isConnected) {
-            controller.frameProviderName = "主相机 · ${ptp.info?.model ?: "PTP"}"
-            controller.mainCameraProvider = { captureFrameWithPtp(ptp) }
-            controller.frameProvider = controller.mainCameraProvider
-            logsFlow.value = logsFlow.value + "相机来源：主相机（PTP）。每次解析会拍一张并回传。"
-        } else {
-            controller.frameProviderName = if (isDemo) "演示星场" else "导星相机"
         }
 
         // 双坐标系「当前指向」后台轮询：读赤道仪自己的 :GR/:GD/:GA/:GZ，
@@ -202,87 +191,16 @@ class PolarAlignActivity : AppCompatActivity() {
                     logsFlow = logsFlow,
                     pointingFlow = pointingFlow,
                     isDemo = isDemo,
+                    onOpenDslr = { setResult(OPEN_DSLR); finish() },
                     onBack = { finish() },
                 )
             }
         }
     }
 
-    /**
-     * 主相机（PTP）拍摄一帧并转成灰度图，供三点极轴 plate solve 使用。
-     * 按配置曝光并回传 JPEG，缩小到最长边 960 像素。失败时等待重拍。
-     */
-    private suspend fun captureFrameWithPtp(ptp: com.beichen.guider.link.PtpCameraLink): com.beichen.guider.camera.FrameHub.Frame? =
-        withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                if (!ptp.isConnected) return@runCatching null
-                val expSec = (controller.exposureMs.coerceAtLeast(100) / 1000.0)
-                    .coerceIn(0.1, com.beichen.guider.link.PtpCameraLink.MAX_BULB_EXPOSURE_SEC)
-                withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    logsFlow.value = (logsFlow.value + "主相机拍摄中（${expSec}s）…").takeLast(40)
-                }
-                if (ptp.isCaptureActive || !ptp.setShutterSeconds(expSec)) return@runCatching null
-                val task = kotlinx.coroutines.currentCoroutineContext()
-                if (!task.isActive) return@runCatching null
-                val previousSony = ptp.sonyLastPhoto
-                val baseline = if (ptp.isSonyCamera) null else ptp.captureBaseline()
-                if (!task.isActive) return@runCatching null
-                val started = System.currentTimeMillis()
-                val resp = ptp.captureTo(com.beichen.guider.link.PtpCameraLink.StorageTarget.PHONE,
-                    exposureSec = expSec, isCancelled = { !task.isActive })
-                if (!resp.ok) {
-                    withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        logsFlow.value = logsFlow.value + "主相机拍摄失败（返回 ${resp.code}）"
-                    }
-                    return@runCatching null
-                }
-                if (!task.isActive) return@runCatching null
-                val jpeg = if (baseline == null) {
-                    val photo = ptp.sonyLastPhoto?.takeIf { it != previousSony && it.jpeg } ?: return@runCatching null
-                    contentResolver.openInputStream(android.net.Uri.parse(photo.uri))?.use { it.readBytes() }
-                } else ptp.capturedJpegAfter(baseline)
-                if (jpeg == null || !task.isActive) return@runCatching null
-                // 同一张缓存图不能重复用于判定达标。
-                val digest = java.security.MessageDigest.getInstance("SHA-256").digest(jpeg)
-                if (digest.contentEquals(lastPtpDigest)) return@runCatching null
-                lastPtpDigest = digest
-                val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
-                val originalWidth = opts.outWidth
-                if (originalWidth < 64 || opts.outHeight < 64) return@runCatching null
-                opts.inJustDecodeBounds = false
-                opts.inSampleSize = 1
-                while (maxOf(originalWidth, opts.outHeight) / opts.inSampleSize > 1920) opts.inSampleSize *= 2
-                val bmp = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return@runCatching null
-                // 缩放到最长边约 960，控制 plate solve 计算量（星点识别不需要原始高分辨率）
-                val maxSide = 960
-                val scale = minOf(maxSide.toFloat() / bmp.width, maxSide.toFloat() / bmp.height, 1f)
-                val w = maxOf(64, (bmp.width * scale).toInt())
-                val h = maxOf(64, (bmp.height * scale).toInt())
-                val small = android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true)
-                val argb = IntArray(w * h)
-                small.getPixels(argb, 0, w, 0, 0, w, h)
-                val luma = ByteArray(w * h)
-                for (i in argb.indices) {
-                    val px = argb[i]
-                    val r = (px shr 16) and 0xFF
-                    val g = (px shr 8) and 0xFF
-                    val b = px and 0xFF
-                    luma[i] = ((r * 299 + g * 587 + b * 114) / 1000).toByte()
-                }
-                if (bmp !== small) bmp.recycle()
-                small.recycle()
-                com.beichen.guider.camera.FrameHub.Frame(
-                    data = luma, width = w, height = h,
-                    timestampMs = started + controller.exposureMs,
-                    seq = started,
-                    pixelScaleFactor = originalWidth.toDouble() / w,
-                )
-            }.getOrNull()
-        }
-
-    private var lastPtpDigest: ByteArray? = null
-
+    companion object {
+        const val OPEN_DSLR = RESULT_FIRST_USER
+    }
     override fun onStop() {
         controller.stop()
         super.onStop()
@@ -298,9 +216,10 @@ class PolarAlignActivity : AppCompatActivity() {
 private fun PolarAlignScreen(
     controller: PolarAlignController,
     stateFlow: StateFlow<PolarAlignController.State>,
-    logsFlow: StateFlow<List<String>>,
+    logsFlow: MutableStateFlow<List<String>>,
     pointingFlow: StateFlow<PolarAlignActivity.CurrentPointing?>,
     isDemo: Boolean,
+    onOpenDslr: () -> Unit,
     onBack: () -> Unit,
 ) {
     val c = Beichen.colors
@@ -308,17 +227,38 @@ private fun PolarAlignScreen(
     val logs by logsFlow.collectAsState()
     val pointing by pointingFlow.collectAsState()
     val samples by controller.sampleSession.samples.collectAsState()
+    val context = LocalContext.current
+    val settings = remember { context.getSharedPreferences("polar_solver", Context.MODE_PRIVATE) }
+    val session by Core.polarDslr.collectAsState()
+    val dslr = session?.takeIf { !isDemo && it.connected }
+    var mainCamera by remember { mutableStateOf(!isDemo && settings.getBoolean("use_dslr", dslr != null)) }
+    var preferLive by remember { mutableStateOf(settings.getBoolean("dslr_live", false)) }
+    val liveView = mainCamera && preferLive
+    var liveWidth by remember { mutableStateOf(settings.getString("dslr_width", "").orEmpty()) }
+    var measuredSession by remember { mutableStateOf<PolarDslrSession?>(null) }
+    var measuredLive by remember { mutableStateOf(false) }
+    val sameCamera = if (mainCamera) dslr != null && measuredSession === dslr && measuredLive == liveView
+        else controller.frameProvider == null
+    val sourceName = when {
+        isDemo -> "演示模式"
+        liveView -> "单反 · 实时取景"
+        mainCamera -> "单反 · 拍照回传"
+        else -> "导星相机"
+    }
 
     // 默认从当前指向开始，手动模式也允许输入近似坐标。
     var spacingText by remember { mutableStateOf("15") }          // 目标距离（沿赤经轴每次转多少度）
     var manual by remember { mutableStateOf(!isDemo && !Core.client.isReady()) }
     var direction by remember { mutableStateOf(SweepDirection.EAST) }
     var gear by remember { mutableStateOf(8) }
-    var mainCamera by remember { mutableStateOf(controller.mainCameraProvider != null) }
     var hintRa by remember { mutableStateOf("") }
     var hintDec by remember { mutableStateOf("") }
-    var focal by remember { mutableStateOf(controller.focalMm.toString()) }
-    var pixel by remember { mutableStateOf(controller.pixelUm.toString()) }
+    val guideFocal = remember { mutableStateOf(controller.focalMm.toString()) }
+    val guidePixel = remember { mutableStateOf(controller.pixelUm.toString()) }
+    val dslrFocal = remember { mutableStateOf(settings.getString("dslr_focal", "").orEmpty()) }
+    val dslrPixel = remember { mutableStateOf(settings.getString("dslr_pixel", "").orEmpty()) }
+    var focal by if (mainCamera) dslrFocal else guideFocal
+    var pixel by if (mainCamera) dslrPixel else guidePixel
     val busy = state.phase == PolarAlignController.Phase.MEASURING || state.phase == PolarAlignController.Phase.CORRECTING
     var exposureText by remember { mutableStateOf((controller.exposureMs / 1000.0).toString()) }
     var toleranceText by remember { mutableStateOf(controller.toleranceArcMin.toString()) }
@@ -327,7 +267,7 @@ private fun PolarAlignScreen(
     var tempText by remember { mutableStateOf("15") }
     // 导星相机沿用设备档案，主相机的原图合并倍率与 JPEG 回传缩放独立。
     val guideBin = remember { mutableStateOf(controller.bin.toString()) }
-    val mainBin = remember { mutableStateOf("1") }
+    val mainBin = remember { mutableStateOf(settings.getString("dslr_bin", "1") ?: "1") }
     var binText by if (mainCamera) mainBin else guideBin
     var showParams by remember { mutableStateOf(false) }          // 「参数」折叠面板
     var azText by remember { mutableStateOf("180.0") }
@@ -335,6 +275,7 @@ private fun PolarAlignScreen(
     var showHelp by remember { mutableStateOf(false) }
     var showStartWarning by remember { mutableStateOf(false) }
     var showNoCameraDialog by remember { mutableStateOf(false) }
+    var showJpegHelp by remember { mutableStateOf(false) }
     var showNoPointingDialog by remember { mutableStateOf(false) }
 
     // 相机画面：轮询 FrameHub 最新帧（plate solve 用的就是这一帧），在后台线程转 Bitmap。
@@ -342,14 +283,34 @@ private fun PolarAlignScreen(
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var cameraSeq by remember { mutableStateOf(-1L) }
     var cameraFresh by remember { mutableStateOf(false) }
-    LaunchedEffect(mainCamera, busy) {
+    var startedViewHere by remember { mutableStateOf<PolarDslrSession?>(null) }
+    DisposableEffect(dslr, liveView) {
+        onDispose {
+            if (dslr != null && startedViewHere === dslr) {
+                if (dslr.connected && dslr.viewing()) dslr.toggleView()
+                startedViewHere = null
+            }
+        }
+    }
+    val correcting = state.phase == PolarAlignController.Phase.CORRECTING
+    LaunchedEffect(mainCamera, liveView, dslr, busy, sameCamera, correcting) {
         previewBitmap = null
+        cameraFresh = false
         cameraSeq = -1L
         var lastSeq = -1L
         while (true) {
+            // 微调时叠加标记必须使用解算对应的帧，空闲时直接复用主相机的取景预览。
+            if (liveView && (!correcting || !sameCamera || controller.previewFrame == null)) {
+                val current = dslr?.live?.value?.takeIf { it.fresh() }
+                cameraFresh = current != null
+                previewBitmap = current?.preview
+                cameraSeq = current?.requestedAt ?: -1L
+                delay(150)
+                continue
+            }
             val f = when {
                 isDemo -> null
-                mainCamera -> controller.previewFrame.takeIf { controller.frameProvider != null }
+                mainCamera -> controller.previewFrame.takeIf { sameCamera }
                 controller.frameProvider == null && controller.previewFrame != null && (busy || state.frameSeq != null) -> controller.previewFrame
                 else -> FrameHub.latest
             }
@@ -368,7 +329,6 @@ private fun PolarAlignScreen(
         }
     }
 
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     fun warn(message: String) = Toast.makeText(context, message, Toast.LENGTH_LONG).show()
@@ -398,8 +358,8 @@ private fun PolarAlignScreen(
             warn("请先停止导星、导星校准或导星助手")
             return false
         }
-        if (Core.sharedPtp?.isCaptureActive == true) {
-            warn("主相机正在拍摄，请等待拍摄结束")
+        if (!isDemo && dslr?.occupied == true) {
+            warn("请先结束主相机拍摄或定时任务")
             return false
         }
         return true
@@ -408,7 +368,6 @@ private fun PolarAlignScreen(
     val root = remember { File(context.noBackupFilesDir, "astap") }
     val binary = remember { File(context.applicationInfo.nativeLibraryDir, "libastap_cli.so") }
     val available = remember { android.os.Build.VERSION.SDK_INT >= 26 && binary.canExecute() }
-    val settings = remember { context.getSharedPreferences("polar_solver", Context.MODE_PRIVATE) }
     var database by remember {
         mutableStateOf(AstapDatabase.values().firstOrNull {
             available && it.name == settings.getString("database", "") && it.installed(root)
@@ -432,6 +391,16 @@ private fun PolarAlignScreen(
     val blindStart = database != null && !isDemo && blind
     fun beginMeasurement() {
         if (busy || !solverReady || !equipmentFree()) return
+        val camera = if (mainCamera) dslr else null
+        if (mainCamera && camera?.ready(liveView) != true) {
+            warn(if (liveView) "请先连接单反并开启实时取景，等待画面稳定" else "请先连接单反并确认机身空闲")
+            return
+        }
+        val sensorWidth = if (liveView) liveWidth.toIntOrNull() else null
+        if (liveView && (sensorWidth == null || sensorWidth !in 64..100000)) {
+            warn("请输入取景范围对应的原图宽度（像素）")
+            return
+        }
         if (!isDemo && !mainCamera && !FrameHub.isCameraFresh()) {
             showNoCameraDialog = true
             return
@@ -448,38 +417,54 @@ private fun PolarAlignScreen(
         if (!validSite()) return
         val spacing = spacingText.toDoubleOrNull()
         val tolerance = toleranceText.toDoubleOrNull()
-        val exp = PolarExposure.parseUs(exposureText, 100_000f, 30_000_000f)
+        // 实时取景的曝光由机身控制，使用停稳后新请求的帧及其采样时间。
+        val exp = if (liveView) 0f else PolarExposure.parseUs(exposureText, 100_000f, 30_000_000f)
         if (spacing == null || spacing !in 5.0..40.0 || tolerance == null || tolerance !in 0.0..30.0 || exp == null) {
             warn("间距 5–40°，曝光 0.1–30 秒，容差 0–30′（0 表示手动结束）")
             return
         }
         val focalMm = focal.toDoubleOrNull()
         val pixelUm = pixel.toDoubleOrNull()
-        val bin = binText.toIntOrNull()
+        val bin = if (liveView) 1 else binText.toIntOrNull()
         val pressure = pressureText.toDoubleOrNull()
         val temp = tempText.toDoubleOrNull()
         if (focalMm == null || focalMm !in 1.0..30000.0 || pixelUm == null || pixelUm !in 0.1..100.0 ||
             bin == null || bin !in listOf(1, 2, 4) || pressure == null || pressure !in 0.0..1200.0 ||
             temp == null || temp !in -60.0..60.0) {
-            showParams = true
-            warn("请检查焦距、像元、合并倍率（1、2、4）")
+            showParams = !mainCamera
+            warn(if (liveView) "请填写主镜焦距和单反像元尺寸" else "请检查焦距、像元、合并倍率（1、2、4）")
             return
         }
         controller.manual = manual
         controller.direction = direction
         controller.gear = gear
-        controller.frameProvider = if (mainCamera) controller.mainCameraProvider else null
-        controller.cameraReady = if (mainCamera) {
-            { Core.sharedPtp?.isConnected == true }
+        measuredSession = camera
+        measuredLive = liveView
+        if (camera != null) {
+            settings.edit().putString("dslr_focal", focal).putString("dslr_pixel", pixel)
+                .putString("dslr_bin", binText).apply {
+                    if (liveView) putString("dslr_width", liveWidth)
+                }.apply()
+        }
+        val exposureMs = (exp / 1000).toInt()
+        controller.frameProvider = if (camera == null) null else {
+            { camera.sample(context.contentResolver, exposureMs, sensorWidth) { msg ->
+                logsFlow.update { (it + msg).takeLast(40) }
+            } }
+        }
+        controller.cameraReady = if (camera != null) {
+            { camera.ready(liveView) }
         } else FrameHub::isCameraFresh
-        controller.frameProviderName = if (mainCamera) "主相机" else if (isDemo) "演示星场" else "导星相机"
+        controller.frameProviderName = sourceName
+        controller.cameraFailureHint = if (liveView) "请检查 USB 连接及实时取景是否仍在更新"
+            else "请检查 USB 连接，确认机身没有其他拍摄任务"
         controller.focalMm = focalMm
         controller.pixelUm = pixelUm
         controller.pointSpacingDeg = spacing
         controller.toleranceArcMin = tolerance
         controller.correctForRefraction = !refractedPole
         controller.bin = bin
-        controller.exposureMs = (exp / 1000).toInt()
+        controller.exposureMs = exposureMs
         controller.refractionParams = com.beichen.guider.polar.NinaAstro.RefractionParams(
             pressureHPa = pressure, temperatureC = temp,
         )
@@ -504,7 +489,7 @@ private fun PolarAlignScreen(
             }
             Column(Modifier.weight(1f)) {
                 Text("三点极轴对准", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
-                Text(if (isDemo) "演示模式" else if (mainCamera) "主相机 PTP" else "导星相机",
+                Text(sourceName,
                     fontSize = 11.sp, color = c.ok, maxLines = 1)
             }
             if (busy) {
@@ -531,7 +516,9 @@ private fun PolarAlignScreen(
         fun previewPane() {
             CameraPreviewCard(
                 bitmap = previewBitmap, seq = cameraSeq, fresh = cameraFresh, isDemo = isDemo, mainCamera = mainCamera,
-                geometry = state.geometry.takeIf { isDemo || (mainCamera == (controller.frameProvider != null) && state.frameSeq == cameraSeq) },
+                liveView = liveView, dslrConnected = dslr != null,
+                onJpegHelp = { showJpegHelp = true },
+                geometry = state.geometry.takeIf { isDemo || (sameCamera && state.frameSeq == cameraSeq) },
             )
 
             SampleSlotsCard(samples = samples)
@@ -560,7 +547,7 @@ private fun PolarAlignScreen(
                 ResultCard(result, state.phase, state.liveError, state.reticle, state.nearEastWest, state.autoCompleted, state.unstable)
                 if (!busy && !state.unstable && !state.nearEastWest &&
                     solverReady && result.solverLabel == solverLabel &&
-                    mainCamera == (controller.frameProvider != null)) {
+                    sameCamera && (!mainCamera || dslr?.ready(liveView) == true)) {
                     BeichenButton("继续实时微调", onClick = { if (equipmentFree()) controller.startCorrection() },
                         variant = BeichenButtonVariant.Tonal, modifier = Modifier.fillMaxWidth())
                 }
@@ -582,6 +569,43 @@ private fun PolarAlignScreen(
                     }
                 }
                 if (!isDemo) {
+                    choice("导星相机", "单反 / 微单", mainCamera) {
+                        mainCamera = it
+                        settings.edit().putBoolean("use_dslr", it).apply()
+                    }
+                    if (mainCamera) {
+                        choice("拍照回传", "实时取景", liveView) {
+                            preferLive = it
+                            settings.edit().putBoolean("dslr_live", it).apply()
+                        }
+                        if (dslr == null) {
+                            BeichenButton("前往主相机连接单反", onClick = onOpenDslr,
+                                modifier = Modifier.fillMaxWidth(), variant = BeichenButtonVariant.Tonal)
+                        } else {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(if (dslr.occupied) "${dslr.model} · 拍摄或定时任务中" else "${dslr.model} · 已连接",
+                                    color = if (dslr.occupied) c.warn else c.ok, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                if (liveView) TextButton(enabled = !dslr.occupied, onClick = {
+                                    if (dslr.connected && !dslr.occupied) {
+                                        startedViewHere = if (dslr.viewing()) null else dslr
+                                        dslr.toggleView()
+                                    }
+                                }) { Text(if (dslr.viewing()) "关闭取景" else "开启取景") }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                KeypadInput("焦距 mm", focal, Modifier.weight(1f)) { focal = it }
+                                KeypadInput("像元 µm", pixel, Modifier.weight(1f)) { pixel = it }
+                                if (liveView) {
+                                    KeypadInput("原图宽度 px", liveWidth, Modifier.weight(1f), allowSign = false,
+                                        allowDecimal = false) { liveWidth = it }
+                                } else {
+                                    KeypadInput("合并 Bin", binText, Modifier.weight(1f)) { binText = it }
+                                }
+                            }
+                            if (liveView) Text("请关闭数码变焦，填写取景范围对应的原图宽度。例如原图 6000 × 4000，填 6000。",
+                                fontSize = 12.sp, color = c.textSecondary)
+                        }
+                    }
                     TextButton(onClick = { showLibrary = true }, modifier = Modifier.fillMaxWidth()) {
                         Text(solverStatus, color = if (solverReady) c.ok else c.warn,
                             modifier = Modifier.weight(1f), fontSize = 13.sp)
@@ -598,9 +622,6 @@ private fun PolarAlignScreen(
                             settings.edit().putBoolean("blind", it).apply()
                         }
                     }
-                }
-                if (controller.mainCameraProvider != null) {
-                    choice("导星相机", "主相机 PTP", mainCamera) { mainCamera = it }
                 }
                 choice("自动转轴", "手动采点", manual) { manual = it }
                 choice("赤经向东 +", "赤经向西 −", direction == SweepDirection.WEST) {
@@ -642,14 +663,14 @@ private fun PolarAlignScreen(
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         KeypadInput("目标距离（°）", spacingText, Modifier.weight(1f)) { spacingText = it }
-                        KeypadInput("曝光（秒）", exposureText, Modifier.weight(1f)) { exposureText = it }
+                        if (!liveView) KeypadInput("曝光（秒）", exposureText, Modifier.weight(1f)) { exposureText = it }
                         KeypadInput("容差（′）", toleranceText, Modifier.weight(1f)) { toleranceText = it }
                     }
                 }
 
                 // 「参数」折叠面板：光学 / 天极参考
                 TextButton(onClick = { showParams = !showParams }, modifier = Modifier.fillMaxWidth()) {
-                    Text("参数（光学 / 天极参考）", modifier = Modifier.weight(1f), color = c.textPrimary)
+                    Text(if (mainCamera) "天极参考" else "参数（光学 / 天极参考）", modifier = Modifier.weight(1f), color = c.textPrimary)
                     Icon(
                         if (showParams) Icons.Rounded.Close else Icons.Rounded.Tune,
                         contentDescription = null,
@@ -662,8 +683,7 @@ private fun PolarAlignScreen(
                             .background(c.surface).padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("光学", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!mainCamera) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             KeypadInput("焦距 mm", focal, Modifier.weight(1f)) { focal = it }
                             KeypadInput("像元 µm", pixel, Modifier.weight(1f)) { pixel = it }
                             KeypadInput("合并 Bin", binText, Modifier.weight(1f)) { binText = it }
@@ -693,7 +713,8 @@ private fun PolarAlignScreen(
                         icon = Icons.Rounded.Explore,
                         variant = BeichenButtonVariant.Primary,
                         modifier = Modifier.weight(1f),
-                        enabled = state.phase != PolarAlignController.Phase.MEASURING && solverReady,
+                        enabled = !busy && solverReady && (!mainCamera || (dslr?.ready(liveView) == true &&
+                            (!liveView || cameraFresh))),
                     )
                 }
                 Text("每点最多自动尝试 3 次，三点完成后持续更新误差。连续两次达标自动结束，容差填 0 可保持刷新。",
@@ -766,6 +787,30 @@ private fun PolarAlignScreen(
         }
     }
 
+    if (showJpegHelp) {
+        AlertDialog(
+            onDismissRequest = { showJpegHelp = false },
+            containerColor = c.surface,
+            title = { Text("JPEG 怎么设置？", color = c.textPrimary) },
+            text = {
+                val instructions = when {
+                    dslr?.sony == true -> "在机身选择全尺寸 JPEG。将电脑遥控的保存目的地设为「电脑+拍摄装置」或「仅电脑」，确保传输格式包含 JPEG。"
+                    dslr == null || dslr.model.contains("D5100", ignoreCase = true) ->
+                        "尼康 D5100\n按 MENU → 拍摄菜单（相机图标）\n① 图像品质 → JPEG 精细\n② 图像尺寸 → 大（L，4928 × 3264）" +
+                            if (dslr == null) "\n\n其他机型请选择全尺寸 JPEG。索尼电脑遥控的保存目的地需包含电脑。" else ""
+                    else -> "在机身拍摄菜单中选择「图像品质」或「画质」，选 JPEG 精细，图像尺寸选大（L）。"
+                }
+                Text(
+                    "在相机机身上设置。三点极轴会自动通过 USB 读取新照片，无需在 App 内打开回传开关。\n\n" +
+                        instructions + "\n\n建议先用单独的 JPEG 测试，避免只拍 RAW。拍摄失败时保持指向，按提示原位重拍。",
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    color = c.textPrimary, fontSize = 15.sp, lineHeight = 22.sp,
+                )
+            },
+            confirmButton = { TextButton(onClick = { showJpegHelp = false }) { Text("知道了") } },
+        )
+    }
+
     if (showStartWarning) {
         AlertDialog(
             onDismissRequest = { showStartWarning = false },
@@ -778,7 +823,11 @@ private fun PolarAlignScreen(
                     (if (isDemo) "将使用模拟赤道仪和合成星场演示三点测量，不会操作真实设备。"
                     else if (manual) "请自行保持恒星跟踪。每次只转赤经轴，按提示确认停稳。应用不会发出移动指令。"
                     else "将开启恒星跟踪，从当前视场拍第 1 点，再沿赤经轴${direction.label}移动两次，每次 ${spacingText}°。请确认全程避开中天翻转、限位和碰撞，随时准备在架台上停机。") +
-                        (if (mainCamera) "\n\n请启用 JPEG 并允许回传手机。主相机会反复拍摄，直到达标或手动停止。" else "") +
+                        (when {
+                            liveView -> "\n\n使用单反实时取景，曝光由机身控制，不触发拍照。"
+                            mainCamera -> "\n\n请先在机身选择全尺寸 JPEG。单反将暂停取景并反复拍照，直到达标或手动停止。"
+                            else -> ""
+                        }) +
                         "\n\n建议选高度超过 15°、远离正东正西和天顶的星区。",
                     fontSize = 15.sp, lineHeight = 22.sp, color = c.textPrimary,
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -806,8 +855,7 @@ private fun PolarAlignScreen(
             text = {
                 Text(
                     "三点对极轴需要相机拍摄的星点来做 plate solve（自动识别视场中心的赤经赤纬），" +
-                        "当前没有收到任何相机帧。\n\n请先回到「导星」页打开导星相机（UVC / 手机 / 天文相机均可），" +
-                        "确认能看到星点画面后，再返回本页。演示模式不受此限制。",
+                        "导星相机当前没有出帧。请在「导星」页打开相机，或将本页画面来源切换为「单反 / 微单」。",
                     fontSize = 14.sp, lineHeight = 21.sp, color = c.textPrimary,
                 )
             },
@@ -841,12 +889,13 @@ private fun PolarAlignScreen(
     if (showLibrary) {
         val frame = when {
             isDemo -> null
-            mainCamera -> controller.previewFrame.takeIf { controller.frameProvider != null }
+            mainCamera -> controller.previewFrame.takeIf { sameCamera }
             else -> FrameHub.latest
         }
         AstapLibraryDialog(root, available, database,
-            frame?.let { (it.height * it.pixelScaleFactor).toInt() } ?: 0,
-            focal.toDoubleOrNull() ?: 0.0, pixel.toDoubleOrNull() ?: 0.0, binText.toIntOrNull() ?: 0,
+            if (liveView) previewBitmap?.let { ((liveWidth.toIntOrNull() ?: 0) * it.height.toDouble() / it.width).toInt() } ?: 0
+            else frame?.let { (it.height * it.pixelScaleFactor).toInt() } ?: 0,
+            focal.toDoubleOrNull() ?: 0.0, pixel.toDoubleOrNull() ?: 0.0, if (liveView) 1 else binText.toIntOrNull() ?: 0,
             solverStatus = solverStatus, solverReady = solverReady, hasCustom = catalogState.installed,
             onUseCsv = { useBuiltin ->
                 database = null
@@ -1132,6 +1181,9 @@ private fun CameraPreviewCard(
     fresh: Boolean,
     isDemo: Boolean,
     mainCamera: Boolean,
+    liveView: Boolean,
+    dslrConnected: Boolean,
+    onJpegHelp: () -> Unit,
     geometry: PolarCorrectionGeometry? = null,
 ) {
     val c = Beichen.colors
@@ -1144,6 +1196,9 @@ private fun CameraPreviewCard(
             Spacer(Modifier.width(8.dp))
             val (dotColor, statusText) = when {
                 isDemo -> c.accent to "演示模式"
+                mainCamera && !dslrConnected -> c.warn to "单反未连接"
+                liveView && bitmap == null -> c.accent to "等待取景画面"
+                liveView -> c.ok to "单反取景"
                 mainCamera && bitmap == null -> c.accent to "等待首次拍摄"
                 !fresh || bitmap == null -> c.danger to "未检测到相机帧"
                 else -> c.ok to "采样预览"
@@ -1179,6 +1234,9 @@ private fun CameraPreviewCard(
                     Icon(Icons.Rounded.Info, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(28.dp))
                     Spacer(Modifier.height(6.dp))
                     Text("暂无画面", fontSize = 13.sp, color = c.textMuted)
+                    if (mainCamera && !liveView && !isDemo) {
+                        TextButton(onClick = onJpegHelp) { Text("JPEG 怎么设置？", color = c.accent) }
+                    }
                 }
             }
         }
@@ -1195,7 +1253,9 @@ private fun CameraPreviewCard(
         Spacer(Modifier.height(8.dp))
         Text(
             if (isDemo) "合成星场演示，三点测量后显示校正路径。"
-            else if (mainCamera) "主相机每次曝光后回传照片，请使用可回传的 JPEG 格式。"
+            else if (mainCamera && !dslrConnected) "用 USB 连接单反，在「主相机」页连接后，从工具中心重新打开三点极轴。"
+            else if (liveView) "使用机身实时取景，不触发快门。暗星不足时可切换到拍照回传。"
+            else if (mainCamera) "在机身选择全尺寸 JPEG。测量时，应用会自动读取每次曝光的新照片。"
             else "测量时显示用于解析的导星画面。如无星点，请先在导星页检查相机和对焦。",
             fontSize = 11.sp, lineHeight = 16.sp, color = c.textMuted,
         )
@@ -1292,7 +1352,8 @@ private fun SampleSlotsCard(samples: List<PolarSample>) {
             val stars = details.detectedStars?.let { "（检出 $it 颗星）" } ?: ""
             Spacer(Modifier.height(8.dp))
             Text(
-                "诊断：${adviceText(adviceFor(details.reason))}$stars",
+                if (failed.failedPhase == PolarSamplePhase.CAPTURING && !failed.failure.isNullOrBlank())
+                    failed.failure else "诊断：${adviceText(adviceFor(details.reason))}$stars",
                 fontSize = 12.sp, lineHeight = 17.sp, color = c.warn,
             )
         }

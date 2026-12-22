@@ -3,7 +3,7 @@ package com.beichen.guider.ui
 import com.beichen.guider.guide.GuideEngine
 import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.link.OnStepLink
-import com.beichen.guider.link.PtpCameraLink
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * 进程内共享的赤道仪会话：连接页建立链路，主页面拿同一个客户端发指令。
@@ -16,9 +16,8 @@ object Core {
     @Volatile
     var astroCam: com.beichen.guider.camera.astro.AstroCameraController? = null
 
-    /** 主相机 PTP 链路（DslrControlFragment 建立连接时登记），三点极轴页据此调用主相机拍摄 */
-    @Volatile
-    var sharedPtp: PtpCameraLink? = null
+    /** 每次 USB 连接对应一个新会话，断开后旧的采样任务不能读取新机身。 */
+    internal val polarDslr = MutableStateFlow<PolarDslrSession?>(null)
 
     @Volatile
     var activeLinkName: String = ""

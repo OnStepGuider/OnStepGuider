@@ -8,6 +8,10 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.util.Log
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -397,9 +401,9 @@ class PtpCameraLink(private val ctx: Context) {
                 val value = bb.int
                 all += ev to value
                 when (ev) {
-                    EV_OBJECT_ADDED, EV_NIKON_OBJECT_ADDED_SDRAM -> {
-                        if (value != 0) handles += value
-                    }
+                    EV_OBJECT_ADDED -> if (value != 0) handles += value
+                    // 与 libgphoto2 一致，仅在收到尼康内存新片事件时补全缺失的编号。
+                    EV_NIKON_OBJECT_ADDED_SDRAM -> handles += if (value == 0) 0xFFFF0001.toInt() else value
                     EV_CAPTURE_COMPLETE, EV_NIKON_CAPTURE_COMPLETE_SDRAM -> {
                         captureDone = true
                     }
@@ -654,7 +658,7 @@ class PtpCameraLink(private val ctx: Context) {
             r.code
         },
     )
-    private val recentObjectHandles = ArrayList<Int>()
+    private val recentObjectHandles = linkedMapOf<Int, Long>()
     @Volatile private var objectEventCount = 0L
     private var haltRecoveries: Int = 0
     private var consecutiveIoErrors: Int = 0
@@ -1793,6 +1797,20 @@ class PtpCameraLink(private val ctx: Context) {
         }
     }
 
+    /** 某些机身允许触发快门但不允许改快门值。必须重新读取，不能使用缓存的曝光。 */
+    @Synchronized
+    internal fun currentTimedShutterSeconds(): Double? {
+        if (!isConnected) return null
+        sony?.let { return if (it.refresh()) sonyShutterSeconds else null }
+        if (isNikonCamera) {
+            val raw = getDevicePropValue(DP_NIKON_SHUTTER)
+            if (raw != null && raw.size == 4) return shutterRawToSeconds(raw, DP_NIKON_SHUTTER, DT_UINT32)
+        }
+        val raw = getDevicePropValue(DPC_EXPOSURE_TIME) ?: return null
+        if (raw.size != 4) return null
+        return shutterRawToSeconds(raw, DPC_EXPOSURE_TIME, DT_UINT32)
+    }
+
     private fun apertureBlocked(): String? = when {
         !isConnected -> "请先连接相机"
         isCaptureActive -> "曝光中，请结束后再调光圈"
@@ -2266,13 +2284,13 @@ class PtpCameraLink(private val ctx: Context) {
     private fun appendRecentHandles(handles: List<Int>) {
         if (handles.isEmpty()) return
         for (h in handles) {
-            objectEventCount++
             recentObjectHandles.remove(h)
-            recentObjectHandles.add(h)
+            recentObjectHandles[h] = ++objectEventCount
         }
-        while (recentObjectHandles.size > 16) recentObjectHandles.removeAt(0)
+        while (recentObjectHandles.size > 16) recentObjectHandles.remove(recentObjectHandles.keys.first())
     }
 
+    @Synchronized
     private fun pollNikonEventsInternal(): NikonEventBatch {
         if (!isNikonCamera || !getEventSupported) return NikonEventBatch(emptyList(), false, emptyList())
         val r = transaction(OC_NIKON_GET_EVENT, expectDataIn = true, timeoutMs = 2500)
@@ -2290,10 +2308,10 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun listObjectHandles(): List<Int> {
-        val all = queryObjectHandles(0xFFFFFFFF.toInt())
+        val all = queryObjectHandles(0xFFFFFFFF.toInt()).orEmpty()
         if (all.isNotEmpty()) return all
         for (sid in storageIds()) {
-            val h = queryObjectHandles(sid)
+            val h = queryObjectHandles(sid).orEmpty()
             if (h.isNotEmpty()) return h
         }
         return emptyList()
@@ -2309,16 +2327,16 @@ class PtpCameraLink(private val ctx: Context) {
         }
     }
 
-    private fun queryObjectHandles(storageId: Int): List<Int> {
+    private fun queryObjectHandles(storageId: Int, association: Int = -1): List<Int>? {
         val r = transaction(
             OC_GET_OBJECT_HANDLES,
-            intArrayOf(storageId, 0, 0xFFFFFFFF.toInt()),
+            intArrayOf(storageId, 0, association),
             expectDataIn = true, timeoutMs = 5000
         )
-        if (!r.ok || r.data == null || r.data.size < 4) return emptyList()
+        if (!r.ok || r.data == null || r.data.size < 4) return null
         val d = r.data
         val n = toUInt32(d.copyOfRange(0, 4))
-        if (n <= 0 || n > 10000) return emptyList()
+        if (n !in 0..100000 || n > (d.size - 4) / 4) return null
         val out = ArrayList<Int>(n)
         for (i in 0 until minOf(n, (d.size - 4) / 4)) {
             out += ByteBuffer.wrap(d, 4 + i * 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
@@ -2329,7 +2347,7 @@ class PtpCameraLink(private val ctx: Context) {
     private fun candidateHandles(): List<Int> {
         runCatching { pollNewObjectHandles() }
         val all = LinkedHashSet<Int>()
-        all.addAll(recentObjectHandles.reversed())
+        all.addAll(recentObjectHandles.keys.toList().asReversed())
         all.addAll(listObjectHandles().reversed())
         return all.toList()
     }
@@ -2355,28 +2373,52 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     /** 拍摄前建立基线。尼康 SDRAM 可能反复使用同一对象句柄，因此还要记录新增事件。 */
-    internal data class CaptureBaseline(val handles: Set<Int>, val eventCount: Long)
+    internal class CaptureBaseline(val lookup: PtpJpegLookup, var eventCount: Long)
+
+    // PTP 的 association=0 查询所有目录（包括 DCIM），-1 只列根目录。
+    // 查询失败与有效的空卡要分开，否则重试成功时会误取卡内旧片。
+    private fun captureHandles(): List<Int>? {
+        queryObjectHandles(-1, association = 0)?.let { return it }
+        val ids = storageIds()
+        if (ids.isEmpty()) return null
+        return ids.flatMap { queryObjectHandles(it, association = 0) ?: return null }
+    }
 
     @Synchronized
     internal fun captureBaseline(): CaptureBaseline {
+        val handles = captureHandles()
         pollNewObjectHandles()
-        return CaptureBaseline(listObjectHandles().toSet(), objectEventCount)
+        return CaptureBaseline(PtpJpegLookup(handles?.toSet()), objectEventCount)
     }
 
-    /** 只读本次曝光新增的原尺寸 JPEG，不能用卡内旧照片或缩略图替代。 */
     @Synchronized
-    internal fun capturedJpegAfter(before: CaptureBaseline): ByteArray? {
+    private fun pollCapturedJpeg(before: CaptureBaseline, active: () -> Boolean): ByteArray? {
+        if (!active()) return null
         pollNewObjectHandles()
-        val added = (objectEventCount - before.eventCount).coerceIn(0L, recentObjectHandles.size.toLong())
-        val handles = recentObjectHandles.takeLast(added.toInt()).reversed().toMutableSet()
-        if (handles.isEmpty()) handles += listObjectHandles().asReversed().filterNot { it in before.handles }
-        for (handle in handles.take(4)) {
-            val data = getObject(handle) ?: continue
-            if (data.size > 1024 && data[0] == 0xff.toByte() && data[1] == 0xd8.toByte()) return data
-        }
+        val events = recentObjectHandles.filterValues { it > before.eventCount }.keys.toList().asReversed()
+        before.eventCount = objectEventCount
+        return before.lookup.find(events,
+            handles = { if (active()) captureHandles() else null },
+            info = { handle ->
+                if (!active()) null else transaction(OC_GET_OBJECT_INFO, intArrayOf(handle),
+                    expectDataIn = true, timeoutMs = 2500).takeIf { it.ok }?.data
+            },
+            read = { handle -> if (active()) getObject(handle) else null })
+    }
+
+    /** 机身返回就绪时文件可能仍在写入。只等待同一次曝光，释放 USB 锁后再延迟。 */
+    internal suspend fun capturedJpegAfter(before: CaptureBaseline, waitMs: Long, connected: () -> Boolean): ByteArray? {
+        val task = currentCoroutineContext()
+        val deadline = System.nanoTime() + waitMs * 1_000_000L
+        do {
+            task.ensureActive()
+            if (!connected()) return null
+            pollCapturedJpeg(before) { task.isActive && connected() }?.let { return it }
+            if (!connected() || System.nanoTime() >= deadline) break
+            delay(400)
+        } while (System.nanoTime() < deadline)
         return null
     }
-
     @Synchronized
     fun latestPhotoBytes(): ByteArray? {
         for (h in candidateHandles().take(8)) {
@@ -2669,7 +2711,7 @@ class PtpCameraLink(private val ctx: Context) {
             descs.forEach { (c, s) -> appendLine("  ${codeHex(c)} $s") }
         }
         appendLine("事件上报的照片句柄(${recentObjectHandles.size})：" +
-            recentObjectHandles.takeLast(5).joinToString(" ") { "0x%08X".format(it) })
+            recentObjectHandles.keys.toList().takeLast(5).joinToString(" ") { "0x%08X".format(it) })
         appendLine("--- 协议探测（不会触发快门）---")
         probe().forEach { appendLine(it) }
         appendLine("--- 最近握手 ---")

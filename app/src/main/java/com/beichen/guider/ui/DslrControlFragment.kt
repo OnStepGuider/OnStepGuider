@@ -192,6 +192,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private lateinit var appCtx: Context
     private lateinit var ptp: PtpCameraLink
+    private var polarSession: PolarDslrSession? = null
+
+    private fun releasePolarSession() {
+        val session = polarSession ?: return
+        Core.polarDslr.compareAndSet(session, null)
+        session.live.value = null
+        polarSession = null
+    }
     private var pendingDevice: UsbDevice? = null
     private var pendingAttachedBeforeCreate: UsbDevice? = null
 
@@ -408,7 +416,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         bulbProgressFraction = 0f
         val wasConnected = connected
         connected = false
-        if (Core.sharedPtp === ptp) Core.sharedPtp = null  // 三点极轴页不再可调用
+        releasePolarSession()
         connecting = false
         liveRunning = false
         burstRunning = false
@@ -427,7 +435,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 delay(2000)
                 if (!connected || !ptp.isConnected) break
                 // 实时取景 / 拍摄曝光 / 连接中时不抢总线，空闲时拉取 0x90C7 清事件队列并保活会话
-                if (liveRunning || captureInFlight || connecting) continue
+                if (liveRunning || captureInFlight || ptp.isCaptureActive || connecting) continue
                 val alive = withContext(Dispatchers.IO) {
                     runCatching { ptp.keepAliveTick() }.getOrDefault(false)
                 }
@@ -464,6 +472,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     override fun onDestroy() {
+        releasePolarSession()
         keepAliveJob?.cancel()
         timerJob?.cancel()
         burstJob?.cancel()
@@ -479,7 +488,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             Thread {
                 if (liveRunning) runCatching { ptp.endLiveView() }
                 runCatching { ptp.disconnect(graceful = true) }
-                if (Core.sharedPtp === ptp) Core.sharedPtp = null
             }.start()
         }
         super.onDestroy()
@@ -2555,7 +2563,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     ptp.disconnect(graceful = true)
                 }
                 connected = false
-                if (Core.sharedPtp === ptp) Core.sharedPtp = null
+                releasePolarSession()
                 statusText = "已断开"
                 log("已断开相机连接")
             }
@@ -2607,7 +2615,21 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 lastPhotoPath = null
                 lastPhotoBytes = null
                 connected = true
-                Core.sharedPtp = ptp  // 登记给三点极轴页调用主相机
+                polarSession = PolarDslrSession(
+                    ptp,
+                    busy = { !connected || connecting || focusBusy || timerRunning },
+                    viewing = { liveRunning },
+                    toggleView = ::toggleLive,
+                    beforeShot = {
+                        previewLoadJob?.cancel()
+                        if (liveRunning || liveJob != null) {
+                            stopLiveViewInternal()
+                            previewHint = "三点极轴拍摄已暂停实时取景"
+                            delay(300)
+                        }
+                    },
+                )
+                Core.polarDslr.value = polarSession
                 statusText = "已连接"
                 log(result.removePrefix("OK:"))
                 val info = ptp.info
@@ -2816,12 +2838,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private suspend fun stopLiveViewInternal() {
         val job = liveJob
-        liveJob = null
         if (job != null) {
             job.cancel()
             job.join()
         }
-        liveRunning = false
+        if (liveJob === job) {
+            liveJob = null
+            liveRunning = false
+        }
     }
 
     private fun toggleLive() {
@@ -2842,22 +2866,25 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         liveRunning = true
         previewHint = "正在开启实时取景…"
         previewFault = null
+        val owner = polarSession
         liveJob = lifecycleScope.launch {
-            val started = withContext(Dispatchers.IO) { runCatching { ptp.startLiveView() }.getOrNull() }
-            if (started == null || !started.ok) {
-                liveJob = null
-                liveRunning = false
-                previewHint = "开启失败：机身可能不支持实时取景（0x%04X）".format(started?.code ?: 0)
-                previewFault = previewHint
-                toast("实时预览开启失败")
-                return@launch
-            }
-            var frames = 0
-            var missingFrames = 0
-            var consecutiveTransportErr = 0
-            var lastEventDrainMs = System.currentTimeMillis()
+            var opened = false
             try {
-                while (isActive && ptp.isConnected) {
+                // 切换画面来源可能发生在 USB 启动命令尚未返回时，取消也要关闭已开启的取景。
+                val started = withContext(Dispatchers.IO) {
+                    runCatching { ptp.startLiveView() }.getOrNull().also { opened = it?.ok == true }
+                }
+                if (!opened) {
+                    previewHint = "开启失败：机身可能不支持实时取景（0x%04X）".format(started?.code ?: 0)
+                    previewFault = previewHint
+                    toast("实时预览开启失败")
+                    return@launch
+                }
+                var frames = 0
+                var missingFrames = 0
+                var consecutiveTransportErr = 0
+                var lastEventDrainMs = System.currentTimeMillis()
+                while (isActive && ptp.isConnected && polarSession === owner) {
                     // LiveView 期间每 ~1s 串行排空一次 0x90C7 事件队列，防止尼康内部缓冲满溢主动复位 USB
                     val now = System.currentTimeMillis()
                     if (now - lastEventDrainMs >= 1000L) {
@@ -2865,6 +2892,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         val alive = withContext(Dispatchers.IO) { runCatching { ptp.keepAliveTick() }.getOrDefault(false) }
                         if (!alive || !ptp.isConnected) break
                     }
+                    val requestedAt = System.currentTimeMillis()
                     val frameRes = withContext(Dispatchers.IO) { ptp.getLiveViewFrameResult() }
                     if (sonyConnected && !frameRes.isTransportError) missingFrames++
                     if (missingFrames > 25) {
@@ -2880,16 +2908,18 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                                 if (jpg == null) null else {
                                     val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
                                     val b = BitmapFactory.decodeByteArray(jpg, 0, jpg.size, opts)
-                                    if (b == null) null else Pair(b, jpg.size)
+                                    if (b == null) null else Pair(b, jpg)
                                 }
                             }
                             if (decoded != null) {
-                                val (bmp, size) = decoded
+                                val (bmp, jpg) = decoded
+                                if (polarSession !== owner) break
+                                owner?.live?.value = PolarLiveImage(jpg, bmp, requestedAt)
                                 previewBitmap = bmp
                                 previewFault = null
                                 missingFrames = 0
                                 frames++
-                                previewHint = "实时预览 · 第 $frames 帧 · ${size / 1024} KB"
+                                previewHint = "实时预览 · 第 $frames 帧 · ${jpg.size / 1024} KB"
                             } else {
                                 previewHint = "等待取景帧…"
                             }
@@ -2923,11 +2953,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 previewFault = previewHint
             } finally {
                 // 尼康只发送一次 EndLiveView，索尼停止读取虚拟取景对象即可。
-                withContext(NonCancellable + Dispatchers.IO) {
-                    if (ptp.isConnected) runCatching { ptp.endLiveView() }
+                owner?.live?.value = null
+                if (opened && polarSession === owner) withContext(NonCancellable + Dispatchers.IO) {
+                    if (ptp.isConnected && Core.polarDslr.value === owner) runCatching { ptp.endLiveView() }
                 }
-                liveJob = null
-                liveRunning = false
+                if (polarSession === owner) {
+                    liveJob = null
+                    liveRunning = false
+                }
             }
         }
     }

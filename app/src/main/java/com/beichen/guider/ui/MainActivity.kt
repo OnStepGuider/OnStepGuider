@@ -3175,6 +3175,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     override fun onResume() {
         super.onResume()
+        syncMainStatusPoll()
         BeichenThemeState.refreshClock()
         applyNativeTheme(BeichenThemeState.currentPalette())
         Core.client.onLog = { msg -> runOnUiThread { appendLog(msg) } }
@@ -3776,6 +3777,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         activityStarted = true
         syncMainStatusPoll()
         syncFullscreenForActiveTab()
+    }
+
+    override fun onPause() {
+        // 三点极轴以半透明页盖在本页上时只会走 onPause（不 onStop，UVC 相机保持打开），
+        // 这里停掉 :GU# 状态轮询，避免和极轴页自己的赤道仪读数指令抢同一条串口。
+        statusPollJob?.cancel()
+        statusPollJob = null
+        super.onPause()
     }
 
     override fun onStop() {

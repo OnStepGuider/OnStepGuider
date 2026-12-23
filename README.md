@@ -1,6 +1,6 @@
 # 地平线上（OnStepGuider）
 
-> 当前开发版本为 **V1.5.23**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
+> 当前开发版本为 **V1.5.24**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
 
 > **发版版本号约定（务必遵守）**：每次发版必须递增版本号，绝不能下一版还显示旧号。
 > 唯一版本号来源是 `app/build.gradle.kts` 里的 `versionName`（语义化 `MAJOR.MINOR.PATCH`）与
@@ -114,7 +114,7 @@
 
 ### 6. 三点极轴对准（TPPA）
 
-在 **工具中心 → 三点极轴** 打开。流程参考 [N.I.N.A. 三点极轴插件](https://github.com/isbeorn/nina.plugin.polaralignment/blob/master/PolarAlignment/FAQ.md) 和 [IndigoObservatory Android 采样流程](https://github.com/Indigo2233/IndigoObservatory/blob/main/docs/POLAR_ALIGNMENT_DIAGNOSTICS.md)。不需要看见北极星。
+在 **工具中心 → 三点极轴** 打开。进入本页时，导星页的 UVC 相机保持连接和出帧（极轴页以全屏覆盖层叠在主界面上，不重建相机会话），因此极轴页能直接显示导星相机画面，返回导星页也不会再次弹出分辨率窗口；切到后台再回来会回到导星页并重新连接相机。流程参考 [N.I.N.A. 三点极轴插件](https://github.com/isbeorn/nina.plugin.polaralignment/blob/master/PolarAlignment/FAQ.md) 和 [IndigoObservatory Android 采样流程](https://github.com/Indigo2233/IndigoObservatory/blob/main/docs/POLAR_ALIGNMENT_DIAGNOSTICS.md)。不需要看见北极星。
 
 1. 停止导星和拍摄计划，先粗调极轴、对焦并校准手机时间。选高度超过 15°、远离正东正西及天顶的星区。检查转轴全程的线缆、限位、翻转和碰撞风险。
 2. 选择 **导星相机** 或 **单反 / 微单**。按实际光路填写焦距和像元尺寸。内置星表和 ASTAP 均支持首点全天盲解（对齐 NINA TPPA，不依赖赤道仪当前读数）：起点坐标未知、未校准或回报 +90° 占位值时，第 1 点直接由画面星图确定真实指向，再进入后续转轴与解析。视场内至少需要 4 颗可匹配的星，星少时可换天区、手工填写近似起点，或使用更深的星表。

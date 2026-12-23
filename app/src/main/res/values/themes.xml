@@ -26,6 +26,13 @@
         <item name="alertDialogTheme">@style/ThemeOverlay.Beichen.AlertDialog</item>
     </style>
 
+    <!--
+      三点极轴页主题：API 27+ 在 values-v27 中覆盖为半透明全屏，
+      让下层 MainActivity 保持可见（仅 onPause、不 onStop），导星页的 UVC 相机会话不被打断。
+      API 26 因「非全屏不透明 Activity 不能固定方向」限制，回退为普通不透明主题。
+    -->
+    <style name="Theme.OnStepGuider.Polar" parent="Theme.OnStepGuider" />
+
     <style name="ThemeOverlay.Beichen.AlertDialog" parent="ThemeOverlay.AppCompat.Dialog.Alert">
         <item name="android:windowBackground">@drawable/bg_dialog</item>
         <item name="colorSurface">@color/bg_panel</item>

@@ -110,6 +110,7 @@
             android:label="三点极轴对准"
             android:launchMode="singleTop"
             android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.OnStepGuider.Polar"
             android:windowSoftInputMode="adjustResize|stateHidden" />
 
         <!-- 赤道仪限位全局锁定：不可返回、长按 5 秒确认 -->

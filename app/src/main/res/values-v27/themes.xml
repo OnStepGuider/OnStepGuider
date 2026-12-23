@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      三点极轴页：半透明全屏窗口，盖在导星主界面之上，使 MainActivity 只 onPause 不 onStop，
+      其 UvcFragment 的相机会话保持不断（三点极轴页通过 FrameHub 共享同一路画面帧）。
+      窗口背景仍为不透明主题底图，视觉上完全遮盖下层页面。
+    -->
+    <style name="Theme.OnStepGuider.Polar" parent="Theme.OnStepGuider">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@drawable/bg_app</item>
+    </style>
+</resources>

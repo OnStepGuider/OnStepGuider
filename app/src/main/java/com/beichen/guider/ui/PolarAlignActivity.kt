@@ -203,7 +203,22 @@ class PolarAlignActivity : AppCompatActivity() {
     }
     override fun onStop() {
         controller.stop()
+        // 切到后台（Home/锁屏）时下层 MainActivity 也会 onStop → UVC 相机被释放。
+        // 测量已随 onStop 停止，标记一下；回到前台时直接退出本页回到导星页让相机重新打开，
+        // 避免停在一个取不到帧的极轴页面上。
+        if (!isFinishing && !isChangingConfigurations) leftForBackground = true
         super.onStop()
+    }
+
+    private var leftForBackground = false
+
+    override fun onStart() {
+        super.onStart()
+        if (leftForBackground) {
+            leftForBackground = false
+            Toast.makeText(this, "已返回导星页，相机会重新连接，请重新开始三点极轴", Toast.LENGTH_LONG).show()
+            finish()
+        }
     }
 
     override fun onDestroy() {

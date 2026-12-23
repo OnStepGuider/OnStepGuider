@@ -318,7 +318,8 @@ private fun PolarAlignScreen(
             if (f != null && f.seq != lastSeq) {
                 lastSeq = f.seq
                 val bmp = withContext(Dispatchers.IO) {
-                    runCatching { FrameRender.toBitmap(f) }.getOrNull()
+                    val whitePoint = if (f.uvcSamples > 0) Prefs(context).uvcWhitePoint else 0
+                    runCatching { FrameRender.toBitmap(f, whitePoint) }.getOrNull()
                 }
                 if (bmp != null) {
                     previewBitmap = bmp

@@ -27,7 +27,7 @@ object FrameRender {
             for (i in 0 until n) hist[f.data[i].toInt() and 0xFF]++
             // 从最亮往下数，累计到 0.5% 的像素就停：这个灰度当白点
             var acc = 0
-            val target = (n * 0.005).toInt()
+            val target = (n * 0.005).toInt().coerceAtLeast(1)
             wp = 60
             for (v in 255 downTo 0) {
                 acc += hist[v]

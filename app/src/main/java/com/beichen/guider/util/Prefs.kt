@@ -2,6 +2,7 @@
 
 import android.content.Context
 import com.beichen.guider.camera.UvcConfig
+import com.beichen.guider.camera.UvcDenoise
 
 /**
  * 轻量参数存储。全部是非敏感参量，用 SharedPreferences 就够，不引 DataStore。
@@ -10,6 +11,20 @@ import com.beichen.guider.camera.UvcConfig
 class Prefs(context: Context) {
 
     private val sp = context.applicationContext.getSharedPreferences("guider_prefs", Context.MODE_PRIVATE)
+
+    internal var uvcDenoise: UvcDenoise
+        get() = UvcDenoise(
+            frames = when (sp.getInt("uvc_average", 4)) { 1 -> 1; 8 -> 8; else -> 4 },
+            hotPixels = sp.getBoolean("uvc_hot_pixels", true),
+            median = sp.getBoolean("uvc_median", false),
+        )
+        set(v) = sp.edit().putInt("uvc_average", v.frames)
+            .putBoolean("uvc_hot_pixels", v.hotPixels).putBoolean("uvc_median", v.median).apply()
+
+    /** 0 跟随直方图，128 约两倍亮度，255 原始亮度。仅供显示使用。 */
+    var uvcWhitePoint: Int
+        get() = sp.getInt("uvc_white_point", 0)
+        set(v) = sp.edit().putInt("uvc_white_point", v).apply()
 
     // ---- 连接参数 ----
     var host: String

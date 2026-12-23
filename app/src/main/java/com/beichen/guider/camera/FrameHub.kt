@@ -1,5 +1,9 @@
 package com.beichen.guider.camera
 
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
 /**
  * 相机帧中转站：UVC 回调把最新一帧放这里，导星引擎按自己的节奏取。
  *
@@ -23,6 +27,8 @@ object FrameHub {
         val lsbScale: Double = 256.0,
         /** 解码缩图时每个输出像素覆盖的原图像素宽度。 */
         val pixelScaleFactor: Double = 1.0,
+        /** 实际参与平均的原始帧数。0 表示非外置 UVC 来源。 */
+        val uvcSamples: Int = 0,
     )
 
     /** 超过这么久没有新帧，就认为相机没在工作（拔了、供电不足、崩了） */
@@ -38,7 +44,24 @@ object FrameHub {
         private set
 
     fun configureGap(exposureMs: Int) {
-        minIntervalMs = exposureMs.coerceIn(100, 250)
+        synchronized(uvcLock) {
+            minIntervalMs = exposureMs.coerceIn(100, 250)
+            uvcEpoch = Any()
+        }
+    }
+
+    // 与硬停采锁分离，不能让原生回调等待正在销毁相机的线程。
+    private val uvcLock = Any()
+    @Volatile private var uvcEpoch = Any()
+    @Volatile private var denoise = UvcDenoise()
+    @Volatile private var collectingDark = false
+
+    internal fun configureUvc(options: UvcDenoise, rawDark: Boolean = false) {
+        synchronized(uvcLock) {
+            denoise = options
+            collectingDark = rawDark
+            uvcEpoch = Any()
+        }
     }
 
     /** 相机出帧的预期间隔（0 = 按当前限频算） */
@@ -64,6 +87,12 @@ object FrameHub {
      */
     @Volatile
     var publishPaused: Boolean = false
+        private set(value) {
+            synchronized(uvcLock) {
+                if (field != value) uvcEpoch = Any()
+                field = value
+            }
+        }
 
     fun pausePublishing() { publishPaused = true }
 
@@ -237,7 +266,53 @@ object FrameHub {
     fun push(data: ByteArray, width: Int, height: Int, lsbScale: Double = 256.0) {
         if (width <= 0 || height <= 0) return
         val now = System.currentTimeMillis()
+        recordArrival(width, height, now)
+        if (publishPaused || now - lastPushMs < minIntervalMs) return
+        lastPushMs = now
+        val processed = framePreprocess?.invoke(data, width, height) ?: data
+        publish(Frame(processed.copyOf(), width, height, now, ++seq, lsbScale))
+    }
 
+    private val uvcWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "uvc-denoise").apply { isDaemon = true }
+    }
+
+    /** 一个流一个累积器。空间滤波移出 USB 回调，处理不完就跳过，禁止排队回放旧帧。 */
+    internal class UvcInput(private val worker: Executor = uvcWorker) {
+        private val average = UvcAverage()
+        private val busy = AtomicBoolean()
+
+        fun push(data: ByteArray, width: Int, height: Int, active: () -> Boolean) {
+            val now = System.currentTimeMillis()
+            val epoch = uvcEpoch
+            if (!active()) return
+            recordArrival(width, height, now)
+            if (publishPaused) return
+            val options = denoise
+            val raw = collectingDark
+            val sample = average.offer(data, width, height, now, minIntervalMs,
+                if (raw) 1 else options.frames, epoch) ?: return
+            if (!busy.compareAndSet(false, true)) return
+            worker.execute {
+                try {
+                    if (epoch !== uvcEpoch || !active()) return@execute
+                    val pixels = if (raw) sample.luma else {
+                        val dark = framePreprocess?.invoke(sample.luma, width, height) ?: sample.luma
+                        UvcSpatialFilter.apply(dark, width, height, options)
+                    }
+                    synchronized(uvcLock) {
+                        // 脉冲、切流或拍暗场可能发生在滤波过程中，不能把旧图交给下一次测量。
+                        if (epoch !== uvcEpoch || publishPaused || !active()) return@execute
+                        publish(Frame(pixels, width, height, now, ++seq, uvcSamples = sample.frames))
+                    }
+                } finally {
+                    busy.set(false)
+                }
+            }
+        }
+    }
+
+    private fun recordArrival(width: Int, height: Int, now: Long) {
         // 先记到达间隔（送帧速率 = 相机真正跑出来的帧率），再做限频
         arriveCount++
         lastWidth = width
@@ -254,28 +329,22 @@ object FrameHub {
             }
         }
         arriveLastMs = now
+    }
 
-        // 脉冲/校准等待期间不发布新帧：恢复后下一帧（相机 ≤33ms 内会送来新帧）才是脉冲之后的新曝光。
-        // 放在 minIntervalMs 判断之前，这样恢复发布的瞬间不会被旧节流时间挡住。
-        if (publishPaused) return
-
-        // 与旧版「叠加」不同：这里永远是单帧直出，不跨帧累积（累积会在星点移动时叠出鬼影，用户已否决）
-        if (now - lastPushMs < minIntervalMs) return
-        lastPushMs = now
-        seq++
-        // 暗场减法：在帧入库前处理，保证 latest / onNewFrame / 检星拿到的是同一份「减暗场后」的帧。
-        val processed = framePreprocess?.invoke(data, width, height) ?: data
-        val f = Frame(processed.copyOf(), width, height, now, seq, lsbScale)
+    private fun publish(f: Frame) {
         latest = f
-        lastFrameAt = now
+        lastFrameAt = f.timestampMs
         onNewFrame?.invoke(f)
     }
 
     fun isCameraFresh(): Boolean = System.currentTimeMillis() - lastFrameAt < staleMs()
 
     fun reset() {
-        latest = null
-        lastFrameAt = 0
-        resetStats()
+        synchronized(uvcLock) {
+            uvcEpoch = Any()
+            latest = null
+            lastFrameAt = 0
+            resetStats()
+        }
     }
 }

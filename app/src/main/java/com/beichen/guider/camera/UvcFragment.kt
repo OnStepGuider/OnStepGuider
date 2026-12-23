@@ -104,12 +104,10 @@ class UvcFragment : Fragment() {
                 trial.acceptFrame(buf.capacity())
                 return
             }
-            val arr = ByteArray(stream.bytes)
-            buf.duplicate().apply { clear() }.get(arr)
-            if (active !== trial) return
             val starting = confirmed == null
-            if (starting && !trial.acceptFrame(arr.size)) return
-            FrameHub.push(arr, stream.width, stream.height)
+            if (starting && !trial.acceptFrame(buf.capacity())) return
+            buf.duplicate().apply { clear() }.get(trial.luma)
+            trial.input.push(trial.luma, stream.width, stream.height) { active === trial }
             if (starting) postWorker {
                 if (active !== trial || destroyed || !surfaceReady) return@postWorker
                 confirmStream(stream)

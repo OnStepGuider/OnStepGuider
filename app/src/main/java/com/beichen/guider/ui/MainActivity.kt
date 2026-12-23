@@ -716,6 +716,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         applyOrientationLayout()
         // 出帧限频按上次设的「间隔」来：0.1–0.2s 时允许 5–10fps，别被固定 4fps 卡住
         FrameHub.configureGap(prefs.exposureMs)
+        FrameHub.configureUvc(prefs.uvcDenoise)
         FrameHub.expectedFrameGapMs = prefs.exposureMs
         applyPressHighlight()
         setupAlgoStrip()
@@ -1694,6 +1695,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var chipGain: TextView? = null
     private var chipUvcRes: TextView? = null
     private var chipDark: TextView? = null
+    private var chipNoise: TextView? = null
+    private var showUvcNoise by mutableStateOf(false)
     private var chipBar: LinearLayout? = null
 
     /** 暗场采集中：临时屏蔽暗场减法，避免把待合成的原始帧减掉 */
@@ -1714,7 +1717,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), 0, dp(4), dp(2))
         }
-        val dark = chip("暗场设置") { showDarkFrameDialog() }
+        val dark = chip("暗场") { showDarkFrameDialog() }
+        val noise = chip("降噪") { showUvcNoise = true }
         val auto = chip("自动选星") { engine.autoSelectStar() }
         val expo = chip(formatExpo()) { showExposureDialog() }
         val gain = chip("增益 ${prefs.astroGain}") { showExposureDialog() }.apply {
@@ -1724,6 +1728,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             visibility = if (useUvc) View.VISIBLE else View.GONE
         }
         bar.addView(dark)
+        bar.addView(noise)
         bar.addView(auto)
         bar.addView(expo)
         bar.addView(gain)
@@ -1736,6 +1741,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.previewBox.addView(bar, lp)
         chipBar = bar
         chipDark = dark
+        chipNoise = noise
         chipAutoStar = auto
         chipExpo = expo
         chipGain = gain
@@ -1832,7 +1838,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         // 尝试从暗场库加载与当前参数匹配的 master dark
         val loaded = dm.load(darkDir, frameW, frameH, expMs, gain, bin)
-        if (dm.current() == null && loaded != null) dm.setCurrent(loaded, prefs.darkEnabled)
+        if (loaded != null && dm.current()?.matches(frameW, frameH, expMs, gain, bin) != true) {
+            dm.setCurrent(loaded, prefs.darkEnabled)
+            updateDarkChip()
+        }
 
         val countInput = EditText(this).apply {
             setText("20")
@@ -1923,6 +1932,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         darkCaptureJob?.cancel()
         darkFrames.clear()
         darkCapturing = true
+        FrameHub.configureUvc(prefs.uvcDenoise, rawDark = true)
         updateDarkChip()
         toast("暗场拍摄开始：请用镜头盖完全遮光，共 $count 帧")
         appendLog("暗场拍摄开始：${prefs.exposureMs}ms · 增益 ${prefs.astroGain} · 共 $count 帧（中值合成）")
@@ -1995,6 +2005,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 }
             } finally {
                 darkCapturing = false
+                FrameHub.configureUvc(prefs.uvcDenoise)
                 darkFrames.clear()
                 withContext(Dispatchers.Main) { updateDarkChip() }
             }
@@ -2004,7 +2015,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun updateDarkChip() {
         val dm = com.beichen.guider.guide.DarkFrameManager
         val d = dm.current()
-        chipDark?.text = if (darkCapturing) "暗场…" else if (d != null && dm.enabled) "暗场✓" else "暗场设置"
+        val f = FrameHub.latest
+        val matched = f != null && d?.matches(f.width, f.height, prefs.exposureMs, prefs.astroGain, prefs.binning) == true
+        val label = when {
+            darkCapturing -> "暗场…"
+            dm.enabled && matched -> "暗场✓"
+            dm.enabled && f != null -> "暗场不符"
+            else -> "暗场"
+        }
+        if (chipDark?.text != label) chipDark?.text = label
     }
 
     /**
@@ -2020,6 +2039,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun refreshExpoChip() {
         val profile = overlayState.activeCameraProfile
         chipExpo?.text = formatExpo()
+        val external = (FrameHub.latest?.uvcSamples ?: 0) > 0
+        chipNoise?.visibility = if (!prefs.demoMode && !useAstroCam &&
+            (useUvc || external || cam?.isRunning != true)) View.VISIBLE else View.GONE
+        if (!darkCapturing) updateDarkChip()
         chipGain?.apply {
             visibility = if (profile.supportsHardwareGain) View.VISIBLE else View.GONE
             text = "增益 ${prefs.astroGain}"
@@ -2204,7 +2227,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 FrameHub.configureGap(ms)
                 refreshExpoChip()
                 updateGuideInfo()
-                appendLog("取帧间隔改为 %.1f 秒（单帧直出，不叠加）".format(sec))
+                appendLog("取帧间隔改为 %.1f 秒".format(sec))
             }
         })
     }
@@ -2231,7 +2254,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
      *
      * 之前的问题：UVC 预览是相机直出流，30fps 一直滚，曝光设 5 秒它照样滚 ——
      * 用户看到的是「设置没生效」。现在画面跟导星用的帧同一个节奏：
-     * FrameHub 每 250ms 出一帧（单帧直出），显示层再按 exposureMs 节流一次。
+     * FrameHub 每 100–250ms 出一帧，显示层再按 exposureMs 节流一次。
      */
     private fun installLivePreview() {
         clearLivePreview()
@@ -2252,7 +2275,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun renderLiveFrame(f: FrameHub.Frame, generation: Long) {
         frameRenderExec.execute {
             val bmp = try {
-                com.beichen.guider.camera.FrameRender.toBitmap(f)
+                com.beichen.guider.camera.FrameRender.toBitmap(f, if (f.uvcSamples > 0) prefs.uvcWhitePoint else 0)
             } catch (_: Throwable) {
                 return@execute
             }
@@ -2260,6 +2283,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 // 切换来源或断开后，上一轮异步转换的图像不可重新盖到新画面上。
                 if (generation != livePreviewGeneration || isDestroyed) return@runOnUiThread
                 b.liveFrame.setImageBitmap(bmp)
+                if (!darkCapturing) updateDarkChip()
+                if (f.uvcSamples > 0 && (!overlayState.activeCameraProfile.isConnected || chipNoise?.visibility != View.VISIBLE)) {
+                    syncActiveCameraProfile()
+                }
                 if (b.liveFrameLayer.visibility != View.VISIBLE) {
                     b.liveFrameLayer.visibility = View.VISIBLE
                     b.tvCameraHint.visibility = View.GONE
@@ -3178,6 +3205,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 data, w, h, prefs.exposureMs, prefs.astroGain, prefs.binning
             )
         }
+        FrameHub.configureUvc(prefs.uvcDenoise, rawDark = darkCapturing)
         // 从连接赤道仪页切换了演示模式开关：重新应用（应用星场/模拟赤道仪的启停）
         if (ConnectActivity.demoModeChanged) {
             ConnectActivity.demoModeChanged = false
@@ -3588,7 +3616,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.tvHudHintL.setTextColor(p.accent.toAndroidInt())
         b.tvCameraHint.background = roundedBox(hudGlass, hudBorder, 12f)
         b.tvState.background = roundedBox(p.surfaceElevated.copy(alpha = 0.65f).toAndroidInt(), borderSubtle, 10f)
-        listOfNotNull(chipCamBadge, chipAutoStar, chipExpo, chipGain, chipUvcRes, chipResetView).forEach { chipView ->
+        listOfNotNull(chipCamBadge, chipDark, chipNoise, chipAutoStar, chipExpo, chipGain, chipUvcRes, chipResetView).forEach { chipView ->
             chipView.background = roundedBox(pillGlass, hudBorder, 10f)
             chipView.setTextColor(textPri)
         }
@@ -4845,6 +4873,25 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val overlayView = androidx.compose.ui.platform.ComposeView(this).apply {
             setContent {
                 MainConsoleOverlayHost(overlayState, callbacks, prefs = prefs, algoCb = algoCallbacks)
+                if (showUvcNoise) com.beichen.guider.ui.theme.BeichenTheme {
+                    UvcNoiseDialog(prefs, onDismiss = { showUvcNoise = false }) { options, whitePoint ->
+                        val changed = options != prefs.uvcDenoise
+                        if (changed && (darkCapturing || engine.state != GuideState.IDLE && engine.state != GuideState.ERROR)) {
+                            toast("请先停止导星、校准或暗场采集，再修改降噪。预览亮度可单独调整。")
+                        } else {
+                            if (changed) {
+                                prefs.uvcDenoise = options
+                                FrameHub.configureUvc(options)
+                                appendLog("UVC 降噪已更新 · 最多 ${options.frames} 帧 · 热像素${if (options.hotPixels) "开" else "关"} · 中值${if (options.median) "开" else "关"}")
+                            }
+                            prefs.uvcWhitePoint = whitePoint
+                            FrameHub.latest?.takeIf { it.uvcSamples > 0 && FrameHub.isCameraFresh() }?.let {
+                                renderLiveFrame(it, livePreviewGeneration)
+                            }
+                            showUvcNoise = false
+                        }
+                    }
+                }
                 consoleNumber?.let { request ->
                     com.beichen.guider.ui.theme.BeichenTheme {
                         com.beichen.guider.ui.components.BeichenKeypadDialog(

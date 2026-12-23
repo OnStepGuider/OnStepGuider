@@ -41,7 +41,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
     private var handler: Handler? = null
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
-    private var reader: ImageReader? = null
+    @Volatile private var reader: ImageReader? = null
     private var texture: TextureView? = null
 
     private var wantId: String? = null
@@ -113,13 +113,15 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
         opening = true
         return try {
             val chars = manager.getCameraCharacteristics(cameraId)
+            val external = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_EXTERNAL
+            val uvc = if (external) FrameHub.UvcInput() else null
             frameSize = pickSize(chars)
             val st = tv.surfaceTexture ?: return false
             st.setDefaultBufferSize(frameSize.width, frameSize.height)
             reader?.close()
             reader = ImageReader.newInstance(
                 frameSize.width, frameSize.height, ImageFormat.YUV_420_888, 3
-            ).also { r -> r.setOnImageAvailableListener({ pushFrame(it) }, ensureHandler()) }
+            ).also { r -> r.setOnImageAvailableListener({ pushFrame(it, uvc) }, ensureHandler()) }
 
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(cam: CameraDevice) {
@@ -219,7 +221,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
 
     // ------------------------------------------------------------------ 帧
 
-    private fun pushFrame(r: ImageReader) {
+    private fun pushFrame(r: ImageReader, uvc: FrameHub.UvcInput?) {
         val img = try {
             r.acquireLatestImage()
         } catch (_: Throwable) {
@@ -249,7 +251,8 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
                     }
                 }
             }
-            FrameHub.push(out, w, h)
+            if (uvc != null) uvc.push(out, w, h) { reader === r }
+            else FrameHub.push(out, w, h)
         } catch (_: Throwable) {
         } finally {
             try {

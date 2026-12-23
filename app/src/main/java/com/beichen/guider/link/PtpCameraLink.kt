@@ -67,6 +67,7 @@ class PtpCameraLink(private val ctx: Context) {
         const val OC_NIKON_CAPTURE = 0x90C0              // 拍到 SDRAM，1 个参数
         const val OC_NIKON_AF_DRIVE = 0x90C1             // 自动对焦
         const val OC_NIKON_CHANGE_CAMERA_MODE = 0x90C2   // 1=进入电脑控制，0=退出
+        const val OC_NIKON_DEL_IMAGE_SDRAM = 0x90C3      // 删除/取消 SDRAM 中的图像（1 个参数：句柄，0=全部）
         const val OC_NIKON_GET_DEVICE_READY = 0x90C8     // 查询拍摄就绪，用响应码报告
         const val OC_NIKON_GET_VENDOR_PROPS = 0x90CA     // 枚举厂商属性码
         const val OC_NIKON_AF_CAPTURE_SDRAM = 0x90CB     // 对焦后拍到 SDRAM
@@ -134,6 +135,8 @@ class PtpCameraLink(private val ctx: Context) {
         const val RC_PARAMETER_NOT_SUPPORTED = 0x2006
         const val RC_ACCESS_DENIED = 0x200F
         const val RC_DEVICE_PROP_NOT_SUPPORTED = 0x200A
+        const val RC_INVALID_OBJECT_HANDLE = 0x2009
+        const val RC_STORE_NOT_AVAILABLE = 0x2013
         const val RC_DEVICE_BUSY = 0x2019
         const val RC_INVALID_PARAMETER = 0x201D
         const val RC_SESSION_ALREADY_OPEN = 0x201E
@@ -141,6 +144,11 @@ class PtpCameraLink(private val ctx: Context) {
         const val RC_NIKON_SHUTTER_OPEN = 0xA200
         const val RC_NIKON_NOT_READY = 0xA004
         const val RC_NIKON_SHUTTER_SPEED_BULB = 0xA008
+        /** 尼康 D850 等机身拍摄触发偶发返回 0xA207，按 libgphoto2 语义可短暂重试 */
+        const val RC_NIKON_WAITING_2ND_RELEASE = 0xA207
+
+        /** 尼康 SDRAM 中未取走图像的标准对象句柄（libgphoto2 在未收到 0xC101 事件时也默认使用它） */
+        const val SDRAM_OBJECT_HANDLE = 0xFFFF0001.toInt()
 
         const val VID_NIKON = 0x04B0
         const val VID_SONY = SonyRemote.VID
@@ -381,6 +389,13 @@ class PtpCameraLink(private val ctx: Context) {
             val captureCompleted: Boolean,
             val events: List<Pair<Int, Int>>,
         )
+
+        /** 是否为尼康 SDRAM 虚拟对象句柄（0xFFFFxxxx；卡上文件句柄不会落在此区间） */
+        fun isSdramHandle(handle: Int): Boolean = (handle ushr 16) == 0xFFFF
+
+        /** 尼康 0x9207 拍摄触发后是否值得短重试（对齐 libgphoto2：DeviceBusy / InvalidStatus / Waiting2ndRelease） */
+        fun isNikonCaptureRetryable(code: Int): Boolean =
+            code == RC_DEVICE_BUSY || code == RC_NIKON_NOT_READY || code == RC_NIKON_WAITING_2ND_RELEASE
 
         /**
          * 解析尼康 0x90C7 GetEvent 数据集：u16 count + count * { u16 eventCode, u32 param }。
@@ -624,6 +639,9 @@ class PtpCameraLink(private val ctx: Context) {
     private var lastError: String = ""
     private var lastBulkError: String = ""
     private var lastReadInfo: String = ""
+    /** 最近一次取图流程的逐步记录（拍摄/事件/对象信息/下载/释放），用于诊断面板定位 D610 等机身的取图失败环节 */
+    private val transferLog = ArrayDeque<String>()
+    @Volatile private var lastTransfer: String = ""
     private var packetInSize: Int = 512
     private var pendingIn: ByteArray = ByteArray(0)
     private var nikonControlMode: Int = 0
@@ -763,6 +781,8 @@ class PtpCameraLink(private val ctx: Context) {
         getEventSupported = true
         lastError = ""
         synchronized(handshakeLog) { handshakeLog.clear() }
+        synchronized(transferLog) { transferLog.clear() }
+        lastTransfer = ""
         device = dev
         sessionId = 0
         nikonControlMode = 0
@@ -849,6 +869,18 @@ class PtpCameraLink(private val ctx: Context) {
             "连接异常：${t.message ?: t.javaClass.simpleName}".also { lastError = it }
         }
     }
+
+    private fun transferNote(line: String) {
+        synchronized(transferLog) {
+            transferLog.addLast(line)
+            while (transferLog.size > 40) transferLog.removeFirst()
+        }
+        lastTransfer = line
+        Log.i(TAG, "PTP transfer: $line")
+    }
+
+    /** 最近取图流程摘要（失败时附在界面提示与诊断报告里） */
+    fun lastTransferSummary(): String = lastTransfer
 
     private fun note(label: String, r: Response) {
         val line = "%s -> 0x%04X %s params=%s tid=%d".format(
@@ -1922,6 +1954,51 @@ class PtpCameraLink(private val ctx: Context) {
         }
     }
 
+    /**
+     * 尼康 0x9207 拍摄触发：按 libgphoto2 对 DeviceBusy / InvalidStatus / 0xA207 短暂重试；
+     * 若机身只接受 1 参数形式（如 D3x 返回 ParameterNotSupported）则退回 1 参数形式。
+     */
+    private fun nikonCaptureRecMedia(target: StorageTarget): Response {
+        val media = if (target == StorageTarget.PHONE) 1 else 0
+        var last = Response(RC_GENERAL_ERROR, intArrayOf(), null)
+        var useOneArg = false
+        for (attempt in 0 until 10) {
+            last = if (useOneArg) {
+                transaction(OC_NIKON_CAPTURE_REC_MEDIA, intArrayOf(0xFFFFFFFF.toInt()), timeoutMs = 10000)
+            } else {
+                transaction(
+                    OC_NIKON_CAPTURE_REC_MEDIA,
+                    intArrayOf(0xFFFFFFFF.toInt(), media),
+                    timeoutMs = 10000,
+                )
+            }
+            if (last.ok) return last
+            if (last.code == RC_PARAMETER_NOT_SUPPORTED && !useOneArg) {
+                useOneArg = true
+                continue
+            }
+            if (!isNikonCaptureRetryable(last.code)) return last
+            runCatching { Thread.sleep(200L + attempt * 40L) }
+        }
+        return last
+    }
+
+    /**
+     * 尼康拍摄触发：优先按目标介质走 0x9207；若目标是手机(SDRAM)但机身拒绝
+     * （例如 SDRAM 中仍有未取走图像或机身繁忙），自动回退为存卡拍摄，
+     * 至少保证照片落地，再由取图流程从卡上取回。
+     */
+    private fun nikonCaptureWithMediaFallback(target: StorageTarget): Response {
+        val first = nikonCaptureRecMedia(target)
+        if (first.ok || target != StorageTarget.PHONE) return first
+        if (first.code == RC_LOCAL_IO || first.code == RC_SESSION_NOT_OPEN ||
+            first.code == RC_TRANSACTION_CANCELLED
+        ) return first
+        transferNote("SDRAM 拍摄被拒(0x%04X)，回退存卡拍摄".format(first.code))
+        val card = nikonCaptureRecMedia(StorageTarget.CAMERA_SD)
+        return if (card.ok) card else Response(card.code, intArrayOf(first.code, card.code), card.data, card.tid)
+    }
+
     @Synchronized
     private fun triggerTimedCaptureLocked(target: StorageTarget): Response {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
@@ -1938,13 +2015,7 @@ class PtpCameraLink(private val ctx: Context) {
             // 按 libgphoto2 ptp_nikon_capture2：0x9207 直接通过 param2(0=卡, 1=SDRAM) 指定介质，
             // 无需先写 0xD10B（避免单/双卡槽尼康机身对 0xD10B 值 1/2 语义差异导致拒单或 STALL）。
             if (ops.isEmpty() || OC_NIKON_CAPTURE_REC_MEDIA in ops) {
-                attempts.add(
-                    transaction(
-                        OC_NIKON_CAPTURE_REC_MEDIA,
-                        intArrayOf(0xFFFFFFFF.toInt(), if (target == StorageTarget.PHONE) 1 else 0),
-                        timeoutMs = cmdTimeout,
-                    )
-                )
+                attempts.add(nikonCaptureWithMediaFallback(target))
             }
             if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
                 // 仅在不支持 0x9207 回退标准 0x100E 时，才按需切换 0xD10B
@@ -1964,6 +2035,7 @@ class PtpCameraLink(private val ctx: Context) {
 
         val last = attempts.last()
         note("capture-${target.name}", last)
+        transferNote("拍摄触发 ${target.name} -> 0x%04X %s".format(last.code and 0xFFFF, rcName(last.code)))
         if (last.ok) return last
         return Response(last.code, IntArray(attempts.size) { attempts[it].code }, last.data, last.tid)
     }
@@ -2067,7 +2139,7 @@ class PtpCameraLink(private val ctx: Context) {
                         maxBudgetMs = 8_000L,
                     )
                 } else {
-                    val postBudget = maxOf(25_000L, minOf(120_000L, (safeDuration * 1000.0).toLong() + 20_000L))
+                    val postBudget = maxOf(30_000L, minOf(240_000L, (safeDuration * 2000.0).toLong() + 30_000L))
                     waitCaptureComplete(
                         exposureSec = 0.0,
                         isCancelled = isCancelled,
@@ -2105,13 +2177,7 @@ class PtpCameraLink(private val ctx: Context) {
         if (isNikonCamera) {
             val ops = deviceInfo?.operations.orEmpty()
             if (ops.isEmpty() || OC_NIKON_CAPTURE_REC_MEDIA in ops) {
-                attempts.add(
-                    transaction(
-                        OC_NIKON_CAPTURE_REC_MEDIA,
-                        intArrayOf(0xFFFFFFFF.toInt(), if (target == StorageTarget.PHONE) 1 else 0),
-                        timeoutMs = cmdTimeout,
-                    )
-                )
+                attempts.add(nikonCaptureWithMediaFallback(target))
             }
             if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
                 if (ops.isEmpty() || OC_INITIATE_OPEN_CAPTURE in ops) {
@@ -2218,7 +2284,8 @@ class PtpCameraLink(private val ctx: Context) {
         minBudgetMs: Long = 12_000L,
         maxBudgetMs: Long = 180_000L,
     ) {
-        val rawBudget = maxOf(minBudgetMs, (exposureSec.coerceAtLeast(0.0) * 1000.0).toLong() + 12_000L)
+        // 长曝光降噪开启时机身耗时会翻倍（曝光 + 等时降噪），预算按 2 倍曝光 + 余量计算
+        val rawBudget = maxOf(minBudgetMs, (exposureSec.coerceAtLeast(0.0) * 2000.0).toLong() + 12_000L)
         val waitBudgetMs = rawBudget.coerceAtMost(maxBudgetMs)
         val deadline = System.currentTimeMillis() + waitBudgetMs
         // 先稍等反光板/快门启动或收尾
@@ -2375,6 +2442,37 @@ class PtpCameraLink(private val ctx: Context) {
     /** 拍摄前建立基线。尼康 SDRAM 可能反复使用同一对象句柄，因此还要记录新增事件。 */
     internal class CaptureBaseline(val lookup: PtpJpegLookup, var eventCount: Long)
 
+    /**
+     * 释放尼康 SDRAM 中的对象（对齐 libgphoto2）：取走后必须删除，否则残留图像会阻塞
+     * 实时取景与下一次 SDRAM 拍摄，也可能被误当成本次新片。
+     * 1) 首选标准 DeleteObject(0x100B)；2) 失败再试 DelImageSDRAM(0x90C3)；
+     * 3) 仍失败用 GetObjectInfo 确认是否还在。返回 true 表示 SDRAM 中已无该对象。
+     */
+    @Synchronized
+    private fun releaseSdramObject(handle: Int): Boolean {
+        if (!isNikonCamera || !isSdramHandle(handle)) return true
+        val del = transaction(OC_DELETE_OBJECT, intArrayOf(handle), timeoutMs = 3000)
+        if (del.ok) {
+            transferNote("SDRAM 已释放 0x%08X (DeleteObject)".format(handle))
+            return true
+        }
+        if (del.code == RC_INVALID_OBJECT_HANDLE || del.code == RC_STORE_NOT_AVAILABLE) return true
+        val alt = transaction(OC_NIKON_DEL_IMAGE_SDRAM, intArrayOf(handle), timeoutMs = 3000)
+        if (alt.ok) {
+            transferNote("SDRAM 已释放 0x%08X (DelImageSDRAM)".format(handle))
+            return true
+        }
+        if (alt.code == RC_INVALID_OBJECT_HANDLE || alt.code == RC_STORE_NOT_AVAILABLE) return true
+        val info = transaction(OC_GET_OBJECT_INFO, intArrayOf(handle), expectDataIn = true, timeoutMs = 1500)
+        val stillThere = info.ok
+        transferNote(
+            "SDRAM 释放失败 0x%08X (DeleteObject=0x%04X DelImageSDRAM=0x%04X 仍在=%s)".format(
+                handle, del.code and 0xFFFF, alt.code and 0xFFFF, stillThere
+            )
+        )
+        return !stillThere
+    }
+
     // PTP 的 association=0 查询所有目录（包括 DCIM），-1 只列根目录。
     // 查询失败与有效的空卡要分开，否则重试成功时会误取卡内旧片。
     private fun captureHandles(): List<Int>? {
@@ -2388,22 +2486,50 @@ class PtpCameraLink(private val ctx: Context) {
     internal fun captureBaseline(): CaptureBaseline {
         val handles = captureHandles()
         pollNewObjectHandles()
-        return CaptureBaseline(PtpJpegLookup(handles?.toSet()), objectEventCount)
+        // 先清掉上一次遗留在 SDRAM 的旧图：既避免阻塞实时取景/下一次拍摄，也防止旧片被当成本次新片
+        val sdramClear = if (isNikonCamera) releaseSdramObject(SDRAM_OBJECT_HANDLE) else false
+        val fallback = if (sdramClear) SDRAM_OBJECT_HANDLE else null
+        return CaptureBaseline(PtpJpegLookup(handles?.toSet(), fallback), objectEventCount)
+    }
+
+    private fun describeObjectInfo(handle: Int, r: Response, d: ByteArray?): String {
+        if (!r.ok || d == null || d.size < 12) return ""
+        val fmt = toUInt16(d.copyOfRange(4, 6))
+        val size = toUInt32(d.copyOfRange(8, 12))
+        val name = if (d.size >= 53) {
+            val len = (d[52].toInt() and 0xFF) * 2
+            if (len > 0 && 53 + len <= d.size) String(d, 53, len, Charsets.UTF_16LE).trimEnd('\u0000') else ""
+        } else ""
+        return "Info 0x%08X fmt=0x%04X size=%d name=%s".format(handle, fmt, size, name)
     }
 
     @Synchronized
     private fun pollCapturedJpeg(before: CaptureBaseline, active: () -> Boolean): ByteArray? {
         if (!active()) return null
-        pollNewObjectHandles()
+        val batch = pollNikonEventsInternal()
+        if (batch.events.isNotEmpty()) {
+            transferNote("事件 " + batch.events.joinToString(" ") { "%04X:%08X".format(it.first, it.second) })
+        }
         val events = recentObjectHandles.filterValues { it > before.eventCount }.keys.toList().asReversed()
         before.eventCount = objectEventCount
-        return before.lookup.find(events,
+        var fetchedHandle = 0
+        val found = before.lookup.find(events,
             handles = { if (active()) captureHandles() else null },
             info = { handle ->
-                if (!active()) null else transaction(OC_GET_OBJECT_INFO, intArrayOf(handle),
-                    expectDataIn = true, timeoutMs = 2500).takeIf { it.ok }?.data
+                if (!active()) null else {
+                    val r = transaction(OC_GET_OBJECT_INFO, intArrayOf(handle),
+                        expectDataIn = true, timeoutMs = 2500)
+                    val d = r.takeIf { it.ok }?.data
+                    describeObjectInfo(handle, r, d).takeIf { it.isNotEmpty() }?.let { transferNote(it) }
+                    d
+                }
             },
-            read = { handle -> if (active()) getObject(handle) else null })
+            read = { handle -> if (active()) getObject(handle)?.also { fetchedHandle = handle } else null })
+        if (found != null) {
+            if (isNikonCamera && isSdramHandle(fetchedHandle)) releaseSdramObject(fetchedHandle)
+            return found
+        }
+        return null
     }
 
     /** 机身返回就绪时文件可能仍在写入。只等待同一次曝光，释放 USB 锁后再延迟。 */
@@ -2417,21 +2543,33 @@ class PtpCameraLink(private val ctx: Context) {
             if (!connected() || System.nanoTime() >= deadline) break
             delay(400)
         } while (System.nanoTime() < deadline)
+        // 超时放弃：清掉可能残留的 SDRAM 图像，避免卡住实时取景和下一次拍摄
+        if (isNikonCamera && connected()) releaseSdramObject(SDRAM_OBJECT_HANDLE)
         return null
     }
     @Synchronized
     fun latestPhotoBytes(): ByteArray? {
         for (h in candidateHandles().take(8)) {
             val b = bytesForHandle(h, full = true)
-            if (b != null && b.size > 1024) return b
+            if (b != null && b.size > 1024) {
+                if (isNikonCamera && isSdramHandle(h)) releaseSdramObject(h)
+                return b
+            }
         }
         return null
     }
 
     @Synchronized
     fun getObject(handle: Int): ByteArray? {
+        val t0 = System.currentTimeMillis()
         val r = transaction(OC_GET_OBJECT, intArrayOf(handle), expectDataIn = true, timeoutMs = 25000)
-        return if (r.ok) r.data else null
+        val d = if (r.ok) r.data else null
+        if (d != null) {
+            transferNote("GetObject 0x%08X ${d.size / 1024}KB ${System.currentTimeMillis() - t0}ms".format(handle))
+        } else {
+            transferNote("GetObject 0x%08X 失败 0x%04X".format(handle, r.code and 0xFFFF))
+        }
+        return d
     }
 
     @Synchronized
@@ -2451,11 +2589,17 @@ class PtpCameraLink(private val ctx: Context) {
         val saved = ArrayList<String>()
         dir.mkdirs()
         for (h in take) {
-            val jpg = getObject(h) ?: continue
+            val raw = getObject(h) ?: continue
+            val jpg = if (raw.size > 2 && (raw[0].toInt() and 0xFF) == 0xFF && (raw[1].toInt() and 0xFF) == 0xD8) {
+                raw
+            } else extractJpeg(raw) ?: raw
             if (jpg.size < 64) continue
             val name = "DSC_%04d_%d.jpg".format(h and 0xFFFF, System.currentTimeMillis() / 1000)
             val f = java.io.File(dir, name)
-            runCatching { f.writeBytes(jpg) }.onSuccess { saved += f.absolutePath }
+            runCatching { f.writeBytes(jpg) }.onSuccess {
+                saved += f.absolutePath
+                if (isNikonCamera && isSdramHandle(h)) releaseSdramObject(h)
+            }
         }
         return saved
     }
@@ -2511,7 +2655,15 @@ class PtpCameraLink(private val ctx: Context) {
     fun startLiveView(): Response {
         sony?.let { return SonyRemote.result(if (it.previewSupported) RC_OK else RC_OPERATION_NOT_SUPPORTED) }
         ensureNikonPc()
-        val r = transaction(OC_NIKON_START_LIVE_VIEW, timeoutMs = 5000)
+        var r = transaction(OC_NIKON_START_LIVE_VIEW, timeoutMs = 5000)
+        if (!r.ok && isNikonCamera && r.code != RC_LOCAL_IO && r.code != RC_SESSION_NOT_OPEN) {
+            // 尼康存在未取走的 SDRAM 图像时会拒绝开启实时取景，先清掉再重试一次
+            if (!releaseSdramObject(SDRAM_OBJECT_HANDLE)) {
+                transferNote("实时取景启动失败，且 SDRAM 仍有残留图像")
+            } else {
+                r = transaction(OC_NIKON_START_LIVE_VIEW, timeoutMs = 5000)
+            }
+        }
         if (r.ok && isNikonCamera) waitDeviceReady(3000L)
         return r
     }
@@ -2717,6 +2869,11 @@ class PtpCameraLink(private val ctx: Context) {
         appendLine("--- 最近握手 ---")
         synchronized(handshakeLog) {
             handshakeLog.takeLast(20).forEach { appendLine(it) }
+        }
+        val tlog = synchronized(transferLog) { transferLog.toList() }
+        if (tlog.isNotEmpty()) {
+            appendLine("--- 最近取图 ---")
+            tlog.takeLast(16).forEach { appendLine(it) }
         }
         val all = scan()
         appendLine("总线候选设备：${all.size} 个")

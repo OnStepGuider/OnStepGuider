@@ -107,8 +107,12 @@ internal class PolarDslrSession(
                         ?: throw PolarCaptureFailure("手机无法打开本次回传的 JPEG，请检查存储空间。")
                 } else {
                     val remaining = (started + exposureMs - System.currentTimeMillis()).coerceIn(0L, exposureMs.toLong())
-                    ptp.capturedJpegAfter(baseline, remaining + 8000) { connected }
-                        ?: throw PolarCaptureFailure(if (connected) baseline.lookup.failure() else "读取照片时 USB 已断开。")
+                    val got = ptp.capturedJpegAfter(baseline, remaining + 10000) { connected }
+                    if (got == null) {
+                        ptp.lastTransferSummary().takeIf { it.isNotBlank() }?.let { log("取图诊断：$it") }
+                        throw PolarCaptureFailure(if (connected) baseline.lookup.failure() else "读取照片时 USB 已断开。")
+                    }
+                    got
                 }
                 task.ensureActive()
                 log("已收到 JPEG（${jpeg.size / 1024} KB）")

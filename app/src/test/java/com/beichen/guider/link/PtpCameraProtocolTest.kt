@@ -214,6 +214,19 @@ class PtpCameraProtocolTest {
     }
 
     @Test
+    fun sdramHandleAndNikonCaptureRetryClassification() {
+        assertTrue(PtpCameraLink.isSdramHandle(0xFFFF0001.toInt()))
+        assertTrue(PtpCameraLink.isSdramHandle(0xFFFF0002.toInt()))
+        assertFalse(PtpCameraLink.isSdramHandle(0x29110001))
+        assertFalse(PtpCameraLink.isSdramHandle(0x00010001))
+        assertTrue(PtpCameraLink.isNikonCaptureRetryable(PtpCameraLink.RC_DEVICE_BUSY))
+        assertTrue(PtpCameraLink.isNikonCaptureRetryable(PtpCameraLink.RC_NIKON_NOT_READY))
+        assertTrue(PtpCameraLink.isNikonCaptureRetryable(PtpCameraLink.RC_NIKON_WAITING_2ND_RELEASE))
+        assertFalse(PtpCameraLink.isNikonCaptureRetryable(PtpCameraLink.RC_ACCESS_DENIED))
+        assertFalse(PtpCameraLink.isNikonCaptureRetryable(PtpCameraLink.RC_OK))
+    }
+
+    @Test
     fun deviceInfoReportsBulbTerminateCapabilities() {
         val d610 = PtpCameraLink.DeviceInfo(
             manufacturer = "Nikon Corporation",

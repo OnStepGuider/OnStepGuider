@@ -4,11 +4,15 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /** 同一次曝光内只接受新增文件或新事件明确指向的对象。SDRAM 可能反复使用同一编号。 */
-internal class PtpJpegLookup(private val before: Set<Int>?) {
+internal class PtpJpegLookup(
+    private val before: Set<Int>?,
+    private val sdramFallback: Int? = null,
+) {
     private val candidates = linkedSetOf<Int>()
     private val skipped = mutableSetOf<Int>()
     private var otherFormat = false
     private var oversized = false
+    private var sdramProbed = false
 
     fun find(
         events: List<Int>,
@@ -22,7 +26,13 @@ internal class PtpJpegLookup(private val before: Set<Int>?) {
         if (before != null && events.isEmpty()) {
             handles()?.asReversed()?.filterTo(candidates) { it !in before }
         }
-        for (handle in candidates.filterNot { it in skipped }.take(4)) {
+        val pool = candidates.filterNot { it in skipped }.toMutableList()
+        // 尼康 SDRAM 对象可能不发 0xC101 事件（或事件被吞），libgphoto2 默认直接探测 0xFFFF0001
+        if (sdramFallback != null && sdramFallback !in skipped && sdramFallback !in pool) {
+            pool += sdramFallback
+        }
+        for (handle in pool.take(5)) {
+            if (handle == sdramFallback) sdramProbed = true
             val meta = info(handle)
             if (meta != null && meta.size >= 12) {
                 val buf = ByteBuffer.wrap(meta).order(ByteOrder.LITTLE_ENDIAN)
@@ -54,6 +64,7 @@ internal class PtpJpegLookup(private val before: Set<Int>?) {
         otherFormat -> "收到非 JPEG 文件，请在机身的「图像品质」选择 JPEG，图像尺寸选 L。"
         candidates.isNotEmpty() -> "发现新照片，但读取原片超时。请等机身写卡完成并检查 USB 连接。"
         before == null -> "无法读取机身文件列表，也未收到新照片事件。请检查 USB 拍摄模式。"
+        sdramProbed -> "已发出快门指令，但未能从机身 SDRAM 取回照片。请确认机身使用 JPEG，并查看主相机页诊断报告的「最近取图」。"
         else -> "已发出快门指令，未检测到新照片。请检查机身是否拍下照片、对焦及写卡状态。"
     }
 

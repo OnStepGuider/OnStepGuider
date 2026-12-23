@@ -3192,6 +3192,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val target = if (phone) PtpCameraLink.StorageTarget.PHONE else PtpCameraLink.StorageTarget.CAMERA_SD
         val expSec = shutterInput.trim().toDoubleOrNull()?.coerceIn(0.0, PtpCameraLink.MAX_BULB_EXPOSURE_SEC) ?: 1.0
         val willUseBulb = PtpCameraLink.needsBulbMode(expSec, shutterMaxSec)
+        // 存手机时先建立基线并清掉 SDRAM 残留旧图，拍完按事件/新增句柄/SDRAM 探测统一取图
+        val baseline = if (phone && !sonyShot) withContext(Dispatchers.IO) {
+            runCatching { ptp.captureBaseline() }.getOrNull()
+        } else null
+        var shotStarted = System.currentTimeMillis()
         captureInFlight = true
         val curJob = kotlin.coroutines.coroutineContext[Job]
         val cancelledRef = { captureCancelRequested || curJob?.isActive != true }
@@ -3221,6 +3226,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     }
                 }
             }
+            shotStarted = System.currentTimeMillis()
             withContext(NonCancellable + Dispatchers.IO) {
                 ptp.captureTo(
                     target = target,
@@ -3273,13 +3279,13 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
         if (r.ok) {
             log("快门完成（目标：${if (phone) "手机" else "相机 SD 卡"}）")
-            if (phone) downloadToPhone()
+            if (phone) downloadToPhone(baseline, shotStarted, expSec)
             if (loadPreview) loadLatestPreview()
             return true
         } else if (r.code == PtpCameraLink.RC_TRANSACTION_CANCELLED) {
             log("B 门曝光已提前终止并关闭快门（已曝光画面由机身保存）")
             toast("已提前结束曝光，快门已关闭")
-            if (phone) downloadToPhone()
+            if (phone) downloadToPhone(baseline, shotStarted, expSec)
             if (loadPreview) loadLatestPreview()
             return false
         } else {
@@ -3300,11 +3306,34 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    private suspend fun downloadToPhone() {
+    private suspend fun downloadToPhone(
+        baseline: PtpCameraLink.CaptureBaseline?,
+        startedAt: Long,
+        exposureSec: Double,
+    ) {
         val dir = File(appCtx.getExternalFilesDir(Environment.DIRECTORY_DCIM), "单反照片")
-        val saved = withContext(Dispatchers.IO) { ptp.downloadNewObjects(dir, 1) }
+        val jpeg = if (baseline != null) {
+            val expMs = (exposureSec * 1000.0).toLong()
+            val remaining = (startedAt + expMs - System.currentTimeMillis()).coerceIn(0L, expMs)
+            withContext(Dispatchers.IO) {
+                ptp.capturedJpegAfter(baseline, remaining + 10000) { ptp.isConnected }
+            }
+        } else null
+        val saved = if (jpeg != null) {
+            withContext(Dispatchers.IO) {
+                dir.mkdirs()
+                val f = File(dir, "DSC_%d.jpg".format(System.currentTimeMillis()))
+                runCatching {
+                    f.writeBytes(jpeg)
+                    listOf(f.absolutePath)
+                }.getOrDefault(emptyList())
+            }
+        } else {
+            withContext(Dispatchers.IO) { ptp.downloadNewObjects(dir, 1) }
+        }
         if (saved.isEmpty()) {
-            log("未取回照片：相机可能不支持对象下载，照片保留在机身内")
+            log("未取回照片：${baseline?.lookup?.failure() ?: "相机可能不支持对象下载"}，照片保留在机身内")
+            ptp.lastTransferSummary().takeIf { it.isNotBlank() }?.let { log("取图诊断：$it") }
         } else {
             lastPhotoPath = saved.last()
             log("已保存到手机：${saved.last()}")

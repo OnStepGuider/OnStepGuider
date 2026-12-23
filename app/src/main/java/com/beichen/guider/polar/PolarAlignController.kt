@@ -187,9 +187,14 @@ class PolarAlignController(
         points.clear()
         timedPoints.clear()
         sampleSession.clear()
-        require(pointSpacingDeg in 5.0..40.0 && raDeg.isFinite() && abs(decDeg) < 89.0) {
-            "起点过于接近天极或间距无效，请换天区并设置 5° 至 40° 间距"
-        }
+        require(pointSpacingDeg in 5.0..40.0) { "间距无效，请设置 5° 至 40° 间距" }
+        // 起点坐标只用于给解析器一个搜索初值：赤道仪未校准/归位时 :GR/:GD 会回报 +90° 占位值，
+        // 不能当成真实指向。起点未知时（NaN 或贴近天极）首点走全天盲解，后续点用上一解+转轴角预测，
+        // 和 NINA TPPA 一样由画面星图解析决定真实坐标。
+        val startKnown = raDeg.isFinite() && decDeg.isFinite() && abs(decDeg) < 89.0
+        val blindAll = !demo && (!startKnown || astap?.blindFirst == true)
+        val startRa = if (startKnown) raDeg else 0.0
+        val startDec = if (startKnown) decDeg else 0.0
         emit(State(Phase.MEASURING, message = "正在核对站点和跟踪状态…"))
         readSite()
         if (!demo && frameProvider == null) prepareGuideCamera?.invoke(exposureMs)
@@ -202,12 +207,13 @@ class PolarAlignController(
         if (plateSolver is DemoPlateSolver) {
             plateSolver.latitudeDeg = latitudeDeg
             plateSolver.longitudeDeg = longitudeDeg
-            plateSolver.startRaDeg = raDeg
-            plateSolver.startDecDeg = decDeg
+            plateSolver.startRaDeg = startRa
+            plateSolver.startDecDeg = startDec
             plateSolver.epochMillis = System.currentTimeMillis()
             plateSolver.mode = DemoPlateSolver.Mode.MEASURE
         }
         onLog(astap?.label ?: plateSolver.displayName)
+        if (blindAll) onLog("起点指向未知或不支持，首点将全天盲解（不依赖赤道仪当前读数）")
         onLog("站点 %.4f° / %.4f°，${direction.label}，间距 $pointSpacingDeg°".format(latitudeDeg, longitudeDeg))
         for (i in 0..2) {
             currentCoroutineContext().ensureActive()
@@ -221,11 +227,12 @@ class PolarAlignController(
                     emit(State(Phase.MEASURING, i, message = "赤经轴${direction.label} %.1f° / %.1f°".format(moved, pointSpacingDeg)))
                 }
             }
-            val hint = if ((manual || astap?.blindFirst == true) && !demo && i > 0) {
+            val hint = if (i > 0 && blindAll && !demo) {
                 val previous = points.last()
                 PolarAlignSolver.SkyPoint(direction.target(previous.raDeg, pointSpacingDeg), previous.decDeg)
-            } else PolarAlignSolver.SkyPoint(direction.target(raDeg, i * pointSpacingDeg), decDeg)
-            val solved = measurePoint(i, hint)
+            } else PolarAlignSolver.SkyPoint(direction.target(startRa, i * pointSpacingDeg), startDec)
+            val blindNow = blindAll && i == 0
+            val solved = measurePoint(i, hint, blindNow, blindAll)
             points.add(solved.center)
             timedPoints.add(NinaPolarMath.SolvePoint(solved.center.raDeg, solved.center.decDeg, lastEpoch))
             sampleSession.complete(i, solved, lastEpoch)
@@ -261,7 +268,12 @@ class PolarAlignController(
         if (!det.initialErrorHuge && !field.nearEastWest && field.altitudeDeg < 89) correct(det)
     }
 
-    private suspend fun measurePoint(index: Int, hint: PolarAlignSolver.SkyPoint): SolveResult {
+    private suspend fun measurePoint(
+        index: Int,
+        hint: PolarAlignSolver.SkyPoint,
+        blindNow: Boolean,
+        blindFlow: Boolean,
+    ): SolveResult {
         var attempts = 0
         while (true) {
             emit(State(Phase.MEASURING, index, message = "第 ${index + 1} 点，等待视场稳定…"))
@@ -273,12 +285,12 @@ class PolarAlignController(
                 }
                 else -> {
                     val position = sweep.settled()
-                    // 盲解后架台坐标可能仍有较大偏差，后续从上一解和转轴角预测。
-                    if (index > 0 && astap?.blindFirst == true) hint else position
+                    // 盲解后架台坐标可能仍有较大偏差（未校准/回报 +90° 占位），后续从上一解和转轴角预测。
+                    if (blindFlow) hint else position
                 }
             }
             emit(State(Phase.MEASURING, index, message = "第 ${index+1} 点，曝光并解析（第 ${attempts + 1} 次）"))
-            val result = solveFrame(position.raDeg, position.decDeg, index)
+            val result = solveFrame(position.raDeg, position.decDeg, index, blindNow)
             val previous = points.lastOrNull()
             val distance = if (previous != null && result != null)
                 direction.distance(previous.raDeg, result.center.raDeg) else null
@@ -334,7 +346,7 @@ class PolarAlignController(
                     "架台已停止跟踪或正在回转，实时校正中止"
                 }
             }
-            val solved = solveFrame(hint.raDeg, hint.decDeg, preview)
+            val solved = solveFrame(hint.raDeg, hint.decDeg, preview, blind = false)
             if (solved == null) {
                 gate.reset()
                 val slot = sampleSession.samples.value[preview]
@@ -377,7 +389,7 @@ class PolarAlignController(
     }
 
     /** 采样时只用选定的相机。完成时刻回推半个曝光周期，解析耗时不计入历元。 */
-    private suspend fun solveFrame(ra: Double, dec: Double, index: Int): SolveResult? {
+    private suspend fun solveFrame(ra: Double, dec: Double, index: Int, blind: Boolean = false): SolveResult? {
         sampleSession.beginCapturing(index)
         val provider = frameProvider
         val start = System.currentTimeMillis()
@@ -416,10 +428,10 @@ class PolarAlignController(
                 val mode = if (index == 0 && native.blindFirst) "全天盲解" else "附近解析"
                 emit(State(Phase.MEASURING, index, message = "第 ${index + 1} 点 · ${native.label} $mode…"))
             }
-            native.solve(frame, focalMm, pixelUm, bin, ra, dec, index == 0)
+            native.solve(frame, focalMm, pixelUm, bin, ra, dec, index == 0, forceBlind = blind)
         } else withContext(Dispatchers.Default) {
             plateSolver.solve(frame.data, frame.width, frame.height, focalMm,
-                pixelUm * frame.pixelScaleFactor, bin, ra, dec)
+                pixelUm * frame.pixelScaleFactor, bin, ra, dec, blind)
         }
         currentCoroutineContext().ensureActive()
         if (result == null) {

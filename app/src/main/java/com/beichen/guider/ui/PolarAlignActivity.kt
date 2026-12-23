@@ -407,12 +407,33 @@ private fun PolarAlignScreen(
             return
         }
         val cur = pointing.takeIf { Core.client.isReady() }
-        val custom = manual && !blindStart && (hintRa.isNotBlank() || hintDec.isNotBlank() || cur == null)
-        // 手动盲解不需要起点坐标，首点不会把占位值传给 ASTAP。
-        val ra = if (manual && blindStart) 0.0 else if (custom) hintRa.toDoubleOrNull() else cur?.raHours?.times(15.0)
-        val dec = if (manual && blindStart) 0.0 else if (custom) hintDec.toDoubleOrNull() else cur?.decDeg
-        if (ra == null || dec == null || ra !in 0.0..360.0 || dec !in -89.0..89.0) {
-            if (manual) warn("请填写起点赤经、赤纬（度），避免贴近天极") else showNoPointingDialog = true
+        // 赤道仪未校准 / 归位 / Home 时 :GR/:GD 会回报 +90° 占位值：它不能当作真实起点。
+        val curValid = cur != null && cur.raHours in 0.0..24.0 && cur.decDeg in -89.0..89.0
+        val hintRaNum = hintRa.trim().toDoubleOrNull()
+        val hintDecNum = hintDec.trim().toDoubleOrNull()
+        val hintValid = hintRaNum != null && hintDecNum != null &&
+            hintRaNum in 0.0..360.0 && hintDecNum in -89.0..89.0
+        // 起点坐标只作解析器的搜索初值，对齐 NINA TPPA：由画面星图解析决定真实指向。
+        // 近似起点（手填）> 赤道仪有效指向；都没有时传 NaN，让首点走全天盲解。
+        val ra: Double
+        val dec: Double
+        if (hintValid) {
+            ra = hintRaNum!!
+            dec = hintDecNum!!
+        } else if (curValid) {
+            ra = cur!!.raHours * 15.0
+            dec = cur.decDeg
+        } else {
+            ra = Double.NaN
+            dec = Double.NaN
+        }
+        if (!manual && !Core.client.isReady()) {
+            // 自动转轴本身就必须连接赤道仪（要发转轴指令）；这与起点指向是否可读是两回事。
+            showNoPointingDialog = true
+            return
+        }
+        if (isDemo && !curValid) {
+            warn("演示赤道仪读数刷新中，请稍后再试")
             return
         }
         if (!validSite()) return
@@ -630,7 +651,7 @@ private fun PolarAlignScreen(
                 }
                 if (manual) {
                     Text(if (blindStart) "首点无需输入指向。请保持恒星跟踪、锁定赤纬。"
-                        else "请保持恒星跟踪并锁定赤纬。无架台读数时需输入近似坐标。转轴后点确认。",
+                        else "请保持恒星跟踪并锁定赤纬。起点坐标可留空（自动全天盲解），也可填近似值。转轴后点确认。",
                         color = c.textSecondary, fontSize = 12.sp)
                     if (!blindStart) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         KeypadInput("起点赤经（°）", hintRa, Modifier.weight(1f)) { hintRa = it }
@@ -645,6 +666,15 @@ private fun PolarAlignScreen(
                     }
                 } else {
                     choice("慢速 48×", "半速 ½ MAX", gear == 8) { gear = if (it) 8 else 7 }
+                    Text(
+                        "起点坐标（可选）：赤道仪未校准或指向读数无效（如回报 +90°）时留空即可，" +
+                            "首点自动全天盲解；也可填当前视场大致坐标加快解析。",
+                        color = c.textSecondary, fontSize = 12.sp,
+                    )
+                    if (!blindStart) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KeypadInput("近似赤经（°）", hintRa, Modifier.weight(1f)) { hintRa = it }
+                        KeypadInput("近似赤纬（°）", hintDec, Modifier.weight(1f)) { hintDec = it }
+                    }
                 }
                 Column(
                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
@@ -871,13 +901,13 @@ private fun PolarAlignScreen(
             onDismissRequest = { showNoPointingDialog = false },
             containerColor = c.surface,
             title = {
-                Text("未读到赤道仪当前指向", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.danger)
+                Text("自动转轴需要先连接赤道仪", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.danger)
             },
             text = {
                 Text(
-                    "三点极轴从赤道仪当前指向开始。当前没能从赤道仪读到赤经/赤纬（:GR/:GD）。\n\n" +
-                        "请确认赤道仪已连接并等待指向更新，或切换到手动采点并输入近似坐标。" +
-                        "演示模式请稍等读数刷新。",
+                    "「自动转轴」要由赤道仪驱动赤经轴转动，当前没有可用的赤道仪链路。\n\n" +
+                        "请连接赤道仪后重试；或切换到「手动采点」：手动模式不需要赤道仪，只需相机出画面，" +
+                        "首点可留空自动全天盲解，也可填写近似起点坐标。",
                     fontSize = 14.sp, lineHeight = 21.sp, color = c.textPrimary,
                 )
             },

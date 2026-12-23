@@ -21,6 +21,23 @@ interface PlateSolver {
         approxRaDeg: Double,
         approxDecDeg: Double,
     ): SolveResult?
+
+    /**
+     * 带盲解开关的重载：起点未知（赤道仪未校准/回报 +90° 占位、或用户没填近似坐标）时
+     * blind=true，由解析器自己全天找视场中心，不再把赤道仪读数当成必需起点。
+     * 默认实现忽略 blind，保持旧行为。
+     */
+    fun solve(
+        luma: ByteArray,
+        width: Int,
+        height: Int,
+        focalMm: Double,
+        pixelUm: Double,
+        bin: Int,
+        approxRaDeg: Double,
+        approxDecDeg: Double,
+        blind: Boolean,
+    ): SolveResult? = solve(luma, width, height, focalMm, pixelUm, bin, approxRaDeg, approxDecDeg)
 }
 
 data class SolveResult(

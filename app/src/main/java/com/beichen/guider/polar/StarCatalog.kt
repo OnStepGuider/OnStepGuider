@@ -4,6 +4,7 @@ import java.io.File
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * 精简星表：从 CSV（ra_deg,dec_deg,mag）加载，按赤纬分桶建索引。
@@ -16,17 +17,17 @@ class StarCatalog private constructor(
     private val decDeg: FloatArray,
     private val mag: FloatArray,
 ) {
-    /** 预计算每颗星的 sin/cos(Dec)，查询时省掉两次三角函数 */
-    private val cosDec: FloatArray
-    private val sinDec: FloatArray
+    /** 预计算每颗星的 sin/cos(Dec)，查询时省掉两次三角函数（Double：小半径角距判定需要高精度） */
+    private val cosDec: DoubleArray
+    private val sinDec: DoubleArray
 
     init {
-        cosDec = FloatArray(decDeg.size)
-        sinDec = FloatArray(decDeg.size)
+        cosDec = DoubleArray(decDeg.size)
+        sinDec = DoubleArray(decDeg.size)
         for (i in decDeg.indices) {
             val d = Math.toRadians(decDeg[i].toDouble())
-            cosDec[i] = cos(d).toFloat()
-            sinDec[i] = sin(d).toFloat()
+            cosDec[i] = cos(d)
+            sinDec[i] = sin(d)
         }
     }
 
@@ -46,6 +47,8 @@ class StarCatalog private constructor(
     data class Star(val raDeg: Double, val decDeg: Double, val mag: Double, val sepDeg: Double)
 
     companion object {
+        /** 盲解网格（全天快速邻域查询）收录的最大星等（星表本身 mag≤9）。 */
+        const val BLIND_MAG = 9.0
         private const val BAND = 5.0
         private const val BAND_COUNT = 180 / BAND.toInt()
 
@@ -132,5 +135,129 @@ class StarCatalog private constructor(
             result.add(s)
         }
         return result
+    }
+
+    // ---------- 全天盲解用的亮星网格（懒加载，首点盲解时构建一次） ----------
+
+    private class BrightIndex(
+        val cellDeg: Double,
+        val nRa: Int,
+        val nDec: Int,
+        val start: IntArray,
+        val items: IntArray,
+        /** mag ≤ BLIND_MAG 的星索引，按星等升序（盲解的种子候选） */
+        val byMag: IntArray,
+    )
+
+    @Volatile private var brightIndex: BrightIndex? = null
+
+    private fun ensureBrightIndex(): BrightIndex {
+        brightIndex?.let { return it }
+        synchronized(this) {
+            brightIndex?.let { return it }
+            val cell = 1.0
+            val nRa = (360.0 / cell).toInt()
+            val nDec = (180.0 / cell).toInt()
+            val nb = nRa * nDec
+            val counts = IntArray(nb)
+            var n = 0
+            for (i in raDeg.indices) {
+                if (mag[i] > BLIND_MAG) continue
+                counts[brightCell(raDeg[i].toDouble(), decDeg[i].toDouble(), cell, nRa, nDec)]++
+                n++
+            }
+            val start = IntArray(nb + 1)
+            for (b in 0 until nb) start[b + 1] = start[b] + counts[b]
+            val items = IntArray(n)
+            val cursor = start.copyOf(nb)
+            val ids = IntArray(n)
+            var k = 0
+            for (i in raDeg.indices) {
+                if (mag[i] > BLIND_MAG) continue
+                val b = brightCell(raDeg[i].toDouble(), decDeg[i].toDouble(), cell, nRa, nDec)
+                items[cursor[b]++] = i
+                ids[k++] = i
+            }
+            val sorted = ids.sortedBy { mag[it] }
+            val sortedIds = sorted.toIntArray()
+            val idx = BrightIndex(cell, nRa, nDec, start, items, sortedIds)
+            brightIndex = idx
+            return idx
+        }
+    }
+
+    private fun brightCell(ra: Double, dec: Double, cell: Double, nRa: Int, nDec: Int): Int {
+        val rc = ((ra / cell).toInt() % nRa + nRa) % nRa
+        val dc = ((dec + 90.0) / cell).toInt().coerceIn(0, nDec - 1)
+        return dc * nRa + rc
+    }
+
+    /** mag ≤ 7.5 的亮星索引（按星等升序），盲解种子 A 的候选列表。 */
+    fun blindSeedIndices(magLimit: Double = 7.5): IntArray {
+        val idx = ensureBrightIndex()
+        val ids = idx.byMag
+        var end = 0
+        while (end < ids.size && mag[ids[end]] <= magLimit) end++
+        return if (end == ids.size) ids else ids.copyOf(end)
+    }
+
+    fun raOf(i: Int): Double = raDeg[i].toDouble()
+    fun decOf(i: Int): Double = decDeg[i].toDouble()
+    fun magOf(i: Int): Double = mag[i].toDouble()
+
+    /**
+     * 亮星网格邻域查询：返回 (ra,dec) 半径 radiusDeg 内的亮星（mag≤[BLIND_MAG]），
+     * 按星等升序、最多 maxCount 颗。盲解专用，比 [query] 的赤纬带扫描快很多。
+     */
+    fun brightNear(
+        ra: Double,
+        dec: Double,
+        radiusDeg: Double,
+        maxCount: Int = 32,
+        sortByMag: Boolean = true,
+    ): List<Star> {
+        val idx = ensureBrightIndex()
+        val cell = idx.cellDeg
+        val decMin = (dec - radiusDeg).coerceIn(-90.0, 90.0)
+        val decMax = (dec + radiusDeg).coerceIn(-90.0, 90.0)
+        val dc0 = ((decMin + 90.0) / cell).toInt().coerceIn(0, idx.nDec - 1)
+        val dc1 = ((decMax + 90.0) / cell).toInt().coerceIn(0, idx.nDec - 1)
+        val pole = dec + radiusDeg >= 90.0 || dec - radiusDeg <= -90.0
+        val maxAbs = max(abs(decMin), abs(decMax)).coerceAtMost(89.0)
+        val cosMin = cos(Math.toRadians(maxAbs))
+        val raSpan = if (pole || cosMin < 1e-3) 180.0 else (radiusDeg / cosMin).coerceAtMost(360.0)
+        val rc0: Int
+        val rcCount: Int
+        if (pole || raSpan >= 180.0) {
+            rc0 = 0
+            rcCount = idx.nRa
+        } else {
+            val rcStart = Math.floor((ra - raSpan) / cell).toInt()
+            rc0 = ((rcStart % idx.nRa) + idx.nRa) % idx.nRa
+            rcCount = (2 * raSpan / cell).toInt() + 3
+        }
+        val centerCos = cos(Math.toRadians(dec))
+        val centerSin = sin(Math.toRadians(dec))
+        val cosR = cos(Math.toRadians(radiusDeg))
+        val out = ArrayList<Star>()
+        for (dc in dc0..dc1) {
+            for (kk in 0 until minOf(rcCount, idx.nRa)) {
+                val rc = (rc0 + kk) % idx.nRa
+                val b = dc * idx.nRa + rc
+                val from = idx.start[b]
+                val to = idx.start[b + 1]
+                for (p in from until to) {
+                    val i = idx.items[p]
+                    val dot = cosDec[i] * centerCos * cos(Math.toRadians(raDeg[i] - ra)) + sinDec[i] * centerSin
+                    if (dot < cosR) continue
+                    val sep = Math.toDegrees(kotlin.math.acos(dot.coerceIn(-1.0, 1.0)))
+                    out.add(Star(raDeg[i].toDouble(), decDeg[i].toDouble(), mag[i].toDouble(), sep))
+                    if (!sortByMag && out.size >= maxCount) return out
+                }
+            }
+        }
+        if (!sortByMag) return out
+        out.sortBy { it.mag }
+        return if (out.size > maxCount) out.subList(0, maxCount) else out
     }
 }

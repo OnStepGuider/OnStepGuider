@@ -28,8 +28,8 @@ class AstapSolver(
         private set
 
     suspend fun solve(frame: FrameHub.Frame, focalMm: Double, pixelUm: Double, bin: Int,
-                      ra: Double, dec: Double, firstPoint: Boolean): SolveResult? = withContext(Dispatchers.IO) {
-        val blind = firstPoint && blindFirst
+                      ra: Double, dec: Double, firstPoint: Boolean, forceBlind: Boolean = false): SolveResult? = withContext(Dispatchers.IO) {
+        val blind = (firstPoint && blindFirst) || forceBlind
         val fov = verticalFov(frame.height, focalMm, pixelUm * frame.pixelScaleFactor, bin)
         check(fov in 0.2..90.0) { "ASTAP 垂直视场应在 0.2° 至 90° 之间，请检查焦距、像元和合并倍率" }
         check(binary.canExecute() && database.installed(root)) { "ASTAP 程序或 ${database.name} 星库不可用" }

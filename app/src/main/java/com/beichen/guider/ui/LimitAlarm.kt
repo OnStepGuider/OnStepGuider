@@ -66,6 +66,18 @@ object LimitAlarm {
     /** 是否需要拉起全局锁定（其余错误码只记录，不锁屏） */
     fun isLockCode(code: Int?): Boolean = code != null && code in LOCK_CODES
 
+    /**
+     * 顶部状态胶囊用的简短错误文字。
+     * 无错误（0/null）显示「无错误」；高度角软限位与各类限位按用户口径显示对应原因。
+     */
+    fun statusLabel(code: Int?): String = when (code ?: ERR_NONE) {
+        ERR_NONE -> "无错误"
+        ERR_ALT_MIN -> "低于地平线下"
+        ERR_ALT_MAX -> "高于高度角"
+        ERR_LIMIT_SENSE, ERR_DEC_LIMIT, ERR_AZM_LIMIT, ERR_UNDER_POLE, ERR_MERIDIAN -> "限制触发限位"
+        else -> describeCode(code!!)
+    }
+
     fun describeCode(code: Int): String = when (code) {
         ERR_MOTOR_FAULT -> "电机故障"
         ERR_ALT_MIN -> "低于地平限位"

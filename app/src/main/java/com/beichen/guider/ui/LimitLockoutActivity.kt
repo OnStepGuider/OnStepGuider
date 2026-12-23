@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Warning
@@ -123,37 +125,38 @@ private fun LockoutScreen(reason: String, onConfirmed: () -> Unit) {
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF1A0606))
-            .padding(24.dp),
+            .padding(12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(c.surface)
-                .border(2.dp, c.danger, RoundedCornerShape(20.dp))
-                .padding(24.dp),
+                .border(2.dp, c.danger, RoundedCornerShape(16.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(
                 Icons.Rounded.Warning,
                 contentDescription = null,
                 tint = c.danger,
-                modifier = Modifier.size(56.dp),
+                modifier = Modifier.size(36.dp),
             )
             Text(
                 "警告：赤道仪限位被触发，请立刻停机检查。",
                 color = c.danger,
-                fontSize = 19.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,
-                lineHeight = 27.sp,
+                lineHeight = 21.sp,
             )
             Text(
                 reason,
                 color = c.textSecondary,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 textAlign = TextAlign.Center,
             )
 
@@ -168,7 +171,7 @@ private fun LockoutScreen(reason: String, onConfirmed: () -> Unit) {
                 icon = Icons.Rounded.Home,
                 variant = BeichenButtonVariant.DangerGhost,
                 modifier = Modifier.fillMaxWidth(),
-                height = 44.dp,
+                height = 40.dp,
                 enabled = escapeState != "sending",
                 loading = escapeState == "sending",
             )
@@ -178,12 +181,12 @@ private fun LockoutScreen(reason: String, onConfirmed: () -> Unit) {
                     else -> "限位锁住时仅回零命令可执行。脱困会让赤道仪走回 Home 并停止跟踪，到位后需重新对准。"
                 },
                 color = if (escapeState == "sent") c.ok else c.textMuted,
-                fontSize = 11.5.sp,
+                fontSize = 11.sp,
                 textAlign = TextAlign.Center,
-                lineHeight = 17.sp,
+                lineHeight = 15.sp,
             )
 
-            Spacer(Modifier.height(2.dp))
+            Spacer(Modifier.height(0.dp))
             HoldToConfirmButton(
                 label = "长按 5 秒确认",
                 seconds = holdSeconds,
@@ -192,9 +195,9 @@ private fun LockoutScreen(reason: String, onConfirmed: () -> Unit) {
             Text(
                 "确认前屏幕已锁定。检查赤道仪限位开关、线缆与目标位置，排除危险后再确认返回。",
                 color = c.textMuted,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 textAlign = TextAlign.Center,
-                lineHeight = 18.sp,
+                lineHeight = 15.sp,
             )
         }
     }
@@ -205,14 +208,6 @@ private fun LockoutScreen(reason: String, onConfirmed: () -> Unit) {
             containerColor = c.surface,
             title = {
                 Text("一键脱困（回零）", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
-            },
-            text = {
-                Text(
-                    "将向赤道仪发送回零命令 :hC#。\n\n" +
-                        "按你固件的 LIMIT_MANUAL_HOME_ESCAPE 机制，限位触发时所有运动都被拒绝，只有回零命令可穿过限位开关把赤道仪带回 Home 位置。\n\n" +
-                        "注意：请先确认赤道仪周围无障碍、线缆无缠绕；回零过程中跟踪会关闭，到位后需重新 GOTO 目标并恢复跟踪。",
-                    fontSize = 13.sp, lineHeight = 19.sp, color = c.textSecondary,
-                )
             },
             confirmButton = {
                 TextButton(onClick = { sendEscapeCommand() }) {
@@ -257,7 +252,7 @@ private fun HoldToConfirmButton(label: String, seconds: Float, onComplete: () ->
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
+            .height(44.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(if (pressing) c.danger else c.surfaceElevated)
             .border(2.dp, c.danger, RoundedCornerShape(12.dp))

@@ -3794,8 +3794,28 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         super.onStop()
     }
 
+    /** 待机状态胶囊：无错误显示「无错误」，赤道仪回报错误码时替换为对应原因。 */
+    private fun updateMountErrorChip(errorCode: Int?) {
+        val p = BeichenThemeState.currentPalette()
+        val label = LimitAlarm.statusLabel(errorCode)
+        when (engine.state) {
+            GuideState.IDLE -> {
+                b.tvState.text = label
+                val hasErr = (errorCode ?: 0) != 0
+                b.tvState.setTextColor((if (hasErr) p.danger else p.textSecondary).toAndroidInt())
+            }
+            GuideState.ERROR -> if (label != "无错误") {
+                b.tvState.text = label
+                b.tvState.setTextColor(p.danger.toAndroidInt())
+            }
+            else -> Unit
+        }
+    }
+
     private fun applyMountStatus(s: String) {
         val st = OnStepCmd.parseStatus(s)
+        lastStatus = st
+        updateMountErrorChip(st.errorCode)
         val tracking = st.tracking
         val rate = st.trackingRate
         val goto = st.slewing
@@ -4346,8 +4366,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         when (st) {
             GuideState.IDLE -> {
                 b.btnGuide.text = "开始导星"
-                b.tvState.text = "待机"
-                b.tvState.setTextColor(p.textSecondary.toAndroidInt())
+                val errCode = lastStatus?.errorCode
+                val hasErr = (errCode ?: 0) != 0
+                b.tvState.text = LimitAlarm.statusLabel(errCode)
+                b.tvState.setTextColor((if (hasErr) p.danger else p.textSecondary).toAndroidInt())
             }
             GuideState.ACQUIRING -> {
                 b.btnGuide.text = "停止锁定"

@@ -66,6 +66,18 @@ class StatusLimitCodeTest {
     }
 
     @Test
+    fun statusChipLabelMatchesUserFacingErrors() {
+        assertEquals("无错误", LimitAlarm.statusLabel(0))
+        assertEquals("无错误", LimitAlarm.statusLabel(null))
+        assertEquals("低于地平线下", LimitAlarm.statusLabel(LimitAlarm.ERR_ALT_MIN))
+        assertEquals("高于高度角", LimitAlarm.statusLabel(LimitAlarm.ERR_ALT_MAX))
+        assertEquals("限制触发限位", LimitAlarm.statusLabel(LimitAlarm.ERR_LIMIT_SENSE))
+        assertEquals("限制触发限位", LimitAlarm.statusLabel(LimitAlarm.ERR_MERIDIAN))
+        assertEquals("电机故障", LimitAlarm.statusLabel(LimitAlarm.ERR_MOTOR_FAULT))
+        assertEquals("同步失败", LimitAlarm.statusLabel(8))
+    }
+
+    @Test
     fun msCodesMatchGotoCommandFirmware() {
         assertEquals(MountCmd.GotoResult.STARTED, MountCmd.gotoResult("0"))
         assertEquals(MountCmd.GotoResult.BELOW_HORIZON, MountCmd.gotoResult("1"))

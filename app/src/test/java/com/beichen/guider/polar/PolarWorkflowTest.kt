@@ -17,6 +17,12 @@ class PolarWorkflowTest {
         var gear = 4
         var ignoreGear = false
         var ignoreAxisStop = false
+        var ignoreAllStop = false
+        val failedWrites = mutableSetOf<String>()
+        val stopReplies = mutableListOf<String?>()
+        val logs = mutableListOf<String>()
+        var firstStopAt: Long? = null
+        var allStopAt: Long? = null
         var active = false
         var flags = "NpET"
         val commands = mutableListOf<String>()
@@ -25,7 +31,8 @@ class PolarWorkflowTest {
         val sweep = PolarSweep(
             read = {
                 when (it) {
-                    ":GU" -> flags + (if (active) "g" else "") + "0${gear}0"
+                    ":GU" -> if (firstStopAt != null && stopReplies.isNotEmpty()) stopReplies.removeAt(0)
+                        else flags + (if (active) "g" else "") + "0${gear}0"
                     ":GR" -> {
                         if (readings.hasNext()) ra = readings.next()
                         ra
@@ -34,15 +41,21 @@ class PolarWorkflowTest {
                     else -> error("unexpected read $it")
                 }
             },
-            send = {
+            send = write@{
                 commands.add(it)
+                if (it.startsWith(":Q") && firstStopAt == null) firstStopAt = time
+                if (it == ":Q") allStopAt = time
+                if (it in failedWrites) return@write false
                 when {
                     it.startsWith(":R") && !ignoreGear -> gear = it.last().digitToInt()
                     it.startsWith(":M") -> active = true
-                    it == ":Q" || it.startsWith(":Q") && !ignoreAxisStop -> active = false
+                    it == ":Q" -> if (!ignoreAllStop) active = false
+                    it.startsWith(":Q") && !ignoreAxisStop -> active = false
                 }
+                true
             },
             now = { time }, pause = { time += it },
+            log = { logs.add(it) },
         )
     }
 
@@ -74,10 +87,75 @@ class PolarWorkflowTest {
                 }
             }.exceptionOrNull()
             assertTrue(failure is IllegalStateException)
-            if (next == "00:00:00") assertTrue(rig.time in 5000..5400)
+            if (next == "00:00:00") assertTrue(rig.firstStopAt!! in 5000..5200)
             if (next == "00:15:00") assertTrue(failure is CancellationException)
             assertEquals(listOf(":R8", ":Me", ":Qe", ":R4"), rig.commands)
         }
+    }
+
+    @Test fun tenDegreeSweepAllowsDecelerationButWaitsForStableCoordinates() = runBlocking {
+        val rig = Rig("00:00:00", "00:38:48", "00:40:48", "00:41:00", "00:41:12")
+        rig.stopReplies.addAll(listOf("NpgET080#", "NpgET080#", "NpgET080#", "NpET080#", "NpET080#"))
+        var stopping = 0
+        rig.sweep.move(SweepDirection.EAST, 10.0, 8, onStopping = { stopping++ }) {}
+        assertEquals(1, stopping)
+        assertEquals(300L, rig.allStopAt!! - rig.firstStopAt!!)
+        assertEquals(1500L, rig.time - rig.firstStopAt!!)
+        assertEquals(listOf(":R8", ":Me", ":Qe", ":Q", ":R4"), rig.commands)
+        assertTrue(rig.logs.any { "NpgET080" in it })
+        val confirmedAt = rig.time
+        val point = rig.sweep.settled()
+        assertTrue(rig.time - confirmedAt >= 3300L)
+        assertEquals(10.3, point.raDeg, 0.001)
+    }
+
+    @Test fun badRepliesAndOneIdleReadingDoNotConfirmAStop() = runBlocking {
+        val rig = Rig("00:00:00", "00:40:00")
+        rig.stopReplies.addAll(listOf(null, "?", "NpET080", "NpGET080", "NpET080", "NpET080"))
+        rig.sweep.move(SweepDirection.EAST, 10.0, 8) {}
+        assertEquals(1800L, rig.time - rig.firstStopAt!!)
+        assertEquals(1, rig.commands.count { it == ":Q" })
+        assertEquals(1, rig.commands.count { it == ":Me" })
+    }
+
+    @Test fun missingStatusPersistentMotionOrTrackingLossNeverAdvance() = runBlocking {
+        for (reply in listOf(null, "NpET", "NpET00", "NpgET080", "nNpET080", "pET080", "NpET081", "NPET080")) {
+            val rig = Rig("00:00:00", "00:40:00")
+            rig.stopReplies.addAll(List(20) { reply })
+            val error = runCatching { rig.sweep.move(SweepDirection.EAST, 10.0, 8) {} }.exceptionOrNull()
+            assertTrue("reply=$reply", error?.message?.contains("手动停机") == true)
+            assertTrue(rig.time - rig.firstStopAt!! <= 4000L)
+            assertEquals(listOf(":R8", ":Me", ":Qe", ":Q", ":R4"), rig.commands)
+        }
+    }
+
+    @Test fun ignoredStopCommandsAbortAtDeadlineWithoutRestartingMotion() = runBlocking {
+        val rig = Rig("00:00:00", "00:40:00").apply {
+            ignoreAxisStop = true
+            ignoreAllStop = true
+        }
+        val error = runCatching { rig.sweep.move(SweepDirection.EAST, 10.0, 8) {} }.exceptionOrNull()
+        assertTrue(error?.message?.contains("仍报告移动") == true)
+        assertTrue(rig.active)
+        assertEquals(4000L, rig.time - rig.firstStopAt!!)
+        assertEquals(listOf(":R8", ":Me", ":Qe", ":Q", ":R4"), rig.commands)
+    }
+
+    @Test fun failedWritesTriggerImmediateFallbackAndAreNeverTreatedAsSuccess() = runBlocking {
+        val rig = Rig("00:00:00", "00:40:00")
+        rig.failedWrites.add(":Qe")
+        rig.sweep.move(SweepDirection.EAST, 10.0, 8) {}
+        assertEquals(rig.firstStopAt, rig.allStopAt)
+        assertFalse(rig.active)
+        val lost = Rig("00:00:00", "00:40:00")
+        lost.failedWrites.addAll(listOf(":Qe", ":Q"))
+        val error = runCatching { lost.sweep.move(SweepDirection.EAST, 10.0, 8) {} }.exceptionOrNull()
+        assertTrue(error?.message?.contains("写入失败") == true)
+        assertEquals(4, lost.gear)
+        val failedStart = Rig("00:00:00")
+        failedStart.failedWrites.add(":Mw")
+        assertTrue(runCatching { failedStart.sweep.move(SweepDirection.WEST, 10.0, 8) {} }.isFailure)
+        assertEquals(listOf(":R8", ":Mw", ":Qw", ":R4"), failedStart.commands)
     }
 
     @Test fun cannotMoveWhenStateOrSpeedIsUnconfirmed() = runBlocking {

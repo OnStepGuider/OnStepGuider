@@ -1059,7 +1059,7 @@ class GuideEngine(
     private fun notePulseGate() {
         if (pulseGateNoted) return
         pulseGateNoted = true
-        onMessage("脉冲期间停采：${FrameHub.lastGateNote}")
+        onMessage("脉冲期间取帧：${FrameHub.lastGateNote}")
     }
 
     /**
@@ -1550,7 +1550,9 @@ class GuideEngine(
                     if (frame == null) {
                         noFrameCount++
                         onMessage(
-                            if (noFrameCount <= 1) Msg.CAMERA_NO_FRAMES
+                            if ((FrameHub.frameGate?.continuousExposureMs ?: 0L) > 0L)
+                                "等待完整曝光，暂停导星修正（已等 $noFrameCount 次）"
+                            else if (noFrameCount <= 1) Msg.CAMERA_NO_FRAMES
                             else "相机仍然没有新帧（已等 %d 次）：检查 USB 线/相机是否被系统收走".format(noFrameCount)
                         )
                         delay(500)
@@ -2253,7 +2255,7 @@ class GuideEngine(
     // ------------------------------------------------------------------ 工具
 
     private suspend fun awaitFrame(afterSeq: Long, timeoutMs: Long): FrameHub.Frame? {
-        val deadline = System.currentTimeMillis() + timeoutMs
+        val deadline = System.currentTimeMillis() + FrameHub.frameWaitMs(timeoutMs)
         while (System.currentTimeMillis() < deadline) {
             val f = FrameHub.latest
             if (f != null && f.seq > afterSeq) return f

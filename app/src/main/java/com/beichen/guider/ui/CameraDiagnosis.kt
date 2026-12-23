@@ -4,6 +4,12 @@ import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.astro.ActiveCameraProfile
 import com.beichen.guider.camera.astro.CameraDriverType
 
+internal fun toupCameraHint(streamFresh: Boolean, recovering: Boolean): String? = when {
+    recovering -> "正在恢复采集"
+    streamFresh -> null
+    else -> "等待图谱出帧"
+}
+
 /** 到帧统计来自应用收到的画面。只有 UVC 通道能在此切换传输分辨率。 */
 internal fun cameraDiagnosis(
     profile: ActiveCameraProfile,

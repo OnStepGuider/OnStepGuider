@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.After
 import org.junit.Test
 
 /** FrameHub 硬停采/重启状态机单测：不依赖相机硬件与 Android 环境 */
@@ -14,6 +15,7 @@ class FrameHubGateTest {
         override val label: String = "测试相机",
         var stopResult: Boolean = true,
         var startResult: Boolean = true,
+        override val continuousExposureMs: Long = 0,
     ) : FrameGate {
         var stops = 0
         var starts = 0
@@ -29,13 +31,72 @@ class FrameHubGateTest {
     }
 
     @Before
+    @After
     fun setUp() {
         FrameHub.resetGateStateForTest()
+        FrameHub.onNewFrame = null
+        FrameHub.onPreviewOnly = null
+        FrameHub.resetStats()
     }
 
     private fun pushFrame() {
         FrameHub.resetPushThrottleForTest()
         FrameHub.push(ByteArray(4), 2, 2)
+    }
+
+    @Test
+    fun continuousStreamKeepsPreviewAndDoesNotPublishGuideSamplesAcrossPulse() {
+        val gate = FakeGate("ToupTek", continuousExposureMs = 1)
+        FrameHub.setFrameGate(gate)
+        var previews = 0
+        var samples = 0
+        FrameHub.onPreviewOnly = { previews++ }
+        FrameHub.onNewFrame = { samples++ }
+        repeat(3) {
+            assertFalse(FrameHub.stopCaptureForPulse())
+            pushFrame()
+            assertTrue(FrameHub.isStreamFresh())
+            if (it == 0) assertFalse(FrameHub.isCameraFresh())
+            val previous = FrameHub.latest
+            if (it == 1) FrameHub.forceResume() else assertTrue(FrameHub.restartCaptureAfterPulse())
+            pushFrame()
+            assertTrue(previous === FrameHub.latest)
+            assertEquals(it, samples)
+            Thread.sleep(5)
+            pushFrame()
+            assertEquals(it + 1, samples)
+        }
+        assertEquals(6, previews)
+        assertEquals(9L, FrameHub.stats().frames)
+        assertEquals(0, gate.stops)
+        assertEquals(0, gate.starts)
+        assertTrue(FrameHub.lastGateNote.contains("连续采集"))
+    }
+
+    @Test
+    fun rejectInFlightAndShortOrBufferedExposuresAfterSettling() {
+        val start = 5_000_000L
+        val window = PostPulseExposure(start, 800)
+        assertFalse(window.ready(start + 30_000_000, 800))
+        assertFalse(window.ready(start + 799_999_999, 800))
+        assertFalse(window.ready(start + 800_000_000, 1000))
+        assertTrue(window.ready(start + 1_000_000_000, 1000))
+        val late = PostPulseExposure(start, 800)
+        assertFalse(late.ready(start + 950_000_000, 800))
+        assertTrue(late.ready(start + 1_750_000_000, 800))
+    }
+
+    @Test
+    fun changingCameraClearsPendingExposureAndDefaultTimeoutIsRestored() {
+        val gate = FakeGate("ToupTek", continuousExposureMs = 5000)
+        FrameHub.setFrameGate(gate)
+        assertTrue(FrameHub.frameWaitMs(3000) >= 10_000L)
+        FrameHub.stopCaptureForPulse()
+        FrameHub.restartCaptureAfterPulse()
+        FrameHub.clearFrameGate(gate)
+        assertEquals(3000L, FrameHub.frameWaitMs(3000))
+        pushFrame()
+        assertTrue(FrameHub.isCameraFresh())
     }
 
     @Test

@@ -52,6 +52,7 @@ object FrameHub {
 
     // 与硬停采锁分离，不能让原生回调等待正在销毁相机的线程。
     private val uvcLock = Any()
+    private var postPulse: PostPulseExposure? = null
     @Volatile private var uvcEpoch = Any()
     @Volatile private var denoise = UvcDenoise()
     @Volatile private var collectingDark = false
@@ -89,7 +90,11 @@ object FrameHub {
     var publishPaused: Boolean = false
         private set(value) {
             synchronized(uvcLock) {
-                if (field != value) uvcEpoch = Any()
+                if (field != value) {
+                    uvcEpoch = Any()
+                    val exposure = frameGate?.continuousExposureMs ?: 0L
+                    postPulse = if (!value && exposure > 0) PostPulseExposure(System.nanoTime(), exposure) else null
+                }
                 field = value
             }
         }
@@ -116,12 +121,20 @@ object FrameHub {
 
     /** 相机源启动采集成功后注册硬停采闸门（演示相机 / 天文 SDK 相机） */
     fun setFrameGate(g: FrameGate) {
-        frameGate = g
+        synchronized(uvcLock) {
+            postPulse = null
+            frameGate = g
+        }
     }
 
     /** 相机源关闭时注销；只清自己注册的那一个，避免误清新的相机源 */
     fun clearFrameGate(g: FrameGate) {
-        if (frameGate === g) frameGate = null
+        synchronized(uvcLock) {
+            if (frameGate === g) {
+                frameGate = null
+                postPulse = null
+            }
+        }
     }
 
     /**
@@ -137,6 +150,11 @@ object FrameHub {
         if (g == null) {
             captureStoppedForPulse = false
             lastGateNote = "软闸门（相机源未接硬停采）"
+            return false
+        }
+        if (g.continuousExposureMs > 0) {
+            captureStoppedForPulse = false
+            lastGateNote = "${g.label} 连续采集，修正期间仅预览，停稳后等待完整曝光"
             return false
         }
         val ok = runCatching { g.stopCapture() }.getOrDefault(false)
@@ -192,6 +210,7 @@ object FrameHub {
     /** 单测用：清掉闸门与暂停状态（不触碰相机源） */
     internal fun resetGateStateForTest() {
         frameGate = null
+        postPulse = null
         captureStoppedForPulse = false
         publishPaused = false
         lastPushMs = 0L
@@ -215,6 +234,10 @@ object FrameHub {
      */
     @Volatile
     var onNewFrame: ((Frame) -> Unit)? = null
+
+    /** 仅用于显示，不能用于选星、测量或更新 latest。 */
+    @Volatile
+    var onPreviewOnly: ((Frame) -> Unit)? = null
 
     /**
      * 帧预处理钩子（暗场减法）：相机送来的原始帧在入 latest/onNewFrame 之前先过一遍。
@@ -263,14 +286,29 @@ object FrameHub {
         arriveCount = 0L
     }
 
-    fun push(data: ByteArray, width: Int, height: Int, lsbScale: Double = 256.0) {
-        if (width <= 0 || height <= 0) return
+    fun push(
+        data: ByteArray, width: Int, height: Int, lsbScale: Double = 256.0,
+        active: () -> Boolean = { true },
+    ) {
+        if (width <= 0 || height <= 0 || !active()) return
+        val gate = frameGate
+        val epoch = uvcEpoch
         val now = System.currentTimeMillis()
         recordArrival(width, height, now)
-        if (publishPaused || now - lastPushMs < minIntervalMs) return
+        val exposure = gate?.continuousExposureMs ?: 0L
+        if ((publishPaused && exposure == 0L) || now - lastPushMs < minIntervalMs) return
         lastPushMs = now
-        val processed = framePreprocess?.invoke(data, width, height) ?: data
-        publish(Frame(processed.copyOf(), width, height, now, ++seq, lsbScale))
+        val arrivedNs = System.nanoTime()
+        val pixels = (framePreprocess?.invoke(data, width, height) ?: data).copyOf()
+        synchronized(uvcLock) {
+            if (epoch !== uvcEpoch || gate !== frameGate || !active()) return
+            if (publishPaused || postPulse?.ready(arrivedNs, exposure) == false) {
+                if (exposure > 0L) onPreviewOnly?.invoke(Frame(pixels, width, height, now, seq, lsbScale))
+                return
+            }
+            postPulse = null
+            publish(Frame(pixels, width, height, now, ++seq, lsbScale))
+        }
     }
 
     private val uvcWorker = Executors.newSingleThreadExecutor { task ->
@@ -339,11 +377,21 @@ object FrameHub {
 
     fun isCameraFresh(): Boolean = System.currentTimeMillis() - lastFrameAt < staleMs()
 
+    /** 图谱在脉冲和稳定等待期间照常取帧，但这些帧不参与导星。 */
+    fun isStreamFresh(): Boolean = System.currentTimeMillis() - arriveLastMs < staleMs()
+
+    fun frameWaitMs(defaultMs: Long): Long {
+        val exposure = frameGate?.continuousExposureMs ?: return defaultMs
+        return if (exposure > 0) maxOf(defaultMs, 2 * exposure + 1_500L) else defaultMs
+    }
+
     fun reset() {
         synchronized(uvcLock) {
             uvcEpoch = Any()
+            postPulse = null
             latest = null
             lastFrameAt = 0
+            lastPushMs = 0
             resetStats()
         }
     }

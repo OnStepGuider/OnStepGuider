@@ -8,6 +8,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CameraDiagnosisTest {
+    @Test fun toupStreamDistinguishesWaitingAndRecoveringFromDisconnection() {
+        assertNull(toupCameraHint(streamFresh = true, recovering = false))
+        assertEquals("等待图谱出帧", toupCameraHint(streamFresh = false, recovering = false))
+        assertEquals("正在恢复采集", toupCameraHint(streamFresh = false, recovering = true))
+        assertEquals("正在恢复采集", toupCameraHint(streamFresh = true, recovering = true))
+    }
+
     private val slow = FrameHub.Stats(0.4, 2500.0, 2570L, 640, 480, 50L)
 
     @Test fun demoAndOfflineDoNotAssessStaleFramesAsHardware() {

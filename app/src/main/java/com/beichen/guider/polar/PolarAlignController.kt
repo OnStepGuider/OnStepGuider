@@ -104,7 +104,7 @@ class PolarAlignController(
     @Volatile var previewFrame: FrameHub.Frame? = null
         private set
     private val demo get() = plateSolver is DemoPlateSolver
-    private val sweep = PolarSweep({ client.safeCmd(it, 1000) }, client::fire, log = onLog)
+    private val sweep = PolarSweep({ client.safeCmd(it, 1000) }, client::fire)
     private var job: Job? = null
     @Volatile private var permission: CompletableDeferred<Unit>? = null
     private val points = ArrayList<PolarAlignSolver.SkyPoint>()
@@ -223,9 +223,7 @@ class PolarAlignController(
             } else if (i > 0 && !demo) {
                 check(cameraReady?.invoke() ?: (frameProvider != null || FrameHub.isCameraFresh())) { "相机已停止出帧，取消转轴" }
                 emit(State(Phase.MEASURING, i, message = "准备沿赤经轴${direction.label}移动…"))
-                sweep.move(direction, pointSpacingDeg, gear, onStopping = {
-                    emit(State(Phase.MEASURING, i, message = "正在确认赤经轴停止，停稳后采集第 ${i + 1} 点…"))
-                }) { moved ->
+                sweep.move(direction, pointSpacingDeg, gear) { moved ->
                     emit(State(Phase.MEASURING, i, message = "赤经轴${direction.label} %.1f° / %.1f°".format(moved, pointSpacingDeg)))
                 }
             }

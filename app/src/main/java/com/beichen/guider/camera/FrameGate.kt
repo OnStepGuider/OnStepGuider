@@ -19,11 +19,27 @@ interface FrameGate {
     /** 日志/报错里用的相机源名字（如 "ZWO"、"演示相机"） */
     val label: String
 
+    /** 大于 0 时保持连续取帧。只给预览显示跨越脉冲的曝光，测量必须等下一次完整曝光。 */
+    val continuousExposureMs: Long get() = 0L
+
     /** 停止采集并确认（停流 + 采集线程退出/失效）。true=已停采；false=未停（采集保持原样） */
     fun stopCapture(): Boolean
 
     /** 重启采集（仅在 [stopCapture] 返回 true 后调用）。true=已重新开始出帧 */
     fun startCapture(): Boolean
+}
+
+/** 稳定结束时传感器可能还在曝光。先舍弃在途帧，再确认留足一次完整曝光的时间。 */
+internal class PostPulseExposure(private val resumedNs: Long, private val exposureMs: Long) {
+    private var first = true
+
+    fun ready(nowNs: Long, currentExposureMs: Long): Boolean {
+        if (first) {
+            first = false
+            return false
+        }
+        return nowNs - resumedNs >= maxOf(exposureMs, currentExposureMs) * 1_000_000L
+    }
 }
 
 /** 硬停采相关的纯计算常量（抽出来方便单测，不依赖 Android） */

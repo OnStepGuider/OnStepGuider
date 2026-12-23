@@ -665,9 +665,25 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         com.beichen.guider.ui.LimitAlarm.startPolling(Core.client, lifecycleScope)
         astroCam = AstroCameraController(applicationContext).apply {
             Core.astroCam = this
+            onCaptureNotice = { msg ->
+                runOnUiThread {
+                    appendLog("天文相机：$msg")
+                    updateCameraHint()
+                }
+            }
             onStateChanged = { opened, caps, msg ->
                 runOnUiThread {
+                    if (opened && caps?.vendor == AstroVendor.TOUPTEK && currentCaps !== caps) return@runOnUiThread
                     if (msg != null) appendLog("天文相机：$msg")
+                    if (!opened && caps?.vendor == AstroVendor.TOUPTEK && msg != null) {
+                        oneTapWatchJob?.cancel()
+                        if (engine.state != GuideState.IDLE) engine.stop()
+                        engine.clearStars()
+                        b.overlay.clearLock()
+                        b.starImage.update(null, null)
+                        clearLivePreview()
+                        toast(msg)
+                    }
                     if (!opened && caps?.vendor == AstroVendor.QHY && msg != null) {
                         oneTapWatchJob?.cancel()
                         toast(msg)
@@ -1532,6 +1548,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                             ?.onUsbDeviceDetached(dev)
                     } else {
                         val wasAstro = dev != null && astroCam?.onUsbDetached(dev) == true
+                        // 同一 HUB 的其他设备断开，不清空仍在取帧的图谱相机和锁定点。
+                        if (!wasAstro && astroCam?.currentCaps?.vendor == AstroVendor.TOUPTEK) {
+                            appendLog("$name 已拔出")
+                            return
+                        }
                         if (wasAstro) {
                             useAstroCam = false
                             refreshExpoChip()
@@ -1560,7 +1581,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         // 系统把设备注册进 UsbManager、建好 /dev/bus/usb 节点要一两秒，等稳了再动
         b.cameraHost.postDelayed({
-            if (FrameHub.isCameraFresh()) {
+            if (toupStreamActive() || FrameHub.isCameraFresh()) {
                 appendLog("画面已经在跑，不用重开")
                 return@postDelayed
             }
@@ -1584,14 +1605,22 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }.onFailure { appendLog("UVC 重建失败：${it.message}") }
     }
 
+    private fun toupStreamActive() = astroCam?.currentCaps?.vendor == AstroVendor.TOUPTEK &&
+        astroCam?.isRunning == true
+
     private fun updateCameraHint() {
-        val fresh = FrameHub.isCameraFresh() || cam?.isRunning == true
-        b.tvCameraHint.visibility = if (fresh) View.GONE else View.VISIBLE
+        val hint = when {
+            toupStreamActive() -> toupCameraHint(FrameHub.isStreamFresh(), astroCam?.recovering == true)
+            FrameHub.isCameraFresh() || cam?.isRunning == true -> null
+            else -> "选择相机来源"
+        }
+        if (hint != null && b.tvCameraHint.text != hint) b.tvCameraHint.text = hint
+        b.tvCameraHint.visibility = if (hint == null) View.GONE else View.VISIBLE
         refreshGuideIntro()
     }
 
     private fun currentIntro(): GuideIntro {
-        val camera = FrameHub.isCameraFresh()
+        val camera = if (toupStreamActive()) FrameHub.isStreamFresh() else FrameHub.isCameraFresh()
         return GuideIntro(
             camera, Core.client.isReady(), if (camera) engine.monitor?.detected ?: 0 else 0,
             camera && engine.lockPosition() != null && !engine.starLost,
@@ -2245,6 +2274,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun clearLivePreview() {
         livePreviewGeneration++
         FrameHub.onNewFrame = null
+        FrameHub.onPreviewOnly = null
         b.liveFrameLayer.visibility = View.GONE
         b.liveFrame.setImageDrawable(null)
     }
@@ -2270,6 +2300,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 renderLiveFrame(f, generation)
             }
         }
+        FrameHub.onPreviewOnly = FrameHub.onNewFrame
     }
 
     private fun renderLiveFrame(f: FrameHub.Frame, generation: Long) {
@@ -2464,7 +2495,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         FrameHub.resetStats()
         FrameHub.configureGap(prefs.exposureMs)
         FrameHub.expectedFrameGapMs = prefs.exposureMs
-        if (qhy) {
+        if (qhy || candidate.vendor == AstroVendor.TOUPTEK) {
             useAstroCam = false
             FrameHub.reset()
             FrameHub.lastError = null
@@ -2481,7 +2512,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             runOnUiThread {
                 if (qhy) qhyOpening = null
                 if (!ok) {
-                    if (qhy) oneTapWatchJob?.cancel()
+                    if (qhy || candidate.vendor == AstroVendor.TOUPTEK) oneTapWatchJob?.cancel()
                     toast(if (qhy) FrameHub.lastError ?: "QHY 连接失败，详见日志"
                         else "连接 ${candidate.vendor.shortTag} 相机失败，详见日志")
                 }
@@ -2790,10 +2821,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         syncActiveCameraProfile()
         val profile = overlayState.activeCameraProfile
         val stats = FrameHub.stats()
-        val fresh = FrameHub.isCameraFresh()
+        val toup = toupStreamActive()
+        val fresh = if (toup) FrameHub.isStreamFresh() else FrameHub.isCameraFresh()
         val uvc = if (profile.supportsUvcResolution) uvcFragment() else null
         val msg = buildString {
-            append(cameraDiagnosis(profile, stats, fresh, prefs.exposureMs))
+            val hint = if (toup) toupCameraHint(fresh, astroCam?.recovering == true) else null
+            append(hint ?: cameraDiagnosis(profile, stats, fresh, prefs.exposureMs))
+            if (toup && fresh && FrameHub.publishPaused) append(" 修正期间继续预览，暂不测量星点。")
             if (profile.supportsUvcResolution) {
                 val cur = uvc?.currentSize()
                 append("\n\nUVC 通道 · ")
@@ -3243,6 +3277,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         UvcFragment.onFrameSizeChanged = null
         FrameHub.consumerActive = false
         FrameHub.onNewFrame = null
+        FrameHub.onPreviewOnly = null
         FrameHub.framePreprocess = null
         darkCaptureJob?.cancel()
         runCatching { frameRenderExec.shutdownNow() }
@@ -4955,7 +4990,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun showLinkSummary() {
         val link = if (Core.client.isReady()) b.tvLinkStatus.text else "未连接"
-        val camera = if (FrameHub.isCameraFresh()) {
+        val camera = if (toupStreamActive()) {
+            toupCameraHint(FrameHub.isStreamFresh(), astroCam?.recovering == true)
+                ?: overlayState.activeCameraProfile.viewfinderBadgeText(lastActualW, lastActualH)
+        } else if (FrameHub.isCameraFresh()) {
             overlayState.activeCameraProfile.viewfinderBadgeText(lastActualW, lastActualH)
         } else "暂无画面"
         overlayState.linkInfoText =

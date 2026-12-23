@@ -1,11 +1,13 @@
 #include <jni.h>
 #include <android/log.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#define TOUPCAM_HRESULT_ERRORCODE_NEEDED
 #include "toupcam.h"
 
 namespace {
@@ -16,14 +18,20 @@ struct Session {
     bool mono = true;
     int width = 0;
     int height = 0;
+    std::atomic<bool> disconnected{false};
+    std::atomic<bool> streamError{false};
+    std::vector<uint8_t> pixels; // only used by the single pull worker
 };
 
 Session* fromPtr(jlong ptr) {
     return reinterpret_cast<Session*>(static_cast<intptr_t>(ptr));
 }
 
-void noopEventCallback(unsigned /*nEvent*/, void* /*ctxEvent*/) {
-    // Pull mode via Toupcam_WaitImageV4 does not require work inside the SDK callback thread.
+void onCameraEvent(unsigned event, void* context) {
+    // Stop/Close from an SDK callback can deadlock. Only signal the pull worker here.
+    auto* sess = static_cast<Session*>(context);
+    if (event == TOUPCAM_EVENT_DISCONNECTED) sess->disconnected = true;
+    if (event == TOUPCAM_EVENT_ERROR) sess->streamError = true;
 }
 } // namespace
 
@@ -59,6 +67,8 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeOpen(
 
     // Disable auto-exposure for astrophotography manual control
     Toupcam_put_AutoExpoEnable(h, 0);
+    // Keep the newest frame, including on cameras with on-board DDR.
+    Toupcam_put_RealTime(h, 1);
     // 8-bit pipeline for low-latency guiding luminance
     Toupcam_put_Option(h, TOUPCAM_OPTION_RAW, 0);
     Toupcam_put_Option(h, TOUPCAM_OPTION_BITDEPTH, 0);
@@ -154,8 +164,9 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeStartPull(
     jlong ptr
 ) {
     auto* sess = fromPtr(ptr);
-    if (!sess || !sess->handle) return JNI_FALSE;
-    const HRESULT hr = Toupcam_StartPullModeWithCallback(sess->handle, noopEventCallback, nullptr);
+    if (!sess || !sess->handle || sess->disconnected) return JNI_FALSE;
+    sess->streamError = false;
+    const HRESULT hr = Toupcam_StartPullModeWithCallback(sess->handle, onCameraEvent, sess);
     return SUCCEEDED(hr) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -172,32 +183,33 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeWaitGrey8(
     if (!sess || !sess->handle || !outBuf || !outDim) return -1;
 
     const jsize cap = env->GetArrayLength(outBuf);
-    if (cap <= 0) return -2;
-
-    std::vector<uint8_t> tmp(static_cast<size_t>(cap));
+    if (sess->disconnected) return -4;
+    if (cap <= 0 || sess->width <= 0 || sess->height <= 0 ||
+        static_cast<int64_t>(sess->width) * sess->height > cap) return -2;
+    if (sess->pixels.size() != static_cast<size_t>(cap)) sess->pixels.resize(cap);
     ToupcamFrameInfoV4 info{};
     const HRESULT hr = Toupcam_WaitImageV4(
         sess->handle,
         static_cast<unsigned>(waitMs > 0 ? waitMs : 100),
-        tmp.data(),
+        sess->pixels.data(),
         0,
         8,
         -1,
         &info
     );
-    if (FAILED(hr)) {
-        // E_PENDING / timeout is normal while exposing
-        return 0;
-    }
+    if (sess->disconnected) return -4;
+    if (sess->streamError.exchange(false)) return E_FAIL;
+    if (hr == E_PENDING || hr == E_TIMEOUT) return 0;
+    if (FAILED(hr)) return hr;
 
     const int fw = static_cast<int>(info.v3.width);
     const int fh = static_cast<int>(info.v3.height);
-    const int bytes = fw * fh;
-    if (fw <= 0 || fh <= 0 || bytes > cap) {
+    if (fw <= 0 || fh <= 0 || static_cast<int64_t>(fw) * fh > cap) {
         return -3;
     }
+    const int bytes = fw * fh;
 
-    env->SetByteArrayRegion(outBuf, 0, bytes, reinterpret_cast<const jbyte*>(tmp.data()));
+    env->SetByteArrayRegion(outBuf, 0, bytes, reinterpret_cast<const jbyte*>(sess->pixels.data()));
     jint dims[2] = {fw, fh};
     env->SetIntArrayRegion(outDim, 0, 2, dims);
     return bytes;

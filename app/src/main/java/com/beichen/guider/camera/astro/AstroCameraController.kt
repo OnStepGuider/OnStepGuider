@@ -14,8 +14,7 @@ import com.beichen.guider.camera.FrameHub
  * - 根据 [AstroVendorRegistry] 自动创建对应厂商驱动并将 8-bit 亮度帧直推 [FrameHub]；
  * - 支持在线调整真实硬件曝光（ms -> us）与增益，无需中断导星闭环；
  * - 作为 [FrameGate] 接入导星脉冲的「硬停采 → 脉冲 → 重启采集」时序：
- *   ZWO / Player One / ToupTek 驱动实现了真停采（停流/停曝光 + 采集线程退出），
- *   QHY 未实现时 stopCapture 返回 false，由 FrameHub 软闸门（暂停发布）兜底。
+ *   ZWO / Player One 真停采，图谱连续采集并过滤脉冲期间的帧，QHY 暂停发布。
  */
 class AstroCameraController(private val appCtx: Context) : FrameGate {
 
@@ -32,6 +31,9 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
     @Volatile
     var onFrameSizeChanged: ((width: Int, height: Int) -> Unit)? = null
 
+    /** 同一 USB 会话内的采集恢复进度，不能当成重新连接来重置预览和选星。 */
+    @Volatile var onCaptureNotice: ((String) -> Unit)? = null
+
     @Volatile private var activeCamera: AstroGuideCamera? = null
     @Volatile private var activeDevice: UsbDevice? = null
     private var activeConnection: UsbDeviceConnection? = null
@@ -40,6 +42,8 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
     private var lastFrameH: Int = 0
 
     val isRunning: Boolean get() = activeCamera?.isOpen == true
+    override val continuousExposureMs: Long get() = (activeCamera as? ToupTekGuideCamera)?.exposureMs ?: 0L
+    val recovering: Boolean get() = (activeCamera as? ToupTekGuideCamera)?.recovering == true
     val currentCaps: AstroCameraCapabilities? get() = activeCaps
     val currentDevice: UsbDevice? get() = activeDevice
 
@@ -89,7 +93,10 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
         val driver: AstroGuideCamera = when (candidate.vendor) {
             AstroVendor.ZWO -> ZwoGuideCamera()
             AstroVendor.PLAYER_ONE -> PlayerOneGuideCamera()
-            AstroVendor.TOUPTEK -> ToupTekGuideCamera()
+            AstroVendor.TOUPTEK -> ToupTekGuideCamera { message ->
+                Log.i(TAG, message)
+                onCaptureNotice?.invoke(message)
+            }
             AstroVendor.QHY -> QhyGuideCamera()
         }
 
@@ -107,6 +114,11 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
         activeDevice = candidate.device
         activeConnection = conn
         activeCaps = caps
+        if (driver.vendor == AstroVendor.TOUPTEK) {
+            FrameHub.reset()
+            FrameHub.lastError = null
+            FrameHub.setFrameGate(this)
+        }
         lastFrameW = 0
         lastFrameH = 0
 
@@ -126,19 +138,19 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
                     lastFrameH = h
                     onFrameSizeChanged?.invoke(w, h)
                 }
-                FrameHub.push(luma, w, h, lsbScale)
+                FrameHub.push(luma, w, h, lsbScale) { activeCamera === driver }
                 if (firstQhyFrame && activeCamera === driver) onStateChanged?.invoke(true, caps, summary)
             },
             onError = error@{ errMsg ->
                 if (activeCamera !== driver) return@error
-                if (driver.vendor == AstroVendor.QHY && !driver.isOpen) {
+                FrameHub.lastError = errMsg
+                if (!driver.isOpen && (driver.vendor == AstroVendor.QHY || driver.vendor == AstroVendor.TOUPTEK)) {
                     // 在采集线程结束后释放 USB 连接，不能在该线程等待自身。
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                         synchronized(this) {
                             if (activeCamera === driver) {
                                 closeInternal(notify = false)
                                 FrameHub.reset()
-                                FrameHub.lastError = errMsg
                                 onStateChanged?.invoke(false, caps, errMsg)
                             }
                         }
@@ -146,13 +158,13 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
                     return@error
                 }
                 Log.w(TAG, "Capture error: $errMsg")
-                FrameHub.lastError = errMsg
                 onStateChanged?.invoke(driver.isOpen, activeCaps, errMsg)
             },
         )
         if (!started) {
             closeInternal(notify = false)
-            onStateChanged?.invoke(false, null, "${caps.modelName} 启动采图失败")
+            val reason = if (driver.vendor == AstroVendor.TOUPTEK) FrameHub.lastError else null
+            onStateChanged?.invoke(false, null, reason ?: "${caps.modelName} 启动采图失败")
             return false
         }
 
@@ -160,9 +172,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
             Log.i(TAG, summary)
             onStateChanged?.invoke(true, caps, summary)
         }
-        // 硬停采闸门：QHY 驱动未实现停采/重启（stopCaptureHard 默认 false），注册也无害，
-        // 脉冲时上层会拿到 false 并退回软闸门
-        FrameHub.setFrameGate(this)
+        if (driver.vendor != AstroVendor.TOUPTEK) FrameHub.setFrameGate(this)
         return true
     }
 
@@ -204,8 +214,9 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
         val cur = activeDevice ?: return false
         if (cur.deviceId != device.deviceId) return false
         val name = activeCaps?.modelName ?: "天文导星相机"
+        val toup = activeCaps?.takeIf { it.vendor == AstroVendor.TOUPTEK }
         closeInternal(notify = false)
-        onStateChanged?.invoke(false, null, "$name 已拔出")
+        onStateChanged?.invoke(false, toup, "$name 已拔出")
         return true
     }
 

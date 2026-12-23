@@ -7,7 +7,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 
 enum class SweepDirection(val command: Char, val sign: Int, val label: String) {
@@ -20,35 +19,20 @@ enum class SweepDirection(val command: Char, val sign: Int, val label: String) {
 /** OnStep 的单轴手动移动指令。只在明确确认停止、跟踪和档位后启动，绝不下发 DEC 目标。 */
 internal class PolarSweep(
     private val read: suspend (String) -> String?,
-    private val send: suspend (String) -> Boolean,
+    private val send: suspend (String) -> Unit,
     private val now: () -> Long = { System.nanoTime() / 1_000_000L },
     private val pause: suspend (Long) -> Unit = { delay(it) },
-    private val log: (String) -> Unit = {},
 ) {
-    private suspend fun readStatusRaw() = read(OnStepCmd.STATUS)?.trim()?.trimEnd('#')
-
-    private fun parseStatus(raw: String?): OnStepCmd.Status? {
-        if (raw.isNullOrBlank()) return null
-        val status = OnStepCmd.parseStatus(raw)
-        // 防止串口迟到的坐标、空包或半截状态被当作已停轴。
-        return status.takeIf { it.mountType != null && it.pulseRateSelect in 0..9 &&
-            it.guideRateSelect in 0..9 && it.errorCode != null }
-    }
-
-    private fun trackingIssue(status: OnStepCmd.Status): String? = when {
-        status.errorCode != 0 -> "赤道仪状态异常（${status.errorCode}），请检查限位和连接"
-        status.parked || 'p' !in status.raw -> "赤道仪未解除停泊"
-        'h' in status.raw -> "赤道仪正在回零"
-        status.mountType != 'E' && status.mountType != 'K' -> "请确认赤道仪处于赤道模式"
-        status.slewing -> "赤道仪仍在回转"
-        !status.tracking || status.trackingRate != OnStepCmd.TrackingRate.SIDEREAL -> "未确认恒星速跟踪"
-        else -> null
-    }
-
     private suspend fun status(): OnStepCmd.Status {
-        val state = checkNotNull(parseStatus(readStatusRaw())) { "无法确认赤道仪状态，请检查连接" }
-        trackingIssue(state)?.let { error(it) }
-        return state
+        val raw = read(OnStepCmd.STATUS)?.trim()?.trimEnd('#')
+        check(!raw.isNullOrBlank() && raw.length >= 4) { "无法确认赤道仪状态，请检查连接" }
+        val status = OnStepCmd.parseStatus(raw)
+        check(!status.parked && !status.slewing && status.tracking && status.mountType in listOf('E', 'K') &&
+            status.trackingRate == OnStepCmd.TrackingRate.SIDEREAL && 'p' in raw && 'h' !in raw) {
+            "请确认赤道仪处于赤道模式，已解除停泊并开启恒星速跟踪"
+        }
+        check(status.errorCode == 0) { "赤道仪状态异常（${status.errorCode}），请先检查限位和连接" }
+        return status
     }
 
     private suspend fun ra(): Double {
@@ -57,10 +41,7 @@ internal class PolarSweep(
         return hours * 15.0
     }
 
-    suspend fun move(
-        direction: SweepDirection, degrees: Double, gear: Int,
-        onStopping: () -> Unit = {}, progress: (Double) -> Unit,
-    ) {
+    suspend fun move(direction: SweepDirection, degrees: Double, gear: Int, progress: (Double) -> Unit) {
         require(degrees in 5.0..40.0 && gear in 7..8)
         val original = status()
         check(!original.guideActive) { "赤道仪正在移动或导星，请先停止" }
@@ -70,12 +51,11 @@ internal class PolarSweep(
         val axis = direction.command
         var issued = false
         try {
-            check(send(OnStepCmd.rateSelect(gear))) { "移动档位指令未发出，请检查连接" }
-            val ready = status()
-            check(!ready.guideActive && ready.guideRateSelect == gear) { "无法确认静止状态和移动档位，请检查架台" }
+            send(OnStepCmd.rateSelect(gear))
+            check(status().guideRateSelect == gear) { "无法确认移动档位，请改用手动采点" }
             currentCoroutineContext().ensureActive()
             issued = true
-            check(send(OnStepCmd.moveGuide(axis))) { "转轴指令写入失败，请检查连接" }
+            send(OnStepCmd.moveGuide(axis))
             var last = 0.0
             val began = now()
             var changed = began
@@ -96,59 +76,23 @@ internal class PolarSweep(
         } finally {
             withContext(NonCancellable) {
                 try {
-                    if (issued) stopAndConfirm(axis, onStopping)
-                } finally {
-                    if (previous != gear && !send(OnStepCmd.rateSelect(previous))) {
-                        log("未能恢复移动档位 $previous，请检查连接和档位")
+                    if (issued) {
+                        send(OnStepCmd.stopAxis(axis))
+                        // 写入链路并不代表电机已停。给固件留出减速时间，再确认状态。
+                        pause(300)
+                        if (runCatching { status() }.getOrNull()?.guideActive != false) {
+                            send(OnStepCmd.STOP_ALL)
+                            pause(300)
+                            check(runCatching { status() }.getOrNull()?.guideActive == false) {
+                                "无法确认已停轴，请立即检查架台并手动停机"
+                            }
+                        }
                     }
+                } finally {
+                    if (previous != gear) send(OnStepCmd.rateSelect(previous))
                 }
             }
         }
-    }
-
-    // :Qe/:Qw 和 :Q 都没有应答。OnStepX 在减速期间可以继续报告 g。
-    // 仍在首次复查异常时立即全停，只延长复查窗口，不延迟发出停止指令。
-    private suspend fun stopAndConfirm(axis: Char, onStopping: () -> Unit) {
-        val axisSent = send(OnStepCmd.stopAxis(axis))
-        val start = now()
-        var allSent = false
-        suspend fun stopAll() {
-            allSent = send(OnStepCmd.STOP_ALL)
-            log(if (allSent) "已发送全停指令 :Q#，继续确认停轴" else "全停指令 :Q# 写入失败")
-            check(axisSent || allSent) { "停轴指令写入失败，请立即检查架台并手动停机" }
-        }
-        if (!axisSent) stopAll()
-        onStopping()
-        val deadline = start + 4000L
-        var idleCount = 0
-        var last: String? = null
-        var reason = "未收到有效状态"
-        while (now() < deadline) {
-            pause(minOf(300L, deadline - now()).coerceAtLeast(0))
-            val remaining = deadline - now()
-            if (remaining <= 0) break
-            val reply = withTimeoutOrNull(remaining) { readStatusRaw() }
-            val state = parseStatus(reply)
-            val raw = state?.raw ?: if (reply.isNullOrBlank()) "无应答" else "无效回包 ${reply.take(48)}"
-            if (raw != last) log("停轴复查 +${now() - start} ms · :GU# $raw")
-            last = raw
-            val issue = state?.let(::trackingIssue)
-            if (state != null && !state.guideActive && issue == null) {
-                if (++idleCount == 2) {
-                    log("已确认停轴，用时 ${now() - start} ms，继续核对坐标稳定性")
-                    return
-                }
-                reason = "未连续确认静止"
-                continue
-            }
-            idleCount = 0
-            reason = issue ?: if (state == null) "状态查询超时或回包不完整" else "赤道仪仍报告移动"
-            if (!allSent) stopAll()
-            if (state != null && (state.errorCode != 0 || state.parked || 'p' !in state.raw || 'h' in state.raw)) {
-                error("停轴时$reason，请立即检查架台并手动停机")
-            }
-        }
-        error("无法确认已停轴（$reason），请立即检查架台并手动停机")
     }
 
     /** 稳定窗口同时约束相邻位移和累计漂移。读取失败、跟踪停止均不允许采样。 */

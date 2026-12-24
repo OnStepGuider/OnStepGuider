@@ -111,6 +111,7 @@
   - `.jpg`：由 14 位 RAW 自动色阶（99.5 分位白点 + 灰世界白平衡 + 2.2 gamma）双线性去马赛克得到全幅 JPEG（内存不足时回退 2×2 超像素半幅）；
   - `.fits`：16 位 FITS（`BZERO=32768`、`BAYERPAT='RGGB    '`、`EXPTIME/GAIN`），行序按 FITS 惯例底向上，可直接用 Siril / PixInsight / ASTAP 处理。
 - **实时预览**：取景按钮连续以 0.1 s 曝光读取全幅并降采样显示；受 USB 2.0 带宽限制约 1 帧/1–2 秒，仅用于构图对焦确认（不替代导星相机取景）。FReLIT 驱动占用整台相机，三点极轴页的机身测光仍走普通 PTP，FReLIT 模式下请勿同时使用；对焦马达控制在该模式下暂不可用。
+- **连接方式切换（V1.5.30）**：D5100 默认连接走 FReLIT RAW14；三点极轴的「单反 · 拍照回传」依赖普通 PTP 单反会话，需在「单反」页 → 设备 → **尼康 D5100 连接方式** 选「普通 PTP」，断开并重连 D5100 后再重新进入三点极轴。极轴页检测到 FReLIT 占用时会直接提示该操作。
 - **源码与构建**：上游驱动 C++ 源码与固件生成脚本归档于 `third_party/frelit/`；`tools/gen_frelit_native.py` 按上游 `android/build.py` 同一套变换生成 `app/src/main/cpp/frelit/`（Rust 像素/快门函数逐行移植为 C++ `frelit_pixels.cpp` 并保留原始测试向量语义），由 CMake 编译为 `libfrelit_d5100.so`（arm64-v8a）。驱动内所有 USB 调用在单一后台线程串行执行，空闲每 4 秒心跳。
 
 ### 4. 离线互动星图（Sky Chart）

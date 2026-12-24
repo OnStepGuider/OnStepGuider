@@ -561,7 +561,7 @@ private fun PolarAlignScreen(
         fun previewPane() {
             CameraPreviewCard(
                 bitmap = previewBitmap, seq = cameraSeq, fresh = cameraFresh, isDemo = isDemo, mainCamera = mainCamera,
-                liveView = liveView, dslrConnected = dslr != null,
+                liveView = liveView, dslrConnected = dslr != null, frelitActive = Core.frelitActive,
                 onJpegHelp = { showJpegHelp = true },
                 geometry = state.geometry.takeIf { isDemo || (sameCamera && state.frameSeq == cameraSeq) },
             )
@@ -1286,6 +1286,7 @@ private fun CameraPreviewCard(
     mainCamera: Boolean,
     liveView: Boolean,
     dslrConnected: Boolean,
+    frelitActive: Boolean = false,
     onJpegHelp: () -> Unit,
     geometry: PolarCorrectionGeometry? = null,
 ) {
@@ -1299,7 +1300,7 @@ private fun CameraPreviewCard(
             Spacer(Modifier.width(8.dp))
             val (dotColor, statusText) = when {
                 isDemo -> c.accent to "演示模式"
-                mainCamera && !dslrConnected -> c.warn to "单反未连接"
+                mainCamera && !dslrConnected -> c.warn to (if (frelitActive) "FReLIT 占用中" else "单反未连接")
                 liveView && bitmap == null -> c.accent to "等待取景画面"
                 liveView -> c.ok to "单反取景"
                 mainCamera && bitmap == null -> c.accent to "等待首次拍摄"
@@ -1356,7 +1357,9 @@ private fun CameraPreviewCard(
         Spacer(Modifier.height(8.dp))
         Text(
             if (isDemo) "合成星场演示，三点测量后显示校正路径。"
-            else if (mainCamera && !dslrConnected) "用 USB 连接单反，在「主相机」页连接后，从工具中心重新打开三点极轴。"
+            else if (mainCamera && !dslrConnected && frelitActive)
+                "D5100 当前以 FReLIT RAW14 独占连接。三点极轴拍照回传需普通 PTP：到「单反」页 → 设备 → 尼康 D5100 连接方式 选「普通 PTP」，断开重连后再重新进入本页。"
+            else if (mainCamera && !dslrConnected) "用 USB 连接单反，在「相机」页连接后，从工具中心重新打开三点极轴。"
             else if (liveView) "使用机身实时取景，不触发快门。暗星不足时可切换到拍照回传。"
             else if (mainCamera) "在机身选择全尺寸 JPEG。测量时，应用会自动读取每次曝光的新照片。"
             else "测量时显示用于解析的导星画面。如无星点，请先在导星页检查相机和对焦。",

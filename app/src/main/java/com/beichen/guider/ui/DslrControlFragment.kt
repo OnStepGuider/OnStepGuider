@@ -176,6 +176,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         private const val KEY_SAVE_PHONE = "save_to_phone"
         private const val KEY_BURST_GAP = "burst_gap"
         private const val KEY_BURST_TARGET = "burst_target"
+        private const val KEY_D5100_FRELIT = "d5100_frelit"
 
         fun newInstance(embedded: Boolean = true): DslrControlFragment =
             DslrControlFragment().apply {
@@ -206,12 +207,15 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     @Volatile private var frelitLiveToken: Any? = null
     private val frelitActive get() = frelit != null
     private val linkAlive get() = ptp.isConnected || frelit != null
+    /** D5100 连接方式：true = FReLIT RAW14（默认），false = 普通 PTP（三点极轴拍照回传需要）。 */
+    private var d5100Frelit by mutableStateOf(true)
 
     /** 异步释放 FReLIT 会话：先置取消标志让在途曝光/预览退出，再交给后台线程等原生清理完成。 */
     private fun releaseFrelit() {
         val cam = frelit
         frelit = null
         frelitDeviceId = -1
+        Core.frelitActive = false
         frelitPreviewCancel?.set(true)
         frelitPreviewCancel = null
         frelitShotCancel?.set(true)
@@ -2266,6 +2270,26 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 )
             }
 
+            SectionHeader(title = "尼康 D5100 连接方式", subtitle = "VID 04B0 / PID 0429 · 切换后需断开重连")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuickChip("FReLIT RAW14", selected = d5100Frelit) {
+                    if (d5100Frelit) return@QuickChip
+                    d5100Frelit = true
+                    savePrefs()
+                    toast("D5100 将使用 FReLIT RAW14；断开并重连后生效。三点极轴拍照回传请改用普通 PTP")
+                }
+                QuickChip("普通 PTP", selected = !d5100Frelit) {
+                    if (!d5100Frelit) return@QuickChip
+                    d5100Frelit = false
+                    savePrefs()
+                    toast("D5100 将使用普通 PTP（支持三点极轴拍照回传）；断开并重连后生效")
+                }
+            }
+            Text(
+                "FReLIT 输出原生 14 位 RAW14（JPEG + FITS），但会独占相机，三点极轴的「单反 · 拍照回传」无法使用；需要极轴拍照回传时选「普通 PTP」。",
+                color = c.textMuted, fontSize = 11.sp, lineHeight = 16.sp,
+            )
+
             SectionHeader(title = "PTP 操作日志", subtitle = "最近 ${logs.size} 条记录")
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -2558,6 +2582,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             sp.getString(KEY_SHUTTER, null)?.takeIf { it.isNotBlank() }?.let { shutterInput = it }
             sp.getString(KEY_ISO, null)?.takeIf { it.isNotBlank() }?.let { isoInput = it }
             saveToPhone = sp.getBoolean(KEY_SAVE_PHONE, false)
+            d5100Frelit = sp.getBoolean(KEY_D5100_FRELIT, true)
             sp.getString(KEY_BURST_GAP, null)?.takeIf { it.isNotBlank() }?.let { burstGapInput = it }
             sp.getString(KEY_BURST_TARGET, null)?.takeIf { it.isNotBlank() }?.let { burstTargetInput = it }
         }
@@ -2570,6 +2595,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 .putString(KEY_SHUTTER, shutterInput)
                 .putString(KEY_ISO, isoInput)
                 .putBoolean(KEY_SAVE_PHONE, saveToPhone)
+                .putBoolean(KEY_D5100_FRELIT, d5100Frelit)
                 .putString(KEY_BURST_GAP, burstGapInput)
                 .putString(KEY_BURST_TARGET, burstTargetInput)
                 .apply()
@@ -2679,6 +2705,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val cam = frelit
         frelit = null
         frelitDeviceId = -1
+        Core.frelitActive = false
         frelitPreviewCancel?.set(true)
         frelitPreviewCancel = null
         frelitShotCancel?.set(true)
@@ -2712,6 +2739,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             }
             frelit = cam
             frelitDeviceId = dev.deviceId
+            Core.frelitActive = true
             connecting = false
             connected = true
             previewBitmap = null
@@ -2757,7 +2785,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         if (connecting) return
         if (frelit != null && frelitDeviceId == dev.deviceId) return
         if (ptp.isConnected && ptp.connectedDevice?.deviceId == dev.deviceId) return
-        if (allowFrelit && FrelitD5100Camera.matches(dev) && frelit == null) {
+        if (allowFrelit && d5100Frelit && FrelitD5100Camera.matches(dev) && frelit == null) {
             doConnectFrelit(dev)
             return
         }

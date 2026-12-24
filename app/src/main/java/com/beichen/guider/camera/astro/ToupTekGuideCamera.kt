@@ -31,7 +31,8 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
     @Volatile private var captureThread: Thread? = null
     @Volatile private var failed = false
     @Volatile private var stream: ToupTekStream? = null
-    val recovering get() = stream?.recovering == true
+    @Volatile private var triggerStream: ToupTekTriggerStream? = null
+    val recovering get() = stream?.recovering == true || triggerStream?.recovering == true
 
     @Volatile
     private var currentExposureUs: Long = 1_000_000L
@@ -115,6 +116,15 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
         currentExposureUs = clampedExp
         ToupcamGuideJni.nativeSetGain(h, c.clampGain(gain))
 
+        val pipeline = runCatching { ToupcamGuideJni.nativeGetPipelineInfo(h) }.getOrDefault("")
+        if (pipeline.isNotBlank()) onNotice("ToupTek 输出管线：$pipeline")
+
+        // 优先用「软件触发（单帧曝光）」取帧：连续视频模式在部分机型上会随机卡死（SDK 仍返回成功但不出帧），
+        // 卡死后只能 Stop/Start 重启流，画面会冻结/闪黑几秒；触发模式曝光之间没有流在跑，实测基本不卡。
+        // 相机不支持或 SDK 读回不是 1 时退回原来的连续视频模式。
+        val useTrigger = runCatching { ToupcamGuideJni.nativeSetTriggerMode(h, true) }.getOrDefault(false)
+        onNotice("ToupTek 取帧方式：${if (useTrigger) "软件触发（单帧曝光）" else "连续视频"}")
+
         if (!ToupcamGuideJni.nativeStartPull(h)) {
             failed = true
             onError("ToupTek 启动拉流失败")
@@ -127,29 +137,112 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
             val pixels = ByteArray((c.sensorWidth * c.sensorHeight).coerceAtLeast(640 * 480))
             val dims = IntArray(2)
             fun active() = captureThread === Thread.currentThread() && handle == h
-            val failure = try {
+
+            // 抽样均值：只用来识别“重启后明显发黑的残帧”，不需要逐像素精确
+            fun frameMean(): Double {
+                val n = minOf(dims[0] * dims[1], pixels.size)
+                if (n <= 0) return 0.0
+                val step = if (n > 65_536) 4 else 1
+                var sum = 0L
+                var cnt = 0
+                var i = 0
+                while (i < n) {
+                    sum += pixels[i].toInt() and 0xFF
+                    cnt++
+                    i += step
+                }
+                return if (cnt > 0) sum.toDouble() / cnt else 0.0
+            }
+
+            var lastMean = -1.0
+            var darkSkipArmed = false
+            fun acceptFrame(): Boolean {
+                val m = frameMean()
+                val skip = darkSkipArmed && lastMean > 8.0 && m < lastMean * 0.3
+                darkSkipArmed = false
+                return !skip
+            }
+
+            fun publishFrame() {
+                val frame = AstroFrameConverter.raw8ToLuma(pixels, dims[0], dims[1], isColor = false)
+                if (!active()) return
+                lastMean = frameMean()
+                onFrame(frame.luma, frame.width, frame.height, frame.lsbScale)
+            }
+
+            fun pullOnce(): Int = sdk.withLock {
+                if (active()) ToupcamGuideJni.nativeWaitGrey8(h, ToupTekStream.POLL_MS, pixels, dims) else 0
+            }
+
+            /** 重启采集流；fromTrigger=true 时先取消在途触发，wantTrigger 决定重启后是否仍是触发模式 */
+            fun restartPull(wantTrigger: Boolean, fromTrigger: Boolean): Boolean = sdk.withLock {
+                if (!active()) return@withLock false
+                if (fromTrigger) ToupcamGuideJni.nativeCancelTrigger(h)
+                ToupcamGuideJni.nativeStop(h)
+                if (!active()) return@withLock false
+                ToupcamGuideJni.nativeSetTriggerMode(h, wantTrigger)
+                active() && ToupcamGuideJni.nativeStartPull(h)
+            }
+
+            fun runVideoStream(): String? = try {
                 session.run(
                     active = ::active,
                     exposureMs = { exposureMs },
-                    pull = {
-                        sdk.withLock {
-                            if (active()) ToupcamGuideJni.nativeWaitGrey8(h, ToupTekStream.POLL_MS, pixels, dims)
-                            else 0
-                        }
-                    },
+                    pull = ::pullOnce,
                     restart = {
-                        sdk.withLock {
-                            if (!active()) return@withLock false
-                            ToupcamGuideJni.nativeStop(h)
-                            active() && ToupcamGuideJni.nativeStartPull(h)
-                        }
+                        darkSkipArmed = true
+                        restartPull(wantTrigger = false, fromTrigger = false).also { if (!it) darkSkipArmed = false }
                     },
-                    publish = {
-                        val frame = AstroFrameConverter.raw8ToLuma(pixels, dims[0], dims[1], isColor = false)
-                        if (active()) onFrame(frame.luma, frame.width, frame.height, frame.lsbScale)
-                    },
+                    publish = ::publishFrame,
                     notice = { if (active()) onNotice(it) },
+                    accept = ::acceptFrame,
                 )
+            } finally {
+                stream = null
+            }
+
+            val failure: String? = try {
+                var result: String? = null
+                if (useTrigger) {
+                    val ts = ToupTekTriggerStream(SystemClock::elapsedRealtime)
+                    triggerStream = ts
+                    try {
+                        result = ts.run(
+                            active = ::active,
+                            exposureMs = { exposureMs },
+                            trigger = { sdk.withLock { if (active()) ToupcamGuideJni.nativeTrigger(h) else false } },
+                            cancelTrigger = { sdk.withLock { if (active()) ToupcamGuideJni.nativeCancelTrigger(h) } },
+                            pull = ::pullOnce,
+                            restartStream = {
+                                darkSkipArmed = true
+                                restartPull(wantTrigger = true, fromTrigger = true).also { if (!it) darkSkipArmed = false }
+                            },
+                            publish = ::publishFrame,
+                            notice = { if (active()) onNotice(it) },
+                            accept = ::acceptFrame,
+                        )
+                    } finally {
+                        if (triggerStream === ts) triggerStream = null
+                    }
+                    if (result != null && active()) {
+                        // 触发模式实在出不帧：退回连续视频模式，至少保证还能取图（兜底）
+                        onNotice("ToupTek 触发取帧不可用（$result），回退连续取帧")
+                        val ok = restartPull(wantTrigger = false, fromTrigger = true).also {
+                            if (!it) darkSkipArmed = false
+                        }
+                        if (ok) {
+                            darkSkipArmed = true
+                            result = runVideoStream()
+                        } else if (active()) {
+                            result = "ToupTek 回退连续取帧失败，请检查 USB 连接和供电"
+                        } else {
+                            result = null
+                        }
+                    }
+                } else {
+                    result = runVideoStream()
+                }
+                result
             } catch (e: Exception) {
                 "ToupTek 取帧异常：${e.message}"
             }
@@ -183,6 +276,7 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
     override fun close() {
         captureThread = null
         stream = null
+        triggerStream = null
         sdk.withLock {
             val h = handle
             handle = 0L

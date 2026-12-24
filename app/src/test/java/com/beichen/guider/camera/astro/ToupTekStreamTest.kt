@@ -82,4 +82,32 @@ class ToupTekStreamTest {
         assertTrue(rig.messages.single().contains("0x80004005"))
         assertEquals(1, rig.restarts)
     }
+
+    @Test fun darkFrameAfterRestartIsRejectedOnceThenNextFramePublishes() {
+        val rig = Rig()
+        var acceptCalls = 0
+        assertNull(rig.stream.run(
+            active = { rig.active },
+            exposureMs = { rig.exposure },
+            pull = {
+                if (rig.restarts == 0) {
+                    rig.now += 250
+                    0
+                } else {
+                    if (rig.frames > 0) rig.active = false
+                    rig.now += 800
+                    32
+                }
+            },
+            restart = { rig.restarts++; true },
+            publish = { rig.frames++ },
+            notice = { rig.messages.add(it) },
+            // 重启后第一帧判为发黑残帧，第二帧才收
+            accept = { acceptCalls++; acceptCalls > 1 },
+        ))
+        assertEquals(1, rig.restarts)
+        assertEquals(1, rig.frames)
+        assertEquals(2, acceptCalls)
+        assertTrue(rig.messages.any { it.contains("已恢复出帧") })
+    }
 }

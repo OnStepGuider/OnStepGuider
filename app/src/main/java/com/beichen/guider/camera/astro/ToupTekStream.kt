@@ -15,6 +15,10 @@ internal class ToupTekStream(
         private set
 
     /** 主动关闭返回 null，永久故障返回需要提示用户的原因。 */
+    /**
+     * @param accept 重启恢复后首帧的准入检查（false = 这帧不要，继续等下一帧完整曝光）。
+     *        用于丢掉重启后偶尔出现的残帧/发黑帧，避免预览忽然黑一下。
+     */
     fun run(
         active: () -> Boolean,
         exposureMs: () -> Long,
@@ -22,6 +26,7 @@ internal class ToupTekStream(
         restart: () -> Boolean,
         publish: () -> Unit,
         notice: (String) -> Unit,
+        accept: () -> Boolean = { true },
     ): String? {
         var since = nowMs()
         var lastExposure = exposureMs()
@@ -43,6 +48,7 @@ internal class ToupTekStream(
                 result > 0 -> {
                     // 拉流重启时，过早返回的是上次采集留下的缓存图。
                     if (recovering && elapsed < exposure) continue
+                    if (recovering && !accept()) continue
                     if (recovering) notice("ToupTek 已恢复出帧，重启后等待 ${elapsed} ms")
                     recovering = false
                     since = now

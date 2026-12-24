@@ -27,6 +27,10 @@ internal object ToupcamGuideJni {
     external fun nativeOpen(fd: Int, vid: Int, pid: Int): Long
     external fun nativeGetModelName(handle: Long): String
     external fun nativeQueryCaps(handle: Long): IntArray
+    external fun nativeGetPipelineInfo(handle: Long): String
+    external fun nativeSetTriggerMode(handle: Long, on: Boolean): Boolean
+    external fun nativeTrigger(handle: Long): Boolean
+    external fun nativeCancelTrigger(handle: Long)
     external fun nativeStartPull(handle: Long): Boolean
     external fun nativeWaitGrey8(handle: Long, waitMs: Int, outBuf: ByteArray, outDim: IntArray): Int
     external fun nativeSetExposureUs(handle: Long, exposureUs: Long): Boolean

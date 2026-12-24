@@ -13,13 +13,20 @@
 namespace {
 constexpr const char* kTag = "ToupcamGuideJNI";
 
+// nativeWaitGrey8 的额外返回码（与 ToupTekStream / ToupTekTriggerStream 约定一致）
+constexpr jint kResultDisconnected = -4;
+constexpr jint kResultTriggerFailed = -5;
+
 struct Session {
     HToupcam handle = nullptr;
     bool mono = true;
+    bool supportsTrigger = false;
     int width = 0;
     int height = 0;
     std::atomic<bool> disconnected{false};
     std::atomic<bool> streamError{false};
+    std::atomic<bool> triggerMode{false};
+    std::atomic<bool> triggerFailed{false};
     std::vector<uint8_t> pixels; // only used by the single pull worker
 };
 
@@ -32,6 +39,33 @@ void onCameraEvent(unsigned event, void* context) {
     auto* sess = static_cast<Session*>(context);
     if (event == TOUPCAM_EVENT_DISCONNECTED) sess->disconnected = true;
     if (event == TOUPCAM_EVENT_ERROR) sess->streamError = true;
+    if (event == TOUPCAM_EVENT_TRIGGERFAIL || event == TOUPCAM_EVENT_TRIGGER_FAIL) {
+        sess->triggerFailed = true;
+    }
+    // TOUPCAM_EVENT_NOFRAMETIMEOUT / NOPACKETTIMEOUT 只说明“这一小段时间没收到包/帧”：
+    // 长曝光期间相机本来就不发数据包，靠它判卡死会误报。卡死由取帧侧按曝光时长做超时判定。
+}
+
+void applyLinearPipeline(HToupcam h, Session* sess) {
+    // 天文导星要的是线性 8 位亮度：SDK 默认开着 LINEAR=1（线性 tone mapping）与 CURVE=2（对数曲线），
+    // 那是给预览软件用的，会把亮星核心压平/扩散：检星时被判饱和，HFD 被撑大后整颗被过滤掉。
+    Toupcam_put_Option(h, TOUPCAM_OPTION_LINEAR, 0);
+    Toupcam_put_Option(h, TOUPCAM_OPTION_CURVE, 0);
+    // 关掉 SDK 自带的帧/包超时事件（长曝光期间没有数据包会被误判成 STALL）
+    Toupcam_put_Option(h, TOUPCAM_OPTION_NOFRAME_TIMEOUT, 0);
+    Toupcam_put_Option(h, TOUPCAM_OPTION_NOPACKET_TIMEOUT, 0);
+
+    int linear = -1, curve = -1, raw = -1, rgb = -1;
+    Toupcam_get_Option(h, TOUPCAM_OPTION_LINEAR, &linear);
+    Toupcam_get_Option(h, TOUPCAM_OPTION_CURVE, &curve);
+    Toupcam_get_Option(h, TOUPCAM_OPTION_RAW, &raw);
+    Toupcam_get_Option(h, TOUPCAM_OPTION_RGB, &rgb);
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kTag,
+        "pipeline raw=%d rgb=%d linear=%d curve=%d triggerSupported=%d",
+        raw, rgb, linear, curve, sess->supportsTrigger ? 1 : 0
+    );
 }
 } // namespace
 
@@ -78,6 +112,11 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeOpen(
     sess->mono = (monoHr == 0);
     // Option RGB=3 (Grey8) is optimal for mono cameras; RGB=0 (RGB24) converts cleanly via bits=8 for color cameras
     Toupcam_put_Option(h, TOUPCAM_OPTION_RGB, sess->mono ? 3 : 0);
+
+    const ToupcamModelV2* model = Toupcam_query_Model(h);
+    sess->supportsTrigger = model && ((model->flag & TOUPCAM_FLAG_TRIGGER_SOFTWARE) != 0);
+
+    applyLinearPipeline(h, sess);
 
     int w = 0;
     int hPx = 0;
@@ -157,6 +196,100 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeQueryCaps(
     return arr;
 }
 
+/** 输出管线参数（写进 App 日志，方便现场对照） */
+JNIEXPORT jstring JNICALL
+Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeGetPipelineInfo(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong ptr
+) {
+    auto* sess = fromPtr(ptr);
+    if (!sess || !sess->handle) return env->NewStringUTF("");
+    auto readOpt = [&](unsigned opt) {
+        int v = -1;
+        Toupcam_get_Option(sess->handle, opt, &v);
+        return v;
+    };
+    char buf[192];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "raw=%d rgb=%d linear=%d curve=%d trigger=%d binning=%d noframe=%d nopacket=%d supportsTrigger=%d",
+        readOpt(TOUPCAM_OPTION_RAW),
+        readOpt(TOUPCAM_OPTION_RGB),
+        readOpt(TOUPCAM_OPTION_LINEAR),
+        readOpt(TOUPCAM_OPTION_CURVE),
+        readOpt(TOUPCAM_OPTION_TRIGGER),
+        readOpt(TOUPCAM_OPTION_BINNING),
+        readOpt(TOUPCAM_OPTION_NOFRAME_TIMEOUT),
+        readOpt(TOUPCAM_OPTION_NOPACKET_TIMEOUT),
+        sess->supportsTrigger ? 1 : 0
+    );
+    return env->NewStringUTF(buf);
+}
+
+/**
+ * 切换软件触发 / 连续视频模式（StartPull 之前或运行中都可以切）。
+ * 返回 true 仅当 SDK 接受并读回目标值。
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeSetTriggerMode(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong ptr,
+    jboolean on
+) {
+    auto* sess = fromPtr(ptr);
+    if (!sess || !sess->handle) return JNI_FALSE;
+    const int want = on ? 1 : 0;
+    if (want && !sess->supportsTrigger) return JNI_FALSE;
+    const HRESULT hr = Toupcam_put_Option(sess->handle, TOUPCAM_OPTION_TRIGGER, want);
+    int got = -1;
+    const HRESULT hr2 = Toupcam_get_Option(sess->handle, TOUPCAM_OPTION_TRIGGER, &got);
+    const bool ok = SUCCEEDED(hr) && SUCCEEDED(hr2) && got == want;
+    if (ok) {
+        sess->triggerMode = on;
+        sess->triggerFailed = false;
+    }
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kTag,
+        "SetTriggerMode(%d) hr=0x%08X readback=%d ok=%d",
+        want, static_cast<unsigned>(hr), got, ok ? 1 : 0
+    );
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+/** 软件触发一帧曝光 */
+JNIEXPORT jboolean JNICALL
+Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeTrigger(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong ptr
+) {
+    auto* sess = fromPtr(ptr);
+    if (!sess || !sess->handle) return JNI_FALSE;
+    sess->triggerFailed = false;
+    const HRESULT hr = Toupcam_Trigger(sess->handle, 1);
+    if (FAILED(hr)) {
+        __android_log_print(ANDROID_LOG_WARN, kTag, "Toupcam_Trigger failed hr=0x%08X", static_cast<unsigned>(hr));
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+/** 取消当前触发（重试前清掉可能在途的旧曝光） */
+JNIEXPORT void JNICALL
+Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeCancelTrigger(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong ptr
+) {
+    auto* sess = fromPtr(ptr);
+    if (!sess || !sess->handle) return;
+    Toupcam_Trigger(sess->handle, 0);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeStartPull(
     JNIEnv* /*env*/,
@@ -166,6 +299,7 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeStartPull(
     auto* sess = fromPtr(ptr);
     if (!sess || !sess->handle || sess->disconnected) return JNI_FALSE;
     sess->streamError = false;
+    sess->triggerFailed = false;
     const HRESULT hr = Toupcam_StartPullModeWithCallback(sess->handle, onCameraEvent, sess);
     return SUCCEEDED(hr) ? JNI_TRUE : JNI_FALSE;
 }
@@ -183,7 +317,7 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeWaitGrey8(
     if (!sess || !sess->handle || !outBuf || !outDim) return -1;
 
     const jsize cap = env->GetArrayLength(outBuf);
-    if (sess->disconnected) return -4;
+    if (sess->disconnected) return kResultDisconnected;
     if (cap <= 0 || sess->width <= 0 || sess->height <= 0 ||
         static_cast<int64_t>(sess->width) * sess->height > cap) return -2;
     if (sess->pixels.size() != static_cast<size_t>(cap)) sess->pixels.resize(cap);
@@ -197,7 +331,8 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeWaitGrey8(
         -1,
         &info
     );
-    if (sess->disconnected) return -4;
+    if (sess->disconnected) return kResultDisconnected;
+    if (sess->triggerFailed.exchange(false)) return kResultTriggerFailed;
     if (sess->streamError.exchange(false)) return E_FAIL;
     if (hr == E_PENDING || hr == E_TIMEOUT) return 0;
     if (FAILED(hr)) return hr;
@@ -251,8 +386,17 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeSetBinning(
     auto* sess = fromPtr(ptr);
     if (!sess || !sess->handle) return JNI_FALSE;
     const int b = (bin >= 2) ? 2 : 1;
-    // TOUPCAM_OPTION_BINNING: 1 = no bin, 2 = 2x2 digital average binning
-    return SUCCEEDED(Toupcam_put_Option(sess->handle, TOUPCAM_OPTION_BINNING, b)) ? JNI_TRUE : JNI_FALSE;
+    // TOUPCAM_OPTION_BINNING：0x01 = 不合并；纯数字 n = saturating add（亮部会直接顶满 255，
+    // 亮星整片饱和、HFD 撑大后被检星过滤）；0x80 | n = average（2×2 均值，保亮度、降噪声）。
+    const int value = (b >= 2) ? (0x80 | b) : 1;
+    const HRESULT hr = Toupcam_put_Option(sess->handle, TOUPCAM_OPTION_BINNING, value);
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kTag,
+        "SetBinning(%d -> option 0x%02X) hr=0x%08X",
+        b, value, static_cast<unsigned>(hr)
+    );
+    return SUCCEEDED(hr) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

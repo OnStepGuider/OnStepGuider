@@ -54,7 +54,7 @@ class PlayerOneGuideCamera : AstroGuideCamera {
     private var activeRoiH: Int = 0
 
     /** 首次启动/硬停采后重启共用的回调与代次（见 [launchWorker]） */
-    private var frameSink: ((ByteArray, Int, Int, Double) -> Unit)? = null
+    private var frameSink: ((ByteArray, Int, Int, Double, ShortArray?, Int) -> Unit)? = null
     private var errorSink: ((String) -> Unit)? = null
 
     @Volatile
@@ -132,7 +132,7 @@ class PlayerOneGuideCamera : AstroGuideCamera {
         exposureUs: Long,
         gain: Int,
         bin: Int,
-        onFrame: (luma: ByteArray, width: Int, height: Int, lsbScale: Double) -> Unit,
+        onFrame: (luma: ByteArray, width: Int, height: Int, lsbScale: Double, wide: ShortArray?, wideBits: Int) -> Unit,
         onError: (String) -> Unit,
     ): Boolean {
         val cam = camera
@@ -214,7 +214,7 @@ class PlayerOneGuideCamera : AstroGuideCamera {
                     if (arriveMs < freshAtMs) continue  // 重启前就已曝光/缓冲的旧帧
                     val conv = AstroFrameConverter.raw8ToLuma(copyBuf, activeRoiW, activeRoiH, isColor = needBayerMerge)
                     if (active() && conv.width > 0 && conv.height > 0) {
-                        onFrame(conv.luma, conv.width, conv.height, conv.lsbScale)
+                        onFrame(conv.luma, conv.width, conv.height, conv.lsbScale, null, 0)
                     }
                 } catch (e: PoaException) {
                     val err = runCatching { e.error }.getOrNull()

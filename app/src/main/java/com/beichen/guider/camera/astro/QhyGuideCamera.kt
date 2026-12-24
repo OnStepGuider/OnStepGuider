@@ -70,7 +70,7 @@ internal class QhyGuideCamera : AstroGuideCamera {
 
     override fun startCapture(
         exposureUs: Long, gain: Int, bin: Int,
-        onFrame: (ByteArray, Int, Int, Double) -> Unit,
+        onFrame: (ByteArray, Int, Int, Double, ShortArray?, Int) -> Unit,
         onError: (String) -> Unit,
     ): Boolean {
         val caps = capabilities ?: return false
@@ -97,7 +97,7 @@ internal class QhyGuideCamera : AstroGuideCamera {
         return true
     }
 
-    private fun capture(caps: AstroCameraCapabilities, onFrame: (ByteArray, Int, Int, Double) -> Unit) {
+    private fun capture(caps: AstroCameraCapabilities, onFrame: (ByteArray, Int, Int, Double, ShortArray?, Int) -> Unit) {
         val w = caps.sensorWidth
         val h = caps.sensorHeight
         val frames = QhyFrames(w * h)
@@ -129,7 +129,7 @@ internal class QhyGuideCamera : AstroGuideCamera {
                         discard = false
                     } else if (running && exp == exposure && gain == gainLevel) {
                         val frame = qhyLuma(raw, w, h, caps.isColor, binning)
-                        if (running) onFrame(frame.luma, frame.width, frame.height, frame.lsbScale)
+                        if (running) onFrame(frame.luma, frame.width, frame.height, frame.lsbScale, null, 0)
                     }
                 }
             } else {

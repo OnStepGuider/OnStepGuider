@@ -32,7 +32,9 @@ internal object ToupcamGuideJni {
     external fun nativeTrigger(handle: Long): Boolean
     external fun nativeCancelTrigger(handle: Long)
     external fun nativeStartPull(handle: Long): Boolean
+    external fun nativeSetBitDepth(handle: Long, bits: Int): Boolean
     external fun nativeWaitGrey8(handle: Long, waitMs: Int, outBuf: ByteArray, outDim: IntArray): Int
+    external fun nativeWaitGrey16(handle: Long, waitMs: Int, outBuf: ByteArray, outDim: IntArray): Int
     external fun nativeSetExposureUs(handle: Long, exposureUs: Long): Boolean
     external fun nativeSetGain(handle: Long, gain: Int): Boolean
     external fun nativeSetBinning(handle: Long, bin: Int): Boolean

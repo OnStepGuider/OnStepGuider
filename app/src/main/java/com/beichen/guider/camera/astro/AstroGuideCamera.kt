@@ -19,6 +19,10 @@ data class AstroCameraCapabilities(
     val minGain: Int,
     val maxGain: Int,
     val supportedBins: List<Int> = listOf(1, 2),
+    /** 相机/SDK 报告的原始位深（8/10/12/14/16）；未知按 8 */
+    val sensorBitDepth: Int = 8,
+    /** 是否支持 12bit/16bit 宽帧采集（ToupTek 单色相机等） */
+    val supports12Bit: Boolean = false,
 ) {
     fun clampExposureUs(wantedUs: Long): Long =
         wantedUs.coerceIn(minExposureUs.coerceAtLeast(1L), maxExposureUs.coerceAtLeast(minExposureUs.coerceAtLeast(1L)))
@@ -53,7 +57,7 @@ interface AstroGuideCamera {
         exposureUs: Long,
         gain: Int,
         bin: Int,
-        onFrame: (luma: ByteArray, width: Int, height: Int, lsbScale: Double) -> Unit,
+        onFrame: (luma: ByteArray, width: Int, height: Int, lsbScale: Double, wide: ShortArray?, wideBits: Int) -> Unit,
         onError: (String) -> Unit,
     ): Boolean
 

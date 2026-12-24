@@ -130,7 +130,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
             exposureUs = expUs,
             gain = clampedGain,
             bin = bin,
-            onFrame = frame@{ luma, w, h, lsbScale ->
+            onFrame = frame@{ luma, w, h, lsbScale, wide, wideBits ->
                 if (activeCamera !== driver) return@frame
                 val firstQhyFrame = driver.vendor == AstroVendor.QHY && lastFrameW == 0
                 if (w != lastFrameW || h != lastFrameH) {
@@ -138,7 +138,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
                     lastFrameH = h
                     onFrameSizeChanged?.invoke(w, h)
                 }
-                FrameHub.push(luma, w, h, lsbScale) { activeCamera === driver }
+                FrameHub.push(luma, w, h, lsbScale, wide, wideBits) { activeCamera === driver }
                 if (firstQhyFrame && activeCamera === driver) onStateChanged?.invoke(true, caps, summary)
             },
             onError = error@{ errMsg ->

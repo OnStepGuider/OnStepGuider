@@ -16,6 +16,10 @@ object AstroFrameConverter {
         val width: Int,
         val height: Int,
         val lsbScale: Double = 256.0,
+        /** 12/14/16 位模式下的 16 位域亮度帧（与 luma 同尺寸），非宽帧为 null */
+        val wide: ShortArray? = null,
+        /** 宽帧源位深（12/14/16；0 = 非宽帧） */
+        val wideBits: Int = 0,
     )
 
     /** 导星理想最大像素宽（过大会拖慢质心扫描且徒增 USB 带宽） */
@@ -119,6 +123,67 @@ object AstroFrameConverter {
         } else {
             LumaResult(out, width, height, 256.0)
         }
+    }
+
+    /**
+     * ToupTek Grey16（小端 u16）-> 8 位预览帧 + 16 位域宽帧。
+     *
+     * ToupTek SDK 的 16 位 Grey 输出对 12bit 传感器是左对齐的（raw12 << 4，满阱 65520，
+     * SharpAstro 实测 829 万像素全部是 16 的倍数）；少数情况下若读到的是右对齐 raw12（0–4095），
+     * 这里自动识别并左移 4 位统一到 16 位域，检星器只需按「16 位域」算 SNR/HFD/饱和。
+     * 8 位预览帧取高字节（raw12 >> 4），与 8bit 模式画面一致；分辨率超 [GUIDE_MAX_DIM] 时
+     * 8 位/16 位都做同样的 2×2 平均，保证宽帧和 luma 尺寸、坐标完全对应。
+     */
+    fun grey16ToLuma(src: ByteArray, width: Int, height: Int, sensorBits: Int = 12): LumaResult {
+        val pixels = width * height
+        if (width <= 0 || height <= 0 || src.size < pixels * 2) {
+            return LumaResult(ByteArray(0), 0, 0)
+        }
+        val bits = sensorBits.coerceIn(8, 16)
+        val rightMax = if (bits >= 16) 65535 else (1 shl bits) - 1
+        var maxV = 0
+        var sawNonMultiple16 = false
+        for (i in 0 until pixels) {
+            val v = (src[i * 2].toInt() and 0xFF) or ((src[i * 2 + 1].toInt() and 0xFF) shl 8)
+            if (v > maxV) maxV = v
+            if ((v and 0x0F) != 0) sawNonMultiple16 = true
+        }
+        // 左对齐：值都是 16 的倍数且通常 > rightMax；右对齐：有非 16 倍数的低 4 位且 max ≤ rightMax
+        val rightAligned = bits < 16 && maxV <= rightMax && sawNonMultiple16
+        val wideFull = ShortArray(pixels)
+        val dataFull = ByteArray(pixels)
+        val shift = if (rightAligned) 16 - bits else 0
+        for (i in 0 until pixels) {
+            val v = (src[i * 2].toInt() and 0xFF) or ((src[i * 2 + 1].toInt() and 0xFF) shl 8)
+            val w = if (shift > 0) (v shl shift) and 0xFFFF else v
+            wideFull[i] = w.toShort()
+            dataFull[i] = (w ushr 8).toByte()
+        }
+        if (maxOf(width, height) > GUIDE_MAX_DIM && width >= 4 && height >= 4) {
+            val outW = width / 2
+            val outH = height / 2
+            val wide = ShortArray(outW * outH)
+            val luma = ByteArray(outW * outH)
+            var dst = 0
+            for (y in 0 until outH) {
+                val row0 = (y * 2) * width
+                val row1 = row0 + width
+                var x = 0
+                while (x < outW * 2) {
+                    val sum = (wideFull[row0 + x].toInt() and 0xFFFF) +
+                        (wideFull[row0 + x + 1].toInt() and 0xFFFF) +
+                        (wideFull[row1 + x].toInt() and 0xFFFF) +
+                        (wideFull[row1 + x + 1].toInt() and 0xFFFF)
+                    val avg = (sum + 2) ushr 2
+                    wide[dst] = avg.toShort()
+                    luma[dst] = (avg ushr 8).toByte()
+                    dst++
+                    x += 2
+                }
+            }
+            return LumaResult(luma, outW, outH, 256.0, wide = wide, wideBits = bits)
+        }
+        return LumaResult(dataFull, width, height, 256.0, wide = wideFull, wideBits = bits)
     }
 
     /** 把相机 ROI 宽度对齐到 8 的倍数、高度对齐到 2 的倍数（ZWO/PlayerOne 硬件 ROI 要求） */

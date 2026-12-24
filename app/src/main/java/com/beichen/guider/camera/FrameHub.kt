@@ -29,6 +29,14 @@ object FrameHub {
         val pixelScaleFactor: Double = 1.0,
         /** 实际参与平均的原始帧数。0 表示非外置 UVC 来源。 */
         val uvcSamples: Int = 0,
+        /**
+         * 12/14/16 位相机的原始宽帧（16 位域，0–65535，非 8 位截断）。仅导星相机在 12bit 模式下提供：
+         * 检星器优先用它算阈值/质心/HFD/SNR，避免 8 位量化把亮星削平、SNR 精度下降；
+         * [data] 仍是对应的 8 位预览/暗场帧。
+         */
+        val wide: ShortArray? = null,
+        /** [wide] 的源位深（12/14/16；0 = 非宽帧） */
+        val wideBits: Int = 0,
     )
 
     /** 超过这么久没有新帧，就认为相机没在工作（拔了、供电不足、崩了） */
@@ -288,6 +296,7 @@ object FrameHub {
 
     fun push(
         data: ByteArray, width: Int, height: Int, lsbScale: Double = 256.0,
+        wide: ShortArray? = null, wideBits: Int = 0,
         active: () -> Boolean = { true },
     ) {
         if (width <= 0 || height <= 0 || !active()) return
@@ -303,11 +312,13 @@ object FrameHub {
         synchronized(uvcLock) {
             if (epoch !== uvcEpoch || gate !== frameGate || !active()) return
             if (publishPaused || postPulse?.ready(arrivedNs, exposure) == false) {
-                if (exposure > 0L) onPreviewOnly?.invoke(Frame(pixels, width, height, now, seq, lsbScale))
+                if (exposure > 0L) onPreviewOnly?.invoke(
+                    Frame(pixels, width, height, now, seq, lsbScale, wide = wide, wideBits = wideBits)
+                )
                 return
             }
             postPulse = null
-            publish(Frame(pixels, width, height, now, ++seq, lsbScale))
+            publish(Frame(pixels, width, height, now, ++seq, lsbScale, wide = wide, wideBits = wideBits))
         }
     }
 

@@ -2196,6 +2196,26 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
             val minExpSec = (astroCaps.minExposureUs / 1_000_000.0).coerceAtLeast(0.01)
             val maxExpSec = (astroCaps.maxExposureUs / 1_000_000.0).coerceAtMost(30.0)
+            // 12bit/8bit 选择：仅支持 Grey16 宽帧的相机（ToupTek 单色）显示；切换后自动重连相机
+            val bitGroup = if (astroCaps.supports12Bit) android.widget.RadioGroup(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(8), 0, 0)
+                val rb8 = android.widget.RadioButton(this@MainActivity).apply {
+                    id = android.view.View.generateViewId()
+                    text = "8bit · Grey8（默认，带宽/延迟最低）"
+                    textSize = 12f
+                    setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+                }
+                val rb12 = android.widget.RadioButton(this@MainActivity).apply {
+                    id = android.view.View.generateViewId()
+                    text = "12bit · Grey16 宽帧（保留 12 位精度，帧率略低）"
+                    textSize = 12f
+                    setTextColor(getColor(com.beichen.guider.R.color.text_primary))
+                }
+                addView(rb8)
+                addView(rb12)
+                if (prefs.guideBitDepth >= 12) check(rb12.id) else check(rb8.id)
+            } else null
             AlertDialog.Builder(this)
                 .setTitle("天文相机参数（${astroCaps.vendor.shortTag} ${astroCaps.modelName}）")
                 .setView(ScrollView(this).apply {
@@ -2216,12 +2236,30 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         })
                         addView(gainInput)
                         addView(TextView(this@MainActivity).apply {
-                            text = "当前传感器：${astroCaps.sensorWidth}×${astroCaps.sensorHeight} · 像元 %.2fµm · %s"
-                                .format(astroCaps.pixelSizeUm, if (astroCaps.isColor) "彩色(自动2×2消拜耳)" else "黑白单色")
+                            text = "当前传感器：${astroCaps.sensorWidth}×${astroCaps.sensorHeight} · 像元 %.2fµm · %s · SDK 原始位深 %dbit".format(
+                                astroCaps.pixelSizeUm,
+                                if (astroCaps.isColor) "彩色(自动2×2消拜耳)" else "黑白单色",
+                                astroCaps.sensorBitDepth,
+                            )
                             textSize = 10.5f
                             setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
                             setPadding(0, dp(8), 0, 0)
                         })
+                        if (bitGroup != null) {
+                            addView(TextView(this@MainActivity).apply {
+                                text = "采集位深（切换会自动重连相机）"
+                                textSize = 11f
+                                setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                                setPadding(0, dp(10), 0, 0)
+                            })
+                            addView(bitGroup)
+                            addView(TextView(this@MainActivity).apply {
+                                text = "8bit：SDK 内部把 12bit 压成 8bit，亮星容易顶成一片 255；\n12bit：取 Grey16 宽帧（12bit 左对齐），检星/SNR/HFD 按 16 位域计算。"
+                                textSize = 10f
+                                setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
+                                setPadding(0, dp(2), 0, 0)
+                            })
+                        }
                     })
                 })
                 .setPositiveButton("立即生效") { _, _ ->
@@ -2232,13 +2270,31 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     prefs.astroGain = g
                     FrameHub.configureGap(ms)
                     FrameHub.expectedFrameGapMs = ms
+                    val oldBit = prefs.guideBitDepth
+                    // RadioGroup 第一个子项是 8bit，第二个是 12bit；默认选中的是 8bit
+                    val wantBit = if (bitGroup != null) {
+                        val second = bitGroup.getChildAt(1) as? android.widget.RadioButton
+                        if (second != null && bitGroup.checkedRadioButtonId == second.id) 12 else 8
+                    } else oldBit
+                    prefs.guideBitDepth = wantBit
+                    if (wantBit != oldBit && useAstroCam && astroCaps.vendor == AstroVendor.TOUPTEK) {
+                        val dev = astroCam?.currentDevice
+                        val cand = if (dev != null) {
+                            AstroDeviceCandidate(dev, AstroVendor.TOUPTEK, dev.vendorId, dev.productId, astroCaps.modelName)
+                        } else null
+                        appendLog("天文相机位深切换为 ${wantBit}bit，正在重连相机…")
+                        toast("位深已改为 ${wantBit}bit，正在重连相机…")
+                        disconnectGuideCamera()
+                        if (cand != null) openAstroCamera(cand)
+                        return@setPositiveButton
+                    }
                     lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                         astroCam?.updateExposureMs(ms)
                         astroCam?.updateGain(g)
                     }
                     refreshExpoChip()
                     updateGuideInfo()
-                    appendLog("天文相机参数更新：曝光 %.2f 秒，增益 $g".format(sec))
+                    appendLog("天文相机参数更新：曝光 %.2f 秒，增益 $g，位深 ${wantBit}bit".format(sec))
                 }
                 .setNegativeButton("取消", null)
                 .showWithMountStop()

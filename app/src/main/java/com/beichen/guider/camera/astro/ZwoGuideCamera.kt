@@ -71,7 +71,7 @@ class ZwoGuideCamera : AstroGuideCamera {
     private var activeImgType: Int = ASIConstants.ASI_IMG_TYPE.ASI_IMG_RAW8
 
     /** 首次启动/硬停采后重启共用的回调与代次（见 [launchWorker]） */
-    private var frameSink: ((ByteArray, Int, Int, Double) -> Unit)? = null
+    private var frameSink: ((ByteArray, Int, Int, Double, ShortArray?, Int) -> Unit)? = null
     private var errorSink: ((String) -> Unit)? = null
 
     @Volatile
@@ -168,7 +168,7 @@ class ZwoGuideCamera : AstroGuideCamera {
         exposureUs: Long,
         gain: Int,
         bin: Int,
-        onFrame: (luma: ByteArray, width: Int, height: Int, lsbScale: Double) -> Unit,
+        onFrame: (luma: ByteArray, width: Int, height: Int, lsbScale: Double, wide: ShortArray?, wideBits: Int) -> Unit,
         onError: (String) -> Unit,
     ): Boolean {
         val cam = camera
@@ -257,7 +257,7 @@ class ZwoGuideCamera : AstroGuideCamera {
                         // 若彩色相机已走 MONO_BIN 硬件合并则无需再降采样，否则 2x2 消拜耳纹
                         val conv = AstroFrameConverter.raw8ToLuma(copyBuf, activeRoiW, activeRoiH, isColor = needBayerMerge)
                         if (active() && conv.width > 0 && conv.height > 0) {
-                            onFrame(conv.luma, conv.width, conv.height, conv.lsbScale)
+                            onFrame(conv.luma, conv.width, conv.height, conv.lsbScale, null, 0)
                         }
                     }
                     ASIConstants.ASI_ERROR_CODE.ASI_ERROR_TIMEOUT -> {

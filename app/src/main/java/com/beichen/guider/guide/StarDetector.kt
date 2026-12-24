@@ -107,6 +107,13 @@ class StarDetector {
         /** 8 位输出里 ≥ 这个值视为被削平的饱和像素（平台） */
         private const val SAT_LEVEL = 250
 
+        /**
+         * 12/16 位输出（统一换算到 16 位域，满量程 65535）里 ≥ 这个值才走饱和平台路径。
+         * 12bit 传感器左对齐到 16 位时满阱是 65520（raw12=4095）；64000 ≈ raw12 4000（97.7% 满阱），
+         * 避免把只是比较亮的未饱和星提前拉进饱和平台算法（未饱和星必须走 PHD2 标准路径）。
+         */
+        private const val SAT_LEVEL_WIDE = 64000
+
         /** 饱和平台的搜索上限：像素数与半径，防止整片过曝（月亮、强反光）把检星拖死 */
         private const val BLOB_MAX_PX = 6000
         private const val BLOB_MAX_R = 48.0
@@ -138,6 +145,10 @@ class StarDetector {
         // 同一颗星在 1920×1080 上占的像素是 3 倍宽，HFD 也是 3 倍 —— 不折算的话上限 10 会把
         // 大分辨率下的星全部砍掉，表现就是「分辨率越大越找不到星」。
         val hfdRef = hfdRefOf(frame.width, frame.height)
+        val wide = frame.wide
+        if (wide != null && wide.size >= frame.width * frame.height) {
+            return detectWide(frame, wide, b, hfdRef, maxStars, roiX, roiY, roiW, roiH)
+        }
         if (b == 1) {
             return detectCore(frame.data, frame.lsbScale, frame.width, frame.height,
                 maxStars, roiX, roiY, roiW, roiH, 1, hfdRef)
@@ -182,6 +193,56 @@ class StarDetector {
         return stars.map { it.copy(x = (it.x + 0.5) * b - 0.5, y = (it.y + 0.5) * b - 0.5) }
     }
 
+    /**
+     * 12/14/16 位宽帧（[FrameHub.Frame.wide]，值已换算到 16 位域）检星。
+     * 不做软件 bin 时直接把 16 位亮度交给与 8 位相同的 PHD2 流程，只是不做 /256 量化，
+     * 阈值/背景/质心/HFD/SNR 全部按 16 位原始 ADU 计算（lsbScale = 1）。
+     */
+    private fun detectWide(
+        frame: FrameHub.Frame,
+        wide: ShortArray,
+        b: Int,
+        hfdRef: Double,
+        maxStars: Int,
+        roiX: Int, roiY: Int, roiW: Int, roiH: Int,
+    ): List<Star> {
+        val w = frame.width
+        val h = frame.height
+        if (w < 32 || h < 32) return emptyList()
+        if (b == 1) {
+            val luma = IntArray(w * h) { wide[it].toInt() and 0xFFFF }
+            return detectLuma(luma, isWide = true, lsbScale = 1.0, w = w, h = h,
+                maxStars = maxStars, roiX = roiX, roiY = roiY, roiW = roiW, roiH = roiH,
+                binPx = 1, hfdRef = hfdRef)
+        }
+        val bw = w / b
+        val bh = h / b
+        if (bw < 32 || bh < 32) return emptyList()
+        val luma = IntArray(bw * bh)
+        for (by in 0 until bh) {
+            val y0 = by * b
+            for (bx in 0 until bw) {
+                var sum = 0
+                val x0 = bx * b
+                for (yy in y0 until y0 + b) {
+                    val row = yy * w
+                    for (xx in x0 until x0 + b) {
+                        sum += wide[row + xx].toInt() and 0xFFFF
+                    }
+                }
+                luma[by * bw + bx] = (sum + (b * b) / 2) / (b * b)
+            }
+        }
+        val rbX = if (roiW <= 0 || roiH <= 0) 0 else roiX / b
+        val rbY = if (roiW <= 0 || roiH <= 0) 0 else roiY / b
+        val rbW = if (roiW <= 0 || roiH <= 0) -1 else max(1, roiW / b)
+        val rbH = if (roiW <= 0 || roiH <= 0) -1 else max(1, roiH / b)
+        val stars = detectLuma(luma, isWide = true, lsbScale = 1.0, w = bw, h = bh,
+            maxStars = maxStars, roiX = rbX, roiY = rbY, roiW = rbW, roiH = rbH,
+            binPx = b, hfdRef = hfdRef)
+        return stars.map { it.copy(x = (it.x + 0.5) * b - 0.5, y = (it.y + 0.5) * b - 0.5) }
+    }
+
     private fun detectCore(
         data: ByteArray,
         lsbScale: Double,
@@ -196,17 +257,35 @@ class StarDetector {
         hfdRef: Double,
     ): List<Star> {
         if (w < 32 || h < 32) return emptyList()
-
-        // 复用缓冲区：1920×1080 一帧就要 8MB 的 IntArray，按秒级节奏反复 new 会让 GC 抖
         val total = w * h
-        if (lumaBuf.size < total) lumaBuf = IntArray(total)
-        if (smoothBuf.size < total) smoothBuf = IntArray(total)
-        val luma = lumaBuf
-        val smooth = smoothBuf
-
         val n = minOf(total, data.size)
+        // 复用缓冲区：1920×1080 一帧就要 8MB 的 IntArray，按秒级节奏反复 new 会让 GC 抖
+        if (lumaBuf.size < total) lumaBuf = IntArray(total)
+        val luma = lumaBuf
         for (i in 0 until n) luma[i] = data[i].toInt() and 0xFF
         for (i in n until total) luma[i] = 0
+        return detectLuma(luma, isWide = false, lsbScale = lsbScale, w = w, h = h,
+            maxStars = maxStars, roiX = roiX, roiY = roiY, roiW = roiW, roiH = roiH,
+            binPx = binPx, hfdRef = hfdRef)
+    }
+
+    private fun detectLuma(
+        luma: IntArray,
+        isWide: Boolean,
+        lsbScale: Double,
+        w: Int,
+        h: Int,
+        maxStars: Int,
+        roiX: Int,
+        roiY: Int,
+        roiW: Int,
+        roiH: Int,
+        binPx: Int,
+        hfdRef: Double,
+    ): List<Star> {
+        val total = w * h
+        if (smoothBuf.size < total) smoothBuf = IntArray(total)
+        val smooth = smoothBuf
 
         // ---- 检星窗口（离边界留 1px 给 3×3 平滑，另留按分辨率折算后的背景环）----
         val margin = ceil(BG_OUTER * (hfdRef / binPx)).toInt() + 1
@@ -219,20 +298,25 @@ class StarDetector {
         if (wx1 <= wx0 || wy1 <= wy0) return emptyList()
 
         val area = (wx1 - wx0 + 1) * (wy1 - wy0 + 1)
-        val hist = IntArray(256)
+        // 粗筛用直方图：8 位 256 格；12/16 位压到 4096 格（>>4）再乘回 16，够定粗筛门槛。
+        val histShift = if (isWide) 4 else 0
+        val histBins = if (isWide) 4096 else 256
+        val hist = IntArray(histBins)
         for (y in wy0..wy1) {
             val row = y * w
-            for (x in wx0..wx1) hist[luma[row + x]]++
+            for (x in wx0..wx1) hist[luma[row + x] ushr histShift]++
         }
 
-        val bg = percentile(hist, area, 0.5)
-        val p16 = percentile(hist, area, 0.16)
+        val quantScale = if (isWide) 16.0 else 1.0
+        val bg = percentile(hist, area, 0.5) * quantScale
+        val p16 = percentile(hist, area, 0.16) * quantScale
         // σ 只用「下半边」估（p50-p16，高斯下正好 1σ）。星点只会把高端抬起来：
         // 密星场里星点像素占得越多，p84 被抬得越狠，σ 就估得越大、门槛跟着变高。
         // 用 p50-p16 就与星点占多少像素无关，门槛只反映真实天空噪声。
-        val sigma = max(1.0, bg - p16)
+        val sigma = max(if (isWide) 16.0 else 1.0, bg - p16)
+        val minPeakScaled = if (minPeak > 0) minPeak.toDouble() * (if (isWide) 256.0 else 1.0) else 0.0
         val coarseThreshold =
-            if (minPeak > 0) max(minPeak.toDouble(), bg + thresholdSigma * sigma)
+            if (minPeak > 0) max(minPeakScaled, bg + thresholdSigma * sigma)
             else bg + thresholdSigma * sigma
 
         // ---- 峰值：PHD2 star.cpp:202-214 的 3×3 平滑（中心 4、边 2、角 1，÷16）----
@@ -306,7 +390,8 @@ class StarDetector {
             }
             if (near) continue
             tested.add(idx)
-            val st = findStar(luma, w, h, px, py, lsbScale, binPx, geo, bg, sigma) ?: continue
+            val st = findStar(luma, w, h, px, py, lsbScale, binPx, geo, bg, sigma,
+                globalNbg = area.toDouble(), wide = isWide) ?: continue
             if (st.mass < minMass) continue
             if (st.snr < lowSnr) continue
             if (st.snr < minSnr) continue
@@ -347,12 +432,40 @@ class StarDetector {
         val h = frame.height
         if (w < 32 || h < 32) return null
 
+        val b = bin.coerceIn(1, 4)
+        val wide = frame.wide
+        if (wide != null && wide.size >= w * h) {
+            if (b == 1) {
+                val luma = IntArray(w * h) { wide[it].toInt() and 0xFFFF }
+                return measureLuma(luma, isWide = true, w = w, h = h, x = x, y = y,
+                    lsbScale = 1.0, binPx = 1, geoScale = hfdRefOf(w, h))
+            }
+            val bw = w / b
+            val bh = h / b
+            if (bw < 32 || bh < 32) return null
+            val luma = IntArray(bw * bh)
+            for (by in 0 until bh) {
+                val y0 = by * b
+                for (bx in 0 until bw) {
+                    var sum = 0
+                    val x0 = bx * b
+                    for (yy in y0 until y0 + b) {
+                        val row = yy * w
+                        for (xx in x0 until x0 + b) sum += wide[row + xx].toInt() and 0xFFFF
+                    }
+                    luma[by * bw + bx] = (sum + (b * b) / 2) / (b * b)
+                }
+            }
+            val st = measureLuma(luma, isWide = true, w = bw, h = bh, x = x / b, y = y / b,
+                lsbScale = 1.0, binPx = b, geoScale = hfdRefOf(w, h) / b) ?: return null
+            return st.copy(x = (st.x + 0.5) * b - 0.5, y = (st.y + 0.5) * b - 0.5)
+        }
+
         val total = w * h
         val luma = IntArray(total)
         val n = minOf(total, frame.data.size)
         for (i in 0 until n) luma[i] = frame.data[i].toInt() and 0xFF
 
-        val b = bin.coerceIn(1, 4)
         if (b > 1) {
             // 合并模式下按格坐标找峰，结果再换回原帧坐标
             val bw = w / b
@@ -377,41 +490,24 @@ class StarDetector {
                         dst[by * bw + bx] = (if (cnt > 0) (sum + cnt / 2) / cnt else 0).toByte()
                     }
                 }
-                val st = measureCore(dst, bw, bh, x / b, y / b, frame.lsbScale, b, hfdRefOf(w, h) / b)
+                val lumaBin = IntArray(bw * bh)
+                for (i in 0 until bw * bh) lumaBin[i] = dst[i].toInt() and 0xFF
+                val st = measureLuma(lumaBin, isWide = false, w = bw, h = bh, x = x / b, y = y / b,
+                    lsbScale = frame.lsbScale, binPx = b, geoScale = hfdRefOf(w, h) / b)
                 if (st != null) return st.copy(x = (st.x + 0.5) * b - 0.5, y = (st.y + 0.5) * b - 0.5)
                 return null
             }
         }
-        val cx = x.toInt().coerceIn(SEED_RADIUS + 1, w - SEED_RADIUS - 2)
-        val cy = y.toInt().coerceIn(SEED_RADIUS + 1, h - SEED_RADIUS - 2)
-
-        var bestX = cx
-        var bestY = cy
-        var bestVal = -1
-        for (yy in (cy - SEED_RADIUS)..(cy + SEED_RADIUS)) {
-            val row = yy * w
-            for (xx in (cx - SEED_RADIUS)..(cx + SEED_RADIUS)) {
-                val v = luma[row + xx]
-                if (v > bestVal) {
-                    bestVal = v
-                    bestX = xx
-                    bestY = yy
-                }
-            }
-        }
-        // 整帧背景兜底：饱和亮星把局部背景环占满时，findStar 用整帧 p50/σ 当背景
-        val gs = globalBgSigma(luma, total)
-        return findStar(luma, w, h, bestX, bestY, frame.lsbScale, 1, hfdRefOf(w, h), gs[0], gs[1])
+        return measureLuma(luma, isWide = false, w = w, h = h, x = x, y = y,
+            lsbScale = frame.lsbScale, binPx = 1, geoScale = hfdRefOf(w, h))
     }
 
-    /** [measureAt] 的实际实现：在 8 位灰度缓冲里找落点附近的亮度峰，走完整套 findStar */
-    private fun measureCore(
-        data: ByteArray, w: Int, h: Int, x: Double, y: Double,
-        lsbScale: Double, binPx: Int, geoScale: Double = 1.0,
+    /** [measureAt] 的实际实现：在给定亮度缓冲（8 位或 16 位域）里找落点附近的亮度峰，走完整套 findStar */
+    private fun measureLuma(
+        luma: IntArray, isWide: Boolean, w: Int, h: Int, x: Double, y: Double,
+        lsbScale: Double, binPx: Int, geoScale: Double,
     ): Star? {
-        val luma = IntArray(w * h)
-        val n = minOf(w * h, data.size)
-        for (i in 0 until n) luma[i] = data[i].toInt() and 0xFF
+        if (w < 32 || h < 32) return null
         val cx = x.toInt().coerceIn(SEED_RADIUS + 1, w - SEED_RADIUS - 2)
         val cy = y.toInt().coerceIn(SEED_RADIUS + 1, h - SEED_RADIUS - 2)
         var bestX = cx
@@ -424,36 +520,41 @@ class StarDetector {
                 if (v > bestVal) { bestVal = v; bestX = xx; bestY = yy }
             }
         }
-        val gs = globalBgSigma(luma, w * h)
-        return findStar(luma, w, h, bestX, bestY, lsbScale, binPx, geoScale, gs[0], gs[1])
+        // 整帧背景兜底：饱和亮星把局部背景环占满时，findStar 用整帧 p50/σ 当背景
+        val gs = globalBgSigma(luma, w * h, isWide)
+        return findStar(luma, w, h, bestX, bestY, lsbScale, binPx, geoScale,
+            gs[0], gs[1], globalNbg = gs[2], wide = isWide)
     }
 
     /**
      * 整帧背景与噪声（p50 与 p50−p16，与 detectCore 同口径；大帧抽样到约 26 万像素控制开销）。
-     * @return [bg, sigma]
+     * @return [bg, sigma, nbg]：nbg 为实际采样像素数（饱和平台兜底时给 SNR 公式的 1/nbg 项用）
      */
-    private fun globalBgSigma(luma: IntArray, count: Int): DoubleArray {
+    private fun globalBgSigma(luma: IntArray, count: Int, isWide: Boolean): DoubleArray {
         val n = minOf(count, luma.size)
-        if (n <= 0) return doubleArrayOf(0.0, 1.0)
+        if (n <= 0) return doubleArrayOf(0.0, 1.0, 1.0)
         val step = if (n > 262_144) n / 262_144 else 1
-        val hist = IntArray(256)
+        val histShift = if (isWide) 4 else 0
+        val hist = IntArray(if (isWide) 4096 else 256)
         var total = 0
         var i = 0
         while (i < n) {
-            hist[luma[i].coerceIn(0, 255)]++
+            hist[(luma[i] and 0xFFFF) ushr histShift]++
             total++
             i += step
         }
-        val bg = percentile(hist, total, 0.5)
-        val p16 = percentile(hist, total, 0.16)
-        return doubleArrayOf(bg, max(1.0, bg - p16))
+        val q = if (isWide) 16.0 else 1.0
+        val bg = percentile(hist, total, 0.5) * q
+        val p16 = percentile(hist, total, 0.16) * q
+        val sigma = max(if (isWide) 16.0 else 1.0, bg - p16)
+        return doubleArrayOf(bg, sigma, total.toDouble())
     }
 
     private class RingBg(val mean: Double, val sigma2: Double, val sigma: Double, val n: Int)
 
     /**
      * 环形窗口背景估计（PHD2 star.cpp:248-297）：以 (cx, cy) 为中心，环内半径 bgIn、环外 bgOut，
-     * 最多 9 轮，第一轮之后剔除 ±2σ 离群点。返回 null 表示环内有效像素不足 10 个。
+     * 最多 9 轮，第一轮之后剔除 ±2σ 离群点。返回 null 表示第一轮就找不到足够背景像素。
      */
     private fun ringBackground(
         luma: IntArray, w: Int, h: Int, cx: Int, cy: Int, bgIn: Double, bgOut: Double,
@@ -461,22 +562,22 @@ class StarDetector {
         val bgIn2 = bgIn * bgIn
         val bgOut2 = bgOut * bgOut
         val outI = ceil(bgOut).toInt()
-        val x0 = max(outI, minOf(cx - outI, w - outI - 1))
-        val y0 = max(outI, minOf(cy - outI, h - outI - 1))
+        // PHD2 是直接把窗口裁到图像边界内（不整体平移窗口）
+        val x0 = max(0, cx - outI)
+        val y0 = max(0, cy - outI)
         val x1 = minOf(cx + outI, w - 1)
         val y1 = minOf(cy + outI, h - 1)
-        if (x1 <= x0 || y1 <= y0) return null
+        if (x1 < x0 || y1 < y0) return null
 
         var meanBg = 0.0
         var sigma2Bg = 0.0
         var sigmaBg = 0.0
         var nbg = 0
-        var prevMean = 0.0
         for (iter in 0 until 9) {
             var sum = 0.0
             var a = 0.0
             var q = 0.0
-            nbg = 0
+            var pass = 0
             for (y in y0..y1) {
                 val row = y * w
                 val dy = y - cy
@@ -488,18 +589,24 @@ class StarDetector {
                     val v = luma[row + x].toDouble()
                     if (iter > 0 && (v < meanBg - 2.0 * sigmaBg || v > meanBg + 2.0 * sigmaBg)) continue
                     sum += v
-                    nbg++
-                    val k = nbg.toDouble()
+                    pass++
+                    val k = pass.toDouble()
                     val a0 = a
                     a += (v - a) / k
                     q += (v - a0) * (v - a)
                 }
             }
-            if (nbg < 10) return null
-            prevMean = meanBg
-            meanBg = sum / nbg
-            sigma2Bg = if (nbg > 1) q / (nbg - 1) else 0.0
+            // PHD2：nbg < 10 只可能出现在第一轮之后，break 保留上一轮均值/方差
+            if (pass < 10) {
+                if (iter == 0) return null
+                nbg = pass
+                break
+            }
+            val prevMean = meanBg
+            meanBg = sum / pass.toDouble()
+            sigma2Bg = q / (pass - 1).toDouble()
             sigmaBg = sqrt(max(0.0, sigma2Bg))
+            nbg = pass
             if (iter > 0 && abs(meanBg - prevMean) < 0.5) break
         }
         return RingBg(meanBg, sigma2Bg, sigmaBg, nbg)
@@ -515,8 +622,9 @@ class StarDetector {
     private fun findSaturatedStar(
         luma: IntArray, w: Int, h: Int, peakX: Int, peakY: Int,
         lsbScale: Double, binPx: Int, geoScale: Double,
-        globalBg: Double, globalSigma: Double,
+        globalBg: Double, globalSigma: Double, globalNbg: Double, wide: Boolean,
     ): Star? {
+        val satLevel = if (wide) SAT_LEVEL_WIDE else SAT_LEVEL
         val total = w * h
         if (peakX < 0 || peakY < 0 || peakX >= w || peakY >= h) return null
         if (blobMark.size < total) blobMark = IntArray(total)
@@ -548,7 +656,7 @@ class StarDetector {
                 if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue
                 val nidx = ny * w + nx
                 if (mark[nidx] == stamp) continue
-                if (luma[nidx] < SAT_LEVEL) continue
+                if (luma[nidx] < satLevel) continue
                 val ddx = nx - peakX
                 val ddy = ny - peakY
                 if (ddx * ddx + ddy * ddy > maxR2) continue
@@ -577,16 +685,21 @@ class StarDetector {
         val ring = ringBackground(luma, w, h, bx.toInt(), by.toInt(), bgIn, bgOut)
         val bgMean: Double
         val bgSigma: Double
-        if (ring != null && ring.mean < SAT_LEVEL - 5) {
+        val bgNbg: Double
+        val ringLimit = satLevel - (if (wide) 1000.0 else 5.0)
+        if (ring != null && ring.mean < ringLimit && ring.n > 0) {
             bgMean = ring.mean
             bgSigma = ring.sigma.coerceAtLeast(1.0)
+            bgNbg = ring.n.toDouble()
         } else if (globalBg >= 0.0) {
             bgMean = globalBg
             bgSigma = globalSigma.coerceAtLeast(1.0)
+            bgNbg = globalNbg
         } else {
             return null
         }
-        val threshold = bgMean + 3.0 * bgSigma
+        // PHD2 star.cpp:316：thresh = (unsigned short)(mean_bg + 3.0 * sigma_bg + 0.5)
+        val threshold = (bgMean + 3.0 * bgSigma + 0.5).toInt().coerceAtMost(65535)
 
         // ---- 3) 以平台中心放大光圈，一次方加权求质心 / HFD ----
         val apR = maxOf(APERTURE * geoScale, blobR + 3.0 * geo).coerceIn(4.0, 40.0)
@@ -614,7 +727,7 @@ class StarDetector {
                 if (dx * dx + dy2 > apR2) continue
                 val raw = luma[row + x]
                 if (raw > mx) mx = raw
-                if (raw.toDouble() < threshold) continue
+                if (raw < threshold) continue
                 val d = raw - bgMean
                 cx += dx * d
                 cy += dy * d
@@ -633,7 +746,9 @@ class StarDetector {
         val s = if (lsbScale > 0.0) lsbScale else 1.0
         val massRaw = mass * s * binPx * binPx
         val sigma2Raw = bgSigma * bgSigma * s * s
-        val snrDen = massRaw / gain + sigma2Raw * count.toDouble() * (1.0 + 1.0 / count.toDouble())
+        // PHD2 star.cpp:365：分母是 sigma2_bg * n * (1 + 1/nbg)，nbg 是背景环像素数（不是 n）
+        val nbg = bgNbg.coerceAtLeast(1.0)
+        val snrDen = massRaw / gain + sigma2Raw * count.toDouble() * (1.0 + 1.0 / nbg)
         val snr = if (snrDen > 0) massRaw / sqrt(snrDen) else 0.0
         return Star(px, py, snr, mx, hfd = hfd, mass = massRaw, saturated = true)
     }
@@ -662,11 +777,13 @@ class StarDetector {
         luma: IntArray, w: Int, h: Int, peakX: Int, peakY: Int,
         lsbScale: Double = 256.0, binPx: Int = 1, geoScale: Double = 1.0,
         globalBg: Double = -1.0, globalSigma: Double = 1.0,
+        globalNbg: Double = 100.0, wide: Boolean = false,
     ): Star? {
         if (peakX < 0 || peakY < 0 || peakX >= w || peakY >= h) return null
-        if (luma[peakY * w + peakX] >= SAT_LEVEL) {
-            findSaturatedStar(luma, w, h, peakX, peakY, lsbScale, binPx, geoScale, globalBg, globalSigma)
-                ?.let { return it }
+        val satLevel = if (wide) SAT_LEVEL_WIDE else SAT_LEVEL
+        if (luma[peakY * w + peakX] >= satLevel) {
+            findSaturatedStar(luma, w, h, peakX, peakY, lsbScale, binPx, geoScale,
+                globalBg, globalSigma, globalNbg, wide)?.let { return it }
             // 饱和测量也失败（例如平台贴边/整片过曝）时继续下面的常规路径，尽量给出结果
         }
 
@@ -682,8 +799,8 @@ class StarDetector {
         val sigmaBg = ring.sigma
         val sigma2Bg = ring.sigma2
 
-        // star.cpp:316 阈值 = 背景均值 + 3σ
-        val threshold = meanBg + 3.0 * sigmaBg
+        // star.cpp:316 阈值 = (unsigned short)(背景均值 + 3σ + 0.5)，按整数阈值比较
+        val threshold = (meanBg + 3.0 * sigmaBg + 0.5).toInt().coerceAtMost(65535)
 
         // ---- 圆光圈内一次方加权质心：star.cpp:320-357 ----
         val apI = ceil(aperture).toInt()
@@ -712,7 +829,7 @@ class StarDetector {
                 else if (raw > max3[1]) { max3[2] = max3[1]; max3[1] = raw }
                 else if (raw > max3[2]) { max3[2] = raw }
 
-                if (raw.toDouble() < threshold) continue
+                if (raw < threshold) continue
                 val d = raw.toDouble() - meanBg
                 cx += dx.toDouble() * d
                 cy += dy.toDouble() * d
@@ -734,11 +851,14 @@ class StarDetector {
         // 合并格的平均值代表 bin×bin 个原像素的平均，总光量要乘回 bin² 才是原帧口径
         val massRaw = mass * s * binPx * binPx
         val sigma2Raw = sigma2Bg * s * s
-        val snrDen = massRaw / gain + sigma2Raw * count.toDouble() * (1.0 + 1.0 / count.toDouble())
+        // star.cpp:365：SNR = mass / sqrt(mass/gain + sigma2_bg * n * (1 + 1/nbg))
+        // 注意分母第二项是 nbg（背景环像素数），不是 n（光圈内超阈值像素数）
+        val nbg = ring.n.coerceAtLeast(1).toDouble()
+        val snrDen = massRaw / gain + sigma2Raw * count.toDouble() * (1.0 + 1.0 / nbg)
         var snr = if (snrDen > 0) massRaw / sqrt(snrDen) else 0.0
 
-        // star.cpp:372-377：平滑峰值都不到阈值，却算出一堆像素超阈值 → 假星
-        val smoothedPeak = smoothPeakOf(luma, w, h, peakX, peakY) / 16.0
+        // star.cpp:372-377：平滑峰值（整数 /16）都不到阈值，却算出一堆像素超阈值 → 假星
+        val smoothedPeak = smoothPeakOf(luma, w, h, peakX, peakY) / 16
         if (smoothedPeak <= threshold && snr >= lowSnr) snr = lowSnr - 0.1
 
         val px = peakX + cx / mass
@@ -748,10 +868,14 @@ class StarDetector {
         // 合并模式下 hfr 算的是「合并格」为单位的半径，乘回 bin 才是原帧像素口径
         val hfd = 2.0 * hfr(radii, px, py, mass) * binPx
 
-        // star.cpp:430-446：8 位相机用「top3 贴平」判饱和（16 位相机是另一种比例）
+        // star.cpp:430-446：8 位相机用「top3 贴平」1/191；>=12 位相机用 32/65535
         val mx = max3[0]
-        val d3 = max3[0] - max3[2]
-        val saturated = mx >= 250 || d3 * 191 < mx
+        val d3 = (max3[0] - max3[2]).toLong()
+        val saturated = if (wide) {
+            d3 * 65535L < 32L * mx.toLong()
+        } else {
+            mx >= 250 || d3 * 191L < mx.toLong()
+        }
 
         // mass 折算成原始 ADU（×256），和 PHD2 日志里的 Mass 同量纲；minMass=10 也就恢复成
         // star.cpp:379 的原意（10 个原始 ADU，而不是 10 个 8 位 LSB = 2560 原始 ADU）
@@ -820,7 +944,7 @@ class StarDetector {
     private fun percentile(hist: IntArray, total: Int, p: Double): Double {
         val target = (total * p).toInt()
         var acc = 0
-        for (v in 0 until 256) {
+        for (v in hist.indices) {
             acc += hist[v]
             if (acc >= target) return v.toDouble()
         }

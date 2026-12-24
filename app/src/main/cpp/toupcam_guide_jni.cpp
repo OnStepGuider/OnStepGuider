@@ -182,8 +182,8 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeQueryCaps(
     jobject /*thiz*/,
     jlong ptr
 ) {
-    // [width, height, isColor(0/1), pixelSizeNmX, minExpUs, maxExpUs, minGain, maxGain]
-    jint out[8] = {0, 0, 0, 3750, 1000, 5000000, 100, 1000};
+    // [width, height, isColor(0/1), pixelSizeNmX, minExpUs, maxExpUs, minGain, maxGain, rawBits, supportsWide]
+    jint out[10] = {0, 0, 0, 3750, 1000, 5000000, 100, 1000, 12, 0};
     auto* sess = fromPtr(ptr);
     if (sess && sess->handle) {
         int w = 0, h = 0;
@@ -211,11 +211,26 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeQueryCaps(
             out[6] = static_cast<jint>(minG);
             out[7] = static_cast<jint>(maxG);
         }
+
+        // 相机识别：型号能力标志里的最大原始位深；单色相机支持 Grey16 宽帧采集（12bit/16bit）
+        const ToupcamModelV2* model = Toupcam_query_Model(sess->handle);
+        const unsigned long long flag = model ? model->flag : 0ULL;
+        int rawBits = 0;
+        if (flag & TOUPCAM_FLAG_RAW16) rawBits = 16;
+        else if (flag & TOUPCAM_FLAG_RAW14) rawBits = 14;
+        else if (flag & TOUPCAM_FLAG_RAW12) rawBits = 12;
+        else if (flag & TOUPCAM_FLAG_RAW10) rawBits = 10;
+        else if (flag & TOUPCAM_FLAG_RAW12PACK) rawBits = 12;
+        else if (flag & TOUPCAM_FLAG_RAW10PACK) rawBits = 10;
+        else if (flag & TOUPCAM_FLAG_RAW14PACK) rawBits = 14;
+        if (rawBits <= 0) rawBits = 12;
+        out[8] = rawBits;
+        out[9] = sess->mono ? 1 : 0;
     }
 
-    jintArray arr = env->NewIntArray(8);
+    jintArray arr = env->NewIntArray(10);
     if (arr) {
-        env->SetIntArrayRegion(arr, 0, 8, out);
+        env->SetIntArrayRegion(arr, 0, 10, out);
     }
     return arr;
 }
@@ -238,9 +253,10 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeGetPipelineInfo(
     std::snprintf(
         buf,
         sizeof(buf),
-        "raw=%d rgb=%d linear=%d curve=%d trigger=%d binning=%d noframe=%d nopacket=%d blauto=%d zero=%d awb=%d bl=%d supportsTrigger=%d",
+        "raw=%d rgb=%d bitdepth=%d linear=%d curve=%d trigger=%d binning=%d noframe=%d nopacket=%d blauto=%d zero=%d awb=%d bl=%d supportsTrigger=%d",
         readOpt(TOUPCAM_OPTION_RAW),
         readOpt(TOUPCAM_OPTION_RGB),
+        readOpt(TOUPCAM_OPTION_BITDEPTH),
         readOpt(TOUPCAM_OPTION_LINEAR),
         readOpt(TOUPCAM_OPTION_CURVE),
         readOpt(TOUPCAM_OPTION_TRIGGER),
@@ -332,6 +348,95 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeStartPull(
     sess->triggerFailed = false;
     const HRESULT hr = Toupcam_StartPullModeWithCallback(sess->handle, onCameraEvent, sess);
     return SUCCEEDED(hr) ? JNI_TRUE : JNI_FALSE;
+}
+
+/**
+ * 设置采集位深：bits > 8 时切到 16 位 Grey 输出（单色相机 RGB=4 Grey16，BITDEPTH=1），
+ * 12bit 传感器在 16 位容器里是左对齐的（raw12 << 4）。必须在 StartPull 之前调用；
+ * 读回不一致则还原为 8 位 Grey8 并返回 false。
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeSetBitDepth(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong ptr,
+    jint bits
+) {
+    auto* sess = fromPtr(ptr);
+    if (!sess || !sess->handle) return JNI_FALSE;
+    const bool wantWide = bits > 8;
+    if (wantWide && !sess->mono) {
+        __android_log_print(ANDROID_LOG_WARN, kTag, "SetBitDepth(%d): color camera not supported, keep 8-bit", bits);
+        return JNI_FALSE;
+    }
+    const int wantDepth = wantWide ? 1 : 0;
+    const int wantRgb = wantWide ? 4 : (sess->mono ? 3 : 0);
+    const HRESULT hr1 = Toupcam_put_Option(sess->handle, TOUPCAM_OPTION_BITDEPTH, wantDepth);
+    const HRESULT hr2 = Toupcam_put_Option(sess->handle, TOUPCAM_OPTION_RGB, wantRgb);
+    int gotDepth = -1, gotRgb = -1;
+    Toupcam_get_Option(sess->handle, TOUPCAM_OPTION_BITDEPTH, &gotDepth);
+    Toupcam_get_Option(sess->handle, TOUPCAM_OPTION_RGB, &gotRgb);
+    const bool ok = SUCCEEDED(hr1) && SUCCEEDED(hr2) && gotDepth == wantDepth && gotRgb == wantRgb;
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kTag,
+        "SetBitDepth(%d -> bitdepth=%d rgb=%d) hr=0x%08X/0x%08X readback=%d/%d ok=%d",
+        bits, wantDepth, wantRgb, static_cast<unsigned>(hr1), static_cast<unsigned>(hr2),
+        gotDepth, gotRgb, ok ? 1 : 0
+    );
+    if (!ok) {
+        // 还原 8 位管线，保证仍能出图
+        Toupcam_put_Option(sess->handle, TOUPCAM_OPTION_BITDEPTH, 0);
+        Toupcam_put_Option(sess->handle, TOUPCAM_OPTION_RGB, sess->mono ? 3 : 0);
+    }
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+/** 16 位 Grey 取一帧（ToupTek Grey16，小端 u16）；outBuf 容量需 ≥ width*height*2，返回字节数 */
+JNIEXPORT jint JNICALL
+Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeWaitGrey16(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong ptr,
+    jint waitMs,
+    jbyteArray outBuf,
+    jintArray outDim
+) {
+    auto* sess = fromPtr(ptr);
+    if (!sess || !sess->handle || !outBuf || !outDim) return -1;
+
+    const jsize cap = env->GetArrayLength(outBuf);
+    if (sess->disconnected) return kResultDisconnected;
+    if (cap <= 0 || sess->width <= 0 || sess->height <= 0 ||
+        static_cast<int64_t>(sess->width) * sess->height * 2 > cap) return -2;
+    if (sess->pixels.size() != static_cast<size_t>(cap)) sess->pixels.resize(cap);
+    ToupcamFrameInfoV4 info{};
+    const HRESULT hr = Toupcam_WaitImageV4(
+        sess->handle,
+        static_cast<unsigned>(waitMs > 0 ? waitMs : 100),
+        sess->pixels.data(),
+        0,
+        16,
+        -1,
+        &info
+    );
+    if (sess->disconnected) return kResultDisconnected;
+    if (sess->triggerFailed.exchange(false)) return kResultTriggerFailed;
+    if (sess->streamError.exchange(false)) return E_FAIL;
+    if (hr == E_PENDING || hr == E_TIMEOUT) return 0;
+    if (FAILED(hr)) return hr;
+
+    const int fw = static_cast<int>(info.v3.width);
+    const int fh = static_cast<int>(info.v3.height);
+    if (fw <= 0 || fh <= 0 || static_cast<int64_t>(fw) * fh * 2 > cap) {
+        return -3;
+    }
+    const int bytes = fw * fh * 2;
+
+    env->SetByteArrayRegion(outBuf, 0, bytes, reinterpret_cast<const jbyte*>(sess->pixels.data()));
+    jint dims[2] = {fw, fh};
+    env->SetIntArrayRegion(outDim, 0, 2, dims);
+    return bytes;
 }
 
 JNIEXPORT jint JNICALL

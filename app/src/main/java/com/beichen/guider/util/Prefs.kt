@@ -187,6 +187,14 @@ class Prefs(context: Context) {
         get() = sp.getInt("astro_gain", 150).coerceIn(0, 1000)
         set(v) = sp.edit().putInt("astro_gain", v.coerceIn(0, 1000)).apply()
 
+    /**
+     * 导星相机采集位深：8 = 8bit Grey8（默认，低带宽/低延迟）；12 = 12bit（Grey16 宽帧，保留
+     * 12/16 位动态范围与亚 8 位精度，仅 ToupTek 单色相机等支持宽帧的驱动生效，切模式会重连相机）。
+     */
+    var guideBitDepth: Int
+        get() = sp.getInt("guide_bit_depth", 8).let { if (it >= 12) 12 else 8 }
+        set(v) = sp.edit().putInt("guide_bit_depth", if (v >= 12) 12 else 8).apply()
+
     /** 导星相机识别/连接策略：0=自动识别 / 1=天文 SDK / 2=UVC 免驱 / 3=系统相机 */
     var cameraSourceMode: Int
         get() = sp.getInt("camera_source_mode", 0).coerceIn(0, 3)

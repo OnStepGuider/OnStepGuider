@@ -98,7 +98,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.onstep.Epoch
+import com.beichen.guider.onstep.GotoCenter
 import com.beichen.guider.onstep.MountCmd
+import com.beichen.guider.onstep.OnStepCmd
+import com.beichen.guider.polar.CatalogPlateSolver
+import com.beichen.guider.polar.PolarCaptureFailure
 import com.beichen.guider.sky.HipsTileCache
 import com.beichen.guider.sky.SkyMath
 import com.beichen.guider.sky.PhoneAttitudeSource
@@ -109,11 +114,14 @@ import com.beichen.guider.ui.components.KeypadInput
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -213,6 +221,10 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private var selected by mutableStateOf<SkyHit?>(null)
     private var skyQuiet by mutableStateOf(false)
     private var gotoBusy = false
+    // 单反主相机拍照解析闭环居中执行中（GOTO 到位后拍图→解析→修正，可能持续数秒）
+    private var centering by mutableStateOf(false)
+    // GOTO 后是否自动用单反主相机解析并修正居中（设置面板可关闭，默认开）
+    private var gotoCenter by mutableStateOf(true)
     // 赤道仪物理转动中（:D 查询）。gotoBusy 只在发命令那一瞬为 true，
     // 真正的 GOTO  slew 会持续数秒；按钮"GOTO 中…"用这个状态驱动。
     private var slewing by mutableStateOf(false)
@@ -350,6 +362,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         lonDeg = p.getFloat(KEY_LON, 116.4074f).toDouble()
         timeAuto = p.getBoolean(KEY_TIME_AUTO, true)
         timeMillis = p.getLong(KEY_TIME_MILLIS, 0L).takeIf { !timeAuto && it > 0L } ?: System.currentTimeMillis()
+        gotoCenter = p.getBoolean(KEY_GOTO_CENTER, true)
         telescopeName = p.getString(KEY_SCOPE_NAME, null)?.takeIf { it.isNotBlank() } ?: "望远镜"
         siteLatText = "%.5f".format(Locale.US, latDeg)
         siteLonText = "%.5f".format(Locale.US, lonDeg)
@@ -941,7 +954,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private fun requestGoto(hit: SkyHit) {
         // 无论赤道仪是否连接，点搜索结果都先把目标放到屏幕中央。
         centerOnSky(hit)
-        if (gotoBusy) { showToast("上一条 GOTO 仍在执行，星图已居中"); return }
+        if (gotoBusy || centering) { showToast("上一条 GOTO 仍在执行，星图已居中"); return }
         if (!Core.client.isReady()) {
             showToast("已居中 ${hit.name}；连接赤道仪后可 GOTO")
             return
@@ -955,37 +968,220 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     private var gotoJob: Job? = null
-    /** 真正下发 GOTO 命令，并把 :MS 返回码翻译成可执行的中文提示。 */
+    /** 自动解析居中的单次拍照曝光（毫秒） */
+    private val centerExposureMs = 2000
+    /** 目标居中容差（角秒）与最多 GOTO 次数（含首次） */
+    private val centerToleranceArcsec = 40.0
+    private val centerMaxIterations = 4
+
+    /** 普通 GOTO（不解析居中）：:Sr/:Sd/:MS，并把 :MS 返回码翻译成中文提示；返回是否成功开始。 */
+    private suspend fun executeGotoPlain(hit: SkyHit): Boolean {
+        gotoBusy = true
+        try {
+            // 【单位修复】SkyHit.ra 来自星图搜索/选中，单位是「小时」；
+            // SkyMath.raToHms() 的入参按 SkyMath 全局约定是「度」。之前直接传小时，
+            // 函数内部又 /15，导致发给赤道仪的赤经只有真实值的 1/15，
+            // 赤道仪因此把目标算到地平线下并返回 :MS=1。这里必须 ×15。
+            val raCmd = ":Sr" + SkyMath.raToHms(hit.ra * 15.0)
+            val decCmd = ":Sd" + SkyMath.decToDms(hit.dec)
+            val r1 = safeCmd(raCmd)
+            val r2 = safeCmd(decCmd)
+            Log.d(TAG, "GOTO ${hit.name}: raHours=${hit.ra}, decDeg=${hit.dec}, $raCmd -> $r1, $decCmd -> $r2")
+            if (r1 == "0" || r2 == "0") {
+                showToast("GOTO ${hit.name}：失败，原因：固件拒绝坐标输入（$raCmd / $decCmd）")
+                return false
+            }
+            val r3 = safeCmd(":MS", 2000)
+            Log.d(TAG, "GOTO ${hit.name}: :MS -> $r3")
+            // GOTO 真正启动后点亮"GOTO 中…"状态，由 refreshMount 的 :D 检测在到位后清除。
+            if (MountCmd.gotoResult(r3 ?: "") == MountCmd.GotoResult.STARTED) {
+                gotoCmdAtMs = System.currentTimeMillis()
+                slewing = true
+            }
+            showToast(interpretGotoResult(hit, r3))
+            return MountCmd.gotoResult(r3 ?: "") == MountCmd.GotoResult.STARTED
+        } finally {
+            gotoBusy = false
+        }
+    }
+
+    /** 勾选了「GOTO 后解析居中」但当前无法自动居中时返回原因；null 表示单反可用。 */
+    private fun centerSkipReason(): String? {
+        if (Core.frelitActive) return "D5100 正被 FReLIT 独占"
+        val s = Core.polarDslr.value
+        if (s == null || !s.connected) return "单反未连接"
+        if (s.occupied) return "单反正忙"
+        return null
+    }
+
+    /**
+     * 真正下发 GOTO。
+     * - 未勾选「GOTO 后解析居中」、或单反不可用时：保持原来的单次 GOTO；
+     * - 勾选且单反已连接时：GOTO → 等 :D 停稳 → 单反拍照并用星表解析实际中心 →
+     *   偏差超过容差就把指令坐标修正「目标 + (目标 − 实测)」后重发，直到居中。
+     *   太阳等危险目标绝不自动居中（只走普通 GOTO）。
+     */
     private fun executeGoto(hit: SkyHit) {
         if (gotoJob?.isActive == true) return
         gotoJob = lifecycleScope.launch {
-            gotoBusy = true
+            val wantCenter = gotoCenter && !isDangerousSun(hit.name)
+            val skipReason = if (wantCenter) centerSkipReason() else null
+            if (!wantCenter || skipReason != null) {
+                val ok = executeGotoPlain(hit)
+                if (wantCenter && ok && skipReason != null) {
+                    showToast("GOTO ${hit.name}：成功（$skipReason，未自动解析居中）", 3200)
+                }
+                return@launch
+            }
+            val ctx = context?.applicationContext
+            if (ctx == null) { executeGotoPlain(hit); return@launch }
+            centering = true
             try {
-                // 【单位修复】SkyHit.ra 来自星图搜索/选中，单位是「小时」；
-                // SkyMath.raToHms() 的入参按 SkyMath 全局约定是「度」。之前直接传小时，
-                // 函数内部又 /15，导致发给赤道仪的赤经只有真实值的 1/15，
-                // 赤道仪因此把目标算到地平线下并返回 :MS=1。这里必须 ×15。
-                val raCmd = ":Sr" + SkyMath.raToHms(hit.ra * 15.0)
-                val decCmd = ":Sd" + SkyMath.decToDms(hit.dec)
-                val r1 = safeCmd(raCmd)
-                val r2 = safeCmd(decCmd)
-                Log.d(TAG, "GOTO ${hit.name}: raHours=${hit.ra}, decDeg=${hit.dec}, $raCmd -> $r1, $decCmd -> $r2")
-                if (r1 == "0" || r2 == "0") {
-                    showToast("GOTO ${hit.name}：失败，原因：固件拒绝坐标输入（$raCmd / $decCmd）")
-                    return@launch
+                // 复用三点极轴页保存的主镜焦距 / 像元 / 合并倍率；没填过才退回导星参数或默认值
+                val settings = ctx.getSharedPreferences("polar_solver", Context.MODE_PRIVATE)
+                val fallback = Prefs(ctx)
+                val focalMm = settings.getString("dslr_focal", "")?.toDoubleOrNull()?.takeIf { it in 1.0..30000.0 }
+                    ?: fallback.focalMm.takeIf { it > 0 } ?: 400.0
+                val pixelUm = settings.getString("dslr_pixel", "")?.toDoubleOrNull()?.takeIf { it in 0.1..100.0 }
+                    ?: fallback.pixelUm.takeIf { it > 0 } ?: 3.75
+                val bin = settings.getString("dslr_bin", "")?.toIntOrNull()?.takeIf { it in listOf(1, 2, 4) } ?: 1
+                val builtinOnly = settings.getBoolean("builtin_only", false)
+                Log.i(TAG, "解析居中参数：focal=${focalMm}mm，pixel=${pixelUm}µm，bin=$bin，builtinOnly=$builtinOnly")
+                val engine = GotoCenter(
+                    toleranceArcsec = centerToleranceArcsec,
+                    maxIterations = centerMaxIterations,
+                )
+                // 星图搜索给的是 JNOW（当前历元）坐标，星表解析出的中心是 J2000：
+                // 目标先岁差回 J2000 再比较；首次 GOTO 仍发星图原坐标（JNOW），与普通 GOTO 一致。
+                val targetJ2000 = Epoch.precess(hit.ra, hit.dec, Epoch.nowYear(), Epoch.J2000)
+                val result = engine.run(
+                    targetRaDeg = targetJ2000.first * 15.0,
+                    targetDecDeg = targetJ2000.second,
+                    initialRaDeg = hit.ra * 15.0,
+                    initialDecDeg = hit.dec,
+                    goto = { ra, dec -> sendGotoForCenter(hit, ra, dec) },
+                    moving = ::queryMountMoving,
+                    capture = { approxRa, approxDec ->
+                        // 指令坐标是 JNOW，星表附近解析起点要 J2000
+                        val approx = Epoch.precess(approxRa / 15.0, approxDec, Epoch.nowYear(), Epoch.J2000)
+                        captureAndSolveForCenter(ctx, approx.first * 15.0, approx.second,
+                            focalMm, pixelUm, bin, builtinOnly)
+                    },
+                    onEvent = { msg -> Log.i(TAG, msg) },
+                )
+                if (result is GotoCenter.Result.SlewTimeout) {
+                    // 等待停稳超时：主动停 GOTO，避免赤道仪一直转、按钮一直锁着
+                    runCatching { Core.client.fire(OnStepCmd.STOP_ALL) }
+                    gotoCmdAtMs = 0L
+                    slewing = false
                 }
-                val r3 = safeCmd(":MS", 2000)
-                Log.d(TAG, "GOTO ${hit.name}: :MS -> $r3")
-                // GOTO 真正启动后点亮"GOTO 中…"状态，由 refreshMount 的 :D 检测在到位后清除。
-                if (MountCmd.gotoResult(r3 ?: "") == MountCmd.GotoResult.STARTED) {
-                    gotoCmdAtMs = System.currentTimeMillis()
-                    slewing = true
-                }
-                showToast(interpretGotoResult(hit, r3))
+                val text = describeCenterResult(hit, result)
+                Log.i(TAG, "解析居中结果：$text")
+                showToast(text, 4500)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "解析居中异常：${e.message}", e)
+                showToast("GOTO ${hit.name}：解析居中异常（${e.message ?: e.javaClass.simpleName}）", 4000)
             } finally {
-                gotoBusy = false
+                centering = false
             }
         }
+    }
+
+    /** 解析居中闭环里下发一次坐标 GOTO（:Sr / :Sd / :MS），失败原因已格式化为中文。 */
+    private suspend fun sendGotoForCenter(hit: SkyHit, raDeg: Double, decDeg: Double): GotoCenter.StartResult {
+        gotoBusy = true
+        try {
+            val raCmd = MountCmd.setTargetRa(GotoCenter.normRa(raDeg) / 15.0)
+            val decCmd = MountCmd.setTargetDec(decDeg)
+            val r1 = safeCmd(raCmd)
+            val r2 = safeCmd(decCmd)
+            Log.d(TAG, "居中 GOTO ${hit.name}: RA=%.4f° Dec=%.4f° -> %s=%s, %s=%s".format(raDeg, decDeg, raCmd, r1, decCmd, r2))
+            if (r1 == "0" || r2 == "0") {
+                return GotoCenter.StartResult.Rejected("GOTO ${hit.name}：失败，原因：固件拒绝坐标输入（$raCmd / $decCmd）")
+            }
+            val r3 = safeCmd(MountCmd.GOTO, 2000)
+            Log.d(TAG, "居中 GOTO ${hit.name}: :MS -> $r3")
+            return if (MountCmd.gotoResult(r3 ?: "") == MountCmd.GotoResult.STARTED) {
+                gotoCmdAtMs = System.currentTimeMillis()
+                slewing = true
+                GotoCenter.StartResult.Started
+            } else {
+                GotoCenter.StartResult.Rejected(interpretGotoResult(hit, r3))
+            }
+        } finally {
+            gotoBusy = false
+        }
+    }
+
+    /** 查 :D（IS_MOVING）是否仍在物理转动；true=转动、false=静止、null=无应答/演示模式 */
+    private suspend fun queryMountMoving(): Boolean? {
+        if (Core.client.demoMode) return false
+        val raw = safeCmd(MountCmd.IS_MOVING, 500)?.trim()?.trimEnd('#')?.trim()
+        if (raw.isNullOrEmpty()) return null
+        return raw != "0" && !raw.equals("N", true) && !raw.equals("n", true)
+    }
+
+    /**
+     * 解析居中的一次取帧：单反主相机拍一帧 JPEG（由 [PolarDslrSession.sample] 自动退出取景/设快门/等回传），
+     * 先用指令坐标做附近解析，匹配不上再对同一帧做一次全天盲解。
+     */
+    private suspend fun captureAndSolveForCenter(
+        ctx: Context, approxRaDeg: Double, approxDecDeg: Double,
+        focalMm: Double, pixelUm: Double, bin: Int, builtinOnly: Boolean,
+    ): GotoCenter.Solved {
+        if (Core.frelitActive) return GotoCenter.Solved.Fail("D5100 正被 FReLIT 独占，无法用普通 PTP 拍照")
+        val session = Core.polarDslr.value
+        if (session == null || !session.connected) return GotoCenter.Solved.Fail("单反已断开")
+        val status = try {
+            CatalogPlateSolver.prepare(ctx, useCustom = !builtinOnly, reload = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return GotoCenter.Solved.Fail("星表加载失败：${e.message ?: e.javaClass.simpleName}")
+        }
+        if (!status.ready) return GotoCenter.Solved.Fail("星表未就绪：${status.note}")
+        val frame = try {
+            withContext(Dispatchers.IO) {
+                session.sample(ctx.contentResolver, centerExposureMs, null) { msg -> Log.i(TAG, "居中拍照：$msg") }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PolarCaptureFailure) {
+            return GotoCenter.Solved.Fail(e.message ?: "拍摄失败")
+        } catch (e: Exception) {
+            return GotoCenter.Solved.Fail("拍摄失败：${e.message ?: e.javaClass.simpleName}")
+        }
+        val solver = CatalogPlateSolver()
+        val solved = withContext(Dispatchers.Default) {
+            val pixelScaleUm = pixelUm * frame.pixelScaleFactor
+            solver.solve(frame.data, frame.width, frame.height, focalMm, pixelScaleUm, bin,
+                approxRaDeg, approxDecDeg, blind = false)
+                ?: if (solver.canRetryBlind) {
+                    solver.solve(frame.data, frame.width, frame.height, focalMm, pixelScaleUm, bin,
+                        approxRaDeg, approxDecDeg, blind = true)
+                } else null
+        }
+        if (solved == null) {
+            return GotoCenter.Solved.Fail("${solver.lastNote}（检查单反曝光/对焦，以及三点极轴页里的主镜焦距、像元尺寸）")
+        }
+        Log.i(TAG, "居中解析：实际中心 RA=%.4f° Dec=%.4f°；%s".format(
+            solved.center.raDeg, solved.center.decDeg, solved.note))
+        return GotoCenter.Solved.Ok(solved.center.raDeg, solved.center.decDeg)
+    }
+
+    private fun describeCenterResult(hit: SkyHit, r: GotoCenter.Result): String = when (r) {
+        is GotoCenter.Result.Centered ->
+            "已居中 ${hit.name}：偏差 %.1f″（第 %d 次解析）".format(r.errorArcsec, r.iterations)
+        is GotoCenter.Result.OffTarget ->
+            "GOTO ${hit.name}：已尝试 %d 次仍有 %.1f″ 偏差（容差 %.0f″）".format(
+                r.iterations, r.errorArcsec, centerToleranceArcsec)
+        is GotoCenter.Result.GotoRejected -> r.message
+        is GotoCenter.Result.SlewTimeout ->
+            "GOTO ${hit.name}：等待停稳超时（%.0f 秒），已请求停止".format(r.waitedMs / 1000.0)
+        is GotoCenter.Result.SolveFailed ->
+            "GOTO ${hit.name}：第 %d 次解析居中失败：%s".format(r.iteration, r.reason)
     }
 
     /**
@@ -1033,17 +1229,19 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     internal fun cancelPendingGoto() {
         gotoJob?.cancel()
+        gotoJob = null
         toastText = ""
         pendingDangerousGoto = null
         gotoCmdAtMs = 0L
         slewing = false
         gotoBusy = false
+        centering = false
     }
 
-    private fun showToast(msg: String) {
+    private fun showToast(msg: String, durationMs: Long = 2600) {
         toastText = msg
         lifecycleScope.launch {
-            delay(2600)
+            delay(durationMs)
             if (toastText == msg) toastText = ""
         }
     }
@@ -1102,7 +1300,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             val compact = maxWidth < (100 + 240 * scale).dp
             val panelTop = if (stacked && compact) (88 + 34 * scale).dp else (92 + 17 * scale).dp
             val tightCard = maxHeight - (if (stacked) panelTop else 68.dp) < (76 + 110 * scale).dp
-            val stopping = slewing || gotoBusy
+            val stopping = slewing || gotoBusy || centering
             val quiet = skyQuiet && engineReady && !stopping && !settingsOpen && selected == null
             val imeHeight = with(LocalDensity.current) { WindowInsets.ime.getBottom(this).toDp() }
             val imeVisible = imeHeight > 0.dp
@@ -1284,6 +1482,12 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         followMount = it
                         evalSky("BeichenSky.setFollowMount($followMount);")
                     }
+                    ToggleRow("GOTO 后解析居中", gotoCenter) {
+                        gotoCenter = it
+                        context?.getSharedPreferences(PREFS, 0)?.edit()
+                            ?.putBoolean(KEY_GOTO_CENTER, it)?.apply()
+                        showToast(if (it) "GOTO 后会用单反主相机拍照解析并修正居中" else "已关闭自动解析居中（仅普通 GOTO）")
+                    }
                     Spacer(Modifier.height(6.dp))
                     Text("望远镜名称（显示在图标下方）", color = c.textSecondary, fontSize = 11.sp)
                     OutlinedTextField(
@@ -1333,14 +1537,19 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         color = c.textSecondary, fontSize = if (tightCard) 11.sp else 12.sp, lineHeight = 15.sp)
                     Spacer(Modifier.height(if (tightCard) 4.dp else 8.dp))
                     // GOTO 进行中（:D 检测到赤道仪物理转动）：显示"GOTO 中…"并闪烁，禁止重复下发。
-                    val gotoRunning = gotoBusy || slewing
+                    val gotoRunning = gotoBusy || slewing || centering
+                    val gotoLabel = when {
+                        !gotoRunning -> "GOTO 去这里"
+                        centering && !slewing && !gotoBusy -> "解析居中中…"
+                        else -> "GOTO 中…"
+                    }
                     val blink = rememberInfiniteTransition(label = "gotoBlink").animateFloat(
                         initialValue = 1f, targetValue = 0.35f,
                         animationSpec = infiniteRepeatable(tween(500), RepeatMode.Reverse),
                         label = "gotoAlpha"
                     )
                     Text(
-                        if (gotoRunning) "GOTO 中…" else "GOTO 去这里",
+                        gotoLabel,
                         color = if (gotoRunning) c.danger else if (Core.client.isReady()) c.accent else c.textMuted,
                         fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.Bold,
                         modifier = Modifier
@@ -1609,6 +1818,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         private const val KEY_TIME_AUTO = "time_auto"
         private const val KEY_TIME_MILLIS = "time_millis"
         private const val KEY_SCOPE_NAME = "scope_name"
+        private const val KEY_GOTO_CENTER = "goto_center"
 
         // 手机跟随固定跟手档：lookAt 最小间隔 16ms（每帧最多一次）、静止死区 0.05°。
         // dpr=1 已根治渲染开销，不再靠牺牲频率换流畅，延迟压到最低。

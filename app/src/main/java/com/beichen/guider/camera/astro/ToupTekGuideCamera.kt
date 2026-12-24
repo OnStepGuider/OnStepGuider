@@ -151,21 +151,15 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
             fun frameMean(): Double {
                 val n = minOf(dims[0] * dims[1], pixels.size)
                 if (n <= 0) return 0.0
-                val step = if (n > 65_536) 4 else 1
-                var sum = 0L
-                var cnt = 0
-                var i = 0
-                while (i < n) {
-                    sum += pixels[i].toInt() and 0xFF
-                    cnt++
-                    i += step
-                }
-                return if (cnt > 0) sum.toDouble() / cnt else 0.0
+                return FrameBrightness.measure(pixels, 0, n).mean
             }
 
             var lastMean = -1.0
             var darkSkipArmed = false
             var firstFrameStatsLogged = false
+            var frameCount = 0
+            var baselineMean = -1.0
+            var lastStatsLogFrame = 0
             fun acceptFrame(): Boolean {
                 val m = frameMean()
                 val skip = darkSkipArmed && lastMean > 8.0 && m < lastMean * 0.3
@@ -174,41 +168,53 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
             }
 
             /** 连接后的第一帧记录亮度分布（0–255），方便现场判断「没星」是画面太暗还是检星门槛问题 */
-            fun logFirstFrameStats(data: ByteArray) {
+            fun logFirstFrameStats(st: FrameBrightness.Stats) {
                 if (firstFrameStatsLogged) return
                 firstFrameStatsLogged = true
-                val hist = IntArray(256)
-                var count = 0
-                var maxV = 0
-                val step = if (data.size > 65_536) 4 else 1
-                var i = 0
-                while (i < data.size) {
-                    val v = data[i].toInt() and 0xFF
-                    hist[v]++
-                    count++
-                    if (v > maxV) maxV = v
-                    i += step
-                }
-                if (count == 0) return
-                fun pct(p: Double): Int {
-                    val target = (count * p).toInt().coerceAtLeast(1)
-                    var acc = 0
-                    for (v in 0 until 256) {
-                        acc += hist[v]
-                        if (acc >= target) return v
-                    }
-                    return 255
-                }
                 onNotice(
-                    "ToupTek 首帧亮度：中位 %d · 99%% %d · 最大 %d（0–255）".format(pct(0.5), pct(0.99), maxV)
+                    "ToupTek 首帧亮度：中位 %d · 99%% %d · 最大 %d（0–255）".format(st.median, st.p99, st.max)
                 )
+            }
+
+            /**
+             * 亮度突变诊断：均值相对基准变化 ≥25% 时写一条进 App 日志（方便现场反馈），
+             * 平稳时每 30 帧只记 Logcat。配合 JNI 关闭自动黑电平后正常不应再出现突变；
+             * 若仍出现，看中位/99% 是否同步下降即可区分是相机输出变暗还是显示拉伸变化。
+             */
+            fun logBrightness(st: FrameBrightness.Stats) {
+                if (baselineMean < 0.0) {
+                    baselineMean = st.mean
+                    lastStatsLogFrame = frameCount
+                    return
+                }
+                if (FrameBrightness.isNoticeableShift(baselineMean, st.mean)) {
+                    val prev = baselineMean
+                    val pct = FrameBrightness.changePercent(prev, st.mean)
+                    baselineMean = st.mean
+                    lastStatsLogFrame = frameCount
+                    onNotice(
+                        "ToupTek 帧亮度突变：均值 %.1f → %.1f（%+d%%），中位 %d · 99%% %d · 最大 %d（第 %d 帧）"
+                            .format(prev, st.mean, pct, st.median, st.p99, st.max, frameCount)
+                    )
+                } else if (frameCount - lastStatsLogFrame >= 30) {
+                    baselineMean = st.mean
+                    lastStatsLogFrame = frameCount
+                    Log.i(
+                        TAG,
+                        "帧亮度：均值 %.1f · 中位 %d · 99%% %d · 最大 %d（第 %d 帧）"
+                            .format(st.mean, st.median, st.p99, st.max, frameCount)
+                    )
+                }
             }
 
             fun publishFrame() {
                 val frame = AstroFrameConverter.raw8ToLuma(pixels, dims[0], dims[1], isColor = false)
                 if (!active()) return
-                lastMean = frameMean()
-                logFirstFrameStats(frame.luma)
+                frameCount++
+                val st = FrameBrightness.measure(frame.luma, 0, frame.width * frame.height)
+                lastMean = st.mean
+                logFirstFrameStats(st)
+                logBrightness(st)
                 onFrame(frame.luma, frame.width, frame.height, frame.lsbScale)
             }
 

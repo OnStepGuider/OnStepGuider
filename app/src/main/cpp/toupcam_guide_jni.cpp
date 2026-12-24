@@ -46,6 +46,19 @@ void onCameraEvent(unsigned event, void* context) {
     // 长曝光期间相机本来就不发数据包，靠它判卡死会误报。卡死由取帧侧按曝光时长做超时判定。
 }
 
+/**
+ * 关闭所有会在取帧过程中自动改亮度/黑电平的 SDK/相机功能。
+ * 这些功能与导星/长曝光场景冲突：OB 电平漂移后自动重设基线，画面会隔几秒突然变暗、
+ * 对比度变高；自动白平衡/自动曝光也会让帧与帧之间亮度不一致（导星帧要求亮度稳定）。
+ * 不支持的选项 put 失败无妨，读取值会写进管线日志。
+ */
+void disableAutoBrightness(HToupcam h) {
+    Toupcam_put_Option(h, TOUPCAM_OPTION_BLACKLEVEL_AUTOADJUST, 0); // OB 自动黑电平调整
+    Toupcam_put_Option(h, TOUPCAM_OPTION_ZERO_OFFSET, 0);            // 传感器输出自动归零
+    Toupcam_put_Option(h, TOUPCAM_OPTION_AWB_CONTINUOUS, 0);         // 连续自动白平衡
+    Toupcam_put_Option(h, TOUPCAM_OPTION_AUTOEXPO_TRIGGER, 0);       // 触发模式下自动曝光
+}
+
 void applyLinearPipeline(HToupcam h, Session* sess) {
     // 天文导星要的是线性 8 位亮度：SDK 默认开着 LINEAR=1（线性 tone mapping）与 CURVE=2（对数曲线），
     // 那是给预览软件用的，会把亮星核心压平/扩散：检星时被判饱和，HFD 被撑大后整颗被过滤掉。
@@ -55,16 +68,27 @@ void applyLinearPipeline(HToupcam h, Session* sess) {
     Toupcam_put_Option(h, TOUPCAM_OPTION_NOFRAME_TIMEOUT, 0);
     Toupcam_put_Option(h, TOUPCAM_OPTION_NOPACKET_TIMEOUT, 0);
 
+    // 固定亮度基线：长曝光时传感器 OB（光学暗区）电平会漂移，若相机/SDK 开着自动调整，
+    // 会隔几秒按 OB 电平重设一次黑电平/基线 —— 现场表现就是画面突然整体变暗、背景更黑、
+    // 对比度变高（星点还在，不是黑屏/断流）。全部显式关闭，亮度只由曝光时间和增益决定。
+    disableAutoBrightness(h);
+
     int linear = -1, curve = -1, raw = -1, rgb = -1;
+    int blauto = -1, zero = -1, awb = -1, bl = -1, isp = -1;
     Toupcam_get_Option(h, TOUPCAM_OPTION_LINEAR, &linear);
     Toupcam_get_Option(h, TOUPCAM_OPTION_CURVE, &curve);
     Toupcam_get_Option(h, TOUPCAM_OPTION_RAW, &raw);
     Toupcam_get_Option(h, TOUPCAM_OPTION_RGB, &rgb);
+    Toupcam_get_Option(h, TOUPCAM_OPTION_BLACKLEVEL_AUTOADJUST, &blauto);
+    Toupcam_get_Option(h, TOUPCAM_OPTION_ZERO_OFFSET, &zero);
+    Toupcam_get_Option(h, TOUPCAM_OPTION_AWB_CONTINUOUS, &awb);
+    Toupcam_get_Option(h, TOUPCAM_OPTION_BLACKLEVEL, &bl);
+    Toupcam_get_Option(h, TOUPCAM_OPTION_ISP, &isp);
     __android_log_print(
         ANDROID_LOG_INFO,
         kTag,
-        "pipeline raw=%d rgb=%d linear=%d curve=%d triggerSupported=%d",
-        raw, rgb, linear, curve, sess->supportsTrigger ? 1 : 0
+        "pipeline raw=%d rgb=%d linear=%d curve=%d blauto=%d zero=%d awb=%d bl=%d isp=%d triggerSupported=%d",
+        raw, rgb, linear, curve, blauto, zero, awb, bl, isp, sess->supportsTrigger ? 1 : 0
     );
 }
 } // namespace
@@ -210,11 +234,11 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeGetPipelineInfo(
         Toupcam_get_Option(sess->handle, opt, &v);
         return v;
     };
-    char buf[192];
+    char buf[320];
     std::snprintf(
         buf,
         sizeof(buf),
-        "raw=%d rgb=%d linear=%d curve=%d trigger=%d binning=%d noframe=%d nopacket=%d supportsTrigger=%d",
+        "raw=%d rgb=%d linear=%d curve=%d trigger=%d binning=%d noframe=%d nopacket=%d blauto=%d zero=%d awb=%d bl=%d supportsTrigger=%d",
         readOpt(TOUPCAM_OPTION_RAW),
         readOpt(TOUPCAM_OPTION_RGB),
         readOpt(TOUPCAM_OPTION_LINEAR),
@@ -223,6 +247,10 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeGetPipelineInfo(
         readOpt(TOUPCAM_OPTION_BINNING),
         readOpt(TOUPCAM_OPTION_NOFRAME_TIMEOUT),
         readOpt(TOUPCAM_OPTION_NOPACKET_TIMEOUT),
+        readOpt(TOUPCAM_OPTION_BLACKLEVEL_AUTOADJUST),
+        readOpt(TOUPCAM_OPTION_ZERO_OFFSET),
+        readOpt(TOUPCAM_OPTION_AWB_CONTINUOUS),
+        readOpt(TOUPCAM_OPTION_BLACKLEVEL),
         sess->supportsTrigger ? 1 : 0
     );
     return env->NewStringUTF(buf);
@@ -298,6 +326,8 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeStartPull(
 ) {
     auto* sess = fromPtr(ptr);
     if (!sess || !sess->handle || sess->disconnected) return JNI_FALSE;
+    // 部分相机在 Start 时会重新初始化自动功能：开始拉流前再固定一次亮度基线
+    disableAutoBrightness(sess->handle);
     sess->streamError = false;
     sess->triggerFailed = false;
     const HRESULT hr = Toupcam_StartPullModeWithCallback(sess->handle, onCameraEvent, sess);

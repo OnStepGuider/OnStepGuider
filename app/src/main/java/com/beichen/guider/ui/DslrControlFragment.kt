@@ -65,6 +65,7 @@ import androidx.compose.material.icons.rounded.Camera
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CenterFocusWeak
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Layers
@@ -90,6 +91,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -338,6 +340,12 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var photoDialogOpen by mutableStateOf(false)
     private var photoDialogBitmap by mutableStateOf<Bitmap?>(null)
     private var photoDialogState by mutableStateOf("")
+    private var folderDialogOpen by mutableStateOf(false)
+    private var folderDialogPath by mutableStateOf("")
+    private var folderFiles by mutableStateOf<List<File>>(emptyList())
+    private var folderViewFile by mutableStateOf<File?>(null)
+    private var folderViewBitmap by mutableStateOf<Bitmap?>(null)
+    private var folderLoading by mutableStateOf(false)
     private var diagDialogText by mutableStateOf<String?>(null)
 
     private val permAction = "com.beichen.guider.PTP_USB_PERMISSION"
@@ -522,6 +530,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             shutterWarnSec != null -> { shutterWarnSec = null; return true }
             isoWarnVal != null -> { isoWarnVal = null; return true }
             photoDialogOpen -> { photoDialogOpen = false; return true }
+            folderDialogOpen -> {
+                if (folderViewFile != null) closeFolderPhoto() else folderDialogOpen = false
+                return true
+            }
             diagDialogText != null -> { diagDialogText = null; return true }
             panel != PreviewPanel.FULL -> { panel = PreviewPanel.FULL; return true }
         }
@@ -765,6 +777,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
         if (photoDialogOpen) {
             PhotoViewerDialog()
+        }
+
+        if (folderDialogOpen) {
+            PhoneFolderDialog()
         }
 
         diagDialogText?.let { txt ->
@@ -1373,6 +1389,27 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 }
 
                 ProShutterButton(size = 62.dp)
+
+                if (phoneTarget) {
+                    Surface(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { openPhoneFolder() },
+                        shape = RoundedCornerShape(10.dp),
+                        color = c.accentSoft.copy(alpha = 0.72f),
+                        border = BorderStroke(0.8.dp, c.borderAccent),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = "打开手机照片文件夹",
+                                tint = c.accent,
+                                modifier = Modifier.size(21.dp),
+                            )
+                        }
+                    }
+                }
 
                 Surface(
                     modifier = Modifier
@@ -2433,6 +2470,245 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         BeichenButton("取消", variant = BeichenButtonVariant.Ghost, onClick = onDismiss)
                         BeichenButton("写入 ${fmtSec(minSec)}", variant = BeichenButtonVariant.Tonal, onClick = onWriteMin)
                         BeichenButton("仍要写入", variant = BeichenButtonVariant.Primary, onClick = onForceWrite)
+                    }
+                }
+            }
+        }
+    }
+
+    /** 手机照片保存目录：PTP / FReLIT 存应用 DCIM/单反照片；索尼 Android 10+ 存公共下载目录 OnStepGuider。 */
+    private fun phonePhotoFolder(): File =
+        if (sonyConnected && Build.VERSION.SDK_INT >= 29) {
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "OnStepGuider")
+        } else {
+            File(appCtx.getExternalFilesDir(Environment.DIRECTORY_DCIM), "单反照片")
+        }
+
+    private fun openPhoneFolder() {
+        val dir = phonePhotoFolder()
+        folderDialogPath = dir.absolutePath
+        folderViewFile = null
+        folderViewBitmap = null
+        folderLoading = true
+        folderFiles = emptyList()
+        folderDialogOpen = true
+        lifecycleScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                val exts = setOf("jpg", "jpeg", "png", "webp", "bmp")
+                dir.listFiles()
+                    ?.filter { it.isFile && it.extension.lowercase(Locale.US) in exts }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?: emptyList()
+            }
+            if (!folderDialogOpen || folderViewFile != null) return@launch
+            folderFiles = list
+            folderLoading = false
+        }
+    }
+
+    private fun copyFolderPath() {
+        val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("照片文件夹", folderDialogPath))
+        toast("已复制文件夹路径")
+    }
+
+    private fun decodeSampled(file: File, maxSide: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+        return BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    }
+
+    private fun openFolderPhoto(file: File) {
+        folderViewFile = file
+        folderViewBitmap = null
+        folderLoading = true
+        lifecycleScope.launch {
+            val b = withContext(Dispatchers.IO) { runCatching { decodeSampled(file, 1800) }.getOrNull() }
+            if (folderViewFile == file) {
+                folderViewBitmap = b
+                folderLoading = false
+            }
+        }
+    }
+
+    private fun closeFolderPhoto() {
+        folderViewFile = null
+        folderViewBitmap = null
+        folderLoading = false
+    }
+
+    @Composable
+    private fun FolderPhotoCell(file: File, modifier: Modifier = Modifier, onClick: () -> Unit) {
+        val c = Beichen.colors
+        val thumb by produceState<Bitmap?>(initialValue = null, file.absolutePath) {
+            value = withContext(Dispatchers.IO) { runCatching { decodeSampled(file, 240) }.getOrNull() }
+        }
+        Column(
+            modifier = modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { onClick() },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
+                val b = thumb
+                if (b != null) {
+                    Image(
+                        bitmap = b.asImageBitmap(),
+                        contentDescription = file.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoLibrary,
+                        contentDescription = null,
+                        tint = c.textMuted,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+            Text(
+                text = file.name,
+                color = c.textSecondary,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 3.dp, start = 2.dp, end = 2.dp),
+            )
+        }
+    }
+
+    @Composable
+    private fun PhoneFolderDialog() {
+        val c = Beichen.colors
+        val viewing = folderViewFile
+        Dialog(
+            onDismissRequest = {
+                if (viewing != null) closeFolderPhoto() else folderDialogOpen = false
+            },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth(0.9f)
+                    .fillMaxHeight(0.88f),
+                shape = RoundedCornerShape(18.dp),
+                color = c.surface,
+                border = BorderStroke(1.dp, c.border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = viewing?.name ?: "手机照片文件夹",
+                                color = c.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = if (viewing != null) "共 ${folderFiles.size} 张照片" else folderDialogPath,
+                                color = c.textMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (viewing == null) {
+                            BeichenButton(
+                                text = "复制路径",
+                                icon = Icons.Rounded.ContentCopy,
+                                variant = BeichenButtonVariant.Tonal,
+                                height = 32.dp,
+                                onClick = { copyFolderPath() },
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        BeichenButton(
+                            text = if (viewing != null) "返回文件夹" else "关闭",
+                            variant = BeichenButtonVariant.Primary,
+                            height = 32.dp,
+                            onClick = {
+                                if (viewing != null) closeFolderPhoto() else folderDialogOpen = false
+                            },
+                        )
+                    }
+                    if (viewing != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.Black),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val b = folderViewBitmap
+                            if (b != null) {
+                                Image(
+                                    bitmap = b.asImageBitmap(),
+                                    contentDescription = viewing.name,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Text(
+                                    text = if (folderLoading) "加载中…" else "无法预览这张图片",
+                                    color = c.textMuted,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    } else if (folderLoading) {
+                        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                            Text("正在读取文件夹…", color = c.textMuted, fontSize = 12.sp)
+                        }
+                    } else if (folderFiles.isEmpty()) {
+                        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                            Text(
+                                "这里还没有照片。\n保存目标为「手机」时，拍摄完成的照片会保存在这个文件夹：\n$folderDialogPath",
+                                color = c.textMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                            )
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            folderFiles.chunked(3).forEach { rowFiles ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    rowFiles.forEach { f ->
+                                        FolderPhotoCell(f, Modifier.weight(1f)) { openFolderPhoto(f) }
+                                    }
+                                    repeat(3 - rowFiles.size) { Spacer(Modifier.weight(1f)) }
+                                }
+                            }
+                        }
                     }
                 }
             }

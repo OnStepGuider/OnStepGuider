@@ -106,7 +106,9 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
         if (captureThread != null) return false
 
         val chosenBin = AstroFrameConverter.chooseGuideBin(c.sensorWidth, c.sensorHeight, bin, c.supportedBins)
-        ToupcamGuideJni.nativeSetBinning(h, chosenBin)
+        if (!ToupcamGuideJni.nativeSetBinning(h, chosenBin)) {
+            onNotice("ToupTek 设置合并 bin$chosenBin 失败，按当前硬件输出继续")
+        }
         val clampedExp = c.clampExposureUs(exposureUs)
         if (!ToupcamGuideJni.nativeSetExposureUs(h, clampedExp)) {
             failed = true
@@ -114,16 +116,23 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
             return false
         }
         currentExposureUs = clampedExp
-        ToupcamGuideJni.nativeSetGain(h, c.clampGain(gain))
-
-        val pipeline = runCatching { ToupcamGuideJni.nativeGetPipelineInfo(h) }.getOrDefault("")
-        if (pipeline.isNotBlank()) onNotice("ToupTek 输出管线：$pipeline")
+        val clampedGain = c.clampGain(gain)
+        if (!ToupcamGuideJni.nativeSetGain(h, clampedGain)) {
+            onNotice("ToupTek 设置增益 $clampedGain 失败（相机范围 ${c.minGain}–${c.maxGain}）")
+        }
 
         // 优先用「软件触发（单帧曝光）」取帧：连续视频模式在部分机型上会随机卡死（SDK 仍返回成功但不出帧），
         // 卡死后只能 Stop/Start 重启流，画面会冻结/闪黑几秒；触发模式曝光之间没有流在跑，实测基本不卡。
         // 相机不支持或 SDK 读回不是 1 时退回原来的连续视频模式。
         val useTrigger = runCatching { ToupcamGuideJni.nativeSetTriggerMode(h, true) }.getOrDefault(false)
-        onNotice("ToupTek 取帧方式：${if (useTrigger) "软件触发（单帧曝光）" else "连续视频"}")
+
+        // 在触发模式切换之后读回管线参数，日志里的 trigger 才是实际生效值
+        val pipeline = runCatching { ToupcamGuideJni.nativeGetPipelineInfo(h) }.getOrDefault("")
+        if (pipeline.isNotBlank()) onNotice("ToupTek 输出管线：$pipeline")
+        onNotice(
+            "ToupTek 取帧方式：${if (useTrigger) "软件触发（单帧曝光）" else "连续视频"}；" +
+                "曝光 ${clampedExp / 1000} ms，增益 $clampedGain（${c.minGain}–${c.maxGain}），合并 bin$chosenBin"
+        )
 
         if (!ToupcamGuideJni.nativeStartPull(h)) {
             failed = true
@@ -156,6 +165,7 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
 
             var lastMean = -1.0
             var darkSkipArmed = false
+            var firstFrameStatsLogged = false
             fun acceptFrame(): Boolean {
                 val m = frameMean()
                 val skip = darkSkipArmed && lastMean > 8.0 && m < lastMean * 0.3
@@ -163,10 +173,42 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
                 return !skip
             }
 
+            /** 连接后的第一帧记录亮度分布（0–255），方便现场判断「没星」是画面太暗还是检星门槛问题 */
+            fun logFirstFrameStats(data: ByteArray) {
+                if (firstFrameStatsLogged) return
+                firstFrameStatsLogged = true
+                val hist = IntArray(256)
+                var count = 0
+                var maxV = 0
+                val step = if (data.size > 65_536) 4 else 1
+                var i = 0
+                while (i < data.size) {
+                    val v = data[i].toInt() and 0xFF
+                    hist[v]++
+                    count++
+                    if (v > maxV) maxV = v
+                    i += step
+                }
+                if (count == 0) return
+                fun pct(p: Double): Int {
+                    val target = (count * p).toInt().coerceAtLeast(1)
+                    var acc = 0
+                    for (v in 0 until 256) {
+                        acc += hist[v]
+                        if (acc >= target) return v
+                    }
+                    return 255
+                }
+                onNotice(
+                    "ToupTek 首帧亮度：中位 %d · 99%% %d · 最大 %d（0–255）".format(pct(0.5), pct(0.99), maxV)
+                )
+            }
+
             fun publishFrame() {
                 val frame = AstroFrameConverter.raw8ToLuma(pixels, dims[0], dims[1], isColor = false)
                 if (!active()) return
                 lastMean = frameMean()
+                logFirstFrameStats(frame.luma)
                 onFrame(frame.luma, frame.width, frame.height, frame.lsbScale)
             }
 

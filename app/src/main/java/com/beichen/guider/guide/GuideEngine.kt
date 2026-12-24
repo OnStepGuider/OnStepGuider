@@ -264,6 +264,16 @@ class GuideEngine(
     private var selectJob: Job? = null
 
     /**
+     * 选星/实测的「代次」：手动点星实测、自动选星、清空星点每改一次锁定状态就递增。
+     * 后台实测协程只在自己那一代仍然有效、且仍处于空闲/错误状态时才允许回写锁定点，
+     * 避免点星后马上开始导星/校准 / 断线清空时，迟到的实测结果把正在用的锁定点改掉。
+     */
+    private val selectSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private fun selectionStillValid(token: Long): Boolean =
+        selectSeq.get() == token && (state == GuideState.IDLE || state == GuideState.ERROR)
+
+    /**
      * 校准进度文字，照 PHD2 状态栏的口径（`Calibrating: West step 6 of 12`）：
      * 界面在校准中直接显示这一行，不用等日志。
      */
@@ -2267,6 +2277,9 @@ class GuideEngine(
     /** 取一帧 + 检出星点列表（自动选星、登记副星要用完整列表） */
     private suspend fun grabStars(timeoutMs: Long = 3000): Pair<FrameHub.Frame, List<Star>>? {
         FrameHub.consumerActive = true
+        // 自动选星等路径不经过导星启动，必须先把参数页里的 SNR / HFD 门槛同步给检测器，
+        // 否则会拿检测器旧门槛过滤（先把候选星砍掉，再按新门槛挑也挑不回来）。
+        syncDetectorParams()
         val baseSeq = FrameHub.latest?.seq ?: 0L
         val frame = awaitFrame(baseSeq, timeoutMs) ?: return null
         val stars = detector.detect(frame, 12, 0, 0, -1, -1, prefs.detectBin)
@@ -2335,6 +2348,8 @@ class GuideEngine(
         val cx = frameX.coerceIn(2.0, max(2.0, w - 3.0))
         val cy = frameY.coerceIn(2.0, max(2.0, h - 3.0))
 
+        // 这次点星开始新一代；之前还没跑完的点星实测从此作废
+        val token = selectSeq.incrementAndGet()
         val cur = lastStars ?: emptyList()
         val near = cur.minByOrNull { hypot(it.x - cx, it.y - cy) }
             ?.takeIf { hypot(it.x - cx, it.y - cy) <= TAP_SNAP_PX }
@@ -2361,6 +2376,8 @@ class GuideEngine(
 
         scope.launch(Dispatchers.Default) {
             val st = detector.measureAt(frame, cx, cy, prefs.detectBin)
+            // 实测期间可能已开始导星/校准、又点了别处或相机断开清了星点：这时代次失效，不能回写锁定点
+            if (!selectionStillValid(token)) return@launch
             if (st == null) {
                 onMessage("这一带几乎只有背景噪声：锁定点保留，但起导后大概会报丢星，换颗亮一点的星更稳")
                 return@launch
@@ -2370,6 +2387,7 @@ class GuideEngine(
                 onMessage("这一带信号很弱（SNR %.1f，HFD %.1f）：锁定点保留，建议换一颗更亮的星".format(st.snr, st.hfd))
                 return@launch
             }
+            if (!selectionStillValid(token)) return@launch
             // 点歪了几像素：把锁定点挪到实测质心上
             if (hypot(st.x - cx, st.y - cy) <= TAP_SNAP_PX * 1.5) {
                 userLockPx = doubleArrayOf(st.x, st.y)
@@ -2388,6 +2406,7 @@ class GuideEngine(
 
     /** 清掉已登记的星（换目标星时用） */
     fun clearStars() {
+        selectSeq.incrementAndGet()
         tracker.clear()
         monitor = null
         starLost = false
@@ -2421,9 +2440,12 @@ class GuideEngine(
         if (selectJob?.isActive == true) return
         selectJob = scope.launch(Dispatchers.Default) {
             val got = grabStars() ?: run {
-                onMessage("取不到画面，无法自动选星（先确认相机出图）")
+                if (state == GuideState.IDLE || state == GuideState.ERROR) {
+                    onMessage("取不到画面，无法自动选星（先确认相机出图）")
+                }
                 return@launch
             }
+            if (state != GuideState.IDLE && state != GuideState.ERROR) return@launch
             val (frame, stars) = got
             if (stars.isEmpty()) {
                 onMessage(Msg.AUTOSEL_NO_STAR)
@@ -2460,6 +2482,9 @@ class GuideEngine(
                 else -> cands.maxByOrNull { it.peak }
             }) ?: return@launch
 
+            if (state != GuideState.IDLE && state != GuideState.ERROR) return@launch
+            // 自动选星也占一代：迟到的点星实测、或这次选星之前发起的操作都不能再回写锁定点
+            selectSeq.incrementAndGet()
             userLockPx = doubleArrayOf(chosen.x, chosen.y)
             userLockAt = System.currentTimeMillis()
             lockPx = doubleArrayOf(chosen.x, chosen.y)

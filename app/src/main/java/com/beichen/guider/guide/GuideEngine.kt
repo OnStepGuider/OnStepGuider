@@ -2467,7 +2467,10 @@ class GuideEngine(
                 onMessage(Msg.autoselLowSnr(cands.size, minSnr))
                 return@launch
             }
-            val badHfd = cands.count { it.hfd < prefs.minStarHfd || it.hfd > prefs.maxStarHfd }
+            // 饱和星的 HFD 上限在检星里是放宽的（避免亮星被误过滤），统计口径保持一致
+            val badHfd = cands.count {
+                it.hfd < prefs.minStarHfd || (!it.saturated && it.hfd > prefs.maxStarHfd)
+            }
             val lowSnr = cands.count { it.snr < minSnr }
             val pass1 = cands.filter { !it.saturated && it.peak < NEAR_SAT_PEAK && it.snr >= minSnr }
             val pass2 = cands.filter { !it.saturated && it.snr >= minSnr }

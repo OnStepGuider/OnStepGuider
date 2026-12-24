@@ -5,6 +5,7 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -85,6 +86,9 @@ class StarDetector {
     private var smoothBuf = IntArray(0)
     /** 合并模式的中间帧（复用，1920×1080 合并 2×2 后只有 518KB） */
     private var binBuf = ByteArray(0)
+    /** 饱和平台 BFS 的访问标记（复用，按 stamp 清零，免得每颗亮星都分配 w*h 的数组） */
+    private var blobMark = IntArray(0)
+    private var blobStamp = 0
 
     companion object {
         /** PHD2 star.cpp:230-233：背景环内半径 7、外半径 12 */
@@ -99,6 +103,17 @@ class StarDetector {
         private const val SEED_RADIUS = 6
         private const val BG_INNER2 = BG_INNER * BG_INNER
         private const val BG_OUTER2 = BG_OUTER * BG_OUTER
+
+        /** 8 位输出里 ≥ 这个值视为被削平的饱和像素（平台） */
+        private const val SAT_LEVEL = 250
+
+        /** 饱和平台的搜索上限：像素数与半径，防止整片过曝（月亮、强反光）把检星拖死 */
+        private const val BLOB_MAX_PX = 6000
+        private const val BLOB_MAX_R = 48.0
+
+        /** detectCore 最多真正测量多少颗候选 / 最多扫描多少候选（平台像素先按距离去重） */
+        private const val MAX_EVAL = 160
+        private const val MAX_SCAN = 6000
     }
 
     /**
@@ -262,20 +277,46 @@ class StarDetector {
         if (candidates.isEmpty()) return emptyList()
 
         candidates.sortByDescending { smooth[it] }
-        val limited = if (candidates.size > 160) candidates.subList(0, 160) else candidates
+        // 光圈/背景环也要按分辨率放大：1920×1080 上星点的 PSF 是 640×480 的 3 倍宽，
+        // 还用半径 7 的光圈等于把星点拦腰截断 —— mass 变小、SNR 变低、HFD 也量不准。
+        val geo = (hfdRef / binPx).coerceAtLeast(1.0)
 
-        val stars = ArrayList<Star>(limited.size)
-        for (idx in limited) {
+        // 饱和亮星的核心被削平成一片 255：3×3 平滑后平台像素全都相等，会成百上千个并列成为「候选峰」。
+        // 以前只取按亮度排序的前 160 个候选送 findStar —— 一颗大亮星的平台就能把 160 个名额全占满，
+        // 实测平台 >160 像素时整帧 detect 直接返回 0 颗星（其他星一颗都轮不到测量）。
+        // 现在先按距离对候选做非极大值抑制（同一条平台只测少数几个点），再最多真正测 MAX_EVAL 个位置。
+        val suppress = maxOf(3.0, minOf(APERTURE * geo * 0.75, APERTURE.toDouble()))
+        val suppress2 = suppress * suppress
+        val tested = ArrayList<Int>(MAX_EVAL)
+        val stars = ArrayList<Star>(minOf(candidates.size, MAX_EVAL))
+        var scanned = 0
+        for (idx in candidates) {
+            if (tested.size >= MAX_EVAL || scanned >= MAX_SCAN) break
+            scanned++
             val px = idx % w
             val py = idx / w
-            // 光圈/背景环也要按分辨率放大：1920×1080 上星点的 PSF 是 640×480 的 3 倍宽，
-            // 还用半径 7 的光圈等于把星点拦腰截断 —— mass 变小、SNR 变低、HFD 也量不准。
-            val geo = (hfdRef / binPx).coerceAtLeast(1.0)
-            val st = findStar(luma, w, h, px, py, lsbScale, binPx, geo) ?: continue
+            var near = false
+            for (t in tested) {
+                val dx = (t % w) - px
+                val dy = (t / w) - py
+                if (dx * dx + dy * dy <= suppress2) {
+                    near = true
+                    break
+                }
+            }
+            if (near) continue
+            tested.add(idx)
+            val st = findStar(luma, w, h, px, py, lsbScale, binPx, geo, bg, sigma) ?: continue
             if (st.mass < minMass) continue
             if (st.snr < lowSnr) continue
             if (st.snr < minSnr) continue
-            if (st.hfd < minHfd * hfdRef || st.hfd > maxHfd * hfdRef) continue
+            // 饱和星的 HFD 天然偏大（饱和平台 + 星晕，不是失焦）：上限按非饱和星卡它的话，
+            // 越亮的星越容易在「检出列表 / 导星跟踪」里被当成坏星过滤掉，手动锁上也每帧丢星。
+            // 只对饱和星放宽到 4 倍光圈半径（约 28–36px），整片过曝/眩光那种超大团块仍然挡在外面。
+            val hfdMinOk = st.hfd >= minHfd * hfdRef
+            val hfdMaxOk = st.hfd <= maxHfd * hfdRef ||
+                (st.saturated && st.hfd <= maxOf(maxHfd * hfdRef, 4.0 * APERTURE * geo))
+            if (!hfdMinOk || !hfdMaxOk) continue
             stars.add(st)
         }
 
@@ -358,7 +399,9 @@ class StarDetector {
                 }
             }
         }
-        return findStar(luma, w, h, bestX, bestY, frame.lsbScale, 1, hfdRefOf(w, h))
+        // 整帧背景兜底：饱和亮星把局部背景环占满时，findStar 用整帧 p50/σ 当背景
+        val gs = globalBgSigma(luma, total)
+        return findStar(luma, w, h, bestX, bestY, frame.lsbScale, 1, hfdRefOf(w, h), gs[0], gs[1])
     }
 
     /** [measureAt] 的实际实现：在 8 位灰度缓冲里找落点附近的亮度峰，走完整套 findStar */
@@ -381,32 +424,49 @@ class StarDetector {
                 if (v > bestVal) { bestVal = v; bestX = xx; bestY = yy }
             }
         }
-        return findStar(luma, w, h, bestX, bestY, lsbScale, binPx, geoScale)
+        val gs = globalBgSigma(luma, w * h)
+        return findStar(luma, w, h, bestX, bestY, lsbScale, binPx, geoScale, gs[0], gs[1])
     }
 
     /**
-     * 单颗星的完整测量，逐行照 PHD2 `Star::Find`（star.cpp:126-477）：
-     * 峰值已在外面找到，这里做「环形背景 → 局部阈值 → 圆光圈一次方加权质心 → SNR/HFD/饱和」。
+     * 整帧背景与噪声（p50 与 p50−p16，与 detectCore 同口径；大帧抽样到约 26 万像素控制开销）。
+     * @return [bg, sigma]
      */
-    private fun findStar(
-        luma: IntArray, w: Int, h: Int, peakX: Int, peakY: Int,
-        lsbScale: Double = 256.0, binPx: Int = 1, geoScale: Double = 1.0,
-    ): Star? {
-        // 光圈半径 A=7、背景环 7–12 都是 PHD2 在它默认采样尺度上的值，按分辨率比例缩放
-        val aperture = (APERTURE * geoScale).coerceIn(4.0, 40.0)
-        val aperture2 = aperture * aperture
-        val bgIn = BG_INNER * geoScale
+    private fun globalBgSigma(luma: IntArray, count: Int): DoubleArray {
+        val n = minOf(count, luma.size)
+        if (n <= 0) return doubleArrayOf(0.0, 1.0)
+        val step = if (n > 262_144) n / 262_144 else 1
+        val hist = IntArray(256)
+        var total = 0
+        var i = 0
+        while (i < n) {
+            hist[luma[i].coerceIn(0, 255)]++
+            total++
+            i += step
+        }
+        val bg = percentile(hist, total, 0.5)
+        val p16 = percentile(hist, total, 0.16)
+        return doubleArrayOf(bg, max(1.0, bg - p16))
+    }
+
+    private class RingBg(val mean: Double, val sigma2: Double, val sigma: Double, val n: Int)
+
+    /**
+     * 环形窗口背景估计（PHD2 star.cpp:248-297）：以 (cx, cy) 为中心，环内半径 bgIn、环外 bgOut，
+     * 最多 9 轮，第一轮之后剔除 ±2σ 离群点。返回 null 表示环内有效像素不足 10 个。
+     */
+    private fun ringBackground(
+        luma: IntArray, w: Int, h: Int, cx: Int, cy: Int, bgIn: Double, bgOut: Double,
+    ): RingBg? {
         val bgIn2 = bgIn * bgIn
-        val bgOut = (BG_OUTER * geoScale).coerceIn(bgIn + 2.0, 90.0)
         val bgOut2 = bgOut * bgOut
-        val bgOutI = ceil(bgOut).toInt()
-        val x0 = max(bgOutI, minOf(peakX - bgOutI, w - bgOutI - 1))
-        val y0 = max(bgOutI, minOf(peakY - bgOutI, h - bgOutI - 1))
-        val x1 = minOf(peakX + bgOutI, w - 1)
-        val y1 = minOf(peakY + bgOutI, h - 1)
+        val outI = ceil(bgOut).toInt()
+        val x0 = max(outI, minOf(cx - outI, w - outI - 1))
+        val y0 = max(outI, minOf(cy - outI, h - outI - 1))
+        val x1 = minOf(cx + outI, w - 1)
+        val y1 = minOf(cy + outI, h - 1)
         if (x1 <= x0 || y1 <= y0) return null
 
-        // ---- 环形背景：star.cpp:248-297（最多 9 轮，第一轮之后剔除 ±2σ 离群点）----
         var meanBg = 0.0
         var sigma2Bg = 0.0
         var sigmaBg = 0.0
@@ -419,10 +479,10 @@ class StarDetector {
             nbg = 0
             for (y in y0..y1) {
                 val row = y * w
-                val dy = y - peakY
+                val dy = y - cy
                 val dy2 = dy * dy
                 for (x in x0..x1) {
-                    val dx = x - peakX
+                    val dx = x - cx
                     val r2 = dx * dx + dy2
                     if (r2 <= bgIn2 || r2 > bgOut2) continue
                     val v = luma[row + x].toDouble()
@@ -442,6 +502,185 @@ class StarDetector {
             sigmaBg = sqrt(max(0.0, sigma2Bg))
             if (iter > 0 && abs(meanBg - prevMean) < 0.5) break
         }
+        return RingBg(meanBg, sigma2Bg, sigmaBg, nbg)
+    }
+
+    /**
+     * 饱和亮星测量：核心被削平成饱和平台后，
+     *  1. 从峰值像素 4 邻域 BFS 找出整块饱和平台（限 [BLOB_MAX_PX] 像素、[BLOB_MAX_R] 半径），取其几何中心；
+     *  2. 背景环挪到平台外面；环仍被星晕/过曝污染时用整帧背景 [globalBg]/[globalSigma] 兜底；
+     *  3. 光圈放大到盖住平台（半径最大 40px），以平台中心做一次方加权质心 / HFD / SNR；
+     *  4. 结果一律标 saturated = true（峰值即 255 左右的饱和平台）。
+     */
+    private fun findSaturatedStar(
+        luma: IntArray, w: Int, h: Int, peakX: Int, peakY: Int,
+        lsbScale: Double, binPx: Int, geoScale: Double,
+        globalBg: Double, globalSigma: Double,
+    ): Star? {
+        val total = w * h
+        if (peakX < 0 || peakY < 0 || peakX >= w || peakY >= h) return null
+        if (blobMark.size < total) blobMark = IntArray(total)
+        val stamp = nextBlobStamp()
+        val mark = blobMark
+
+        // ---- 1) 饱和平台 BFS ----
+        val queue = IntArray(BLOB_MAX_PX)
+        var head = 0
+        var tail = 0
+        val startIdx = peakY * w + peakX
+        mark[startIdx] = stamp
+        queue[tail++] = startIdx
+        var sumX = 0L
+        var sumY = 0L
+        var cnt = 0
+        val maxR2 = BLOB_MAX_R * BLOB_MAX_R
+        while (head < tail) {
+            val idx = queue[head++]
+            val x = idx % w
+            val y = idx / w
+            sumX += x
+            sumY += y
+            cnt++
+            // 4 邻域
+            for (k in 0 until 4) {
+                val nx = if (k == 0) x + 1 else if (k == 1) x - 1 else x
+                val ny = if (k == 2) y + 1 else if (k == 3) y - 1 else y
+                if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue
+                val nidx = ny * w + nx
+                if (mark[nidx] == stamp) continue
+                if (luma[nidx] < SAT_LEVEL) continue
+                val ddx = nx - peakX
+                val ddy = ny - peakY
+                if (ddx * ddx + ddy * ddy > maxR2) continue
+                mark[nidx] = stamp
+                if (tail < BLOB_MAX_PX) queue[tail++] = nidx
+                else break
+            }
+        }
+        if (cnt <= 0) return null
+        val bx = sumX.toDouble() / cnt
+        val by = sumY.toDouble() / cnt
+        var blobR2 = 0.0
+        for (i in 0 until cnt) {
+            val idx = queue[i]
+            val dx = (idx % w) - bx
+            val dy = (idx / w) - by
+            val r2 = dx * dx + dy * dy
+            if (r2 > blobR2) blobR2 = r2
+        }
+        val blobR = sqrt(blobR2)
+
+        // ---- 2) 背景：环取在平台外面；环被污染就用整帧背景兜底 ----
+        val geo = geoScale.coerceAtLeast(1.0)
+        val bgIn = blobR + 1.5 * geo
+        val bgOut = (bgIn + 5.0 * geo).coerceAtMost(120.0)
+        val ring = ringBackground(luma, w, h, bx.toInt(), by.toInt(), bgIn, bgOut)
+        val bgMean: Double
+        val bgSigma: Double
+        if (ring != null && ring.mean < SAT_LEVEL - 5) {
+            bgMean = ring.mean
+            bgSigma = ring.sigma.coerceAtLeast(1.0)
+        } else if (globalBg >= 0.0) {
+            bgMean = globalBg
+            bgSigma = globalSigma.coerceAtLeast(1.0)
+        } else {
+            return null
+        }
+        val threshold = bgMean + 3.0 * bgSigma
+
+        // ---- 3) 以平台中心放大光圈，一次方加权求质心 / HFD ----
+        val apR = maxOf(APERTURE * geoScale, blobR + 3.0 * geo).coerceIn(4.0, 40.0)
+        val apR2 = apR * apR
+        val apI = ceil(apR).toInt()
+        val cxI = bx.roundToInt()
+        val cyI = by.roundToInt()
+        val ax0 = max(0, cxI - apI)
+        val ax1 = minOf(w - 1, cxI + apI)
+        val ay0 = max(0, cyI - apI)
+        val ay1 = minOf(h - 1, cyI + apI)
+        var cx = 0.0
+        var cy = 0.0
+        var mass = 0.0
+        var count = 0
+        var mx = 0
+        val radii = ArrayList<R2M>(256)
+        for (y in ay0..ay1) {
+            val row = y * w
+            val dy = y - by
+            val dy2 = dy * dy
+            if (dy2 > apR2) continue
+            for (x in ax0..ax1) {
+                val dx = x - bx
+                if (dx * dx + dy2 > apR2) continue
+                val raw = luma[row + x]
+                if (raw > mx) mx = raw
+                if (raw.toDouble() < threshold) continue
+                val d = raw - bgMean
+                cx += dx * d
+                cy += dy * d
+                mass += d
+                count++
+                radii.add(R2M(x.toDouble(), y.toDouble(), d))
+            }
+        }
+        if (count <= 0 || mass <= 0.0) return null
+        val px = bx + cx / mass
+        val py = by + cy / mass
+        if (px < 0.0 || py < 0.0 || px > w - 1 || py > h - 1) return null
+
+        val hfd = 2.0 * hfr(radii, px, py, mass) * binPx
+        val gain = 0.5
+        val s = if (lsbScale > 0.0) lsbScale else 1.0
+        val massRaw = mass * s * binPx * binPx
+        val sigma2Raw = bgSigma * bgSigma * s * s
+        val snrDen = massRaw / gain + sigma2Raw * count.toDouble() * (1.0 + 1.0 / count.toDouble())
+        val snr = if (snrDen > 0) massRaw / sqrt(snrDen) else 0.0
+        return Star(px, py, snr, mx, hfd = hfd, mass = massRaw, saturated = true)
+    }
+
+    private fun nextBlobStamp(): Int {
+        blobStamp++
+        if (blobStamp == 0) {
+            java.util.Arrays.fill(blobMark, 0)
+            blobStamp = 1
+        }
+        return blobStamp
+    }
+
+    /**
+     * 单颗星的完整测量，逐行照 PHD2 `Star::Find`（star.cpp:126-477）：
+     * 峰值已在外面找到，这里做「环形背景 → 局部阈值 → 圆光圈一次方加权质心 → SNR/HFD/饱和」。
+     *
+     * 饱和亮星（峰值 ≥ [SAT_LEVEL]）走 [findSaturatedStar]：它的核心被 8 位输出削平成一片 255，
+     * 原来的环形背景会被平台占满（mean=255、σ=0 → mass=0 → 返回 null），
+     * 表现为「画面里明明有很亮的星，自动选星选不到、手动点它提示几乎只有背景噪声」。
+     *
+     * @param globalBg/globalSigma 整帧背景与噪声（detectCore / measureAt 提供），
+     *   只在饱和星的局部背景环不可用时兜底；< 0 表示没有兜底值。
+     */
+    private fun findStar(
+        luma: IntArray, w: Int, h: Int, peakX: Int, peakY: Int,
+        lsbScale: Double = 256.0, binPx: Int = 1, geoScale: Double = 1.0,
+        globalBg: Double = -1.0, globalSigma: Double = 1.0,
+    ): Star? {
+        if (peakX < 0 || peakY < 0 || peakX >= w || peakY >= h) return null
+        if (luma[peakY * w + peakX] >= SAT_LEVEL) {
+            findSaturatedStar(luma, w, h, peakX, peakY, lsbScale, binPx, geoScale, globalBg, globalSigma)
+                ?.let { return it }
+            // 饱和测量也失败（例如平台贴边/整片过曝）时继续下面的常规路径，尽量给出结果
+        }
+
+        // 光圈半径 A=7、背景环 7–12 都是 PHD2 在它默认采样尺度上的值，按分辨率比例缩放
+        val aperture = (APERTURE * geoScale).coerceIn(4.0, 40.0)
+        val aperture2 = aperture * aperture
+
+        // ---- 环形背景：star.cpp:248-297（最多 9 轮，第一轮之后剔除 ±2σ 离群点）----
+        val bgIn = BG_INNER * geoScale
+        val bgOut = (BG_OUTER * geoScale).coerceIn(bgIn + 2.0, 90.0)
+        val ring = ringBackground(luma, w, h, peakX, peakY, bgIn, bgOut) ?: return null
+        val meanBg = ring.mean
+        val sigmaBg = ring.sigma
+        val sigma2Bg = ring.sigma2
 
         // star.cpp:316 阈值 = 背景均值 + 3σ
         val threshold = meanBg + 3.0 * sigmaBg

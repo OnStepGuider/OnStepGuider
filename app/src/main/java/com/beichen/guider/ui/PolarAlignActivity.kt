@@ -1363,7 +1363,16 @@ private fun CameraPreviewCard(
             fontSize = 11.sp, lineHeight = 16.sp, color = c.textMuted,
         )
         if (bitmap != null && seq > 0) {
-            Text("帧序号 $seq", fontSize = 10.sp, color = c.textMuted)
+            // 单反回传帧的 seq 沿用曝光开始时间（实时取景为请求时间）作为帧标识，
+            // 与解算 state.frameSeq / 几何叠加对帧；显示成“帧序号”会露出一串毫秒时间戳。
+            val caption = if (mainCamera) {
+                val clock = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+                    .format(java.util.Date(seq))
+                "取帧时间 $clock"
+            } else {
+                "帧序号 $seq"
+            }
+            Text(caption, fontSize = 10.sp, color = c.textMuted)
         }
     }
 }

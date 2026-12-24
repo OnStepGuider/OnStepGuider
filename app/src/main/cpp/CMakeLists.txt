@@ -27,3 +27,15 @@ if(EXISTS "${TOUPCAM_LIB}")
 else()
     message(STATUS "libtoupcam.so not present for ABI ${ANDROID_ABI}; skipping toupcam_guide")
 endif()
+
+
+# FReLIT Nikon D5100 (FReLIT-D5100-Main v1.3.0) native transport + embedded FR80 RAM payload.
+# Required Notice: Copyright (c) 2026 Narrowcat (https://github.com/Narrowcat/FReLIT-CMOS)
+add_library(frelit_d5100 SHARED
+    frelit/d5100_ptp_usb_gen.cpp
+    frelit/frelit_jni.cpp
+    frelit/frelit_pixels.cpp
+)
+target_include_directories(frelit_d5100 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/frelit")
+target_compile_options(frelit_d5100 PRIVATE -O2 -fvisibility=hidden -Wall -Wno-unused-function)
+target_link_libraries(frelit_d5100 PRIVATE log z)

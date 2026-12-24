@@ -117,6 +117,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.dslr.FrelitD5100Camera
+import com.beichen.guider.dslr.FrelitRaw
 import com.beichen.guider.link.PtpCameraLink
 import com.beichen.guider.link.SonyRemote
 import com.beichen.guider.ui.components.BeichenButton
@@ -155,6 +157,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Calendar
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 单反 / 微单相机控制工作台（USB OTG + PTP，包括尼康与索尼 PC Remote）。
@@ -193,6 +197,46 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private lateinit var appCtx: Context
     private lateinit var ptp: PtpCameraLink
     private var polarSession: PolarDslrSession? = null
+
+    // ---- FReLIT 1.3.0 原生 RAW14 驱动（仅 Nikon D5100 04B0:0429 / v1.01b）----
+    private var frelit: FrelitD5100Camera? = null
+    private var frelitDeviceId: Int = -1
+    @Volatile private var frelitPreviewCancel: AtomicBoolean? = null
+    @Volatile private var frelitShotCancel: AtomicBoolean? = null
+    @Volatile private var frelitLiveToken: Any? = null
+    private val frelitActive get() = frelit != null
+    private val linkAlive get() = ptp.isConnected || frelit != null
+
+    /** 异步释放 FReLIT 会话：先置取消标志让在途曝光/预览退出，再交给后台线程等原生清理完成。 */
+    private fun releaseFrelit() {
+        val cam = frelit
+        frelit = null
+        frelitDeviceId = -1
+        frelitPreviewCancel?.set(true)
+        frelitPreviewCancel = null
+        frelitShotCancel?.set(true)
+        frelitShotCancel = null
+        frelitLiveToken = null
+        liveRunning = false
+        if (cam != null) {
+            cam.onLinkLost = null
+            Thread({ runCatching { cam.close() } }, "FReLIT-Close").start()
+        }
+    }
+
+    private fun refreshFrelitReadouts() {
+        val sec = shutterInput.trim().toDoubleOrNull() ?: 1.0
+        val gain = (isoInput.trim().toIntOrNull() ?: FrelitD5100Camera.DEFAULT_GAIN)
+            .coerceIn(FrelitD5100Camera.MIN_GAIN, FrelitD5100Camera.MAX_GAIN)
+        shutterReadout = fmtSec(sec)
+        isoReadout = "增益 $gain"
+        batteryReadout = "—"
+        shutterMinSec = FrelitD5100Camera.MIN_EXPOSURE_SEC
+        shutterMaxSec = FrelitD5100Camera.MAX_EXPOSURE_SEC
+        shutterCapSource = "FReLIT RAW14"
+        shutterCapText = "FReLIT 原生快门 232µs~3600s（直接设定数值，无需 B 门二次触发）"
+        isoSupported = emptyList()
+    }
 
     private fun releasePolarSession() {
         val session = polarSession ?: return
@@ -368,7 +412,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     /** 当前是否保持着已连接的单反 PTP 会话（供 MainActivity 判断，避免 UVC 授权时 recreate() 误断单反） */
-    fun isPtpConnected(): Boolean = ::ptp.isInitialized && ptp.isConnected
+    fun isPtpConnected(): Boolean = ::ptp.isInitialized && (ptp.isConnected || frelit != null)
 
     /** 收到系统 USB_DEVICE_ATTACHED 或兼容 Intent 传入的 PTP 单反设备 */
     fun onUsbDeviceAttached(dev: UsbDevice) {
@@ -377,6 +421,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             return
         }
         if (connecting) return
+        if (frelit != null && frelitDeviceId == dev.deviceId) {
+            log("D5100 已在线（FReLIT RAW14），保持现有会话")
+            return
+        }
         if (ptp.isConnected && ptp.connectedDevice?.deviceId == dev.deviceId) {
             log("相机已在线（VID %04X PID %04X），保持现有会话".format(dev.vendorId, dev.productId))
             return
@@ -388,6 +436,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     /** 收到系统 USB_DEVICE_DETACHED：立刻释放本地句柄并同步 UI，不再显示假在线 */
     fun onUsbDeviceDetached(dev: UsbDevice) {
         if (!::ptp.isInitialized) return
+        if (frelit != null && frelitDeviceId == dev.deviceId) {
+            handleLinkLostUi("USB 相机已拔出（VID %04X PID %04X）".format(dev.vendorId, dev.productId))
+            return
+        }
         val cur = ptp.connectedDevice
         if (cur != null && cur.deviceId == dev.deviceId) {
             ptp.forceCloseLocal()
@@ -417,6 +469,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val wasConnected = connected
         connected = false
         releasePolarSession()
+        releaseFrelit()
         connecting = false
         liveRunning = false
         burstRunning = false
@@ -430,6 +483,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private fun startKeepAlive() {
         keepAliveJob?.cancel()
+        if (frelit != null) {
+            // FReLIT 会话由 FrelitD5100Camera 内部每 4 秒在 USB 工作线程心跳，无需 PTP 保活。
+            keepAliveJob = null
+            return
+        }
         keepAliveJob = lifecycleScope.launch {
             while (isActive && connected) {
                 delay(2000)
@@ -483,6 +541,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             runCatching { appCtx.unregisterReceiver(usbReceiver) }
             receiverRegistered = false
         }
+        releaseFrelit()
         if (::ptp.isInitialized) {
             ptp.onConnectionLost = null
             Thread {
@@ -752,7 +811,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun openShutterKeypad() {
-        keypadReq = KeypadReq("快门时间（秒，>30s 自动 B 门）", shutterInput) { v ->
+        val title = if (frelit != null) "快门时间（FReLIT：0.000232–3600 秒）" else "快门时间（秒，>30s 自动 B 门）"
+        keypadReq = KeypadReq(title, shutterInput) { v ->
             shutterInput = v
             savePrefs()
             if (connected) applyShutter() else {
@@ -765,7 +825,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun openIsoKeypad() {
-        keypadReq = KeypadReq("ISO 感光度", isoInput, allowDecimal = false) { v ->
+        val title = if (frelit != null) "FReLIT 增益（0–300）" else "ISO 感光度"
+        keypadReq = KeypadReq(title, isoInput, allowDecimal = false) { v ->
             isoInput = v
             savePrefs()
             if (connected) applyIso()
@@ -2521,6 +2582,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun toggleStorage() {
+        if (frelit != null) {
+            saveToPhone = true
+            toast("FReLIT 模式拍摄后直接保存到手机（JPEG + FITS RAW14）")
+            return
+        }
         if (sonyConnected) {
             toast(sonyStorage.hint)
             if (!captureInFlight) refreshAll()
@@ -2532,7 +2598,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun guard(block: () -> Unit) {
-        if (!ptp.isConnected) {
+        if (!linkAlive) {
             toast("请先连接相机"); return
         }
         block()
@@ -2547,8 +2613,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             toast("正在连接中，请稍候…")
             return
         }
-        if (ptp.isConnected) {
-                keepAliveJob?.cancel(); timerJob?.cancel(); burstJob?.cancel(); singleCaptureJob?.cancel(); previewLoadJob?.cancel()
+        if (connected || ptp.isConnected || frelit != null) {
+            keepAliveJob?.cancel(); timerJob?.cancel(); burstJob?.cancel(); singleCaptureJob?.cancel(); previewLoadJob?.cancel()
             keepAliveJob = null; timerJob = null; burstJob = null; singleCaptureJob = null; previewLoadJob = null
             timerRunning = false; burstRunning = false; captureInFlight = false; singleCapturing = false; bulbExposing = false
             bulbProgressText = ""
@@ -2558,14 +2624,21 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             previewFault = null
             previewBitmap = null
             lifecycleScope.launch {
+                val wasFrelit = frelit != null
+                frelitShotCancel?.set(true)
                 stopLiveViewInternal()
-                withContext(Dispatchers.IO) {
-                    ptp.disconnect(graceful = true)
+                releasePolarSession()
+                if (wasFrelit) {
+                    // 等原生层跑完 CMD_CLEANUP 并恢复机身设置（最多 ~10 秒），再允许重新连接。
+                    withContext(Dispatchers.IO) { releaseFrelitBlocking() }
+                } else {
+                    withContext(Dispatchers.IO) {
+                        ptp.disconnect(graceful = true)
+                    }
                 }
                 connected = false
-                releasePolarSession()
                 statusText = "已断开"
-                log("已断开相机连接")
+                log(if (wasFrelit) "已断开 FReLIT 会话，机身设置已恢复" else "已断开相机连接")
             }
             return
         }
@@ -2601,9 +2674,93 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         log("已发起系统 USB 授权请求…")
     }
 
-    private fun doConnect(dev: UsbDevice) {
+    /** 在 IO 线程同步关闭当前 FReLIT 会话。 */
+    private fun releaseFrelitBlocking() {
+        val cam = frelit
+        frelit = null
+        frelitDeviceId = -1
+        frelitPreviewCancel?.set(true)
+        frelitPreviewCancel = null
+        frelitShotCancel?.set(true)
+        frelitShotCancel = null
+        if (cam != null) {
+            cam.onLinkLost = null
+            runCatching { cam.close() }
+        }
+    }
+
+    /**
+     * 尼康 D5100（04B0:0429）走 FReLIT 1.3.0 原生 RAW14 驱动；打开失败（如固件非 v1.01b）
+     * 自动回退普通 PTP 驱动，不影响原有 D610 / 索尼路径。
+     */
+    private fun doConnectFrelit(dev: UsbDevice) {
+        connecting = true
+        statusText = "连接中（FReLIT RAW14）…"
+        log("检测到尼康 D5100（VID 04B0 PID 0429），尝试 FReLIT 1.3.0 原生 14 位驱动…")
+        lifecycleScope.launch {
+            val opened = withContext(Dispatchers.IO) {
+                runCatching { FrelitD5100Camera.open(appCtx, dev) }
+            }
+            val cam = opened.getOrNull()
+            if (cam == null) {
+                connecting = false
+                val err = opened.exceptionOrNull()?.message ?: "未知错误"
+                log("FReLIT 打开失败：$err")
+                log("回退到普通 PTP 驱动（D5100 普通 PTP 仅支持 JPEG/常规 PTP 能力）")
+                doConnect(dev, allowFrelit = false)
+                return@launch
+            }
+            frelit = cam
+            frelitDeviceId = dev.deviceId
+            connecting = false
+            connected = true
+            previewBitmap = null
+            previewFault = null
+            previewHint = "未开启预览"
+            lastPhotoPath = null
+            lastPhotoBytes = null
+            releasePolarSession()
+            cam.onLinkLost = { reason ->
+                lifecycleScope.launch(Dispatchers.Main) {
+                    if (frelit === cam) {
+                        val was = connected
+                        handleLinkLostUi("FReLIT USB 异常：$reason")
+                        if (was) toast("D5100 连接中断：$reason")
+                    }
+                }
+            }
+            // FReLIT 模式下快门 = 原生 232µs–3600s；ISO 输入框复用为增益 0–300（默认 100）。
+            val sec = shutterInput.trim().toDoubleOrNull()
+                ?.coerceIn(FrelitD5100Camera.MIN_EXPOSURE_SEC, FrelitD5100Camera.MAX_EXPOSURE_SEC) ?: 1.0
+            shutterInput = if (sec >= 1.0 && kotlin.math.abs(sec - sec.toLong()) < 1e-9) sec.toLong().toString()
+            else "%.6f".format(Locale.US, sec).trimEnd('0').trimEnd('.')
+            isoInput = (isoInput.trim().toIntOrNull() ?: FrelitD5100Camera.DEFAULT_GAIN)
+                .coerceIn(FrelitD5100Camera.MIN_GAIN, FrelitD5100Camera.MAX_GAIN).toString()
+            saveToPhone = true
+            refreshFrelitReadouts()
+            deviceInfoText = buildString {
+                appendLine("Nikon D5100 · FReLIT 1.3.0 RAW14")
+                appendLine("4928×3264 RGGB14（原生 14 位，16 位容器） · 固件 v1.01b")
+                appendLine("VID 04B0 PID 0429 · 每帧 32 MB · 出片 JPEG + FITS")
+                append("驱动临时在机身 RAM 运行，断开时自动恢复 Live View/快门/存储设置")
+            }
+            statusText = "已连接"
+            log("FReLIT 已连接：Nikon D5100 RAW14（4928×3264，14 位 RGGB，增益 ${isoInput}）")
+            log("快门 ${shutterInput}s；支持 232µs–3600s 原生定时，无需 B 门二次触发")
+            log("拍摄后自动保存到手机「单反照片」：JPEG 全幅 + 16 位 FITS（BAYERPAT=RGGB）")
+            log("提示：三点极轴页的机身测光仍走普通 PTP，FReLIT 模式下请勿同时打开")
+            refreshAll()
+        }
+    }
+
+    private fun doConnect(dev: UsbDevice, allowFrelit: Boolean = true) {
         if (connecting) return
+        if (frelit != null && frelitDeviceId == dev.deviceId) return
         if (ptp.isConnected && ptp.connectedDevice?.deviceId == dev.deviceId) return
+        if (allowFrelit && FrelitD5100Camera.matches(dev) && frelit == null) {
+            doConnectFrelit(dev)
+            return
+        }
         connecting = true
         statusText = "连接中（等待就绪）…"
         lifecycleScope.launch {
@@ -2660,6 +2817,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private fun refreshAll() {
         lifecycleScope.launch {
+            if (frelit != null && connected) {
+                refreshFrelitReadouts()
+                statusText = "已连接"
+                return@launch
+            }
             if (!connected || !ptp.isConnected) return@launch
             statusText = "读取参数…"
             val snap = withContext(Dispatchers.IO) { ptp.snapshot() }
@@ -2715,6 +2877,22 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun writeShutter(sec: Double) {
+        val camF = frelit
+        if (camF != null) {
+            val effUs = FrelitD5100Camera.clampExposureUs(sec)
+            savePrefs()
+            refreshFrelitReadouts()
+            lifecycleScope.launch {
+                val eff = withContext(Dispatchers.IO) { camF.effectiveUs(effUs) }
+                if (frelit === camF) {
+                    val effMs = eff / 1000.0
+                    log("FReLIT 曝光已设定 ${fmtSec(sec)}（请求 ${effUs}µs，量化后约 ${"%.3f".format(Locale.US, effMs)} ms）")
+                    toast("已设定 ${fmtSec(sec)}（FReLIT 量化 ${"%.3f".format(Locale.US, effMs)} ms）")
+                    refreshAll()
+                }
+            }
+            return
+        }
         val useBulb = PtpCameraLink.needsBulbMode(sec, shutterMaxSec)
         lifecycleScope.launch {
             statusText = if (useBulb) "切换 B 门…" else "写入快门…"
@@ -2749,6 +2927,20 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val iso = isoInput.trim().toIntOrNull()
         if (iso == null || iso <= 0) {
             toast("请输入有效的 ISO 数值"); return
+        }
+        val camF = frelit
+        if (camF != null) {
+            if (iso !in FrelitD5100Camera.MIN_GAIN..FrelitD5100Camera.MAX_GAIN) {
+                toast("FReLIT 增益范围 0–300（复用 ISO 输入框），当前保持 ${isoInput}")
+                return
+            }
+            isoInput = iso.toString()
+            savePrefs()
+            refreshFrelitReadouts()
+            log("FReLIT 增益已设为 $iso（APGC ${iso * 120 / 300}，0–300）")
+            toast("FReLIT 增益已设为 $iso")
+            refreshAll()
+            return
         }
         if (isoSupported.isNotEmpty() && iso !in isoSupported) {
             isoWarnVal = iso
@@ -2837,6 +3029,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private suspend fun stopLiveViewInternal() {
+        frelitPreviewCancel?.set(true)
         val job = liveJob
         if (job != null) {
             job.cancel()
@@ -2849,6 +3042,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun toggleLive() {
+        if (frelit != null) {
+            toggleFrelitLive()
+            return
+        }
         if (liveJob != null || liveRunning) {
             lifecycleScope.launch {
                 stopLiveViewInternal()
@@ -2965,7 +3162,104 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    /** FReLIT 实时预览：连续 0.1s 全幅曝光 + 降采样，帧率受 USB2 传输限制（约 1 帧/1–2 秒）。 */
+    private fun toggleFrelitLive() {
+        if (liveJob != null || liveRunning) {
+            frelitPreviewCancel?.set(true)
+            lifecycleScope.launch {
+                stopLiveViewInternal()
+                previewHint = "实时预览已停止"
+                log("FReLIT 实时预览已关闭")
+            }
+            return
+        }
+        if (captureInFlight) {
+            toast("正在曝光/保存中，请稍候再开预览")
+            return
+        }
+        val cam = frelit ?: return
+        previewLoadJob?.cancel()
+        previewLoadJob = null
+        val token = Any()
+        frelitLiveToken = token
+        liveRunning = true
+        previewHint = "FReLIT 实时预览启动中…"
+        previewFault = null
+        val gain = (isoInput.trim().toIntOrNull() ?: FrelitD5100Camera.DEFAULT_GAIN)
+            .coerceIn(FrelitD5100Camera.MIN_GAIN, FrelitD5100Camera.MAX_GAIN)
+        liveJob = lifecycleScope.launch {
+            var frames = 0
+            try {
+                while (isActive && frelit === cam && connected) {
+                    val cancel = AtomicBoolean(false)
+                    frelitPreviewCancel = cancel
+                    val t0 = System.currentTimeMillis()
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { cam.previewFrame(100_000L, gain, cancel, 1280) }
+                    }
+                    if (!isActive || frelit !== cam) break
+                    if (result.isFailure) {
+                        val msg = result.exceptionOrNull()?.message ?: "USB 通信失败"
+                        previewHint = "FReLIT 预览中断：$msg"
+                        previewFault = previewHint
+                        break
+                    }
+                    val bmp = result.getOrNull()
+                    if (bmp != null) {
+                        previewBitmap = bmp
+                        previewFault = null
+                        frames++
+                        previewHint = "FReLIT 实时预览 · 第 $frames 帧 · ${System.currentTimeMillis() - t0} ms/帧（0.1s 取景曝光）"
+                    } else if (cancel.get()) {
+                        break
+                    } else {
+                        previewHint = "FReLIT 预览未返回帧，重试中…"
+                        delay(500)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                previewHint = "FReLIT 预览中断：${t.message ?: "USB 异常"}"
+                previewFault = previewHint
+            } finally {
+                if (frelitLiveToken === token) {
+                    frelitPreviewCancel = null
+                    liveJob = null
+                    liveRunning = false
+                }
+            }
+        }
+    }
+
     private fun showLastPhoto() {
+        if (frelit != null) {
+            photoDialogOpen = true
+            val local = lastPhotoPath?.let { File(it) }?.takeIf { it.exists() }
+            if (local == null) {
+                photoDialogBitmap = previewBitmap
+                photoDialogState = "尚未拍摄 FReLIT 照片"
+                toast("还没有拍摄 FReLIT 照片")
+                return
+            }
+            photoDialogBitmap = previewBitmap
+            lifecycleScope.launch {
+                val bmp = withContext(Dispatchers.IO) {
+                    runCatching {
+                        BitmapFactory.decodeFile(local.absolutePath, BitmapFactory.Options().apply { inSampleSize = 2 })
+                    }.getOrNull()
+                }
+                if (photoDialogOpen && lastPhotoPath == local.absolutePath) {
+                    if (bmp != null) photoDialogBitmap = bmp
+                    val fits = File(local.parentFile, local.nameWithoutExtension + ".fits")
+                    photoDialogState = buildString {
+                        append("FReLIT 14bit RAW · ${local.name} · JPEG ${local.length() / 1024} KB")
+                        if (fits.exists()) append(" · FITS ${fits.length() / 1024 / 1024} MB")
+                    }
+                }
+            }
+            return
+        }
         if (sonyConnected) {
             val file = ptp.sonyLastPhoto
             if (file == null) {
@@ -3060,6 +3354,26 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private fun loadLatestPreview() {
         previewLoadJob?.cancel()
+        if (frelit != null) {
+            previewLoadJob = lifecycleScope.launch {
+                delay(300)
+                if (frelit == null || liveRunning || captureInFlight) return@launch
+                val local = lastPhotoPath?.let { File(it) }?.takeIf { it.exists() }
+                val b = if (local == null) null else withContext(Dispatchers.IO) {
+                    runCatching {
+                        BitmapFactory.decodeFile(local.absolutePath, BitmapFactory.Options().apply { inSampleSize = 2 })
+                    }.getOrNull()
+                }
+                if (b != null) {
+                    previewBitmap = b
+                    previewFault = null
+                    previewHint = "FReLIT 刚拍摄 · ${local!!.name}（点击缩略图查看）"
+                } else {
+                    previewHint = "拍摄完成，点「照片」读取"
+                }
+            }
+            return
+        }
         previewLoadJob = lifecycleScope.launch {
             delay(400)
             if (!connected || !ptp.isConnected || liveRunning || captureInFlight) return@launch
@@ -3088,13 +3402,20 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private fun onCaptureClick() {
         if (burstRunning) {
             captureCancelRequested = true
+            frelitShotCancel?.set(true)
             startBurst()
             return
         }
         if (singleCaptureJob?.isActive == true) {
             captureCancelRequested = true
-            log("正在手动提前结束曝光，发送关快门指令…")
-            statusText = "正在关闭快门…"
+            frelitShotCancel?.set(true)
+            if (frelit != null) {
+                log("正在取消 FReLIT 曝光（机身约 0.5–0.8 秒内回到空闲并丢弃该帧）…")
+                statusText = "正在取消 FReLIT 曝光…"
+            } else {
+                log("正在手动提前结束曝光，发送关快门指令…")
+                statusText = "正在关闭快门…"
+            }
             return
         }
         if (burstEnabled) {
@@ -3128,11 +3449,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         burstJob = lifecycleScope.launch {
             try {
                 var n = 1
-                while (isActive && ptp.isConnected) {
+                while (isActive && (ptp.isConnected || frelit != null)) {
                     val remain = if (target > 0) (target - n + 1) else 0
                     statusText = if (target > 0) "连拍第 $n/$target 张 · 剩 $remain 张" else "连拍第 $n 张…"
                     val ok = doCapture(loadPreview = false)
-                    if (!ptp.isConnected || !isActive) break
+                    if ((!ptp.isConnected && frelit == null) || !isActive) break
                     if (sonyConnected && !ok) break
                     log(if (sonyConnected) "第 $n 张快门已释放" else if (ok) "第 $n 张曝光与写卡完成" else "第 $n 张触发失败")
                     burstTaken = n
@@ -3175,7 +3496,117 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    /** FReLIT D5100 拍摄：全幅 14 位 RAW14 曝光 → 取消支持 → 保存 JPEG + FITS。 */
+    private suspend fun doFrelitCapture(loadPreview: Boolean): Boolean {
+        closeFocus()
+        val cam = frelit ?: return false
+        captureCancelRequested = false
+        previewLoadJob?.cancel()
+        previewLoadJob = null
+        if (liveRunning || liveJob != null) {
+            log("FReLIT 拍摄前停止实时预览")
+            stopLiveViewInternal()
+            delay(150)
+            if (captureCancelRequested) return false
+        }
+        val expSec = (shutterInput.trim().toDoubleOrNull() ?: 1.0)
+            .coerceIn(FrelitD5100Camera.MIN_EXPOSURE_SEC, FrelitD5100Camera.MAX_EXPOSURE_SEC)
+        val gain = (isoInput.trim().toIntOrNull() ?: FrelitD5100Camera.DEFAULT_GAIN)
+            .coerceIn(FrelitD5100Camera.MIN_GAIN, FrelitD5100Camera.MAX_GAIN)
+        val reqUs = FrelitD5100Camera.clampExposureUs(expSec)
+        val outDir = File(appCtx.getExternalFilesDir(Environment.DIRECTORY_DCIM), "单反照片")
+        val cancel = AtomicBoolean(false)
+        frelitShotCancel = cancel
+        captureInFlight = true
+        val startMs = System.currentTimeMillis()
+        val longShot = reqUs >= 2_000_000L
+        log("FReLIT 开始曝光：${fmtSec(expSec)}（${"%.3f".format(Locale.US, reqUs / 1000.0)} ms）· 增益 $gain")
+        val countdown = lifecycleScope.launch {
+            while (isActive && captureInFlight) {
+                val elapsed = System.currentTimeMillis() - startMs
+                val left = (reqUs / 1000.0 - elapsed).coerceAtLeast(0.0)
+                if (longShot) {
+                    bulbExposing = left > 0.0
+                    bulbProgressFraction = ((elapsed / (reqUs / 1000.0)).coerceIn(0.0, 1.0)).toFloat()
+                    bulbProgressText = "FReLIT 已曝光 ${fmtSec(elapsed / 1000.0)} / ${fmtSec(reqUs / 1e6)}"
+                    statusText = if (left > 0.0) {
+                        "FReLIT 曝光中 · 剩 ${kotlin.math.ceil(left / 1000.0).toInt()}s"
+                    } else {
+                        "FReLIT 曝光完成，读取 14 位 RAW…"
+                    }
+                } else {
+                    statusText = "FReLIT 曝光中…"
+                }
+                if (left <= 0.0) break
+                delay(250)
+            }
+        }
+        var fatal: String? = null
+        return try {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { cam.capturePhoto(reqUs, gain, outDir, cancel) }
+            }
+            val photo = result.getOrNull()
+            if (photo == null) {
+                val err = result.exceptionOrNull()
+                if (err != null) {
+                    val msg = err.message ?: err.javaClass.simpleName
+                    fatal = msg
+                    log("FReLIT 拍摄异常：$msg")
+                    toast("FReLIT 拍摄失败：$msg")
+                } else if (cancel.get() || captureCancelRequested) {
+                    log("FReLIT 曝光已提前取消（该帧丢弃，机身已回到空闲）")
+                    toast("已取消 FReLIT 曝光")
+                } else {
+                    log("FReLIT 拍摄未取到有效帧")
+                    toast("FReLIT 拍摄失败，请查看日志")
+                }
+                false
+            } else {
+                lastPhotoPath = photo.jpegFile.absolutePath
+                lastPhotoBytes = photo.jpegBytes
+                if (loadPreview) photo.preview?.let { previewBitmap = it }
+                previewFault = null
+                previewHint = "FReLIT 刚拍摄 · ${photo.jpegFile.name} · ${photo.jpegBytes.size / 1024} KB"
+                statusText = "已保存：${photo.jpegFile.name}"
+                val effMs = photo.effectiveUs / 1000.0
+                log("FReLIT 成片：${photo.width}×${photo.height} RGGB14 · 曝光 ${"%.3f".format(Locale.US, effMs)} ms（量化后）· 增益 $gain · 曝光+传输 ${photo.captureMs} ms")
+                log("已保存到手机：${photo.jpegFile.absolutePath}（${photo.jpegBytes.size / 1024} KB）")
+                val fits = photo.fitsFile
+                if (fits != null) {
+                    log("RAW14 FITS：${fits.absolutePath}（${fits.length() / 1024 / 1024} MB）")
+                } else {
+                    log("FITS 写入失败：${photo.fitsError ?: "未知原因"}")
+                }
+                if (burstEnabled || timerRunning) log("连拍/定时第 ${burstTaken + 1} 张完成")
+                if (!burstRunning) statusText = "已连接"
+                true
+            }
+        } catch (e: CancellationException) {
+            cancel.set(true)
+            throw e
+        } finally {
+            countdown.cancel()
+            if (frelitShotCancel === cancel) frelitShotCancel = null
+            captureInFlight = false
+            captureCancelRequested = false
+            bulbExposing = false
+            bulbProgressText = ""
+            bulbProgressFraction = 0f
+            if (fatal != null && frelit === cam) {
+                // 驱动 I/O 失败会关闭会话；异步处理，避免取消当前拍摄协程自身。
+                lifecycleScope.launch(Dispatchers.Main) {
+                    delay(80)
+                    if (frelit === cam) handleLinkLostUi("FReLIT USB 异常：$fatal")
+                }
+            } else if (connected && !burstRunning) {
+                statusText = "已连接"
+            }
+        }
+    }
+
     private suspend fun doCapture(loadPreview: Boolean): Boolean {
+        if (frelit != null) return doFrelitCapture(loadPreview)
         closeFocus()
         val sonyShot = sonyConnected
         captureCancelRequested = false
@@ -3341,6 +3772,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun openFocus() {
+        if (frelit != null) { toast("FReLIT RAW 模式暂不支持镜头对焦控制"); return }
         if (focusBusy) { toast("拍摄期间请勿调焦"); return }
         focusOpen = true
         focusPosition = if (Core.client.isReady()) "点按读取" else "未连接 OnStep"

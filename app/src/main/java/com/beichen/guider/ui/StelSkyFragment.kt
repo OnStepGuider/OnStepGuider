@@ -116,6 +116,7 @@ import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
 import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -274,6 +275,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     override fun onStop() {
         hostStarted = false
+        // 退到后台时不再自动控制赤道仪：中止解析居中并停止仍在执行的 GOTO（普通单次 GOTO 不受影响）
+        abortCenteringOnLeave("退到后台")
         if (siteSyncJob != null) cancelSiteSync()
         syncPolling()
         // 退到后台注销传感器省电；followPhone 状态保留，回前台自动恢复。
@@ -285,7 +288,11 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     override fun onTabVisibilityChanged(visible: Boolean) {
         if (tabVisible == visible) return
         tabVisible = visible
-        if (visible) reloadSiteFromPrefs() else cancelSiteSync()
+        if (visible) reloadSiteFromPrefs()
+        else {
+            abortCenteringOnLeave("切换页面")
+            cancelSiteSync()
+        }
         syncPolling()
     }
 
@@ -302,6 +309,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     /** 关闭星图界面：收起内部弹窗、停掉跟随与传感器，切回导星主页。 */
     private fun closeSkyChart() {
+        abortCenteringOnLeave("关闭星图")
         cancelSiteSync()
         siteSetupOpen = false
         searchOpen = false
@@ -862,6 +870,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     override fun onDestroyView() {
+        abortCenteringOnLeave("页面销毁")
         cancelSiteSync()
         phoneAttitude.stop()
         latestPhoneAttitude.set(null)
@@ -954,7 +963,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private fun requestGoto(hit: SkyHit) {
         // 无论赤道仪是否连接，点搜索结果都先把目标放到屏幕中央。
         centerOnSky(hit)
-        if (gotoBusy || centering) { showToast("上一条 GOTO 仍在执行，星图已居中"); return }
+        // slewing 也算忙：普通 GOTO 转动期间再发 :Sr/:Sd/:MS 会被固件拒绝（正在移动/正在执行其它 GOTO）
+        if (gotoBusy || centering || slewing) { showToast("上一条 GOTO 仍在执行，星图已居中"); return }
         if (!Core.client.isReady()) {
             showToast("已居中 ${hit.name}；连接赤道仪后可 GOTO")
             return
@@ -1069,8 +1079,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     },
                     onEvent = { msg -> Log.i(TAG, msg) },
                 )
-                if (result is GotoCenter.Result.SlewTimeout) {
-                    // 等待停稳超时：主动停 GOTO，避免赤道仪一直转、按钮一直锁着
+                if (result is GotoCenter.Result.SlewTimeout || result is GotoCenter.Result.StopUnconfirmed) {
+                    // 等待停稳超时 / 无法确认已停稳：主动停 GOTO，避免赤道仪一直转、按钮一直锁着
                     runCatching { Core.client.fire(OnStepCmd.STOP_ALL) }
                     gotoCmdAtMs = 0L
                     slewing = false
@@ -1180,6 +1190,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         is GotoCenter.Result.GotoRejected -> r.message
         is GotoCenter.Result.SlewTimeout ->
             "GOTO ${hit.name}：等待停稳超时（%.0f 秒），已请求停止".format(r.waitedMs / 1000.0)
+        is GotoCenter.Result.StopUnconfirmed ->
+            "GOTO ${hit.name}：无法确认赤道仪已停稳（转动状态查询无应答），已请求停止，请检查赤道仪连接与架台"
         is GotoCenter.Result.SolveFailed ->
             "GOTO ${hit.name}：第 %d 次解析居中失败：%s".format(r.iteration, r.reason)
     }
@@ -1236,6 +1248,27 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         slewing = false
         gotoBusy = false
         centering = false
+    }
+
+    /**
+     * 离开星图页 / 退到后台 / 页面销毁时中止「自动解析居中」：
+     * 取消闭环协程、复位按钮状态，并主动发 :Q 停住可能仍在执行的 GOTO。
+     * 该功能会在无人工确认的情况下连续发 1~4 次 GOTO，页面不在前台时不能让它继续驱动赤道仪。
+     * 普通单次 GOTO（centering=false）不受影响，切页后仍可在赤道仪页查看/停止。
+     */
+    private fun abortCenteringOnLeave(reason: String) {
+        if (!centering) return
+        gotoJob?.cancel()
+        gotoJob = null
+        centering = false
+        gotoCmdAtMs = 0L
+        slewing = false
+        Log.i(TAG, "离开星图（$reason）：中止自动解析居中并请求停止 GOTO")
+        showToast("已离开星图：自动解析居中已中止，并已请求停止 GOTO", 4000)
+        // 生命周期已进入 STOP/DESTROY 时 lifecycleScope 可能很快取消，用独立作用域把 :Q 发出去
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { Core.client.fire(OnStepCmd.STOP_ALL) }
+        }
     }
 
     private fun showToast(msg: String, durationMs: Long = 2600) {

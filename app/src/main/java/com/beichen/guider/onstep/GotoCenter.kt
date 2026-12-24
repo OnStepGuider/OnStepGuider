@@ -28,7 +28,14 @@ class GotoCenter(
     /** GOTO 后最初多久没看到 :D 报移动就认为已到位（原地不动/极短位移/固件不报 :D） */
     private val startGraceMs: Long = 3000,
     /** 单次 GOTO 等待停稳的最长时间 */
-    private val maxSlewMs: Long = 180_000,
+    private val maxSlewMs: Long = 300_000,
+    /** 转动状态查询连续无有效应答多久后判定「无法确认已停稳」并中止（不再盲等超时） */
+    private val noReplyTimeoutMs: Long = 6000,
+    /**
+     * 解析中心与本次 GOTO 指令指向的最大允许偏差（角秒）。
+     * 超过它说明星表误配或赤道仪根本没指向该天区，绝不据此下发修正 GOTO。
+     */
+    private val maxSolveOffsetArcsec: Double = 15.0 * 3600.0,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val pause: suspend (Long) -> Unit = { ms -> if (ms > 0) kotlinx.coroutines.delay(ms) },
 ) {
@@ -57,8 +64,14 @@ class GotoCenter(
         /** 某次 GOTO 被赤道仪拒绝（[message] 可直接展示） */
         data class GotoRejected(val iteration: Int, val message: String) : Result
 
-        /** 某次 GOTO 后等待停稳超时 */
+        /** 某次 GOTO 后等待停稳超时（赤道仪一直报告在转动） */
         data class SlewTimeout(val iteration: Int, val waitedMs: Long) : Result
+
+        /**
+         * 某次 GOTO 后无法确认赤道仪已停稳：转动状态查询（:D）连续无应答或作答中断。
+         * 与 [SlewTimeout] 不同，此时不知道架台是否还在转，调用方必须停止 GOTO 并提示检查架台/连接。
+         */
+        data class StopUnconfirmed(val iteration: Int, val waitedMs: Long) : Result
 
         /** 某次拍照/解析失败 */
         data class SolveFailed(val iteration: Int, val reason: String) : Result
@@ -99,9 +112,17 @@ class GotoCenter(
                 is StartResult.Rejected -> return Result.GotoRejected(iteration, r.message)
                 StartResult.Started -> Unit
             }
-            if (!awaitSlewDone(moving)) {
-                onEvent("居中第 $iteration 次等待到位超时（${maxSlewMs} ms）")
-                return Result.SlewTimeout(iteration, maxSlewMs)
+            when (awaitSlewDoneOutcome(moving)) {
+                AwaitOutcome.STOPPED -> Unit
+                AwaitOutcome.TIMEOUT -> {
+                    onEvent("居中第 $iteration 次等待到位超时（${maxSlewMs} ms）")
+                    return Result.SlewTimeout(iteration, maxSlewMs)
+                }
+                AwaitOutcome.UNCONFIRMED -> {
+                    val waited = nowMs() - start
+                    onEvent("居中第 $iteration 次无法确认赤道仪已停稳（$waited ms 内转动状态查询无有效应答）")
+                    return Result.StopUnconfirmed(iteration, waited)
+                }
             }
             onEvent("居中第 $iteration 次已到位（%d ms），等待 %d ms 后拍照解析".format(nowMs() - start, settleMs))
             pause(settleMs)
@@ -117,6 +138,20 @@ class GotoCenter(
                     solved.raDeg, solved.decDeg, errArcsec, dEast * 3600.0, dNorth * 3600.0
                 )
             )
+            // 解析结果与本次指令指向相差太远：星表误配或赤道仪没指向该天区，
+            // 此时按偏差反推的修正量可能是几十度，绝不能据此继续转动赤道仪。
+            val offFromCmdEast = wrapDeg(normRa(solved.raDeg) - cmdRa) * cos(Math.toRadians(cmdDec))
+            val offFromCmdNorth = solved.decDeg - cmdDec
+            val offFromCmdArcsec = hypot(offFromCmdEast, offFromCmdNorth) * 3600.0
+            if (offFromCmdArcsec > maxSolveOffsetArcsec) {
+                onEvent("居中第 $iteration 次解析结果与指令指向相差 %.1f°，超过上限 %.0f°，判定异常，不发送修正 GOTO".format(
+                    offFromCmdArcsec / 3600.0, maxSolveOffsetArcsec / 3600.0))
+                return Result.SolveFailed(
+                    iteration,
+                    "解析结果与 GOTO 指令指向相差 %.1f°，判定为误配或赤道仪指向异常（未发送修正 GOTO）；请检查单反焦距/像元/曝光、星表与赤道仪指向"
+                        .format(offFromCmdArcsec / 3600.0)
+                )
+            }
             if (errArcsec <= toleranceArcsec) {
                 return Result.Centered(normRa(solved.raDeg), solved.decDeg, errArcsec, iteration)
             }
@@ -130,31 +165,51 @@ class GotoCenter(
         }
     }
 
+    private enum class AwaitOutcome { STOPPED, TIMEOUT, UNCONFIRMED }
+
     /**
-     * 等本次 GOTO 停稳。
-     * - 看到移动后，连续两次静止才返回 true（过滤 :MS 刚下发还来不及起转时 :D 偶尔先回 0 的情况）；
-     * - 一直没看到移动（原地不动/极小位移），等 [startGraceMs] 后返回 true；
-     * - 查询无应答（null）按未移动计，宽限期满后返回 true；超过 [maxSlewMs] 返回 false。
+     * 等本次 GOTO 停稳，并区分「已停稳 / 一直转到超时 / 无法确认是否停稳」。
+     * - 看到移动后，连续两次静止才返回 [AwaitOutcome.STOPPED]（过滤 :MS 刚下发还来不及起转时 :D 偶尔先回 0）；
+     * - 一直没看到移动但 :D 有效回 0（原地不动/极小位移/已被限位拦住），等 [startGraceMs] 后返回 STOPPED；
+     * - :D 无应答（null）**不算静止**：一直没收到有效应答、或转动中作答中断超过 [noReplyTimeoutMs]，
+     *   返回 [AwaitOutcome.UNCONFIRMED]，由调用方停止 GOTO 并提示，绝不当作已到位去拍照；
+     * - 持续有效报告在转动、超过 [maxSlewMs] 返回 [AwaitOutcome.TIMEOUT]。
      */
-    suspend fun awaitSlewDone(moving: suspend () -> Boolean?): Boolean {
+    private suspend fun awaitSlewDoneOutcome(moving: suspend () -> Boolean?): AwaitOutcome {
         val start = nowMs()
         var sawMoving = false
         var still = 0
+        var lastValidAt = -1L
         while (true) {
             val m = moving()
+            val t = nowMs()
             if (m == true) {
                 sawMoving = true
                 still = 0
-            } else if (sawMoving && m == false) {
-                still++
-                if (still >= 2) return true
-            } else if (!sawMoving && nowMs() - start >= startGraceMs) {
-                return true
+                lastValidAt = t
+            } else if (m == false) {
+                lastValidAt = t
+                if (sawMoving) {
+                    still++
+                    if (still >= 2) return AwaitOutcome.STOPPED
+                } else if (t - start >= startGraceMs) {
+                    return AwaitOutcome.STOPPED
+                }
             }
-            if (nowMs() - start >= maxSlewMs) return false
+            // 没有任何有效应答 → 从开始计；转动中作答中断 → 从最后一次有效应答计
+            val silenceSince = if (lastValidAt < 0) start else maxOf(start, lastValidAt)
+            if (t - silenceSince >= noReplyTimeoutMs) return AwaitOutcome.UNCONFIRMED
+            if (t - start >= maxSlewMs) return AwaitOutcome.TIMEOUT
             pause(pollMs)
         }
     }
+
+    /**
+     * 等本次 GOTO 停稳（true=确认已停稳；false=超时或无法确认停稳）。
+     * 需要区分失败原因时用 [run]，这里只给只关心成败的调用方/测试用。
+     */
+    suspend fun awaitSlewDone(moving: suspend () -> Boolean?): Boolean =
+        awaitSlewDoneOutcome(moving) == AwaitOutcome.STOPPED
 
     companion object {
         fun normRa(deg: Double): Double = ((deg % 360.0) + 360.0) % 360.0

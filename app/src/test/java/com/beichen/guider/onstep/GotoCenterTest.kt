@@ -74,6 +74,7 @@ class GotoCenterTest {
     private fun engine(
         rig: Rig, tolerance: Double = 30.0, maxIterations: Int = 4,
         settleMs: Long = 1200, pollMs: Long = 400, startGraceMs: Long = 3000, maxSlewMs: Long = 180_000,
+        noReplyTimeoutMs: Long = 6000, maxSolveOffsetArcsec: Double = 15.0 * 3600.0,
     ) = GotoCenter(
         toleranceArcsec = tolerance,
         maxIterations = maxIterations,
@@ -81,6 +82,8 @@ class GotoCenterTest {
         pollMs = pollMs,
         startGraceMs = startGraceMs,
         maxSlewMs = maxSlewMs,
+        noReplyTimeoutMs = noReplyTimeoutMs,
+        maxSolveOffsetArcsec = maxSolveOffsetArcsec,
         nowMs = { rig.clock.now },
         pause = rig.clock.pause,
     )
@@ -204,18 +207,25 @@ class GotoCenterTest {
     }
 
     @Test
-    fun graceWhenMountNeverMovesOrDoesNotReply() = runBlocking {
-        // 原地不动：:D 一直回 0，宽限期满后认为到位
+    fun graceWhenMountReportsStoppedFromStart() = runBlocking {
+        // 原地不动：:D 一直有效回 0，宽限期满后认为到位
         val rig = Rig(movingPattern = listOf(false, false, false, false, false, false, false, false, false, false))
         val e = engine(rig, pollMs = 400, startGraceMs = 3000)
         assertTrue(e.awaitSlewDone(rig::moving))
         assertEquals(9, rig.patternIdx) // t=0,400,…,2800 共 8 次都未满 3000ms，第 9 次（t=3200）返回
+    }
 
-        // 查询无应答（固件不支持 :D / 模拟模式 / 偶发超时）也按宽限期兜底，不无限卡住
-        val rigNull = Rig(movingPattern = listOf(null, null, null, null, null, null, null, null, null, null))
-        val e2 = engine(rigNull, pollMs = 400, startGraceMs = 3000)
-        assertTrue(e2.awaitSlewDone(rigNull::moving))
-        assertEquals(9, rigNull.patternIdx)
+    @Test
+    fun noReplyIsNeverTakenAsStopped() = runBlocking {
+        // 查询一直无应答（:D 不支持 / 链路异常）：不能当作已到位，无应答超时后失败
+        val rigNull = Rig(movingPattern = List(40) { null })
+        val e2 = engine(rigNull, pollMs = 400, startGraceMs = 3000, noReplyTimeoutMs = 4000)
+        assertFalse(e2.awaitSlewDone(rigNull::moving))
+        assertTrue(rigNull.clock.now <= 5000)
+        // 先回 0 再断答：同样不能按宽限期当成停稳
+        val rigMix = Rig(movingPattern = listOf(false, false, null, null, null, null, null, null, null, null, null, null, null, null, null, null))
+        val e3 = engine(rigMix, pollMs = 400, startGraceMs = 3000, noReplyTimeoutMs = 4000)
+        assertFalse(e3.awaitSlewDone(rigMix::moving))
     }
 
     @Test

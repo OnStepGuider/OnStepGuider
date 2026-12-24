@@ -104,6 +104,15 @@
 
         <!-- 三点极轴对准（对标 N.I.N.A. TPPA）：三点测量 → 拟合极轴误差 → 手动调整 -->
         <activity
+            android:name=".ui.ObservatoryActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"
+            android:exported="false"
+            android:label="观测仿真"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.OnStepGuider.Polar"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
+
+        <activity
             android:name=".ui.PolarAlignActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"
             android:exported="false"

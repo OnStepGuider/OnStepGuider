@@ -26,3 +26,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "OnStepGuider"
 include(":app")
+include(":simulator")

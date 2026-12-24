@@ -161,6 +161,12 @@
 
 设备测试使用 `AstapDeviceTest`。在 ARM64 调试应用的 `cache` 下分别放置官方 W08 和 D05 压缩包，命名为 `astap-test.zip` 和 `astap-d05.zip`，再运行 `:app:connectedDebugAndroidTest`。未提供对应文件时跳过该项。测试以应用亮星表生成两组已知中心的合成图像，验证 ZIP 安装、盲解、附近解析和 WCS 投影方向。
 
+## 离线观测仿真
+
+在 **工具中心 → 观测仿真** 查看主镜和导星镜的同步画面。两台相机共用一台虚拟赤道仪，使用项目内置星图。可调整光污染、月光、视宁度、双镜参数和跟踪误差。此入口与真实设备和原演示模式隔离。
+
+电脑端可用 JDK 17 运行 `./gradlew :simulator:installDist`，再从 `simulator/build/install/simulator/` 启动 `bin/simulator --gui`。Windows 用户可以双击 `gui.bat`。省略 `--gui` 可批量导出 FITS、预览图和 CSV。手机和电脑共用相同的场景配置。详见[仿真使用与回归测试说明](simulator/README.md)。
+
 ## 目录结构
 
 ```text

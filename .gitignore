@@ -6,6 +6,10 @@
 .DS_Store
 /build
 /app/build
+/simulator/build/
+/simulator/sim-*/
+/sim-*/
+/outputs/observatory/
 /captures
 .externalNativeBuild
 .cxx

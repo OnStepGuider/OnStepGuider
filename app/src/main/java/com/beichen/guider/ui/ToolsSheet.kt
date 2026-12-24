@@ -1,5 +1,6 @@
 package com.beichen.guider.ui
 
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -14,6 +15,7 @@ import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MonitorHeart
@@ -30,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -65,13 +68,14 @@ internal class ToolsLayout(width: Dp, height: Dp, fontScale: Float) {
         ((height - headingHeight - gap - footerHeight - 4.dp) / 3).coerceIn(48.dp, 84.dp)
     val showHints = stacked || (rowHeight >= 33.dp * scale + 8.dp &&
         columnWidth >= (if (compact) 44.dp else 70.dp) + 66.dp * scale)
-    val showDetails = !compact && (width - gap) / 2 >= 94.dp + 118.dp * scale
-    val stackShortcuts = (width - gap) / 2 < 66.dp + 52.dp * scale
+    val showDetails = !compact && columnWidth >= 84.dp + 108.dp * scale
+    val stackShortcuts = columnWidth < 66.dp + 52.dp * scale
 }
 
 @Composable
 internal fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallbacks) {
     val c = Beichen.colors
+    val context = LocalContext.current
     // 抽屉淡出期间仍在组合树中，避免连点打开第二个工具。
     fun openTool(open: () -> Unit) {
         if (!state.toolsOpen) return
@@ -130,6 +134,9 @@ internal fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallback
             val slot = modifier.heightIn(min = layout.footerHeight)
             ToolShortcut("使用引导", Icons.AutoMirrored.Rounded.HelpOutline, state.intro.action,
                 slot, layout.showDetails) { openTool(cb.onGuideIntro) }
+            ToolShortcut("观测仿真", Icons.Rounded.Science, "离线双镜", slot, layout.showDetails) {
+                openTool { context.startActivity(Intent(context, ObservatoryActivity::class.java)) }
+            }
             ToolShortcut("外观配色", Icons.Rounded.Palette,
                 if (c.isRedMode) "夜间红光" else BeichenThemeState.scheduleMode.label, slot, layout.showDetails) {
                 openTool { state.themeDialogOpen = true }

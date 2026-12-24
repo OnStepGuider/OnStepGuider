@@ -28,6 +28,8 @@ class CatalogPlateSolver : PlateSolver {
     @Volatile
     var lastNote: String = "未初始化"
         private set
+    internal var canRetryBlind = false
+        private set
 
     data class CatalogStatus(val name: String, val count: Int, val note: String) {
         val ready get() = count >= 10
@@ -139,6 +141,7 @@ class CatalogPlateSolver : PlateSolver {
         approxDecDeg: Double,
         blind: Boolean,
     ): SolveResult? {
+        canRetryBlind = false
         val t0 = System.currentTimeMillis()
         val (cat, status) = cached
         val catalogName = status.name
@@ -178,10 +181,13 @@ class CatalogPlateSolver : PlateSolver {
         val needBlind = blind || !approxRaDeg.isFinite() || !approxDecDeg.isFinite() || abs(approxDecDeg) > 89.0
         if (!needBlind) {
             val approx = PlateSolveMath.RaDec(approxRaDeg, approxDecDeg)
-            val (r, matched) = solveLocal(cat, catalogName, imgPts, approx, plateScale, width, height, fovDiag, searchR)
-                ?: return null
-            if (matched < 4) return null
-            return finish(r, approx, width, height, t0, blindSolved = false)
+            val local = solveLocal(cat, catalogName, imgPts, approx, plateScale, width, height, fovDiag, searchR)
+            if (local == null || local.second < 4) {
+                // 星表已加载且图像星数足够，附近匹配失败可能是指向偏差。
+                canRetryBlind = true
+                return null
+            }
+            return finish(local.first, approx, width, height, t0, blindSolved = false)
         }
         val cands = findBlindCenters(cat, usable, width, height, plateScale)
         if (cands.isEmpty()) {

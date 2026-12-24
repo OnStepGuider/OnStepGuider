@@ -26,9 +26,12 @@ class AstapSolver(
     val label = "ASTAP ${database.name}"
     var lastNote = ""
         private set
+    internal var canRetryBlind = false
+        private set
 
     suspend fun solve(frame: FrameHub.Frame, focalMm: Double, pixelUm: Double, bin: Int,
                       ra: Double, dec: Double, firstPoint: Boolean, forceBlind: Boolean = false): SolveResult? = withContext(Dispatchers.IO) {
+        canRetryBlind = false
         val blind = (firstPoint && blindFirst) || forceBlind
         val fov = verticalFov(frame.height, focalMm, pixelUm * frame.pixelScaleFactor, bin)
         check(fov in 0.2..90.0) { "ASTAP 垂直视场应在 0.2° 至 90° 之间，请检查焦距、像元和合并倍率" }
@@ -57,6 +60,7 @@ class AstapSolver(
                 AstapFormat.parse(ini.readText(), frame.width, frame.height) else null
             val center = wcs?.direction(PlateSolveMath.Xy((frame.width - 1) / 2.0, (frame.height - 1) / 2.0))
             if (wcs == null || center == null) {
+                canRetryBlind = !blind && exit != null && ini.isFile
                 lastNote = when {
                     exit == null -> "$label 解析超时，请检查视场或改用附近解析"
                     exit != 0 && !ini.exists() -> "$label 无法运行（返回码 $exit），请检查设备和星库"

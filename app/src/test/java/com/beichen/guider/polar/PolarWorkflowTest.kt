@@ -41,6 +41,7 @@ class PolarWorkflowTest {
                     it.startsWith(":M") -> active = true
                     it == ":Q" || it.startsWith(":Q") && !ignoreAxisStop -> active = false
                 }
+                true
             },
             now = { time }, pause = { time += it },
         )

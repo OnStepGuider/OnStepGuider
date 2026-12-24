@@ -3,6 +3,7 @@ package com.beichen.guider.polar
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.abs
 
 /**
  * 采样会话 —— 移植自IndigoObservatory PolarSampleSession.kt（适配地平线上的 SolveResult）。
@@ -29,6 +30,49 @@ fun polarResumePlan(samples: List<PolarSample>, positionedPoint: Int, canResume:
     val reset = !canResume || completed == 3 || completed < positionedPoint
     val start = if (reset) 0 else completed
     return PolarResumePlan(start, reset, !reset && start > positionedPoint)
+}
+
+/** 仅在本页、本轮测量内有效。移动或停稳尚未确认时，不猜测架台当前在哪个点。 */
+internal class PolarMeasurement(
+    val start: PolarAlignSolver.SkyPoint,
+    val blindFirst: Boolean,
+    val site: NinaAstro.Site,
+    val mountName: String,
+) {
+    private var positionedPoint = -1
+    private var confirmed = false
+    private var position: PolarAlignSolver.SkyPoint? = null
+    private val declinations = arrayOfNulls<Double>(3)
+    private var decResolution = 1.0
+    var useSolvedHint = blindFirst
+
+    fun invalidatePosition() { confirmed = false }
+
+    fun confirm(index: Int, mount: PolarAlignSolver.SkyPoint?, resolution: Double = 1.0) {
+        positionedPoint = index
+        position = mount
+        confirmed = true
+        declinations[index] = mount?.decDeg
+        decResolution = maxOf(decResolution, resolution)
+    }
+
+    fun resumePlan(samples: List<PolarSample>): PolarResumePlan? =
+        polarResumePlan(samples, positionedPoint, confirmed).takeIf { !it.reset && it.startIndex in 1..2 }
+
+    fun verifyPosition(current: PolarAlignSolver.SkyPoint) {
+        val saved = checkNotNull(position) { "缺少上次停稳坐标，请重新测量" }
+        check(abs(NinaAstro.normSignedDeg(current.raDeg - saved.raDeg)) <= 0.05 &&
+            abs(current.decDeg - saved.decDeg) <= 0.05) { "架台指向与暂停时不符，请重新测量" }
+    }
+
+    fun declinationWarning(): String? {
+        // 只比较架台回读的赤纬。存在极轴误差时，星图解出的赤纬本来就可能随转轴而变。
+        val readings = declinations.filterNotNull()
+        if (readings.size != 3) return null
+        val spread = NinaPolarMath.declinationSpreadArcsec(readings)
+        if (spread <= maxOf(2.0, decResolution) + 1e-6) return null
+        return "三点间架台赤纬变化 %.1f″，请检查赤纬锁紧情况，必要时重测。".format(spread)
+    }
 }
 
 class PolarSampleSession {

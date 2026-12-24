@@ -155,7 +155,9 @@ class PolarAlignActivity : AppCompatActivity() {
         // 全部走 safeCmd，断链/超时只记日志不抛异常，避免把本页带崩。
         lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
-                if (stateFlow.value.phase == PolarAlignController.Phase.MEASURING || !Core.client.isReady()) {
+                val phase = stateFlow.value.phase
+                if (phase == PolarAlignController.Phase.MEASURING || phase == PolarAlignController.Phase.CORRECTING ||
+                    !Core.client.isReady()) {
                     if (!Core.client.isReady()) pointingFlow.value = null
                     kotlinx.coroutines.delay(600)
                     continue
@@ -249,6 +251,10 @@ private fun PolarAlignScreen(
     var mainCamera by remember { mutableStateOf(!isDemo && settings.getBoolean("use_dslr", dslr != null)) }
     var preferLive by remember { mutableStateOf(settings.getBoolean("dslr_live", false)) }
     val liveView = mainCamera && preferLive
+    val refreshKey = if (mainCamera && !liveView) "auto_refresh_dslr" else "auto_refresh"
+    var automaticRefresh by remember(refreshKey) {
+        mutableStateOf(settings.getBoolean(refreshKey, !mainCamera || liveView))
+    }
     var liveWidth by remember { mutableStateOf(settings.getString("dslr_width", "").orEmpty()) }
     var measuredSession by remember { mutableStateOf<PolarDslrSession?>(null) }
     var measuredLive by remember { mutableStateOf(false) }
@@ -289,6 +295,7 @@ private fun PolarAlignScreen(
     var altText by remember { mutableStateOf("45.0") }
     var showHelp by remember { mutableStateOf(false) }
     var showStartWarning by remember { mutableStateOf(false) }
+    var showResumeWarning by remember { mutableStateOf(false) }
     var showNoCameraDialog by remember { mutableStateOf(false) }
     var showJpegHelp by remember { mutableStateOf(false) }
     var showNoPointingDialog by remember { mutableStateOf(false) }
@@ -307,7 +314,7 @@ private fun PolarAlignScreen(
             }
         }
     }
-    val correcting = state.phase == PolarAlignController.Phase.CORRECTING
+    val correcting = state.phase == PolarAlignController.Phase.CORRECTING || state.geometry != null
     LaunchedEffect(mainCamera, liveView, dslr, busy, sameCamera, correcting) {
         previewBitmap = null
         cameraFresh = false
@@ -499,6 +506,7 @@ private fun PolarAlignScreen(
         controller.pixelUm = pixelUm
         controller.pointSpacingDeg = spacing
         controller.toleranceArcMin = tolerance
+        controller.automaticRefresh = automaticRefresh
         controller.correctForRefraction = !refractedPole
         controller.bin = bin
         controller.exposureMs = exposureMs
@@ -531,7 +539,7 @@ private fun PolarAlignScreen(
             }
             if (busy) {
                 BeichenButton("STOP 停止", onClick = { controller.stop() }, variant = BeichenButtonVariant.Danger)
-            } else if (!isDemo) IconButton(onClick = {
+            } else if (!isDemo && state.resumePlan == null) IconButton(onClick = {
                 showLibrary = true
             }) {
                 Icon(
@@ -544,7 +552,7 @@ private fun PolarAlignScreen(
 
         val scroll = rememberScrollState()
         val previewScroll = rememberScrollState()
-        LaunchedEffect(state.phase, state.action) {
+        LaunchedEffect(state.phase, state.action, state.resumePlan) {
             scroll.scrollTo(0)
             if (busy) previewScroll.scrollTo(0)
         }
@@ -580,21 +588,38 @@ private fun PolarAlignScreen(
                     else -> c.textSecondary
                 }, fontSize = 13.sp)
             }
+            state.resumePlan?.let { plan ->
+                val point = plan.startIndex + 1
+                Text("已保留前 ${plan.startIndex} 点 · " +
+                    if (plan.moveFirst) "继续后将沿赤经轴${controller.direction.label}转 ${controller.pointSpacingDeg}°"
+                    else "已到第 $point 点，继续时原位重拍",
+                    color = c.textPrimary, fontSize = 14.sp)
+                BeichenButton("继续第 $point 点", onClick = { showResumeWarning = true },
+                    enabled = solverReady && sameCamera && (!mainCamera || dslr?.ready(liveView) == true),
+                    modifier = Modifier.fillMaxWidth())
+                BeichenButton("放弃本轮，重新设置", onClick = { controller.discardMeasurement() },
+                    variant = BeichenButtonVariant.Tonal, modifier = Modifier.fillMaxWidth())
+            }
+            state.declinationWarning?.let { Text(it, fontSize = 13.sp, color = c.warn) }
             state.result?.let { result ->
-                ResultCard(result, state.phase, state.liveError, state.reticle, state.nearEastWest, state.autoCompleted, state.unstable)
                 if (!busy && !state.unstable && !state.nearEastWest &&
                     solverReady && result.solverLabel == solverLabel &&
                     sameCamera && (!mainCamera || dslr?.ready(liveView) == true)) {
-                    BeichenButton("继续实时微调", onClick = { if (equipmentFree()) controller.startCorrection() },
-                        variant = BeichenButtonVariant.Tonal, modifier = Modifier.fillMaxWidth())
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BeichenButton("刷新一次", onClick = { if (equipmentFree()) controller.startCorrection(single = true) },
+                            modifier = Modifier.weight(1f))
+                        BeichenButton("连续微调", onClick = { if (equipmentFree()) controller.startCorrection() },
+                            variant = BeichenButtonVariant.Tonal, modifier = Modifier.weight(1f))
+                    }
                 }
+                ResultCard(result, state.phase, state.liveError, state.reticle, state.nearEastWest, state.autoCompleted, state.unstable)
                 if (isDemo) DemoAdjustCard(controller)
             }
         }
 
         @Composable
         fun controls() {
-            if (!busy) {
+            if (!busy && state.resumePlan == null) {
                 SectionHeader(title = "三点极轴参数")
                 @Composable
                 fun choice(first: String, second: String, selected: Boolean, choose: (Boolean) -> Unit) {
@@ -752,6 +777,13 @@ private fun PolarAlignScreen(
                     }
                 }
 
+                choice("测完按需刷新", "测完连续微调", automaticRefresh) {
+                    automaticRefresh = it
+                    settings.edit().putBoolean(refreshKey, it).apply()
+                }
+                Text(if (automaticRefresh) "每次微调曝光前等待停稳。连续两帧达标后停止，容差填 0 可持续刷新。"
+                    else "完成三点后暂停拍摄。调好螺丝再点「刷新一次」，每次只拍一张。",
+                    fontSize = 12.sp, color = c.textSecondary)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BeichenButton(
                         text = "开始三点测量",
@@ -763,7 +795,7 @@ private fun PolarAlignScreen(
                             (!liveView || cameraFresh))),
                     )
                 }
-                Text("每点最多自动尝试 3 次，三点完成后持续更新误差。连续两次达标自动结束，容差填 0 可保持刷新。",
+                Text("附近未匹配时优先用原图盲解。每点最多自动拍摄 3 次。",
                     fontSize = 12.sp, color = c.textSecondary)
 
                 if (!manual) {
@@ -857,6 +889,30 @@ private fun PolarAlignScreen(
         )
     }
 
+    if (showResumeWarning && state.resumePlan != null) {
+        val plan = checkNotNull(state.resumePlan)
+        AlertDialog(
+            onDismissRequest = { showResumeWarning = false },
+            containerColor = c.surface,
+            title = { Text("继续第 ${plan.startIndex + 1} 点", color = c.textPrimary) },
+            text = {
+                val path = when {
+                    isDemo -> "继续使用模拟星场。"
+                    manual -> "确认没有改变暂停时的指向、站点和光路。请保持跟踪，按页面提示操作。"
+                    else -> "将复核架台指向和跟踪。请确认后续路径避开翻转、限位和碰撞。"
+                }
+                val next = if (plan.moveFirst) "下一步沿赤经轴${direction.label}转 $spacingText°。"
+                    else "下一步原位重拍，不重复转轴。"
+                Text("$path\n\n$next", color = c.textPrimary)
+            },
+            confirmButton = { TextButton(onClick = {
+                showResumeWarning = false
+                if (equipmentFree()) controller.resumeMeasurement()
+            }) { Text("确认继续") } },
+            dismissButton = { TextButton(onClick = { showResumeWarning = false }) { Text("取消") } },
+        )
+    }
+
     if (showStartWarning) {
         AlertDialog(
             onDismissRequest = { showStartWarning = false },
@@ -871,7 +927,8 @@ private fun PolarAlignScreen(
                     else "将开启恒星跟踪，从当前视场拍第 1 点，再沿赤经轴${direction.label}移动两次，每次 ${spacingText}°。请确认全程避开中天翻转、限位和碰撞，随时准备在架台上停机。") +
                         (when {
                             liveView -> "\n\n使用单反实时取景，曝光由机身控制，不触发拍照。"
-                            mainCamera -> "\n\n请先在机身选择全尺寸 JPEG。单反将暂停取景并反复拍照，直到达标或手动停止。"
+                            mainCamera && automaticRefresh -> "\n\n请先在机身选择全尺寸 JPEG。单反会连续拍照，直到达标或手动停止。"
+                            mainCamera -> "\n\n请先在机身选择全尺寸 JPEG。三点测完后暂停拍摄，按需刷新。"
                             else -> ""
                         }) +
                         "\n\n建议选高度超过 15°、远离正东正西和天顶的星区。",
@@ -1478,7 +1535,11 @@ private fun ResultCard(
             .background(c.surface).padding(16.dp),
     ) {
         Text(
-            if (phase == PolarAlignController.Phase.CORRECTING) "实时误差" else "测量结果",
+            when {
+                phase == PolarAlignController.Phase.CORRECTING -> "实时误差"
+                live != null -> "微调结果"
+                else -> "测量结果"
+            },
             fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.textPrimary,
         )
         Spacer(Modifier.height(12.dp))

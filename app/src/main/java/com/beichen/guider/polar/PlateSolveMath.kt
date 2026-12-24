@@ -183,6 +183,9 @@ object PlateSolveMath {
         ratioTol: Double = 0.04,
         mirror: Boolean = false,
         expectedPixelsPerRad: Double? = null,
+        /** 用星表候选的前 N 颗（按星等）构造三角形种子。星野里图像可能只检出较暗的星，
+         * 只取最亮 18 颗会漏掉与暗星对应的星表条目，导致明明真中心候选却匹配 0 颗。 */
+        catTriangleLimit: Int = 18,
     ): Solve? {
         if (imagePts.size < 3 || catalogPts.size < 3) return null
 
@@ -192,7 +195,7 @@ object PlateSolveMath {
         }
 
         val imgTris = triangles(imagePts, 8)
-        val catTris = triangles(catXy, 18)
+        val catTris = triangles(catXy, catTriangleLimit.coerceAtLeast(3))
         if (imgTris.isEmpty() || catTris.isEmpty()) return null
 
         var best: Solve? = null

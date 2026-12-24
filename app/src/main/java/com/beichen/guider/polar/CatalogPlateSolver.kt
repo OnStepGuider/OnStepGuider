@@ -164,8 +164,9 @@ class CatalogPlateSolver : PlateSolver {
             lastNote = "仅检出 ${stars.size} 颗星（需≥4）：检查对焦/曝光/星野"
             return null
         }
-        // 去饱和星（质心不可靠），保留亮的
-        val usable = stars.filter { !it.saturated }.takeIf { it.size >= 4 } ?: stars
+        // 饱和星的峰位/质心仍可用（只是略偏），不再剔除：亮星野（如 M45 6s）里常有过半亮星
+        // 饱和，一旦过滤掉只剩 3~5 颗暗星，盲解种子和三角形匹配都会直接失败。
+        val usable = stars
         val imgPts = usable.take(10).map { PlateSolveMath.Xy(it.x, it.y) }
 
         // ---- 2. 估算视场，查询星表候选 ----
@@ -206,8 +207,11 @@ class CatalogPlateSolver : PlateSolver {
             if (matched >= minOf(imgPts.size, 6)) break
         }
         val pick = best
-        if (pick == null || bestMatched < 4) {
-            lastNote = "$catalogName 全天搜索到候选但精解验证不足（最多匹配 $bestMatched 颗），请检查焦距/像元/曝光或填写近似起点"
+        // 盲解接受门槛：星少时误配代价大（4/6 颗偶然相似就能给出错误天区），至少要求 5 颗；
+        // 星多时要求 60% 以上匹配。4 颗星以内没有更可靠判据，只能全中才接受。
+        val minBlindMatched = if (imgPts.size >= 6) maxOf(5, (imgPts.size * 3 + 4) / 5) else imgPts.size
+        if (pick == null || bestMatched < minBlindMatched || bestMatched < 4) {
+            lastNote = "$catalogName 全天搜索到候选但精解验证不足（需匹配 $minBlindMatched 颗，最多 $bestMatched 颗），请检查焦距/像元/曝光或填写近似起点"
             return null
         }
         return finish(pick.first, pick.second, width, height, t0, blindSolved = true)
@@ -263,7 +267,8 @@ class CatalogPlateSolver : PlateSolver {
         var previous = emptyList<StarCatalog.Star>()
         var solution: PlateSolveMath.Solve? = null
         for (radius in listOf(fovDiag * 0.5, fovDiag * 0.85, searchR).map { minOf(it, searchR) }.distinct()) {
-            val candidates = cat.query(approxRa, approxDec, radius, maxStars = 60)
+            // 候选给 160 颗：宽搜索半径里星密集，只取最亮 60 颗会把图像中较暗的星挤出候选集。
+            val candidates = cat.query(approxRa, approxDec, radius, maxStars = 160)
             if (candidates == previous) continue
             previous = candidates
             if (candidates.size < 4) continue
@@ -271,12 +276,22 @@ class CatalogPlateSolver : PlateSolver {
                 val xy = PlateSolveMath.project(approx, s.raDeg, s.decDeg)
                 PlateSolveMath.CatPoint(xy, s.raDeg, s.decDeg, s.mag)
             }.filter { it.xy.x.isFinite() && it.xy.y.isFinite() }
-            for (mirror in listOf(false, true)) {
-                val match = PlateSolveMath.solve(imgPts, catPts, approx, centerPx, tolPix, mirror = mirror,
-                    expectedPixelsPerRad = expectedScale) ?: continue
-                if (solution == null || quality.compare(match, solution) > 0) solution = match
+            val targetMatched = minOf(imgPts.size, max(5, imgPts.size - 1))
+            // 三角种子逐级放大：先用最亮 18 颗（常见场景最快，多数一次成功），不够再放到 40、60。
+            // 图像星偏暗时它们在星表亮星序列里排得靠后（M45 暗星常在 40+），只取前 18 颗会导致
+            // 明明候选中心正确却 0 匹配（窄视场的 f600 场景）。逐级避免常见场景为罕见情况买单。
+            for (limit in listOf(18, 40, 60)) {
+                val catTriLimit = minOf(catPts.size, limit)
+                if (catTriLimit < 3) break
+                for (mirror in listOf(false, true)) {
+                    val match = PlateSolveMath.solve(imgPts, catPts, approx, centerPx, tolPix, mirror = mirror,
+                        expectedPixelsPerRad = expectedScale, catTriangleLimit = catTriLimit) ?: continue
+                    if (solution == null || quality.compare(match, solution) > 0) solution = match
+                    if ((solution?.matched ?: 0) >= targetMatched) break
+                }
+                if ((solution?.matched ?: 0) >= targetMatched || catTriLimit >= catPts.size) break
             }
-            if ((solution?.matched ?: 0) >= minOf(imgPts.size, max(5, imgPts.size - 1))) break
+            if ((solution?.matched ?: 0) >= targetMatched) break
         }
         val best = solution
         if (best == null || best.matched < 4) {

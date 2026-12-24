@@ -118,7 +118,7 @@ internal fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallback
             Group("导星检查", c.raColor,
                 Tool("星点侦测", "查看星点质量", Icons.Rounded.StarOutline, cb.onStarMonitor),
                 Tool("校准数据", "位移与夹角", Icons.Rounded.GpsFixed, cb.onCalibData),
-                Tool("导星助手", "测漂移与空程", Icons.Rounded.AutoGraph, cb.onAssistant),
+                Tool("导星助手", "极轴监测与空程", Icons.Rounded.AutoGraph, cb.onAssistant),
                 modifier = modifier,
             )
             Group("故障排查", c.decColor,

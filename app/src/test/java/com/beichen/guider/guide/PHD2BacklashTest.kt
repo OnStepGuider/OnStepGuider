@@ -36,9 +36,9 @@ class PHD2BacklashTest {
         repeat(8) { p -= 5.0; south.add(p) }
         val r = computeBacklashFromTraces(north, south, 500, 0.0)
         assertTrue(r.valid)
-        // PHD2 公式（expected=0.9×中位数）输出 4×4.5 - 10 = 8px，对应 800ms
-        assertEquals(8.0, r.backlashPx, 1e-6)
-        assertEquals(800, r.backlashMs)
+        // 90% 只用于判断是否咬合，不能把实际每步的 5px 缩小成 4.5px。
+        assertEquals(10.0, r.backlashPx, 1e-6)
+        assertEquals(1000, r.backlashMs)
         assertEquals(0.01, r.northRatePxPerMs, 1e-6)
     }
 

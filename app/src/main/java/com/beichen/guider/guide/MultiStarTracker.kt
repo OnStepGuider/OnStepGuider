@@ -352,7 +352,11 @@ class MultiStarTracker {
      */
     fun reacquire(all: List<Star>, radiusPx: Double): Star? {
         val p = stars.firstOrNull() ?: return null
-        val found = nearest(all, p.x, p.y, radiusPx) ?: return null
+        // 扩大搜索后，仍停在原位的副星往往离丢失点最近。不能自动把它当成回来的主星。
+        val candidates = all.filterNot { candidate ->
+            stars.any { !it.primary && hypot(candidate.x - it.x, candidate.y - it.y) < searchRegion }
+        }
+        val found = nearest(candidates, p.x, p.y, radiusPx) ?: return null
         p.x = found.x
         p.y = found.y
         p.snr = found.snr

@@ -19,8 +19,8 @@ android {
         targetSdk = 30
         val propVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull()
         val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 159
-        versionName = propVersionName ?: "1.5.37"
+        versionCode = propVersionCode ?: 160
+        versionName = propVersionName ?: "1.5.38"
 
         // ToupTek 原生 JNI 桥接仅编译 arm64-v8a（与 ZWO ASI SDK 保持一致，避免 x86/x86_64 膨胀）
         externalNativeBuild {
@@ -124,6 +124,7 @@ dependencies {
 
     // unit tests for the PHD2 algorithm port
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     androidTestImplementation("androidx.test:runner:1.5.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
 }

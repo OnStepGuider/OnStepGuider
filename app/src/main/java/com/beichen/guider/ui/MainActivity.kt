@@ -68,7 +68,9 @@ import com.beichen.guider.guide.GuideSample
 import com.beichen.guider.guide.GuideServer
 import com.beichen.guider.guide.GuideState
 import com.beichen.guider.guide.parseAssistantReport
-import com.beichen.guider.guide.toJson
+import com.beichen.guider.guide.addAssistantReport
+import com.beichen.guider.guide.assistantHistory
+import com.beichen.guider.guide.encodeAssistantHistory
 import com.beichen.guider.guide.Star
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.onstep.MountCmd
@@ -1634,6 +1636,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         if (!::engine.isInitialized) return
         val status = currentIntro()
         if (overlayState.introOpen || overlayState.toolsOpen || overlayState.assistantOpen) overlayState.intro = status
+        if (overlayState.assistantOpen) refreshAssistant()
         renderedEntry = status.entry
         renderedEntry?.let { if (b.btnGuide.text != it.label) b.btnGuide.text = it.label }
     }
@@ -4412,7 +4415,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.starImage.updateInfo(m?.brief() ?: "", engine.starLost)
         val line = SpannableStringBuilder()
         when {
-            engine.starLost -> line.append("被导星丢失　本帧检出 ${m?.detected ?: 0} 颗，正在重新搜索")
+            engine.starLost -> line.append("正在找回主星　检出 ${m?.detected ?: 0} 颗，可点星或自动选星")
             m == null -> line.append("星点 —")
             else -> {
                 // PHD2：饱和时在 SNR 左边用红字标出来（手册 p6）
@@ -4529,7 +4532,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun assistantStateText(): String {
         val remain = engine.assistantRemainingSec.coerceAtLeast(0)
-        return if (remain > 0) "漂移采样 剩余 ${remain}s" else "测量赤纬空程"
+        return if (remain > 0) "漂移采样 剩余 ${remain}s" else engine.assistantStage
     }
 
     /** 误差栏基准字号（横竖屏/字体缩放各不同）；校准进度那行改用小字避免省略号 */
@@ -4781,18 +4784,22 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             onLinkSummary = ::showLinkSummary,
             onAssistant = {
                 overlayState.intro = currentIntro()
-                overlayState.lastAssistantReport = parseAssistantReport(
-                    if (prefs.demoMode) prefs.lastDemoAssistantReport else prefs.lastAssistantReport
-                )
+                refreshAssistant(reload = true)
+                overlayState.assistant.tab = if (engine.state in listOf(GuideState.GUIDING, GuideState.STAR_LOST)) 0 else 1
                 overlayState.assistantOpen = true
             },
             onMeasure = ::runAssistant,
-            onLastReport = {
-                if (overlayState.assistantOpen) {
-                    overlayState.assistantOpen = false
-                    overlayState.lastAssistantReport?.let { showAssistantReport(it, prefs.demoMode) }
+            onFinishSampling = { engine.finishAssistantSampling() },
+            onAbortAssistant = {
+                if (engine.state == GuideState.ASSISTANT) {
+                    val moving = engine.assistantRemainingSec == 0
+                    engine.stop()
+                    if (moving) lifecycleScope.launch { Core.client.fire(OnStepCmd.STOP_ALL) }
+                    refreshGuideIntro()
                 }
             },
+            onMonitorEnabled = { prefs.polarMonitorEnabled = it; refreshAssistant() },
+            onApplyAssistant = ::applyAssistant,
             onPolarAlign = { polarAlignment.launch(Intent(this@MainActivity, PolarAlignActivity::class.java)) },
             onDeviceProfiles = { showDeviceProfiles() },
             onRecalibrate = {
@@ -5542,76 +5549,111 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .showWithMountStop()
     }
 
-    private fun runAssistant(seconds: Int) {
-        if (!overlayState.assistantOpen) return
-        // 在按下开始时再次核对连接与任务，防止中途断开或打断刚启动的导星。
-        val status = currentIntro()
-        if (!status.canMeasure) {
-            overlayState.intro = status
-            return
-        }
-        overlayState.assistantOpen = false
-        appendLog("导星助手开始，${seconds}s")
-        engine.startAssistant(seconds) { report ->
-            runOnUiThread {
-                if (report == null) {
-                    toast("助手没有测到有效数据，看日志")
-                } else {
-                    if (status.demo) prefs.lastDemoAssistantReport = report.toJson()
-                    else prefs.lastAssistantReport = report.toJson()
-                    overlayState.assistantOpen = false
-                    showAssistantReport(report, status.demo)
-                }
-            }
-        }
+    private fun assistantProfile() = (if (prefs.demoMode) "demo_" else "real_") +
+        DeviceStore.currentName(this)
+
+    private fun loadAssistantHistory(profile: String): List<AssistantReport> {
+        val raw = prefs.assistantHistoryFor(profile)
+        if (raw.isNotEmpty()) return assistantHistory(raw)
+        // Old reports don't identify a device. Keep them read-only, in the default profile only.
+        if (DeviceStore.currentName(this).isNotBlank()) return emptyList()
+        return listOfNotNull(parseAssistantReport(
+            if (prefs.demoMode) prefs.lastDemoAssistantReport else prefs.lastAssistantReport
+        ))
     }
 
-    private fun showAssistantReport(r: AssistantReport, demo: Boolean) {
-        val canApply = !demo && currentIntro().canMeasure
-        val msg = buildString {
-            if (demo) append("演示数据仅用于熟悉流程，不会写入导星参数。\n\n")
-            else if (!canApply) append("当前仅可查看。连接设备且导星空闲时可应用建议。\n\n")
-            append("采样 ${r.samples} 帧 / ${r.durationSec}s，平均 SNR %.1f\n\n".format(r.meanSnr))
-            append("—— 漂移 ——\n")
-            append("· RA  %+.2f″/min（%.2f px/min）\n".format(r.raDriftArcMin, r.raDriftPxPerMin))
-            append("· DEC %+.2f″/min（%.2f px/min）\n".format(r.decDriftArcMin, r.decDriftPxPerMin))
-            append("  DEC 持续漂移时可检查极轴对准，RA 漂移时可检查跟踪速率和周期误差。\n\n")
-            append("—— 抖动 ——\n")
-            append("· RA RMS  %.3f px\n".format(r.raRmsPx))
-            append("· DEC RMS %.3f px\n".format(r.decRmsPx))
-            append("· 合计    %.3f px（%.2f″）\n\n".format(r.totalRmsPx, r.totalRmsPx * r.pixelScale))
-            append("—— Dec 空程 ——\n")
-            append("· %.2f px ≈ %d ms\n\n".format(r.backlashPx, r.backlashMs))
-            append("—— 建议参数 ——\n")
-            append("· RA 最小移动  %.2f px\n".format(r.raMinMove))
-            append("· DEC 最小移动 %.2f px\n".format(r.decMinMove))
-            append("· RA 修正强度    %.2f\n".format(r.raAggr))
-            append("· DEC 修正强度   %.2f\n".format(r.decAggr))
-            append("· Dec 空程补偿 %d ms".format(r.backlashMs))
+    private fun refreshAssistant(reload: Boolean = false) {
+        val ui = overlayState.assistant
+        val profile = assistantProfile()
+        if (reload || profile != ui.profile) {
+            ui.profile = profile
+            ui.history = loadAssistantHistory(profile)
         }
+        ui.fingerprint = prefs.calibrationFingerprint()
+        ui.monitorEnabled = prefs.polarMonitorEnabled
+        ui.polar = engine.polarEstimate
+        ui.remaining = engine.assistantRemainingSec
+        ui.stage = engine.assistantStage
+        ui.live = engine.assistantLive
+        ui.output = prefs.guideOutput
+        ui.raMin = AlgoSpecs.minMoveIndex(prefs.raAlgo)?.let { AlgoSpecs.minMove(prefs, "RA", prefs.raAlgo) }
+        ui.decMin = AlgoSpecs.minMoveIndex(prefs.decAlgo)?.let { AlgoSpecs.minMove(prefs, "DEC", prefs.decAlgo) }
+        ui.backlash = prefs.decBacklashMs
+    }
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(if (demo) "导星助手报告 · 演示" else "导星助手报告")
-            .setMessage(msg)
-            .setNegativeButton(if (canApply) "只看看" else "关闭", null)
-        if (canApply) {
-            dialog.setPositiveButton("应用建议") { _, _ ->
-                val status = currentIntro()
-                if (!status.canMeasure || status.demo) {
-                    toast("请在设备已连接且导星空闲时应用建议")
-                    return@setPositiveButton
-                }
-                prefs.raMinMove = r.raMinMove
-                prefs.decMinMove = r.decMinMove
-                prefs.raAggression = r.raAggr
-                prefs.decAggression = r.decAggr
-                prefs.decBacklashMs = r.backlashMs
-                updateGuideInfo()
-                appendLog("已应用助手建议：MM %.2f/%.2f，攻 %.2f/%.2f，空程 %dms"
-                    .format(r.raMinMove, r.decMinMove, r.raAggr, r.decAggr, r.backlashMs))
+    private fun runAssistant(seconds: Int, backlash: Boolean) {
+        val status = currentIntro()
+        val profile = assistantProfile()
+        val guiding = status.state == GuideState.GUIDING
+        fun begin() {
+            val now = currentIntro()
+            if (!overlayState.assistantOpen || profile != assistantProfile() || now.state != status.state ||
+                !(now.canMeasure || (guiding && now.camera && now.mount)) ||
+                (backlash && (!now.calibrated || !prefs.guideOutput || seconds < 120))) {
+                refreshGuideIntro()
+                toast("设备或任务状态已变化，请重新确认")
+                return
             }
+            appendLog("导星助手开始，${seconds}s")
+            engine.startAssistant(seconds, backlash) { report ->
+                runOnUiThread {
+                    if (report == null) {
+                        toast("助手没有测到有效数据，请查看导星日志")
+                    } else {
+                        val history = addAssistantReport(loadAssistantHistory(profile), report)
+                        prefs.saveAssistantHistory(profile, encodeAssistantHistory(history))
+                        if (profile == assistantProfile()) {
+                            refreshAssistant(reload = true)
+                            overlayState.assistant.tab = 2
+                        }
+                        if (!overlayState.assistantOpen) toast("测量已完成，可在导星助手查看报告")
+                    }
+                    refreshGuideIntro()
+                }
+            }
+            refreshGuideIntro()
         }
-        dialog.showWithMountStop()
+        if (guiding || backlash) {
+            AlertDialog.Builder(this)
+                .setTitle(if (guiding) "暂停导星修正并开始测量？" else "开始赤纬空程测试？")
+                .setMessage(buildString {
+                    append("请先暂停主镜拍摄。采样期间不做导星修正。")
+                    if (backlash) append("\n采样后会向北、向南移动赤纬轴。请关闭赤道仪端的空程补偿，选靠近中心的星。")
+                    if (guiding) append("\n正常完成后会尝试在原星的当前位置恢复导星。中止或失星时需要手动恢复。")
+                })
+                .setNegativeButton("取消", null)
+                .setPositiveButton("开始测量") { _, _ -> begin() }
+                .showWithMountStop()
+        } else begin()
+    }
+
+    private fun applyAssistant(r: AssistantReport, axis: String) {
+        val ui = overlayState.assistant
+        if (prefs.demoMode || !r.usable || !engine.calibrated || ui.profile != assistantProfile() ||
+            r !in ui.history || r.fingerprint != prefs.calibrationFingerprint() ||
+            engine.state !in listOf(GuideState.GUIDING, GuideState.IDLE, GuideState.ERROR)) {
+            toast("设备或任务状态已变化，请重新测量")
+            return
+        }
+        val message = when (axis) {
+            "RA", "DEC" -> {
+                val algo = if (axis == "RA") prefs.raAlgo else prefs.decAlgo
+                val index = AlgoSpecs.minMoveIndex(algo) ?: return toast("当前算法不支持最小移动量")
+                val value = if (axis == "RA") r.raMinMove else r.decMinMove
+                AlgoSpecs.write(prefs, axis, algo, index, value)
+                "$axis 最小移动量已设为 %.2f px".format(AlgoSpecs.minMove(prefs, axis, algo))
+            }
+            "backlash" -> {
+                if (!r.canApplyBacklash) return
+                prefs.decBacklashMs = r.backlashMs
+                "赤纬空程补偿已设为 ${prefs.decBacklashMs} ms"
+            }
+            else -> return
+        }
+        refreshAlgoStrip()
+        refreshAssistant()
+        appendLog(message)
+        toast(message)
     }
 
     // ------------------------------------------------------------------ 参数

@@ -96,9 +96,12 @@ object AlgoSpecs {
     }
 
     /** 这个算法的最小移动量（像素）；不修正没有这个概念，返回 0.2 兜底 */
-    fun minMove(prefs: Prefs, axis: String, algo: Int): Double = when (algo) {
-        1, 5 -> read(prefs, axis, algo, 2)
-        2, 3, 4, 6 -> read(prefs, axis, algo, 1)
-        else -> 0.2
+    fun minMoveIndex(algo: Int): Int? = when (algo) {
+        1, 5 -> 2
+        2, 3, 4, 6 -> 1
+        else -> null
     }
+
+    fun minMove(prefs: Prefs, axis: String, algo: Int): Double =
+        minMoveIndex(algo)?.let { read(prefs, axis, algo, it) } ?: 0.2
 }

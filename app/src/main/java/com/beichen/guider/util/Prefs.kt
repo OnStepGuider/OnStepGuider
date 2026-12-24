@@ -106,6 +106,16 @@ class Prefs(context: Context) {
         get() = sp.getString("calib_record", "") ?: ""
         set(v) = sp.edit().putString("calib_record", v).apply()
 
+    var polarMonitorEnabled: Boolean
+        get() = sp.getBoolean("polar_drift_monitor", true)
+        set(v) = sp.edit().putBoolean("polar_drift_monitor", v).apply()
+
+    fun assistantHistoryFor(profile: String): String =
+        sp.getString("guide_assistant_history_$profile", "") ?: ""
+
+    fun saveAssistantHistory(profile: String, json: String) =
+        sp.edit().putString("guide_assistant_history_$profile", json).apply()
+
     /** 上一次导星助手报告（JSON）。新生成的演示报告单独保存，避免覆盖实机记录。 */
     var lastAssistantReport: String
         get() = sp.getString("last_assistant_report", "") ?: ""

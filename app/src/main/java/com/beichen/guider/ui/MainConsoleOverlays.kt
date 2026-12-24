@@ -126,7 +126,7 @@ class MainOverlayState {
     var introOpen by mutableStateOf(false)
     internal var intro by mutableStateOf(GuideIntro())
     var assistantOpen by mutableStateOf(false)
-    var lastAssistantReport by mutableStateOf<AssistantReport?>(null)
+    internal val assistant = AssistantUiState()
     var toolsOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
     var cameraSourceOpen by mutableStateOf(false)
@@ -215,8 +215,11 @@ data class MainOverlayCallbacks(
     val onCalibData: () -> Unit,
     val onLinkSummary: () -> Unit,
     val onAssistant: () -> Unit,
-    val onMeasure: (seconds: Int) -> Unit,
-    val onLastReport: () -> Unit,
+    val onMeasure: (seconds: Int, backlash: Boolean) -> Unit,
+    val onFinishSampling: () -> Unit,
+    val onAbortAssistant: () -> Unit,
+    val onMonitorEnabled: (Boolean) -> Unit,
+    val onApplyAssistant: (AssistantReport, String) -> Unit,
     val onPolarAlign: () -> Unit,
     val onDeviceProfiles: () -> Unit,
     val onRecalibrate: () -> Unit,
@@ -697,8 +700,7 @@ fun MainConsoleOverlayHost(
                 compactOnShortScreens = true,
                 onDismiss = { state.assistantOpen = false },
             ) {
-                GuideAssistantBody(state.intro, state.lastAssistantReport != null,
-                    onNext = { cb.onIntroAction(false) }, onMeasure = cb.onMeasure, onLastReport = cb.onLastReport)
+                GuideAssistantBody(state.intro, state.assistant, cb)
             }
 
             // 工具抽屉

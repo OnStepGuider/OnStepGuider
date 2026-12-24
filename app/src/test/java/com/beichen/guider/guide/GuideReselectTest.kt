@@ -1,0 +1,172 @@
+package com.beichen.guider.guide
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
+import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.onstep.OnStepClient
+import com.beichen.guider.util.Prefs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Test
+import java.lang.reflect.Proxy
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.exp
+import kotlin.math.roundToInt
+
+/** 用真实导星循环和合成相机帧复现丢星。两个目标相距 180px，超出原星的 120px 回捕范围。 */
+class GuideReselectTest {
+    private val a = 240
+    private val b = 420
+    private val samples = CopyOnWriteArrayList<GuideSample>()
+    private lateinit var engine: GuideEngine
+
+    // 只提供测试所需的 Android 偏好读取，使用已保存的正交校准，不连接硬件。
+    private class Settings(stopAt: Int) : ContextWrapper(null) {
+        var record = ""
+        private val storage = Proxy.newProxyInstance(
+            javaClass.classLoader, arrayOf(SharedPreferences::class.java),
+        ) { _, method, args ->
+            when {
+                method.name == "contains" -> false
+                args[0] == "calib_record" -> record
+                args[0] == "guide_output" -> false
+                args[0] == "expo_ms" -> 150
+                args[0] == "lost_stop_frames" -> stopAt
+                else -> args[1]
+            }
+        } as SharedPreferences
+        override fun getApplicationContext(): Context = this
+        override fun getSharedPreferences(name: String?, mode: Int) = storage
+    }
+
+    private fun push(vararg centers: Int): Long {
+        val data = ByteArray(480 * 320) { 15 }
+        for (x in centers) for (dy in -10..10) for (dx in -10..10) {
+            val signal = 170 * exp(-(dx * dx + dy * dy) / 5.0)
+            data[(160 + dy) * 480 + x + dx] = (15 + signal.roundToInt()).toByte()
+        }
+        FrameHub.resetPushThrottleForTest()
+        FrameHub.push(data, 480, 320)
+        return FrameHub.latest!!.seq
+    }
+
+    private suspend fun frame(vararg centers: Int) {
+        val seq = push(*centers)
+        while (engine.state != GuideState.IDLE && engine.monitor?.frameSeq != seq) delay(5)
+    }
+
+    private fun guiding(stopAt: Int = 0, secondary: Int = b, test: suspend () -> Unit) = runBlocking {
+        val settings = Settings(stopAt)
+        val prefs = Prefs(settings)
+        settings.record = prefs.calibrationFingerprint() + ",0.002,0,0,0.002,750,25,25,25,0,10,10,0,0,1"
+        val job = Job()
+        engine = GuideEngine(
+            OnStepClient(), CoroutineScope(job + Dispatchers.Default), prefs,
+            onSample = { samples.add(it) }, onStars = { _, _ -> }, onMessage = {}, onState = {},
+        )
+        FrameHub.resetGateStateForTest()
+        try {
+            assertTrue(engine.restoreCalibration())
+            engine.startGuiding()
+            withTimeout(5000) {
+                while (engine.state != GuideState.GUIDING) {
+                    push(a, secondary)
+                    delay(30)
+                }
+                frame(secondary)
+                assertEquals(GuideState.STAR_LOST, engine.state)
+                assertTrue(engine.starLost)
+                test()
+            }
+        } finally {
+            engine.stop()
+            job.cancelAndJoin()
+            FrameHub.resetGateStateForTest()
+        }
+    }
+
+    private fun assertLocked(x: Int) {
+        assertEquals(GuideState.GUIDING, engine.state)
+        assertFalse(engine.starLost)
+        assertTrue(engine.calibrated)
+        assertEquals(x.toDouble(), engine.lockPosition()!![0], 0.1)
+        assertEquals(x.toDouble(), engine.monitor!!.rows.single { it.primary }.x, 0.1)
+    }
+
+    @Test fun tapReplacesLostPrimaryAndRebasesWithoutCorrectingTheJump() = guiding() {
+        val before = samples.size
+        assertTrue(engine.selectStarAt(b - 6.0, 160.0))
+        assertEquals(GuideState.STAR_LOST, engine.state)
+        frame(a, b, b - 50)
+        assertLocked(b)
+        assertEquals(2, engine.monitor!!.starsTotal)
+        assertEquals(before, samples.size)
+        assertFalse(engine.selectStarAt(a.toDouble(), 160.0))
+        frame(a, b, b - 50)
+        while (samples.size == before) delay(5)
+        assertEquals(0, samples.last().pulseRaMs)
+        assertEquals(0, samples.last().pulseDecMs)
+        assertEquals(0.0, samples.last().errArcsec, 0.01)
+    }
+
+    @Test fun autoSelectUsesFreshFrameAndResumesOnNewStar() = guiding() {
+        engine.autoSelectStar()
+        frame(b)
+        assertLocked(b)
+        frame(b)
+        assertLocked(b)
+    }
+
+    @Test fun missingCandidateDoesNotDestroyOriginalOrDisableRecovery() = guiding() {
+        assertTrue(engine.selectStarAt(b.toDouble(), 160.0))
+        frame()
+        assertTrue(engine.starLost)
+        engine.autoSelectStar()
+        frame()
+        assertTrue(engine.starLost)
+        frame(a, b)
+        assertLocked(a)
+    }
+
+    @Test fun originalStillReacquiredInWideSearchWithoutUserInput() = guiding() {
+        frame(a + 70)
+        assertTrue(engine.starLost)
+        frame(a + 70)
+        assertLocked(a + 70)
+    }
+
+    @Test fun visibleSecondaryCannotStealOrMaskTheReturningPrimary() = guiding(secondary = a + 55) {
+        repeat(2) { frame(a + 55) }
+        assertTrue(engine.starLost)
+        repeat(3) { frame(a - 70, a + 55) }
+        assertLocked(a - 70)
+    }
+
+    @Test fun lastTapWinsAndStopDiscardsPendingTap() = guiding() {
+        engine.selectStarAt(b.toDouble(), 160.0)
+        engine.selectStarAt(60.0, 160.0)
+        frame(b, 60)
+        assertLocked(60)
+        frame(b)
+        assertTrue(engine.selectStarAt(b.toDouble(), 160.0))
+        engine.stop()
+        push(b)
+        assertEquals(GuideState.IDLE, engine.state)
+        assertEquals(60.0, engine.lockPosition()!![0], 0.1)
+    }
+
+    @Test fun lossLimitReturnsToIdleInsteadOfWaitingForANonexistentLoop() = guiding(stopAt = 3) {
+        frame()
+        frame()
+        while (engine.state == GuideState.STAR_LOST) delay(5)
+        assertEquals(GuideState.IDLE, engine.state)
+        assertFalse(engine.starLost)
+    }
+}

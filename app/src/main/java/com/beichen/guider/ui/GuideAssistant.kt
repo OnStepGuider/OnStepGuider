@@ -29,6 +29,8 @@ internal class AssistantUiState {
     var tab by mutableIntStateOf(1)
     var profile by mutableStateOf("")
     var fingerprint by mutableStateOf("")
+    var setup by mutableStateOf(AssistantSetup())
+    var backlashPending by mutableStateOf(false)
     var history by mutableStateOf(emptyList<AssistantReport>())
     var monitorEnabled by mutableStateOf(true)
     var polar by mutableStateOf(PolarEstimate())
@@ -95,6 +97,8 @@ internal fun GuideAssistantBody(status: GuideIntro, ui: AssistantUiState, cb: Ma
                     }
                     1 -> if (active) {
                         Panel(if (ui.remaining > 0) "${ui.stage} · 剩余 ${ui.remaining} 秒" else ui.stage) {
+                            if (ui.backlashPending && (ui.live?.durationSec ?: 0) < 120)
+                                Hint("空程测试需要先连续采样 2 分钟。")
                             Hint("关闭面板后继续测量。中止会停止测试，不自动恢复导星。")
                         }
                         ui.live?.let { Measurement(it) }
@@ -106,6 +110,8 @@ internal fun GuideAssistantBody(status: GuideIntro, ui: AssistantUiState, cb: Ma
                             if (selected == 0) Hint("1 分钟仅供快速检查，不生成可应用建议。", true)
                             if (!status.calibrated) Hint("尚未校准，仅测画面 X/Y。先完成导星校准可测赤经、赤纬和空程。", true)
                         }
+                        BeichenSwitchRow("双轴高精度编码器", ui.setup.encoders, cb.onAssistantEncoders,
+                            subtitle = "仅在赤经和赤纬轴均有高精度位置反馈时开启。按设备档案保存，只影响助手建议。")
                         if (allowBacklash) BeichenSwitchRow("追加赤纬空程测试", backlash, { backlash = it },
                             subtitle = "采样完成后主动移动赤纬轴，测试时长另计。先关闭赤道仪端的空程补偿。")
                         else if (!ui.output) Hint("导星输出已关闭，空程测试不可用。")
@@ -123,9 +129,9 @@ internal fun GuideAssistantBody(status: GuideIntro, ui: AssistantUiState, cb: Ma
                             Hint(if (r.createdAt > 0) SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(r.createdAt)) +
                                 " · " + ui.profile.substringAfter('_').ifBlank { "默认设备" }
                                 else "旧版记录 · 坐标轴和空程有效性未验证，仅供回看")
+                            Advice(r, status, ui, cb)
                             Measurement(r)
                             BacklashPanel(r)
-                            Advice(r, status, ui, cb)
                         }
                     }
                 }
@@ -134,7 +140,8 @@ internal fun GuideAssistantBody(status: GuideIntro, ui: AssistantUiState, cb: Ma
         if (active) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             BeichenButton("中止测量", cb.onAbortAssistant, Modifier.weight(1f), BeichenButtonVariant.DangerGhost, height = 44.dp)
             if (ui.remaining > 0) BeichenButton("结束采样", cb.onFinishSampling, Modifier.weight(1f),
-                enabled = (ui.live?.samples ?: 0) >= 8, height = 44.dp)
+                enabled = (ui.live?.samples ?: 0) >= 8 && (!ui.backlashPending || (ui.live?.durationSec ?: 0) >= 120),
+                height = 44.dp)
         } else if (ui.tab == 1 && (ready || status.step != GuideStep.ACTIVE)) BeichenButton(
             if (!ready) status.action else if (guiding) "暂停导星并测量" else "开始测量",
             { if (ready) cb.onMeasure(times[selected], allowBacklash && backlash) else cb.onIntroAction(false) },
@@ -169,7 +176,12 @@ private fun Measurement(r: AssistantReport) {
     val legacy = r.createdAt == 0L
     fun px(v: Double) = "%.2f px  ·  %.2f″".format(v, v * r.pixelScale)
     Panel("${r.durationSec} 秒 · ${r.samples} 帧") {
-        if (!legacy) Metric("曝光间隔", "%.2f 秒".format(r.exposureMs / 1000.0))
+        r.setup?.let {
+            Hint(listOf(if (it.encoders) "高精度编码器" else "常规赤道仪",
+                if (it.multiStar) "多星导星" else "单星导星",
+                if (it.hardwareExposure) "硬件 Bin ${it.bin}" else "检星合并 ${it.detectBin}×${it.detectBin}").joinToString(" · "))
+        }
+        if (!legacy) Metric(if (r.setup?.hardwareExposure == false) "采样间隔" else "曝光间隔", "%.2f 秒".format(r.exposureMs / 1000.0))
         Metric("信噪比均值", "%.1f".format(r.meanSnr))
         if (!legacy) Metric("星点质量 / HFD", "%.0f  /  %.2f px".format(r.meanMass, r.meanHfd))
         Metric("像元比例", "%.2f″/px".format(r.pixelScale))
@@ -186,9 +198,15 @@ private fun Measurement(r: AssistantReport) {
             Metric("$x 最大偏移", px(r.raPeakPx))
             Metric("$y 最大偏移", px(r.decPeakPx))
             Metric("$x 峰峰值", px(r.raRangePx))
+            if (r.setup != null) {
+                Metric("$x 低通峰峰值", px(r.filteredRange))
+                Metric("$x 最大帧间位移", px(r.raStep))
+                Metric("$y 最大帧间位移", px(r.decStep))
+            }
             Metric("$x 最大速度/秒", px(r.raMaxRate))
             Metric("$y 去漂移 RMS", px(r.decResidualRms))
             if (r.calibrated) {
+                if (r.setup != null) Metric("赤纬短时散布", px(r.seeingPx))
                 Metric("漂移限制曝光", r.driftExposureSec?.let { "%.1f 秒".format(it) } ?: "未检出漂移")
                 r.projectedArcMin?.let {
                     Metric("极轴误差投影", "%.1f′".format(it))
@@ -238,11 +256,24 @@ private fun BacklashPanel(r: AssistantReport) {
 private fun Advice(r: AssistantReport, status: GuideIntro, ui: AssistantUiState, cb: MainOverlayCallbacks) {
     if (r.createdAt == 0L) return
     Panel("参数建议") {
+        if (r.backlashState == "failed") Hint("空程测试未完成，详见下方赤纬空程记录。", true)
         r.recommendations().forEach { Hint(it) }
+        if (r.setup == null && r.sufficientData) {
+            Metric("原报告 RA 最小移动", "%.2f px".format(r.raMinMove))
+            Metric("原报告 DEC 最小移动", "%.2f px".format(r.decMinMove))
+        }
         if (r.usable) {
-            val enabled = !status.demo && status.calibrated && r.fingerprint == ui.fingerprint &&
+            val enabled = !status.demo && status.calibrated && r.fingerprint == ui.fingerprint && r.matches(ui.setup) &&
                 status.state in listOf(GuideState.IDLE, GuideState.ERROR, GuideState.GUIDING)
-            if (!enabled) Hint("当前为只读，请核对设备、校准和任务状态。")
+            if (status.demo) Hint("演示报告仅供查看，不会修改实际导星参数。")
+            else if (!enabled) Hint("当前为只读，请核对设备、校准、多星、编码器设置与任务状态。")
+            if (r.suggestLowpass2 && ui.setup.decAlgo == 3) Hint("当前赤纬已使用低通2。")
+            else if (r.suggestLowpass2) {
+                Hint("可将赤纬从「抵抗切换」改为「低通2」，平滑短时抖动。")
+                if (enabled && ui.setup.decAlgo == 4) BeichenButton(
+                    "DEC 低通2 · 强度 80%% · %.2f px".format(r.decMinMove),
+                    { cb.onApplyAssistant(r, "lowpass2") }, Modifier.fillMaxWidth(), height = 44.dp)
+            }
             listOf("RA" to ui.raMin, "DEC" to ui.decMin).forEach { (axis, current) ->
                 val target = if (axis == "RA") r.raMinMove else r.decMinMove
                 Metric("$axis 最小移动", "%.2f px".format(target))
@@ -251,9 +282,9 @@ private fun Advice(r: AssistantReport, status: GuideIntro, ui: AssistantUiState,
                     { cb.onApplyAssistant(r, axis) }, Modifier.fillMaxWidth(), enabled = current != target, height = 42.dp)
                 else if (current == null) Hint("当前 $axis 算法没有最小移动量参数。")
             }
-            if (enabled && r.canApplyBacklash) BeichenButton("应用空程补偿 · ${ui.backlash} → ${r.backlashMs} ms",
+            if (enabled && r.canApplyBacklash && ui.setup.decAlgo != 0) BeichenButton("应用空程补偿 · ${ui.backlash} → ${r.compensationMs} ms",
                 { cb.onApplyAssistant(r, "backlash") }, Modifier.fillMaxWidth(),
-                enabled = ui.backlash != r.backlashMs, height = 42.dp)
+                enabled = ui.backlash != r.compensationMs, height = 42.dp)
         }
     }
 }

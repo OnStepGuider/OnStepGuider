@@ -116,6 +116,12 @@ class Prefs(context: Context) {
     fun saveAssistantHistory(profile: String, json: String) =
         sp.edit().putString("guide_assistant_history_$profile", json).apply()
 
+    // This is an explicit, per-profile capability for recommendations only.
+    fun assistantEncodersFor(profile: String) = sp.getBoolean("assistant_encoders_$profile", false)
+
+    fun setAssistantEncoders(profile: String, enabled: Boolean) =
+        sp.edit().putBoolean("assistant_encoders_$profile", enabled).apply()
+
     /** 上一次导星助手报告（JSON）。新生成的演示报告单独保存，避免覆盖实机记录。 */
     var lastAssistantReport: String
         get() = sp.getString("last_assistant_report", "") ?: ""

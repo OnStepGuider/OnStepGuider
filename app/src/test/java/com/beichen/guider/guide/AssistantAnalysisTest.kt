@@ -28,13 +28,15 @@ class AssistantAnalysisTest {
         assertEquals(1.0, r.raDriftPxPerMin, 1e-9)
         assertEquals(-2.0, r.decDriftPxPerMin, 1e-9)
         assertEquals(4.0 / POLAR_RATE, r.projectedArcMin!!, 1e-9)
-        assertEquals(0.0, r.totalRmsPx, 1e-8)
+        // The PHD2 high-pass filter has a startup transient even on a perfect ramp.
+        assertEquals(hypot(0.001734905458315, 0.003469810916630), r.totalRmsPx, 1e-10)
         assertEquals(0.0, r.decResidualRms, 1e-8)
         assertEquals(2.0, r.raPeakPx, 1e-8)
         assertEquals(4.0, r.decPeakPx, 1e-8)
         assertEquals(2.0, r.raRangePx, 1e-8)
-        assertEquals(1.0 / 60, r.raMaxRate, 1e-9)
-        assertEquals(6.0, r.driftExposureSec!!, 1e-8)
+        val filteredRate = (1.0 - (6.0 / 7.0).pow(120)) / 60.0
+        assertEquals(filteredRate, r.raMaxRate, 1e-12)
+        assertEquals(0.10 / filteredRate, r.driftExposureSec!!, 1e-9)
         assertTrue(r.usable)
     }
 

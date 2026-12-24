@@ -62,6 +62,7 @@ import com.beichen.guider.ui.theme.toAndroidInt
 import com.beichen.guider.guide.AlgoParam
 import com.beichen.guider.guide.AlgoSpecs
 import com.beichen.guider.guide.AssistantReport
+import com.beichen.guider.guide.AssistantSetup
 import com.beichen.guider.guide.CalibAlert
 import com.beichen.guider.guide.GuideEngine
 import com.beichen.guider.guide.GuideSample
@@ -4799,6 +4800,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 }
             },
             onMonitorEnabled = { prefs.polarMonitorEnabled = it; refreshAssistant() },
+            onAssistantEncoders = { enabled ->
+                if (engine.state != GuideState.ASSISTANT && overlayState.assistant.profile == assistantProfile()) {
+                    prefs.setAssistantEncoders(assistantProfile(), enabled)
+                    refreshAssistant()
+                }
+            },
             onApplyAssistant = ::applyAssistant,
             onPolarAlign = { polarAlignment.launch(Intent(this@MainActivity, PolarAlignActivity::class.java)) },
             onDeviceProfiles = { showDeviceProfiles() },
@@ -5552,6 +5559,20 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun assistantProfile() = (if (prefs.demoMode) "demo_" else "real_") +
         DeviceStore.currentName(this)
 
+    private fun assistantSetup(): AssistantSetup {
+        val camera = overlayState.activeCameraProfile
+        val bins = if (camera.driverType == CameraDriverType.ASTRO_SDK)
+            astroCam?.currentCaps?.supportedBins.orEmpty().filter { it in 1..4 }.distinct().sorted()
+        else emptyList()
+        return AssistantSetup(
+            encoders = prefs.assistantEncodersFor(assistantProfile()), multiStar = prefs.useMultiStar,
+            decAlgo = prefs.decAlgo, decMode = prefs.decGuideMode, bin = prefs.binning, detectBin = prefs.detectBin,
+            camera = "${camera.driverType}|${camera.vendorTag}|${camera.modelName}",
+            hardwareExposure = camera.supportsRealExposure, supportedBins = bins,
+            minSeconds = camera.minExpSec, maxSeconds = camera.maxExpSec,
+        )
+    }
+
     private fun loadAssistantHistory(profile: String): List<AssistantReport> {
         val raw = prefs.assistantHistoryFor(profile)
         if (raw.isNotEmpty()) return assistantHistory(raw)
@@ -5570,6 +5591,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             ui.history = loadAssistantHistory(profile)
         }
         ui.fingerprint = prefs.calibrationFingerprint()
+        ui.setup = assistantSetup()
+        ui.backlashPending = engine.assistantBacklashPending
         ui.monitorEnabled = prefs.polarMonitorEnabled
         ui.polar = engine.polarEstimate
         ui.remaining = engine.assistantRemainingSec
@@ -5584,10 +5607,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun runAssistant(seconds: Int, backlash: Boolean) {
         val status = currentIntro()
         val profile = assistantProfile()
+        val setup = assistantSetup()
         val guiding = status.state == GuideState.GUIDING
         fun begin() {
             val now = currentIntro()
             if (!overlayState.assistantOpen || profile != assistantProfile() || now.state != status.state ||
+                setup != assistantSetup() ||
                 !(now.canMeasure || (guiding && now.camera && now.mount)) ||
                 (backlash && (!now.calibrated || !prefs.guideOutput || seconds < 120))) {
                 refreshGuideIntro()
@@ -5595,7 +5620,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 return
             }
             appendLog("导星助手开始，${seconds}s")
-            engine.startAssistant(seconds, backlash) { report ->
+            engine.startAssistant(seconds, backlash, setup) { report ->
                 runOnUiThread {
                     if (report == null) {
                         toast("助手没有测到有效数据，请查看导星日志")
@@ -5630,7 +5655,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun applyAssistant(r: AssistantReport, axis: String) {
         val ui = overlayState.assistant
         if (prefs.demoMode || !r.usable || !engine.calibrated || ui.profile != assistantProfile() ||
-            r !in ui.history || r.fingerprint != prefs.calibrationFingerprint() ||
+            r !in ui.history || r.fingerprint != prefs.calibrationFingerprint() || !r.matches(assistantSetup()) ||
             engine.state !in listOf(GuideState.GUIDING, GuideState.IDLE, GuideState.ERROR)) {
             toast("设备或任务状态已变化，请重新测量")
             return
@@ -5644,9 +5669,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 "$axis 最小移动量已设为 %.2f px".format(AlgoSpecs.minMove(prefs, axis, algo))
             }
             "backlash" -> {
-                if (!r.canApplyBacklash) return
-                prefs.decBacklashMs = r.backlashMs
+                if (!r.canApplyBacklash || prefs.decAlgo == 0) return
+                prefs.decBacklashMs = r.compensationMs
+                overlayState.decBacklashMs = prefs.decBacklashMs.toString()
                 "赤纬空程补偿已设为 ${prefs.decBacklashMs} ms"
+            }
+            "lowpass2" -> {
+                if (!AlgoSpecs.applyAssistantLowpass2(prefs, r)) return toast("当前赤纬设置已变更，请重新确认")
+                overlayState.decAlgo = prefs.decAlgo
+                "赤纬已切换到低通2，强度 80%%，最小移动量 %.2f px".format(r.decMinMove)
             }
             else -> return
         }

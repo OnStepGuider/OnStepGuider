@@ -279,12 +279,15 @@ class GuideEngine(
         private set
     @Volatile var assistantStage = ""
         private set
+    @Volatile var assistantBacklashPending = false
+        private set
     @Volatile private var finishSampling = false
     @Volatile var polarEstimate = PolarEstimate()
         private set
     @Volatile private var guideDecInverted = false
 
     fun finishAssistantSampling() {
+        if (assistantBacklashPending && (assistantLive?.durationSec ?: 0) < 120) return
         if (state == GuideState.ASSISTANT && assistantRemainingSec > 0 &&
             (assistantLive?.samples ?: 0) >= 8) finishSampling = true
     }
@@ -540,6 +543,7 @@ class GuideEngine(
         assistantRemainingSec = 0
         assistantLive = null
         assistantStage = ""
+        assistantBacklashPending = false
         selectSeq.incrementAndGet()
         selectJob?.cancel()
         detectJob?.cancel()
@@ -1854,7 +1858,9 @@ class GuideEngine(
 
                     // 相机体检：到帧率跟不跟得上导星节奏（每 10 秒看一次，报警 30 秒最多一次）
                     val nowCheck = System.currentTimeMillis()
-                    if (nowCheck - camCheckMs > 10_000) {
+                    // The demo deliberately stops rendering while pulses settle. Its longest
+                    // gap after calibration or a GA run says nothing about USB bandwidth.
+                    if (!client.demoMode && nowCheck - camCheckMs > 10_000) {
                         camCheckMs = nowCheck
                         val st = FrameHub.stats()
                         // 判定基准是「导星节奏」本身：间隔 2s 时 1fps 都够，别拿固定 4fps 去吓人；
@@ -1941,7 +1947,12 @@ class GuideEngine(
     }
 
     @Synchronized
-    fun startAssistant(durationSec: Int, backlash: Boolean = false, onFinish: (AssistantReport?) -> Unit) {
+    fun startAssistant(
+        durationSec: Int, backlash: Boolean = false,
+        setup: AssistantSetup = AssistantSetup(multiStar = prefs.useMultiStar, bin = prefs.binning,
+            detectBin = prefs.detectBin, decAlgo = prefs.decAlgo, decMode = prefs.decGuideMode),
+        onFinish: (AssistantReport?) -> Unit,
+    ) {
         if (state !in listOf(GuideState.GUIDING, GuideState.IDLE, GuideState.ERROR)) return
         val resume = state == GuideState.GUIDING
         val inverted = resume && guideDecInverted
@@ -1950,9 +1961,10 @@ class GuideEngine(
             else userLockPx?.takeIf { System.currentTimeMillis() - userLockAt < LOCK_TTL_MS }
                 ?.let { Star(it[0], it[1], 0.0, 0) }
         if (resume && prior == null) return
-        val seconds = durationSec.coerceIn(15, 600)
+        val seconds = durationSec.coerceIn(if (backlash) 120 else 15, 600)
         stop()
         finishSampling = false
+        assistantBacklashPending = backlash
         assistantRemainingSec = seconds
         assistantStage = "正在锁星"
         setState(GuideState.ASSISTANT)
@@ -2010,7 +2022,9 @@ class GuideEngine(
                         nextMountCheck = f.timestampMs + 20000
                     }
                     check(f.width == first.width && f.height == first.height && exposure == prefs.exposureMs &&
-                        fingerprint == prefs.calibrationFingerprint()) { "设备或曝光已变更，请重新测量" }
+                        fingerprint == prefs.calibrationFingerprint() && setup.detectBin == prefs.detectBin &&
+                        setup.multiStar == prefs.useMultiStar && setup.decMode == prefs.decGuideMode &&
+                        setup.decAlgo == prefs.decAlgo) { "设备、算法或曝光已变更，请重新测量" }
                     check(f.timestampMs > current.timeMs && f.timestampMs - current.timeMs <= wait * 4) {
                         "帧时间不连续，请重试"
                     }
@@ -2030,14 +2044,15 @@ class GuideEngine(
                     points.add(DriftPoint(t, -axis[0], -axis[1], star))
                     assistantRemainingSec = (seconds - t.toInt()).coerceAtLeast(1)
                     if (t.toInt() != lastAnalysis) {
-                        assistantLive = analyzeDrift(points, scale, exposure, axes, fingerprint, warning)
+                        assistantLive = analyzeDrift(points, scale, exposure, axes, fingerprint, warning, setup)
                         lastAnalysis = t.toInt()
                     }
                 }
                 check(points.size >= 8 && missing == 0) { "有效采样太少，检查曝光和星点" }
-                val drift = analyzeDrift(points, scale, exposure, axes, fingerprint, warning)
+                val drift = analyzeDrift(points, scale, exposure, axes, fingerprint, warning, setup)
                 assistantLive = drift
                 assistantRemainingSec = 0
+                assistantBacklashPending = false
                 report = drift
                 suspend fun mountSafe(): Boolean = assistantMountReady() &&
                     (side == null || side == readPierSide()) && fingerprint == prefs.calibrationFingerprint()
@@ -2084,6 +2099,7 @@ class GuideEngine(
                 assistantRemainingSec = 0
                 assistantLive = null
                 assistantStage = ""
+                assistantBacklashPending = false
                 if (resume && restore == null) onMessage("未确认原星或跟踪状态，请检查后手动恢复导星")
                 if (restore != null) launchGuiding(restore, inverted)
                 else setState(if (report == null) GuideState.ERROR else GuideState.IDLE)

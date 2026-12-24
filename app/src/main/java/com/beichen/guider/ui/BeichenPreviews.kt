@@ -42,6 +42,7 @@ private fun previewCallbacks() = MainOverlayCallbacks(
     onFinishSampling = {},
     onAbortAssistant = {},
     onMonitorEnabled = {},
+    onAssistantEncoders = {},
     onApplyAssistant = { _, _ -> },
     onPolarAlign = {},
     onDeviceProfiles = {},

@@ -219,6 +219,7 @@ data class MainOverlayCallbacks(
     val onFinishSampling: () -> Unit,
     val onAbortAssistant: () -> Unit,
     val onMonitorEnabled: (Boolean) -> Unit,
+    val onAssistantEncoders: (Boolean) -> Unit,
     val onApplyAssistant: (AssistantReport, String) -> Unit,
     val onPolarAlign: () -> Unit,
     val onDeviceProfiles: () -> Unit,

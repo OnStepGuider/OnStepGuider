@@ -104,4 +104,13 @@ object AlgoSpecs {
 
     fun minMove(prefs: Prefs, axis: String, algo: Int): Double =
         minMoveIndex(algo)?.let { read(prefs, axis, algo, it) } ?: 0.2
+
+    /** Prepare Lowpass2 before the running guide loop sees the new algorithm. */
+    internal fun applyAssistantLowpass2(prefs: Prefs, report: AssistantReport): Boolean {
+        if (!report.suggestLowpass2 || prefs.demoMode || prefs.decAlgo != 4 || prefs.decGuideMode != 0 ||
+            report.fingerprint != prefs.calibrationFingerprint() || report.decMinMove !in 0.05..2.0) return false
+        prefs.setAlgoParams("DEC", 3, "80.0|${report.decMinMove}")
+        prefs.decAlgo = 3
+        return true
+    }
 }

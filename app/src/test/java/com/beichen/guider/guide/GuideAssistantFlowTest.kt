@@ -136,6 +136,11 @@ class GuideAssistantFlowTest {
     }
 
     @Test fun monitorAndHistoryAreIsolatedFromGuidingAndOtherProfiles() {
+        assertFalse(prefs.assistantEncodersFor("real_rig"))
+        prefs.setAssistantEncoders("real_rig", true)
+        assertTrue(prefs.assistantEncodersFor("real_rig"))
+        assertFalse(prefs.assistantEncodersFor("demo_rig"))
+        assertFalse(prefs.assistantEncodersFor("real_other"))
         assertTrue(prefs.polarMonitorEnabled)
         prefs.polarMonitorEnabled = false
         assertFalse(prefs.polarMonitorEnabled)
@@ -145,5 +150,43 @@ class GuideAssistantFlowTest {
         assertEquals("real", prefs.assistantHistoryFor("real_rig"))
         assertEquals("sample", prefs.assistantHistoryFor("demo_rig"))
         assertEquals("", prefs.assistantHistoryFor("real_other"))
+    }
+
+    @Test fun lowpassSwitchOnlyChangesTheSelectedDecAlgorithm() {
+        val star = Star(200.0, 140.0, 35.0, 160, 2.8, 400.0)
+        val points = (0..120).map { DriftPoint(it.toDouble(), 0.0, it * 0.001, star) }
+        val report = analyzeDrift(points, prefs.pixelScale, 1000, true, prefs.calibrationFingerprint(),
+            setup = AssistantSetup(encoders = true, multiStar = prefs.useMultiStar))
+        prefs.setAlgoParams("DEC", 4, "91.0|0.42")
+        prefs.setAlgoParams("RA", 3, "77.0|0.34")
+        prefs.decBacklashMs = 320
+        prefs.demoMode = true
+        assertFalse(AlgoSpecs.applyAssistantLowpass2(prefs, report))
+        prefs.demoMode = false
+        assertFalse(AlgoSpecs.applyAssistantLowpass2(prefs, report.copy(fingerprint = "stale")))
+        prefs.decGuideMode = 2
+        assertFalse(AlgoSpecs.applyAssistantLowpass2(prefs, report))
+        prefs.decGuideMode = 0
+        assertTrue(AlgoSpecs.applyAssistantLowpass2(prefs, report))
+        assertEquals(3, prefs.decAlgo)
+        assertEquals(80.0, AlgoSpecs.read(prefs, "DEC", 3, 0), 0.0)
+        assertEquals(report.decMinMove, AlgoSpecs.minMove(prefs, "DEC", 3), 0.0)
+        assertEquals("91.0|0.42", prefs.algoParams("DEC", 4))
+        assertEquals("77.0|0.34", prefs.algoParams("RA", 3))
+        assertEquals(320, prefs.decBacklashMs)
+        assertFalse(AlgoSpecs.applyAssistantLowpass2(prefs, report))
+    }
+
+    @Test fun earlyFinishCannotStartPrematureBacklashPulses() = flow {
+        val done = CompletableDeferred<AssistantReport?>()
+        engine.startAssistant(120, true) { done.complete(it) }
+        while ((engine.assistantLive?.samples ?: 0) < 8) delay(20)
+        assertTrue(engine.assistantBacklashPending)
+        engine.finishAssistantSampling()
+        delay(400)
+        assertEquals(GuideState.ASSISTANT, engine.state)
+        assertFalse(done.isCompleted)
+        engine.stop()
+        assertFalse(engine.assistantBacklashPending)
     }
 }

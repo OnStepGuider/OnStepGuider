@@ -292,9 +292,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val skyFull = activeTab == BeichenTab.SKYCHART
         b.topBar.visibility = if (skyFull) View.GONE else View.VISIBLE
         // 横屏不足时先让出版本和品牌位置，保留连接、追踪、四个标签和 STOP。
-        // 以后每次发版只需改 app/build.gradle.kts 的 versionName/versionCode 一处，
-        // 这里会自动跟着变，从机制上杜绝「下一版还显示旧版本号」的问题。
-        b.tvBrandName.text = "V" + (runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "")
         val fontScale = resources.configuration.fontScale
         b.navGroupLand.visibility = if (portrait) View.GONE else View.VISIBLE
         b.portraitDock.visibility = if (!skyFull && portrait) View.VISIBLE else View.GONE
@@ -1394,6 +1391,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun closeMainOverlaysIfOpen(): Boolean {
         val s = overlayState
+        if (s.updates?.visible == true) {
+            s.updates?.close()
+            return true
+        }
         var closed = false
         if (s.toolsOpen) { s.toolsOpen = false; closed = true }
         if (s.introOpen) { s.introOpen = false; closed = true }
@@ -4751,6 +4752,16 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     internal fun showNumberPad(number: ConsoleNumber) { consoleNumber = number }
 
     private fun installComposeConsoleOverlays() {
+        val updates = com.beichen.guider.update.AppUpdates(this) {
+            !::engine.isInitialized || !::server.isInitialized ||
+                engine.state != GuideState.IDLE || darkCapturing || server.remoteCaptureActive ||
+                (Core.client.isReady() && mountGoto) || qhyBootJob?.isActive == true ||
+                (tabFragment(BeichenTab.DSLR) as? DslrControlFragment)?.observationActive == true ||
+                (tabFragment(BeichenTab.SKYCHART) as? StelSkyFragment)?.observationActive == true
+        }
+        overlayState.updates = updates
+        b.tvBrandName.setOnClickListener { updates.open() }
+        b.ivBrandIcon.setOnClickListener { updates.open() }
         b.btnNightCompose.setContent { MainNightModeChip() }
         b.landTabBar.setContent {
             // 只使用左右固定控件测量后真正剩下的宽度，连接名或字号改变也能重排。
@@ -5009,6 +5020,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val overlayView = androidx.compose.ui.platform.ComposeView(this).apply {
             setContent {
                 MainConsoleOverlayHost(overlayState, callbacks, prefs = prefs, algoCb = algoCallbacks)
+                androidx.compose.runtime.LaunchedEffect(updates.notice) {
+                    b.tvBrandName.text = "V" + updates.local.name + if (updates.notice) " •" else ""
+                }
                 if (showUvcNoise) com.beichen.guider.ui.theme.BeichenTheme {
                     UvcNoiseDialog(prefs, onDismiss = { showUvcNoise = false }) { options, whitePoint ->
                         val changed = options != prefs.uvcDenoise

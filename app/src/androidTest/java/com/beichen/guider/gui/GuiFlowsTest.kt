@@ -51,7 +51,7 @@ class GuiFlowsTest {
         check(edit.commit())
     }
 
-    private val files = listOf("guider_prefs", "sky_site")
+    private val files = listOf("guider_prefs", "sky_site", "app_updates")
     private val session get() = store("ci_gui_session")
 
     @Test fun prepare() {
@@ -60,6 +60,7 @@ class GuiFlowsTest {
             check(session.edit().putBoolean("backedUp", true).commit())
         }
         for (name in files) check(store(name).edit().clear().commit())
+        check(store("app_updates").edit().putBoolean("auto", false).commit())
         prefs.apply {
             tributeSplashShown = true
             orientationMode = 2
@@ -204,6 +205,17 @@ class GuiFlowsTest {
     }
 
     @Test fun shortcuts() = flow {
+        tool("应用更新", "检查更新") {
+            expect("正式版")
+            expect("测试版")
+            scrollTo("自动检查更新")
+            click("自动检查更新")
+            expect("每天在前台空闲时检查一次，不会自动下载或安装。")
+            waitFor("开启自动检查") { store("app_updates").getBoolean("auto", false) }
+            click("自动检查更新")
+            expect("已关闭自动检查，仍可手动检查更新。")
+            waitFor("关闭自动检查") { !store("app_updates").getBoolean("auto", true) }
+        }
         tool("使用引导", "使用引导 · 首次导星")
         tool("观测仿真", "单帧") {
             val settings = if (has("设置")) "设置" else "环境与设备"
@@ -365,6 +377,16 @@ class GuiFlowsTest {
             live.recycle()
             snapshot()
             step("收到 ${samples.size} 个采样，修正脉冲 ${pulses.get() - start} 次，RMS ${engine.lastRmsArcsec}")
+            tool("应用更新", "检查更新") {
+                click("检查更新")
+                expect("观测任务进行中，请在导星、拍摄或转动结束后重试。")
+                click("测试版")
+                waitFor("记住测试版渠道") { store("app_updates").getString("channel", "") == "beta" }
+                click("正式版")
+                waitFor("切回正式版渠道") { store("app_updates").getString("channel", "") == "stable" }
+                check(engine.state == GuideState.GUIDING)
+                step("导星时阻止更新，切换渠道不影响导星")
+            }
             click("@btnGuide")
             waitFor("停止导星") { engine.state == GuideState.IDLE }
             expect("开始导星")

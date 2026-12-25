@@ -978,6 +978,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     private var gotoJob: Job? = null
+    internal val observationActive get() = gotoBusy || centering || slewing || gotoJob?.isActive == true
     /** 自动解析居中的单次拍照曝光（毫秒） */
     private val centerExposureMs = 2000
     /** 目标居中容差（角秒）与最多 GOTO 次数（含首次） */

@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 
 import publish
 import sync
+import versioning
 
 
 class DistributionTests(unittest.TestCase):
@@ -18,7 +19,7 @@ class DistributionTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.remote = self.root / "api.git"
         self.enterContext(patch.dict(os.environ, {"CNB_TOKEN": "test"}))
-        for module in (sync, publish):
+        for module in (sync, publish, versioning):
             self.enterContext(patch.object(module, "WEB", self.root.as_uri()))
 
     def bootstrap(self):
@@ -28,13 +29,76 @@ class DistributionTests(unittest.TestCase):
     def read(self, channel):
         return json.loads(sync.git(self.remote, "show", f"main:app/{channel}.json"))
 
-    def simulate(self, channel, tag, code, content=b"fixture"):
+    def simulate(self, channel, tag, code, content=b"fixture", **options):
         file = self.root / f"OnStepGuider-{tag}.apk"
         file.write_bytes(content)
         sha = hashlib.sha256(content).hexdigest()
         file.with_suffix(".apk.sha256").write_bytes(f"{sha}  {file.name}\n".encode())
         with tempfile.TemporaryDirectory() as checkout:
-            publish.publish(Path(checkout), channel, tag, code, file, "test")
+            publish.publish(Path(checkout), channel, tag, code, file, "test", **options)
+
+    def test_routing_and_floors(self):
+        for tag in ("v0.1.0", "v0.1-rc.1", "v1.0.0-beta.2"):
+            self.assertEqual(versioning.channel_for(tag), "beta")
+        self.assertEqual(versioning.channel_for("v1.0.0"), "stable")
+        self.assertEqual(versioning.channel_for("v0.1.0", True), "stable")
+        for tag in ("v1.0.0", "v0.1.0-rc", "v0.1\n", "../../v0.1", "v0.1/evil"):
+            with self.assertRaises(ValueError):
+                versioning.channel_for(tag, True)
+        blank = {channel: {"versionCode": 0} for channel in sync.CHANNELS}
+        self.assertEqual(versioning.allocate(162, 0, 1, blank), 163)
+        self.assertEqual(versioning.allocate(20, 0, 200, blank), 294)
+        self.assertEqual(versioning.allocate(1, 1, 200, blank), 1)
+        with self.assertRaises(ValueError):
+            versioning.allocate(versioning.MAX_CODE, 0, 1, blank)
+
+    @patch("publish.release_for")
+    @patch("publish.upload")
+    @patch("publish.verify_download")
+    def test_stable_after_high_beta_and_racing_publisher(self, verify, upload, release):
+        self.bootstrap()
+        self.simulate("beta", "v1.5.40-beta", 501)
+        with patch("versioning.project_versions", return_value=(162, 0)):
+            self.assertEqual(versioning.resolve("v1.0.0", False, 30), ("stable", 502))
+        self.simulate("beta", "v1.5.41-beta", 502)
+        with self.assertRaises(ValueError):
+            self.simulate("stable", "v1.0.0", 502)
+        self.assertFalse(self.read("stable")["available"])
+        self.assertEqual(release.call_count, 2)
+        self.simulate("stable", "v1.0.0", 503)
+        self.assertEqual(self.read("stable")["versionName"], "1.0.0")
+        with self.assertRaises(ValueError):
+            self.simulate("beta", "v0.2.0", 503)
+
+    @patch("publish.release_for")
+    @patch("publish.upload")
+    @patch("publish.verify_download")
+    def test_explicit_new_generation_requires_both_fresh_manifests(self, verify, upload, release):
+        self.bootstrap()
+        self.simulate("beta", "v1.5.40-beta", 501)
+        with self.assertRaises(ValueError):
+            self.simulate("stable", "v1.0.0", 1, generation=1)
+        # Local Git fixture only. Never reset a public manifest in the release workflow.
+        work = self.root / "cutover"
+        sync.git(self.root, "clone", self.remote.as_uri(), str(work))
+        for channel in sync.CHANNELS:
+            sync.write_json(work / "app" / f"{channel}.json", {
+                "schema": 1, "channel": channel, "generation": 1, "available": False, "versionCode": 0,
+            })
+            if channel == "stable":
+                with self.assertRaises(ValueError):
+                    versioning.read_channels(work, 1)
+                with self.assertRaises(ValueError):
+                    versioning.read_channels(work, 0)
+        sync.git(work, "commit", "-am", "Fixture only")
+        sync.push(work, self.remote.as_uri(), "main")
+        with patch("versioning.project_versions", return_value=(1, 1)):
+            self.assertEqual(versioning.resolve("v0.1.0", True, 99), ("stable", 1))
+            self.simulate("stable", "v0.1.0", 1, stable_zero=True, generation=1)
+            self.assertEqual(self.read("stable")["generation"], 1)
+            self.assertEqual(versioning.resolve("v0.2.0-beta", False, 100), ("beta", 2))
+        with self.assertRaises(ValueError):
+            self.simulate("beta", "v1.5.42-beta", 510)
 
     @patch("sync.push")
     @patch("sync.request")

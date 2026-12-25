@@ -21,6 +21,12 @@ android {
         val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         versionCode = propVersionCode ?: 162
         versionName = propVersionName ?: "1.5.40"
+        // 与 tools/cnb/versioning.py 共享。仅在明确放弃覆盖安装、重建两份清单时递增。
+        resValue("integer", "update_generation", "0")
+        val defaultChannel = if (versionName!!.startsWith("0.") || '-' in versionName!!) "beta" else "stable"
+        val channel = providers.gradleProperty("appUpdateChannel").getOrElse(defaultChannel)
+        require(channel == "stable" || channel == "beta")
+        resValue("string", "update_channel", channel)
 
         // ToupTek 原生 JNI 桥接仅编译 arm64-v8a（与 ZWO ASI SDK 保持一致，避免 x86/x86_64 膨胀）
         externalNativeBuild {

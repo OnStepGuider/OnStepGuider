@@ -1,9 +1,7 @@
 """Publish release assets, then advance only the verified channel manifest."""
 import hashlib
-import json
 import os
 from pathlib import Path
-import re
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -11,6 +9,7 @@ from urllib.parse import urljoin
 from urllib.request import Request, build_opener, urlopen
 
 from sync import API, WEB, CHANNELS, NoRedirect, git, push, request, write_json
+from versioning import MAX_CODE, channel_for, project_versions, read_channels
 
 
 def digest(stream):
@@ -37,7 +36,9 @@ def release_for(base, token, tag, beta):
             raise
         release = request(base, token, {
             "tag_name": tag, "target_commitish": "main", "name": f"地平线上 {tag}",
-            "body": "请下载 APK 和对应的 .sha256 文件，校验一致后安装。",
+            "body": ("请下载 APK 和对应的 .sha256 文件，校验一致后安装。"
+                     "旧调试签名或本机版本代码更高时无法直接覆盖。"
+                     "请先备份照片、日志，截图保存设备档案与导星参数，确认备份后再考虑重装。"),
             "prerelease": beta, "draft": False, "make_latest": "false" if beta else "true",
         })
     if release["tag_name"] != tag or release["prerelease"] != beta or release["draft"]:
@@ -64,12 +65,12 @@ def upload(base, token, release, file):
     request(verify, token, {})
 
 
-def publish(root, channel, tag, code, apk, token):
-    if not re.fullmatch(r"v\d+(?:\.\d+)*(?:-[a-zA-Z0-9][a-zA-Z0-9.-]*)?", tag):
-        raise ValueError("Invalid tag")
-    beta = "-" in tag or tag.startswith("v0.")
-    if channel != ("beta" if beta else "stable") or code <= 0:
+def publish(root, channel, tag, code, apk, token, *, stable_zero=False, generation=0):
+    if channel != channel_for(tag, stable_zero) or not 1 <= code <= MAX_CODE:
         raise ValueError("Invalid release channel or version code")
+    beta = channel == "beta"
+    if apk.name != f"OnStepGuider-{tag}.apk" or not 0 < apk.stat().st_size <= 512 * 1024 * 1024:
+        raise ValueError("APK would not be accepted by the Android updater")
     repo = CHANNELS[channel]
     downloads = f"{WEB}/{repo}/-/releases/download/{tag}"
     with apk.open("rb") as stream:
@@ -82,16 +83,15 @@ def publish(root, channel, tag, code, apk, token):
         "versionName": tag[1:], "url": f"{downloads}/{apk.name}",
         "sha256": sha, "size": apk.stat().st_size,
     }
+    if generation:
+        manifest["generation"] = generation
     remote = f"{WEB}/api.git"
     git(root, "clone", "--single-branch", "--branch", "main", "--depth=1", remote, ".")
     filename = f"app/{channel}.json"
     target = root / filename
-    if target.is_symlink() or target.parent.is_symlink():
-        raise ValueError("Invalid manifest path")
-    previous = json.loads(target.read_text(encoding="utf-8"))
-    if previous["schema"] != 1 or previous["channel"] != channel:
-        raise ValueError("Unexpected manifest")
-    if previous != manifest and code <= previous["versionCode"]:
+    feeds = read_channels(root, generation)
+    previous = feeds[channel]
+    if previous != manifest and code <= max(data["versionCode"] for data in feeds.values()):
         raise ValueError("Increase the Android versionCode before publishing")
 
     base = f"{API}/{repo}/-/releases"
@@ -113,7 +113,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         try:
             publish(Path(tmp), os.environ["CHANNEL"], tag, int(os.environ["VERSION_CODE"]),
-                    Path("dist") / f"OnStepGuider-{tag}.apk", release_token)
+                    Path("dist") / f"OnStepGuider-{tag}.apk", release_token,
+                    stable_zero=os.getenv("STABLE_ZERO") == "true", generation=project_versions()[1])
         except (URLError, TimeoutError) as error:
             # Don't log the temporary upload URL or confirmation token.
             raise SystemExit(f"CNB request failed ({getattr(error, 'code', 'network error')})") from None

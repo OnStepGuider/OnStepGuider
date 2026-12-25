@@ -327,6 +327,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var focusRead: Job? = null
     private var focusMotor: Job? = null
     private val focusBusy get() = captureInFlight || singleCapturing || burstRunning || bulbExposing
+    internal val observationActive get() = focusBusy || liveRunning || timerRunning || connecting ||
+        focusMotor?.isActive == true || (::ptp.isInitialized && ptp.isCaptureActive)
     private var panel by mutableStateOf(PreviewPanel.FULL)
     private var previewFault by mutableStateOf<String?>(null)
     private var previewHint by mutableStateOf("未开启预览")

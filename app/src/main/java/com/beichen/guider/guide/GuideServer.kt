@@ -88,6 +88,7 @@ class GuideServer(
     }
 
     val running: Boolean get() = serverJob?.isActive == true
+    internal val remoteCaptureActive get() = hooks.appState() == "Looping"
 
     fun start() {
         if (running) return

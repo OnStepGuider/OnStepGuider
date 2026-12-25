@@ -123,6 +123,7 @@ import com.beichen.guider.ui.theme.swatchNameForArgb
  * 主控台 Compose 状态桥：连接 MainActivity 的原生硬件引擎与现代 Compose 抽屉/弹窗层。
  */
 class MainOverlayState {
+    internal var updates: com.beichen.guider.update.AppUpdates? = null
     var introOpen by mutableStateOf(false)
     internal var intro by mutableStateOf(GuideIntro())
     var assistantOpen by mutableStateOf(false)
@@ -710,10 +711,21 @@ fun MainConsoleOverlayHost(
                 title = "工具中心",
                 width = 640.dp,
                 compactOnShortScreens = true,
+                headerActions = {
+                    state.updates?.let { updates ->
+                        BeichenButton(
+                            text = if (updates.notice) "有更新" else "应用更新",
+                            variant = if (updates.notice) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal,
+                            horizontalPadding = 8.dp,
+                            onClick = { state.toolsOpen = false; updates.open() },
+                        )
+                    }
+                },
                 onDismiss = { state.toolsOpen = false },
             ) {
                 MainToolsSheetBody(state, cb)
             }
+            state.updates?.let { AppUpdateSheet(it) }
 
             // 外观与主题色弹窗（工具中心 → 外观配色）
             if (state.themeDialogOpen) {

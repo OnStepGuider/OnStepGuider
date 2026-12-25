@@ -14,7 +14,7 @@ FLOWS = {
     "preparationTools": "三点极轴、相机来源、设备档案",
     "guidingTools": "星点侦测、校准数据、导星助手",
     "diagnostics": "链路总览、相机诊断、指令监视",
-    "shortcuts": "使用引导、观测仿真、外观配色",
+    "shortcuts": "应用更新、使用引导、观测仿真、外观配色",
     "cameraPanels": "暗场和 UVC 降噪面板",
     "saveSettings": "设置四页、取消与保存",
     "reopenSettings": "重启后读回与恢复设置",

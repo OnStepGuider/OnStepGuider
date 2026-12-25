@@ -93,7 +93,7 @@ macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Window
 
 手动设备测试使用 Android 36、Pixel 6、Google APIs、x86_64，Linux 模拟器使用 `-gpu swangle -feature -Vulkan`。Windows 模拟器可能将同一选项回退到 SwiftShader。若本机出现掉线，可在专用 AVD 启用硬件图形加速，或用 `-gpu host -feature -Vulkan` 启动。查看启动日志里的 `gles_mode_selected` 核对实际渲染器。详见 Android 的[模拟器图形加速说明](https://developer.android.com/studio/run/emulator-acceleration)和[图形故障排查](https://developer.android.com/studio/run/emulator-troubleshooting)。
 
-CI 使用 [Lint 基线](../app/lint-baseline.xml) 记录 7 条现存错误，涉及 ASTAP 对 Android 7 的兼容性、导航栏主题、返回键处理和目标 SDK。仅 CI 入口启用基线，修复后应删除对应条目。不要为通过检查直接覆盖基线。详见 [Android Lint 文档](https://developer.android.com/studio/write/lint)。
+Android CI 和 GitHub 签名构建通过 `-PciLintBaseline` 使用同一份 [Lint 基线](../app/lint-baseline.xml)。基线记录 7 条现存错误，涉及 ASTAP 对 Android 7 的兼容性、导航栏主题、返回键处理和目标 SDK。发布构建仍执行 `lintVitalRelease`，新增的致命错误会阻止打包。可用 `.\gradlew.bat :app:assembleRelease -PciLintBaseline` 在本地复查，未配置签名时只生成未签名包。修复历史问题后应删除对应条目。不要为通过检查直接覆盖基线。详见 [Android Lint 文档](https://developer.android.com/studio/write/lint)。
 
 ## CI 与 CD 怎么分工
 

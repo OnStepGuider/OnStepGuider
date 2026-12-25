@@ -116,7 +116,8 @@ jobs:
             echo "Release keystore secret detected: building signed release APK"
             echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             export RELEASE_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
-            ./gradlew assembleRelease \
+            # Match Android CI's reviewed exceptions while keeping lintVitalRelease enabled.
+            ./gradlew assembleRelease -PciLintBaseline \
               -PappVersionName="$VERSION_NAME" \
               -PappVersionCode="$VERSION_CODE" \
               -PappUpdateChannel="${{ steps.meta.outputs.channel }}" \

@@ -39,7 +39,7 @@ def git(cwd, *args):
         "-c", "http.followRedirects=false", "-c", "user.name=github-actions[bot]",
         "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
         *args,
-    ], cwd=cwd, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, text=True).strip()
+    ], cwd=cwd, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, encoding="utf-8").strip()
 
 
 def push(cwd, remote, branch):

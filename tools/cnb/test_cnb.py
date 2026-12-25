@@ -6,7 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from zipfile import ZipFile, ZipInfo
 
+import notes
 import publish
 import retry
 import sync
@@ -47,13 +49,38 @@ class DistributionTests(unittest.TestCase):
     def read(self, channel):
         return json.loads(sync.git(self.remote, "show", f"main:app/{channel}.json"))
 
-    def simulate(self, channel, tag, code, content=b"fixture", **options):
+    def simulate(self, channel, tag, code, release_notes=None, **options):
         file = self.root / f"OnStepGuider-{tag}.apk"
-        file.write_bytes(content)
-        sha = hashlib.sha256(content).hexdigest()
+        # Fixed entry timestamps keep retries byte-identical.
+        with ZipFile(file, "w") as archive:
+            archive.writestr(ZipInfo("classes.dex"), b"fixture")
+            if release_notes is not None:
+                archive.writestr(ZipInfo(notes.ASSET), release_notes)
+        sha = hashlib.sha256(file.read_bytes()).hexdigest()
         file.with_suffix(".apk.sha256").write_bytes(f"{sha}  {file.name}\n".encode())
         with tempfile.TemporaryDirectory() as checkout:
             publish.publish(Path(checkout), channel, tag, code, file, "test", **options)
+
+    @patch("publish.release_for")
+    @patch("publish.upload")
+    @patch("publish.verify_download")
+    def test_notes_follow_the_apk_and_its_channel_on_retry(self, verify, upload, release):
+        self.bootstrap()
+        self.simulate("stable", "v1.0.0", 1)
+        self.assertNotIn("releaseNotes", self.read("stable"))
+        self.assertEqual(release.call_args.args[-1], "")
+        self.simulate("beta", "v1.0.1-beta.1", 2, "\ufeff 改进暗场 \r\n\r\n更新提示\n")
+        self.assertEqual(self.read("beta")["releaseNotes"], "改进暗场\n更新提示")
+        self.assertEqual(release.call_args.args[-1], "改进暗场\n更新提示")
+        self.simulate("stable", "v1.0.1", 3, "正式版说明")
+        head = sync.git(self.remote, "rev-parse", "main")
+        self.simulate("beta", "v1.0.1-beta.1", 2, "\ufeff 改进暗场 \r\n\r\n更新提示\n")
+        self.assertEqual(sync.git(self.remote, "rev-parse", "main"), head)
+        self.assertEqual(self.read("stable")["releaseNotes"], "正式版说明")
+        with self.assertRaises(ValueError):
+            self.simulate("stable", "v1.1.0", 4, "星" * 1366)
+        self.assertEqual(release.call_count, 4)
+        self.assertEqual(sync.git(self.remote, "rev-parse", "main"), head)
 
     def test_routing_and_floors(self):
         for tag in ("v0.1.0", "v0.1-rc.1", "v1.0.0-beta.2"):
@@ -164,9 +191,10 @@ class DistributionTests(unittest.TestCase):
             dict(id="12", draft=False, tag_name="v0.1", prerelease=True),
             dict(upload_url="https://storage.example/file", verify_url=verify), None,
         ]
-        result = publish.release_for(base, "test", "v0.1", True)
+        result = publish.release_for(base, "test", "v0.1", True, "改进暗场\n更新提示")
         publish.upload(base, "test", result, file)
         self.assertTrue(request.call_args_list[1].args[2]["prerelease"])
+        self.assertIn("### 更新内容\n\n- 改进暗场\n- 更新提示\n\n", request.call_args_list[1].args[2]["body"])
         self.assertFalse(request.call_args_list[2].args[2]["overwrite"])
         put = opener.return_value.open.call_args.args[0]
         self.assertEqual(put.method, "PUT")

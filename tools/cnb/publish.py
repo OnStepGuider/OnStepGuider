@@ -10,6 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, build_opener, urlopen
 
+import notes
 from sync import API, WEB, CHANNELS, NoRedirect, git, push, request, write_json
 from versioning import MAX_CODE, channel_for, project_versions, read_channels
 
@@ -53,14 +54,16 @@ def verify_download(url, expected):
     raise RuntimeError(f"Anonymous download verification failed for {url}")
 
 
-def release_for(base, token, tag, beta):
+def release_for(base, token, tag, beta, release_notes=""):
     release = api_call("lookup", f"{base}/tags/{tag}", token)
     if release is None:
+        section = notes.markdown(release_notes)
+        install = ("请下载 APK 和对应的 .sha256 文件，校验一致后安装。"
+                   "旧调试签名或本机版本代码更高时无法直接覆盖。"
+                   "请先备份照片、日志，截图保存设备档案与导星参数，确认备份后再考虑重装。")
         release = api_call("create", base, token, {
             "tag_name": tag, "target_commitish": "main", "name": f"地平线上 {tag}",
-            "body": ("请下载 APK 和对应的 .sha256 文件，校验一致后安装。"
-                     "旧调试签名或本机版本代码更高时无法直接覆盖。"
-                     "请先备份照片、日志，截图保存设备档案与导星参数，确认备份后再考虑重装。"),
+            "body": f"{section}\n\n{install}" if section else install,
             "prerelease": beta, "draft": False, "make_latest": "false" if beta else "true",
         })
     if release["tag_name"] != tag or release["prerelease"] != beta or release["draft"]:
@@ -107,6 +110,9 @@ def publish(root, channel, tag, code, apk, token, *, stable_zero=False, generati
     }
     if generation:
         manifest["generation"] = generation
+    release_notes = notes.from_apk(apk)
+    if release_notes:
+        manifest["releaseNotes"] = release_notes
     remote = f"{WEB}/api.git"
     git(root, "clone", "--single-branch", "--branch", "main", "--depth=1", remote, ".")
     filename = f"app/{channel}.json"
@@ -117,7 +123,7 @@ def publish(root, channel, tag, code, apk, token, *, stable_zero=False, generati
         raise ValueError("Increase the Android versionCode before publishing")
 
     base = f"{API}/{repo}/-/releases"
-    release = release_for(base, token, tag, beta)
+    release = release_for(base, token, tag, beta, release_notes)
     for file, expected in [(apk, sha), (checksum, hashlib.sha256(checksum.read_bytes()).hexdigest())]:
         upload(base, token, release, file)
         verify_download(f"{downloads}/{file.name}", expected)

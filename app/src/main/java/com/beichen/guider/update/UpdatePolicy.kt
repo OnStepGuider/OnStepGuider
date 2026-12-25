@@ -11,6 +11,7 @@ internal const val APP_ID = "com.beichen.guider"
 internal const val RELEASE_SHA256 = "EC517C13D21DE15ECB60F8C13D5BDB788A66DB189B7AB95AC77326898A4B36DE"
 private const val CNB = "https://cnb.cool/OnStepGuider"
 private const val MAX_APK_BYTES = 512L * 1024 * 1024
+private const val MAX_NOTES_BYTES = 4096
 
 internal enum class Channel(val id: String, val title: String, val repo: String) {
     STABLE("stable", "正式版", "releases"), BETA("beta", "测试版", "beta");
@@ -21,7 +22,7 @@ internal enum class Channel(val id: String, val title: String, val repo: String)
 
 internal data class Release(
     val channel: Channel, val generation: Int, val code: Long, val name: String,
-    val sha256: String, val size: Long,
+    val sha256: String, val size: Long, val releaseNotes: String = "",
 ) {
     val url get() = channel.apkUrl(name)
     val key get() = "${channel.id}/$generation/$code/$sha256"
@@ -36,6 +37,14 @@ internal class UpdateFailure(message: String) : Exception(message)
 internal object UpdatePolicy {
     private val version = Regex("""[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?""")
     private val digest = Regex("[A-Fa-f0-9]{64}")
+
+    // Optional, display-only metadata. An old or malformed notes field must not block a valid update.
+    fun notes(value: Any?): String {
+        if (value !is String || value.length > MAX_NOTES_BYTES ||
+            value.toByteArray().size > MAX_NOTES_BYTES) return ""
+        return value.removePrefix("\uFEFF").lineSequence().map { it.trim() }
+            .filter { it.isNotEmpty() }.joinToString("\n")
+    }
 
     private fun JSONObject.integer(key: String): Long = when (val n = get(key)) {
         is Int -> n.toLong()
@@ -65,7 +74,8 @@ internal object UpdatePolicy {
         require(name != null && name.length in 1..80 && name.matches(version))
         require(hash != null && hash.matches(digest))
         require(obj.get("url") == channel.apkUrl(name))
-        return Release(channel, generation.toInt(), code, name, hash.uppercase(), size)
+        return Release(channel, generation.toInt(), code, name, hash.uppercase(), size,
+            notes(obj.opt("releaseNotes")))
     }
 
     // CNB issues a short-lived signed redirect for release assets. Do not redirect manifest requests.

@@ -208,6 +208,10 @@ class GuiFlowsTest {
         tool("应用更新", "检查更新") {
             expect("正式版")
             expect("测试版")
+            click("本版更新")
+            expect("收起说明")
+            click("收起说明")
+            expect("本版更新")
             scrollTo("自动检查更新")
             click("自动检查更新")
             expect("每天在前台空闲时检查一次，不会自动下载或安装。")

@@ -40,6 +40,30 @@ class UpdatePolicyTest {
         assertEquals(Decision.UPDATE, UpdatePolicy.decide(local.copy(code = 1), 0, release.copy(code = 2)))
     }
 
+    @Test fun releaseNotesArePlainTextAndDoNotChangeTheUpdateIdentity() {
+        val notes = "相机暗场校正\n支持离线查看本版更新。"
+        for (channel in Channel.entries) {
+            val item = release.copy(channel = channel)
+            val json = manifest(item).put("releaseNotes", "\uFEFF  相机暗场校正 \r\n \r\n支持离线查看本版更新。\n")
+            val parsed = checkNotNull(UpdatePolicy.parse(json.toString(), channel))
+            assertEquals(item.copy(releaseNotes = notes), parsed)
+            assertFalse(UpdatePolicy.notify(parsed, item.key, manual = false))
+            assertEquals(Decision.UPDATE, UpdatePolicy.decide(local, 0, parsed))
+            assertThrows(IllegalArgumentException::class.java) {
+                UpdatePolicy.parse(json.put("url", "https://example.org/app.apk").toString(), channel)
+            }
+        }
+    }
+
+    @Test fun optionalNotesMayBeMissingMalformedOrTooLarge() {
+        for (value in listOf(null, JSONObject.NULL, 3, JSONObject(), " \t\n", "星".repeat(1366))) {
+            val json = manifest().put("releaseNotes", value)
+            assertEquals(release, UpdatePolicy.parse(json.toString(), release.channel))
+        }
+        val limit = "光".repeat(1365) + "a"
+        assertEquals(limit, UpdatePolicy.notes(limit))
+    }
+
     @Test fun noDowngradeOrSignatureBypass() {
         assertEquals(Decision.CURRENT, UpdatePolicy.decide(local, 0, release.copy(code = 162, name = local.name)))
         assertEquals(Decision.OLD_CODE, UpdatePolicy.decide(local, 0, release.copy(code = 162)))

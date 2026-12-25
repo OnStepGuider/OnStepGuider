@@ -146,6 +146,7 @@ jobs:
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "sign_type=${SIGN_TYPE}" >> "$GITHUB_OUTPUT"
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          python3 -B tools/cnb/notes.py "dist/${APK_NAME}" >> "$GITHUB_OUTPUT"
           ls -lh dist/
 
       - name: Upload APK build artifact
@@ -165,6 +166,10 @@ jobs:
           generate_release_notes: true
           body: |
             ### 地平线上（OnStepGuider）`${{ steps.meta.outputs.tag }}`
+
+            ${{ steps.build.outputs.release_notes }}
+
+            ### 安装信息
 
             - **版本号**：`${{ steps.meta.outputs.version_name }}`（`versionCode: ${{ steps.meta.outputs.version_code }}`）
             - **签名类型**：${{ steps.build.outputs.sign_type }}

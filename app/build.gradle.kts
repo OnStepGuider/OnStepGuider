@@ -19,7 +19,7 @@ android {
         targetSdk = 30
         val propVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull()
         val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 164
+        versionCode = propVersionCode ?: 165
         versionName = propVersionName ?: "1.5.40"
         // 与 tools/cnb/versioning.py 共享。仅在明确放弃覆盖安装、重建两份清单时递增。
         resValue("integer", "update_generation", "0")

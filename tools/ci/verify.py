@@ -98,13 +98,29 @@ def inspect_apk(out):
 def check_home(adb, out):
     # A successful am start alone can be followed by a crash before the first layout.
     component = PACKAGE + "/.ui.MainActivity"
-    launch = output(*adb, "shell", "am", "start", "-W", "-S", "-n", component)
-    (out / "launch.log").write_text(launch, encoding="utf-8")
+    log = out / "launch.log"
+
+    def query(*args):
+        try:
+            return output(*adb, "shell", *args)
+        except (OSError, subprocess.SubprocessError) as exc:
+            # A dead emulator and a failed activity query need different fixes.
+            try:
+                state = output(*adb, "get-state", timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                state = "unreachable"
+            reason = "模拟器仍在线" if state == "device" else "ADB 无法连接模拟器"
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"\n{exc}\nadb get-state: {state}\n")
+            raise ValueError(f"首页检查 {args[0]} 失败，{reason}，详见 launch.log") from exc
+
+    launch = query("am", "start", "-W", "-S", "-n", component)
+    log.write_text(launch, encoding="utf-8")
     if "Status: ok" not in launch:
         raise ValueError("首页启动失败，详见 launch.log")
     ready = False
     for _ in range(10):
-        state = output(*adb, "shell", "dumpsys", "activity", component)
+        state = query("dumpsys", "activity", component)
         visible = all(key in state for key in ("mResumed=true", ":id/pageStage", ":id/previewBox"))
         if visible and ready:
             return

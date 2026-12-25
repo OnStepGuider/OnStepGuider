@@ -70,7 +70,13 @@ jobs:
           arch: x86_64
           profile: pixel_6
           disable-animations: true
-          script: python -B tools/ci/verify.py full --clean
+          # The default software Vulkan path can take down the emulator on first draw.
+          # Keep GLES and the same logical layout, with fewer pixels for software rendering.
+          emulator-options: -no-window -gpu swangle -feature -Vulkan -no-snapshot -no-audio -no-boot-anim
+          script: |
+            adb shell wm size 720x1600
+            adb shell wm density 280
+            python -B tools/ci/verify.py full --clean
 
       - name: Keep test results even on failure
         if: always()

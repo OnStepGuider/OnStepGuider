@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 import re
-from subprocess import TimeoutExpired
+from subprocess import CalledProcessError, TimeoutExpired
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -40,6 +40,29 @@ class GuiTests(unittest.TestCase):
                 verify.device_tests(self.out, {"apk": {}}, "emulator-5554")
             adb.assert_called_once()
             self.assertEqual(adb.call_args.args[-2:], ("getprop", "ro.kernel.qemu"))
+
+    def test_home_query_failure_reports_device_state_and_keeps_launch_log(self):
+        import verify
+        for state, reason in [("device", "仍在线"), ("offline", "无法连接"),
+                              (CalledProcessError(1, "get-state"), "无法连接")]:
+            replies = ["Status: ok", CalledProcessError(255, "dumpsys"), state]
+            with self.subTest(state=state), patch("verify.output", side_effect=replies) as cmd:
+                with self.assertRaisesRegex(ValueError, reason):
+                    verify.check_home(["adb", "-s", "emulator-5554"], self.out)
+                cmd.assert_called_with("adb", "-s", "emulator-5554", "get-state", timeout=5)
+                log = (self.out / "launch.log").read_text(encoding="utf-8")
+                self.assertIn("Status: ok", log)
+                self.assertIn("255", log)
+                self.assertIn("adb get-state", log)
+
+    def test_home_still_requires_two_consecutive_ready_frames(self):
+        import verify
+        ready = "mResumed=true :id/pageStage :id/previewBox"
+        with patch("verify.time.sleep"), patch("verify.output", side_effect=[
+            "Status: ok", ready, "mResumed=false", ready, ready
+        ]) as cmd:
+            verify.check_home(["adb"], self.out)
+            self.assertEqual(cmd.call_count, 5)
 
     def test_capture_filters_missing_image_and_links_valid_evidence(self):
         png = b"\x89PNG\r\n\x1a\nimage"

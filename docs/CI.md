@@ -82,8 +82,10 @@ macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Window
 | Lint 新错误 | 打开 `lint.html`，按文件和行号修复。直接执行 `.\gradlew.bat :app:lintDebug` 可查看全部历史问题 |
 | ARM64 缺库 | 检查 SDK 文件、CMake 输出和 APK 内的 `lib/arm64-v8a/`。文件存在和架构正确仅证明打包成功 |
 | Android 测试中断或跳过 | 查 `android.log`。ASTAP 两个用例需要 ARM64 设备及 W08、D05 原版星库，缺少文件会单列为跳过 |
-| 首页启动失败 | 查 `launch.log` 和 `adb devices`。若 Windows 上软件渲染的模拟器进程退出，可在 AVD 设置中使用硬件图形加速后重试 |
+| 首页启动失败 | 查 `launch.log`。冷启动成功后查询失败会追加 `adb get-state`。若返回 `device`，排查应用及界面加载。若已离线或无法连接，先检查模拟器进程和图形配置 |
 | GUI 失败 | 在报告中展开失败流程，按最后一次点击、截图、`gui-<名字>.log` 和 `.logcat.txt` 定位。若没有进入流程，检查 `gui-prepare.log`。恢复失败查 `gui-restore.log` |
+
+云端在首屏绘制时曾出现模拟器掉线。当前通过 `-gpu swangle -feature -Vulkan` 使用软件渲染，屏幕设为 720 × 1600、280 dpi，以降低绘制负担。要在本机对照，可用相同启动选项启动专用 AVD。可参考 Android 的[模拟器图形加速说明](https://developer.android.com/studio/run/emulator-acceleration)和[图形故障排查](https://developer.android.com/studio/run/emulator-troubleshooting)。
 
 CI 使用 [Lint 基线](../app/lint-baseline.xml) 记录 7 条现存错误，涉及 ASTAP 对 Android 7 的兼容性、导航栏主题、返回键处理和目标 SDK。仅 CI 入口启用基线，修复后应删除对应条目。不要为通过检查直接覆盖基线。详见 [Android Lint 文档](https://developer.android.com/studio/write/lint)。
 

@@ -16,7 +16,9 @@ concurrency:
 
 jobs:
   retry:
-    if: github.ref == 'refs/heads/master'
+    if: >-
+      github.repository == 'tifisht/OnStepGuider' && github.actor == 'tifisht' && github.triggering_actor == 'tifisht' &&
+      github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

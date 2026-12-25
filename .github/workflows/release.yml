@@ -16,7 +16,7 @@ on:
         default: false
         type: boolean
       publish_cnb:
-        description: '正式签名且发布 GitHub Release 时，同时公开发布到 CNB'
+        description: '发布 GitHub Release 时，同时公开发布到 CNB'
         required: false
         default: false
         type: boolean
@@ -28,15 +28,23 @@ on:
 
 permissions:
   actions: read
-  contents: write
+  contents: read
 
 concurrency:
   group: release-apk
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Build, Test & Release (${{ github.ref_name }})
+  build:
+    name: Build unsigned APK
+    if: >-
+      github.repository == 'tifisht/OnStepGuider' && github.actor == 'tifisht' && github.triggering_actor == 'tifisht' &&
+      ((github.event_name == 'push' && github.event.created && !github.event.deleted && !github.event.forced) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'))
+    outputs:
+      version_code: ${{ steps.meta.outputs.version_code }}
+      channel: ${{ steps.meta.outputs.channel }}
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
 
@@ -55,6 +63,7 @@ jobs:
         id: meta
         shell: bash
         env:
+          PUBLISH_CNB: ${{ inputs.publish_cnb }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
           STABLE_ZERO: ${{ inputs.stable_zero }}
@@ -66,12 +75,14 @@ jobs:
             TAG_NAME="$INPUT_TAG"
             SHOULD_RELEASE="$INPUT_PUBLISH"
           fi
+          if [[ "$SHOULD_RELEASE" != true && "${PUBLISH_CNB}" == true ]]; then
+            echo "::error::CNB requires a GitHub release"
+            exit 1
+          fi
           TAG="$TAG_NAME" python3 -B tools/cnb/versioning.py
           VERSION_NAME="${TAG_NAME#v}"
 
-          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
 
       - name: Use the same Gradle properties for packaging and testing
         run: |
@@ -81,28 +92,8 @@ jobs:
 
       - uses: ./.github/actions/setup-android
 
-      # Build in parallel with the master push. No upload until the JVM gate passes.
-      - name: Build candidate APK
-        id: candidate
-        env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        shell: bash
-        run: |
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
-            umask 077
-            export RELEASE_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
-            trap 'rm -f -- "$RELEASE_KEYSTORE_PATH"' EXIT
-            printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RELEASE_KEYSTORE_PATH"
-            unset RELEASE_KEYSTORE_BASE64
-            variant=Release
-          else
-            variant=Debug
-          fi
-          ./gradlew ":app:assemble${variant}" -PciLintBaseline --no-daemon --max-workers=2
-          echo "variant=$variant" >> "$GITHUB_OUTPUT"
+      - name: Build unsigned Release without signing credentials
+        run: ./gradlew :app:assembleRelease -PciLintBaseline --no-daemon --max-workers=2
 
       - name: Check matching master JVM tests for beta
         id: gate
@@ -114,43 +105,91 @@ jobs:
       - name: Test the built variant and simulator
         id: fresh
         if: steps.gate.outputs.reuse != 'true'
-        env:
-          VARIANT: ${{ steps.candidate.outputs.variant }}
-        run: python3 -B tools/ci/verify.py jvm --variant "$VARIANT" --clean
+        run: python3 -B tools/ci/verify.py jvm --variant Release --clean
 
-      - name: Verify APK and prepare release files
-        id: build
+      - name: Transfer unsigned candidate within this run
+        id: candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  sign:
+    name: Verify master and sign APK
+    needs: build
+    if: >-
+      github.repository == 'tifisht/OnStepGuider' && github.actor == 'tifisht' && github.triggering_actor == 'tifisht' &&
+      needs.build.result == 'success' && needs.build.outputs.artifact_id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      CHANNEL: ${{ needs.build.outputs.channel }}
+      VERSION_CODE: ${{ needs.build.outputs.version_code }}
+      STABLE_ZERO: ${{ inputs.stable_zero }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/ci
+            tools/cnb
+            app/build.gradle.kts
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: candidate
+
+      - name: Require complete Android CI for the exact master commit and check tag
         env:
-          TAG_NAME: ${{ steps.meta.outputs.tag }}
-          VARIANT: ${{ steps.candidate.outputs.variant }}
-          FRESH_TESTS: ${{ steps.fresh.outcome }}
-          VERIFIED_BETA: ${{ steps.meta.outputs.channel == 'beta' && steps.gate.outcome == 'success' && steps.gate.outputs.reuse == 'true' }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/ci/require_master.py
+
+      - name: Check unsigned APK identity before signing
+        run: python3 -B tools/cnb/check_candidate.py candidate/app-release-unsigned.apk
+
+      - name: Sign APK on a fresh runner without Gradle
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         shell: bash
         run: |
-          if [[ "$FRESH_TESTS" != success && "$VERIFIED_BETA" != true ]]; then
-            echo "::error::No successful JVM verification for this build"
-            exit 1
-          fi
-          mkdir -p dist
-          APK_NAME="OnStepGuider-${TAG_NAME}.apk"
-          if [[ "$VARIANT" == Release ]]; then
-            cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
-            CERT="$("${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --print-certs "dist/${APK_NAME}" |
-              awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print toupper($NF)}')"
-            [[ "$CERT" == "EC517C13D21DE15ECB60F8C13D5BDB788A66DB189B7AB95AC77326898A4B36DE" ]] ||
-              { echo "Unexpected signing certificate"; exit 1; }
-            echo "release_signed=true" >> "$GITHUB_OUTPUT"
-            SIGN_TYPE="Release 正式签名"
-          else
-            cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
-            SIGN_TYPE="Debug 预发布签名（可直接侧载安装）"
-          fi
+          set -u
+          : "${RELEASE_KEYSTORE_BASE64:?Missing signing key}" "${RELEASE_KEY_ALIAS:?Missing alias}"
+          : "${RELEASE_KEYSTORE_PASSWORD:?Missing store password}" "${RELEASE_KEY_PASSWORD:?Missing key password}"
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/release.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$key"
+          unset RELEASE_KEYSTORE_BASE64
+          mkdir dist
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$key" --ks-key-alias "$RELEASE_KEY_ALIAS" \
+            --ks-pass env:RELEASE_KEYSTORE_PASSWORD --key-pass env:RELEASE_KEY_PASSWORD \
+            --v4-signing-enabled false --out "dist/OnStepGuider-$TAG.apk" candidate/app-release-unsigned.apk
 
+      - name: Verify signed APK and prepare checksums
+        id: build
+        shell: bash
+        run: |
+          APK_NAME="OnStepGuider-$TAG.apk"
+          python3 -B tools/cnb/check_candidate.py "dist/$APK_NAME" --signed
+          echo "version_name=${TAG#v}" >> "$GITHUB_OUTPUT"
           (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
           SHA256="$(awk '{print $1}' "dist/${APK_NAME}.sha256")"
 
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
-          echo "sign_type=${SIGN_TYPE}" >> "$GITHUB_OUTPUT"
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
           python3 -B tools/cnb/notes.py "dist/${APK_NAME}" >> "$GITHUB_OUTPUT"
           ls -lh dist/
@@ -158,30 +197,32 @@ jobs:
       - name: Upload APK build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: OnStepGuider-${{ steps.meta.outputs.tag }}
+          name: OnStepGuider-${{ env.TAG }}
           path: dist/*
           compression-level: 0
           retention-days: 30
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: steps.meta.outputs.should_release == 'true'
-        uses: softprops/action-gh-release@v2
+        if: github.event_name == 'push' || inputs.publish_release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
-          name: 地平线上 ${{ steps.meta.outputs.tag }}
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          name: 地平线上 ${{ env.TAG }}
+          prerelease: ${{ env.CHANNEL == 'beta' }}
+          overwrite_files: false
+          fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ### 地平线上（OnStepGuider）`${{ steps.meta.outputs.tag }}`
+            ### 地平线上（OnStepGuider）`${{ env.TAG }}`
 
             ${{ steps.build.outputs.release_notes }}
 
             ### 安装信息
 
-            - **版本号**：`${{ steps.meta.outputs.version_name }}`（`versionCode: ${{ steps.meta.outputs.version_code }}`）
-            - **签名类型**：${{ steps.build.outputs.sign_type }}
+            - **版本号**：`${{ steps.build.outputs.version_name }}`（`versionCode: ${{ env.VERSION_CODE }}`）
+            - **签名类型**：Release 正式签名
             - **安装包**：`${{ steps.build.outputs.apk_name }}`
             - **SHA-256**：`${{ steps.build.outputs.sha256 }}`
 
@@ -193,16 +234,8 @@ jobs:
             dist/${{ steps.build.outputs.apk_name }}.sha256
 
       - name: Publish signed APK and verified manifest to CNB
-        if: steps.meta.outputs.should_release == 'true' && (github.event_name == 'push' || inputs.publish_cnb) && steps.build.outputs.release_signed == 'true'
+        if: github.event_name == 'push' || (inputs.publish_release && inputs.publish_cnb)
         env:
           CNB_TOKEN: ${{ secrets.CNB_API_TOKEN }}
-          CNB_RELEASE_TOKEN: ${{ secrets[steps.meta.outputs.prerelease == 'true' && 'CNB_BETA_TOKEN' || 'CNB_RELEASES_TOKEN'] }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
-          CHANNEL: ${{ steps.meta.outputs.channel }}
-          STABLE_ZERO: ${{ inputs.stable_zero }}
-        run: python3 tools/cnb/publish.py
-
-      - name: Skip public distribution of debug builds
-        if: steps.meta.outputs.should_release == 'true' && (github.event_name == 'push' || inputs.publish_cnb) && steps.build.outputs.release_signed != 'true'
-        run: echo "::warning::No release keystore configured. APK and manifest were not published to CNB."
+          CNB_RELEASE_TOKEN: ${{ secrets[env.CHANNEL == 'beta' && 'CNB_BETA_TOKEN' || 'CNB_RELEASES_TOKEN'] }}
+        run: python3 -B tools/cnb/publish.py

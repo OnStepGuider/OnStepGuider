@@ -1,0 +1,89 @@
+name: 天文设备故障
+description: 报告相机断联、导星丢星、极轴校准、赤道仪控制或拍摄异常
+title: "[设备故障] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        每个问题单独提交。未使用的设备请填“未使用”，参数不详可填“未知”。
+        请先遮盖经纬度、设备序列号、账号、网络地址和令牌。涉及限位或碰撞风险时，请先停机，不要为录屏重复危险动作。
+  - type: input
+    id: version
+    attributes:
+      label: App 版本与渠道
+      description: 点首页版本号查看版本名称、版本代码和更新渠道。
+      placeholder: v0.1.0 / 167 / 测试版
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: 手机型号与 Android 版本
+      placeholder: 例如 Pixel 6，Android 14
+    validations:
+      required: true
+  - type: textarea
+    id: cameras
+    attributes:
+      label: 导星及主相机的品牌、型号与固件
+      placeholder: 请区分导星相机和主相机，并注明使用的驱动或模式。
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: 实际连接方式（可多选）
+      multiple: true
+      options:
+        - USB 2.0
+        - USB 3.x
+        - OTG 直连
+        - OTG Hub（独立供电）
+        - OTG Hub（手机供电）
+        - 蓝牙
+        - Wi-Fi / TCP
+        - 无外设 / 仿真
+        - 其他或未知
+    validations:
+      required: true
+  - type: input
+    id: mount
+    attributes:
+      label: 赤道仪型号、控制器及固件版本
+    validations:
+      required: true
+  - type: textarea
+    id: capture
+    attributes:
+      label: 曝光、增益、位深、分辨率及格式
+      placeholder: 例如导星 1 s，增益 150，12 bit，1280×960。UVC 请写 MJPG 或 YUY2 和取帧间隔。
+    validations:
+      required: true
+  - type: dropdown
+    id: dark
+    attributes:
+      label: 暗场校正状态
+      options:
+        - 已启用且匹配
+        - 已启用但未匹配或不确定
+        - 未使用
+        - 不适用
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤、预期与实际表现
+      description: 写明连接顺序、操作路径、出现频率、出错前运行时长、提示原文和能否恢复。
+      placeholder: |
+        1. 连接……
+        2. 点击……
+        预期……
+        实际……
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 已脱敏的日志、截图或录屏
+      description: 可拖入附件，标明出现异常的时间点。丢星或亮度变化时可补充天气、SNR、HFD 和导星曲线。

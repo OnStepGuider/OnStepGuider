@@ -108,7 +108,7 @@ Android CI 和 GitHub 签名构建通过 `-PciLintBaseline` 使用同一份 [Lin
 
 ### 测试版如何少等一次编译
 
-一起推送 `master` 和测试标签时，CI 跑 Debug 单测，发布任务同时编译签名包。候选包留在临时运行机上，通过以下检查后才能上传。标签单独推送也适用。
+一起推送 `master` 和测试标签时，CI 跑 Debug 单测，发布任务同时编译未签名的 Release 包。完成以下检查后，才将候选包作为本次运行的临时产物交给独立签名任务。标签单独推送也适用。
 
 | 打包完成时的情况 | 发布任务的处理 |
 | --- | --- |
@@ -117,7 +117,9 @@ Android CI 和 GitHub 签名构建通过 `-PciLintBaseline` 使用同一份 [Lin
 | 未查到结果、还没跑完、已取消或 GitHub 查询不可用 | 直接用候选包的构建类型补跑 App 和仿真单测，无需等待或反复查询 |
 | 正式版，或出现 `app/src/release`、`app/src/testRelease` 专用代码 | 始终独立跑两组单测。可在本机用 `.\verify.ps1 jvm --variant Release` 复现正式包的测试 |
 
-只接受 `ci.yml` 对 `master` 的 push、完全相同的提交和最近一次运行尝试里名为 **Verify JVM tests** 的成功步骤。比较的是 GitHub 记录的状态，不下载其他任务的文件。PR、其他分支、手动 CI 和本地报告均无法让云端发布跳过单测。此检查只取打包完成时的结果，之后的 Debug Lint 仍有可能失败。Release 构建始终执行 `lintVitalRelease`，正式签名指纹、SHA-256 和 CNB 回读检查保持独立。
+只接受 `ci.yml` 对 `master` 的 push、完全相同的提交和最近一次运行尝试里名为 **Verify JVM tests** 的成功步骤。PR、其他分支、手动 CI 和本地报告均无法让云端发布跳过单测。Release 构建始终执行 `lintVitalRelease`。
+
+**单测复用只决定是否补测。** 独立的签名任务在接收未签名包后，仍要[确认主分支及完整 CI](../tools/ci/require_master.py)，包括 Lint 和 APK 检查。等待上限 15 分钟。检查失败时先修复问题，重跑对应的主分支 push CI，随后重试签名。若主分支已前进，请重新选择当前提交和新版本号。详见[发布权限与密钥](APP_UPDATES.md#发布触发与签名密钥)。
 
 两个工作流共用[构建环境](../.github/actions/setup-android/action.yml)。只有 `master` 推送写入 Gradle 和原生工具缓存。NDK 和 CMake 按系统、架构和版本保存，未命中时由 SDK Manager 补装。Gradle 使用相同的缓存格式，能否复用具体编译任务由输入决定。参考 [GitHub 缓存作用域](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache) 和 [Gradle 缓存匹配规则](https://github.com/gradle/actions/blob/main/docs/setup-gradle.md#finding-a-matching-cache-entry)。
 

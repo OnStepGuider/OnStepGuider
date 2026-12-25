@@ -18,10 +18,18 @@ def validate(tag, release, certs, badging, resources, generation):
     channel = channel_for(tag, stable_zero)
     if release["prerelease"] is not (channel == "beta"):
         raise ValueError("Unexpected GitHub release channel")
+    check_certificate(certs)
+    return channel, check_identity(tag, channel, badging, resources, generation), stable_zero
+
+
+def check_certificate(certs):
     # Build Tools 37 reports "V2 Signer:" where 36 reports "Signer #1".
     signers = re.findall(r"^(?:Signer #1|V2 Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})$", certs, re.M)
     if certs.count("certificate SHA-256 digest:") != 1 or [s.upper() for s in signers] != [SIGNER]:
         raise ValueError("Unexpected signing certificate")
+
+
+def check_identity(tag, channel, badging, resources, generation):
     meta = re.match(r"package: name='com\.beichen\.guider' versionCode='(\d+)' versionName='([^']+)'", badging)
     if (not meta or meta[2] != tag[1:] or not 1 <= int(meta[1]) <= MAX_CODE
             or "application-debuggable" in badging):
@@ -29,7 +37,7 @@ def validate(tag, release, certs, badging, resources, generation):
     for key, value in (("integer/update_generation", str(generation)), ("string/update_channel", f'"{channel}"')):
         if re.findall(rf"^\s*resource \S+ {key}\s+\(\) (.+)$", resources, re.M) != [value]:
             raise ValueError("APK channel or generation mismatch")
-    return channel, int(meta[1]), stable_zero
+    return int(meta[1])
 
 
 def recover(tag):

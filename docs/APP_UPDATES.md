@@ -78,13 +78,15 @@
 
 ### 发布触发与签名密钥
 
-推送以 `v` 开头的版本标签会触发 [APK 发布工作流](../.github/workflows/release.yml)（例如 `git tag v1.0.0-beta.1 && git push origin v1.0.0-beta.1`），自动在云端运行测试、打包 APK 并创建对应 GitHub Release（`v0.*` 或含连字符的版本自动标记为 **Pre-release**）。详见 [CI 与 CD 怎么分工](CI.md#ci-与-cd-怎么分工)。
+仅允许 `tifisht` 在 `tifisht/OnStepGuider` 发起和重跑签名、CNB 同步、初始化及补发。所有者创建新的 `v*` 标签会触发[发布工作流](../.github/workflows/release.yml)，手动运行只允许选择 `master` 和未使用的标签。签名前会核对当前 `master`、标签指向、同提交的完整 Android CI 和该提交关联的已合并外部 PR 审批。失败、取消或无法确认时停止。标签误发后请先核对 GitHub Release 和两份 CNB 清单，避免移动或复用旧标签。
 
-如需输出正式签名包，在仓库 **Settings → Secrets and variables → Actions** 中配置以下四个机密变量（未配置时仅构建可侧载的预发布调试签名包，不会上传到 CNB）：
+构建任务没有正式签名凭据，先上传仅保留一天的未签名包。独立签名任务只接收本次构建的指定产物，签名前后核对包名、版本、发布序列与渠道，签名后校验正式证书。下面四项只供签名步骤使用，缺失会停止发布。配置入口位于 **Settings → Secrets and variables → Actions**。
 - `RELEASE_KEYSTORE_BASE64`
 - `RELEASE_KEYSTORE_PASSWORD`
 - `RELEASE_KEY_ALIAS`
 - `RELEASE_KEY_PASSWORD`
+
+**权限限制**　分开运行机只能减少可信工作流的凭据暴露范围。当前仓库仍使用仓库级 Secrets，修改工作流的写权限等同于可使用这些凭据。普通贡献者暂勿加入此仓库。GitHub 个人私有仓库当前套餐不支持分支与标签规则集、环境密钥隔离或强制审批。CODEOWNERS、审核检查和签名条件均无法阻止直接推送或改写工作流。更改仓库归属或开放写权限前，先解决[凭据隔离](https://docs.github.com/en/actions/reference/security/secure-use)并复核所有者限制。外部 Actions 必须固定到完整提交 SHA。
 
 ### CNB 仓库与令牌权限
 

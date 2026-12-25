@@ -1,0 +1,32 @@
+name: Owner review
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, dismissed, edited]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  review:
+    name: Owner approval for current head
+    if: github.event.pull_request.base.ref == 'master' && github.event.pull_request.user.login != 'tifisht'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      # No checkout, no PR content in the shell and no signing or CNB credentials.
+      - name: Check current review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews?per_page=100" |
+            jq -e --arg head "$HEAD_SHA" '
+              [ .[][] | select(.user.login == "tifisht" and
+                  (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")) ]
+              | last | .state == "APPROVED" and .commit_id == $head' ||
+            { echo "::error::The repository owner must approve this exact PR head."; exit 1; }

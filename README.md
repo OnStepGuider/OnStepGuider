@@ -13,7 +13,7 @@
 
 <p>
   <a href="https://github.com/tifisht/OnStepGuider/releases">
-    <img src="https://img.shields.io/badge/Version-V1.5.40-7C6AF6?style=flat-square" alt="Version V1.5.40" />
+    <img src="https://img.shields.io/badge/Beta-v0.1.0-7C6AF6?style=flat-square" alt="测试版 v0.1.0" />
   </a>
   <a href="https://github.com/tifisht/OnStepGuider/actions/workflows/ci.yml">
     <img src="https://github.com/tifisht/OnStepGuider/actions/workflows/ci.yml/badge.svg?branch=master" alt="Android CI" />

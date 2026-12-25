@@ -40,6 +40,16 @@ class UpdatePolicyTest {
         assertEquals(Decision.UPDATE, UpdatePolicy.decide(local.copy(code = 1), 0, release.copy(code = 2)))
     }
 
+    @Test fun betaSeriesRenumberingKeepsInstalledUsersOnTheUpgradePath() {
+        val installed = local.copy(name = "1.5.40-beta.3", code = 166)
+        val beta = release.copy(channel = Channel.BETA, name = "0.1.0", code = 167)
+        val next = checkNotNull(UpdatePolicy.parse(manifest(beta).toString(), Channel.BETA))
+        assertEquals("https://cnb.cool/OnStepGuider/beta/-/releases/download/v0.1.0/OnStepGuider-v0.1.0.apk", next.url)
+        assertEquals(Decision.UPDATE, UpdatePolicy.decide(installed, 0, next))
+        UpdatePolicy.verifyArchive(installed, 0, next, installed.copy(name = next.name, code = next.code))
+        assertEquals(Decision.OLD_CODE, UpdatePolicy.decide(installed, 0, next.copy(code = installed.code)))
+    }
+
     @Test fun releaseNotesArePlainTextAndDoNotChangeTheUpdateIdentity() {
         val notes = "相机暗场校正\n支持离线查看本版更新。"
         for (channel in Channel.entries) {

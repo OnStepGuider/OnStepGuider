@@ -1,0 +1,48 @@
+name: CNB sync
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      initialize:
+        description: '仅初始化空的 CNB 公开仓库，已有内容会跳过'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency: cnb-app
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Push master to private CNB app
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_APP_TOKEN }}
+        run: python3 tools/cnb/sync.py app
+
+  initialize:
+    if: github.ref == 'refs/heads/master' && inputs.initialize
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 tools/cnb/sync.py releases
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_RELEASES_TOKEN }}
+      - run: python3 tools/cnb/sync.py beta
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_BETA_TOKEN }}
+      - run: python3 tools/cnb/sync.py api
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_API_TOKEN }}

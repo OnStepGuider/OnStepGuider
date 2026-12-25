@@ -23,8 +23,9 @@ def validate(tag, release, certs, badging, resources, generation):
 
 
 def check_certificate(certs):
-    # Build Tools 37 reports "V2 Signer:" where 36 reports "Signer #1".
-    signers = re.findall(r"^(?:Signer #1|V2 Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})$", certs, re.M)
+    # Build Tools 37 labels the signer with the APK signature scheme.
+    signers = re.findall(r"^(?:Signer #1|V2 Signer:|V3\.0 Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})$",
+                         certs, re.M)
     if certs.count("certificate SHA-256 digest:") != 1 or [s.upper() for s in signers] != [SIGNER]:
         raise ValueError("Unexpected signing certificate")
 

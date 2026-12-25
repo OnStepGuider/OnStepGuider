@@ -24,8 +24,14 @@ class DistributionTests(unittest.TestCase):
         resources = 'resource 0x1 integer/update_generation\n  () 0\nresource 0x2 string/update_channel\n  () "beta"\n'
         args = [tag, release, certs, info, resources, 0]
         self.assertEqual(retry.validate(*args), ("beta", 164, False))
-        self.assertEqual(retry.validate(tag, release, certs.replace("Signer #1", "V2 Signer:"), *args[3:]),
-                         ("beta", 164, False))
+        for label in ("V2 Signer:", "V3.0 Signer:"):
+            with self.subTest(label=label):
+                line = certs.replace("Signer #1", label)
+                self.assertEqual(retry.validate(tag, release, line, *args[3:]), ("beta", 164, False))
+                with self.assertRaises(ValueError):
+                    retry.check_certificate(line[:-64] + "0" * 64)
+                with self.assertRaises(ValueError):
+                    retry.check_certificate(line + "\n" + certs)
         for index, value in [(1, dict(release, draft=True)), (1, dict(release, prerelease=False)),
                              (2, certs + "\n" + certs), (2, certs[:-1]), (3, info.replace("guider", "other")),
                              (3, info.replace("beta.1", "beta.2")), (3, info + "\napplication-debuggable"),

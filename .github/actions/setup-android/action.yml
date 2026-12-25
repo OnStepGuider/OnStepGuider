@@ -1,0 +1,51 @@
+name: Android build environment
+description: Prepare the shared CI and APK toolchain on Ubuntu
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: '17'
+
+    # Same cache format on master, PRs and tags. Only master pushes seed it.
+    - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      with:
+        cache-read-only: ${{ github.ref != 'refs/heads/master' || github.event_name != 'push' }}
+
+    - name: Locate native toolchain
+      id: native
+      shell: bash
+      run: |
+        ndk="$ANDROID_HOME/ndk/25.1.8937393"
+        cmake="$ANDROID_HOME/cmake/3.22.1"
+        if [[ ! -x "$ndk/ndk-build" || ! -x "$cmake/bin/cmake" ]]; then
+          echo "key=android-native-v1-$RUNNER_OS-$RUNNER_ARCH-${ndk##*/}-${cmake##*/}" >> "$GITHUB_OUTPUT"
+          printf 'paths<<EOF\n%s\n%s\nEOF\n' "$ndk" "$cmake" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore NDK and CMake
+      if: steps.native.outputs.key != ''
+      id: restore
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.native.outputs.paths }}
+        key: ${{ steps.native.outputs.key }}
+
+    - name: Install missing Android packages
+      shell: bash
+      run: |
+        missing=()
+        for package in 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'ndk;25.1.8937393' 'cmake;3.22.1'; do
+          [[ -f "$ANDROID_HOME/${package/;/\/}/package.xml" ]] || missing+=("$package")
+        done
+        if (( ${#missing[@]} )); then
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "${missing[@]}"
+        fi
+
+    - name: Cache native tools once per version on master
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.native.outputs.key != '' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.native.outputs.paths }}
+        key: ${{ steps.native.outputs.key }}

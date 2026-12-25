@@ -20,10 +20,7 @@ from report import write_report
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "app/build"
 PACKAGE = "com.beichen.guider"
-JVM = {
-    "App JVM": APP / "test-results/testDebugUnitTest",
-    "Simulator JVM": ROOT / "simulator/build/test-results/test",
-}
+JVM_SUITES = ("App JVM", "Simulator JVM")
 
 
 def output(*args, timeout=60):
@@ -39,13 +36,21 @@ def source_info():
             "dirty": bool(tracked or new), "untracked_inputs": len(new.splitlines())}
 
 
-def gradle(out):
+def gradle_command(args):
     wrapper = ROOT / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    command = [str(wrapper), "--continue", "--console=plain", "-PciLintBaseline",
-               ":app:testDebugUnitTest", "--rerun", ":simulator:test", "--rerun",
-               ":app:lintDebug", ":app:assembleDebug", ":app:assembleDebugAndroidTest"]
+    command = [str(wrapper), "--continue", "--console=plain", "-PciLintBaseline"]
+    if not args.reuse_jvm:
+        command += [f":app:test{args.variant}UnitTest", "--rerun", ":simulator:test", "--rerun"]
+    if args.mode != "jvm":
+        command += [":app:lintDebug", ":app:assembleDebug", ":app:assembleDebugAndroidTest"]
     if os.getenv("GITHUB_ACTIONS"):
-        command += ["--no-daemon", "--max-workers=2"]
+        # On master the two verification steps share the same Gradle daemon.
+        command += ["--max-workers=2"]
+    return command
+
+
+def gradle(out, args):
+    command = gradle_command(args)
     with (out / "gradle.log").open("w", encoding="utf-8") as log:
         print(" ".join(command), flush=True)
         with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -54,6 +59,20 @@ def gradle(out):
                 log.write(line)
                 print(line, end="", flush=True)
         return process.returncode
+
+
+def reuse_jvm(path, initial):
+    previous = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(previous, dict) or initial["dirty"] or previous.get("dirty") is not False
+            or previous.get("commit") != initial["commit"] or previous.get("ok") is not True
+            or previous.get("variant") != "Debug" or previous.get("reused_jvm")):
+        raise ValueError("只能复用同一干净提交上实际通过的 Debug 单测报告")
+    suites = {name: previous["tests"][name] for name in JVM_SUITES}
+    for suite in suites.values():
+        if (type(suite["passed"]) is not int or suite["passed"] < 1 or suite["failed"] != []
+                or not isinstance(suite["skipped"], list)):
+            raise ValueError("不能复用缺失或失败的单测结果")
+    return suites
 
 
 def sdk_dir():
@@ -164,21 +183,38 @@ def device_tests(out, report, serial, *, mode="device", scenario=None):
 def verify(args, out, report):
     initial = source_info()
     report.update(initial)
+    report["variant"] = args.variant
     if report["dirty"]:
         if args.clean:
             raise ValueError("检测到未提交的改动或未跟踪的构建输入")
         print("工作区有改动，报告中的提交号只代表基准版本。", flush=True)
 
+    if args.reuse_jvm:
+        report["tests"].update(reuse_jvm(args.reuse_jvm, initial))
+        report["reused_jvm"] = args.reuse_jvm.parent.name
     started_ns = time.time_ns()
-    result = gradle(out)
+    result = gradle(out, args)
     errors = report["errors"]
     if result:
         errors.append(f"Gradle 退出码 {result}，详见 gradle.log")
-    for name, directory in JVM.items():
-        try:
-            report["tests"][name] = junit(directory, started_ns)
-        except (ValueError, ET.ParseError) as exc:
-            errors.append(f"{name} · {exc}")
+    if not args.reuse_jvm:
+        directories = (APP / f"test-results/test{args.variant}UnitTest", ROOT / "simulator/build/test-results/test")
+        for name, directory in zip(JVM_SUITES, directories):
+            try:
+                report["tests"][name] = junit(directory, started_ns)
+            except (ValueError, ET.ParseError) as exc:
+                errors.append(f"{name} · {exc}")
+    if args.mode != "jvm":
+        verify_debug(args, out, report, started_ns, result)
+    for suite, tests in report["tests"].items():
+        if tests["failed"] or not tests["passed"]:
+            errors.append(f"{suite} 有失败项或没有通过的测试")
+    if (args.clean or args.reuse_jvm) and source_info() != initial:
+        errors.append("验证期间工作区或提交发生变化")
+
+
+def verify_debug(args, out, report, started_ns, result):
+    errors = report["errors"]
     lint = APP / "reports/lint-results-debug.xml"
     if lint.is_file() and (not result or lint.stat().st_mtime_ns >= started_ns):
         issues = ET.parse(lint).getroot()
@@ -196,22 +232,21 @@ def verify(args, out, report):
         report["apk"] = inspect_apk(out)
         if args.mode in ("device", "full", "gui"):
             device_tests(out, report, args.serial, mode=args.mode, scenario=args.scenario)
-    for suite, tests in report["tests"].items():
-        if tests["failed"] or not tests["passed"]:
-            errors.append(f"{suite} 有失败项或没有通过的测试")
-    if args.clean and source_info() != initial:
-        errors.append("验证期间工作区或提交发生变化")
 
 
 def main():
     parser = argparse.ArgumentParser(description="OnStepGuider CI")
-    parser.add_argument("mode", choices=("quick", "device", "full", "gui"), default="quick", nargs="?",
-                        help="quick: build and JVM tests; device: add non-UI instrumentation; "
+    parser.add_argument("mode", choices=("jvm", "quick", "device", "full", "gui"), default="quick", nargs="?",
+                        help="jvm: app and simulator tests only; quick: add lint and APK; device: add non-UI instrumentation; "
                              "full: add home and GUI tests locally; gui: local scenario")
+    parser.add_argument("--variant", choices=("Debug", "Release"), default="Debug", help="jvm mode only")
+    parser.add_argument("--reuse-jvm", type=Path, metavar="REPORT", help="reuse verified JVM results on the same clean commit")
     parser.add_argument("--scenario", choices=FLOWS, help="run a single GUI flow after quick checks")
     parser.add_argument("--serial", default=os.getenv("ANDROID_SERIAL"), help="emulator-5554")
     parser.add_argument("--clean", action="store_true", help="require a clean Git checkout")
     args = parser.parse_args()
+    if (args.mode == "jvm" and args.reuse_jvm) or (args.mode != "jvm" and args.variant != "Debug"):
+        parser.error("jvm runs fresh tests, other modes require Debug")
     if (args.mode == "gui") != bool(args.scenario):
         parser.error("use gui --scenario NAME for an individual flow, or full for all checks")
     start = time.monotonic()
@@ -221,11 +256,14 @@ def main():
     report = {"mode": args.mode, "utc": now.isoformat(), "tests": {}, "errors": []}
     try:
         verify(args, out, report)
-    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError,
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError,
             ET.ParseError, zipfile.BadZipFile) as exc:
         report["errors"].append(str(exc))
     report["seconds"] = round(time.monotonic() - start, 1)
     write_report(out, report)
+    if args.mode == "jvm" and report["ok"] and os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            print(f"report={(out / 'report.json').relative_to(ROOT).as_posix()}", file=stream)
     return 1 if report["errors"] else 0
 
 

@@ -12,7 +12,7 @@ def write_report(out: Path, data: dict):
     title = f"OnStepGuider · {data['mode']} · {status} · {data['seconds']} s"
     summary = [f"## {title}", "", "| 测试 | 通过 | 失败 | 跳过 |", "|---|---:|---:|---:|"]
     rows, notes = [], []
-    excluded = {"quick": {"Android", "GUI"}, "device": {"GUI"}, "gui": {"Android"}}
+    excluded = {"jvm": {"Android", "GUI"}, "quick": {"Android", "GUI"}, "device": {"GUI"}, "gui": {"Android"}}
     for name in ("App JVM", "Simulator JVM", "Android", "GUI"):
         suite = data["tests"].get(name)
         if not suite:
@@ -26,6 +26,10 @@ def write_report(out: Path, data: dict):
         summary.append("| " + " | ".join(map(str, row)) + " |")
 
     info = [data["utc"], data.get("commit", "Git 未知")]
+    if data["mode"] == "jvm":
+        info.append(f"{data['variant']} · 仅检查 App 和仿真模块的 JVM 测试")
+    if data.get("reused_jvm"):
+        info.append(f"复用同一提交的 JVM 测试 · {data['reused_jvm']}")
     if data.get("dirty"):
         info.append(f"本地有改动，含 {data['untracked_inputs']} 个未跟踪输入，提交号仅供参考")
     if "lint" in data:

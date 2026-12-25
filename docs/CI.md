@@ -4,9 +4,12 @@
 
 ## 先在本机跑一次
 
-需要 Git、Python 3.10 以上、JDK 17 和 Android SDK。Python 只用标准库，Gradle 使用仓库内的 Wrapper。设置 `ANDROID_HOME` 或在 `local.properties` 指定 `sdk.dir`。云端安装 Android 36、Build Tools 35.0.0、NDK 25.1.8937393、CMake 3.22.1。首次运行会下载依赖。
+需要 Git、Python 3.10 以上、JDK 17 和 Android SDK。Python 只用标准库，Gradle 使用仓库内的 Wrapper。设置 `ANDROID_HOME` 或在 `local.properties` 指定 `sdk.dir`。云端使用 Android 36、Build Tools 35.0.0 和 36.0.0、NDK 25.1.8937393、CMake 3.22.1。首次运行会下载依赖。
 
 ```powershell
+# 修改算法时只跑 App 和仿真单测，省去 Lint 和 APK 打包
+.\verify.ps1 jvm
+
 # 日常开发，有本地修改也可以运行
 .\verify.ps1 quick
 
@@ -38,6 +41,8 @@ macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Window
 
 运行结束打开终端最后打印的 `build/verify/<UTC 时间>/index.html`，或查看同目录的 `report.json`。退出码 0 表示本轮检查通过。报告同时会说明哪些项目没有执行。
 
+准备跑设备或界面测试时，直接选 `device`、`gui` 或 `full` 即可，它们已经包含快速检查。若刚在干净的同一提交上跑过 `jvm` 或 `quick`，可以显式复用自己的 Debug 单测报告，例如 `.\verify.ps1 gui --scenario guide --reuse-jvm build/verify/<时间>/report.json`。这仍会检查 Lint、构建和核对 APK。脚本拒绝跨提交、未提交改动、失败或二次转用的结果。修改过本地依赖或 SDK 时，请省略此参数重新执行。
+
 ## 本地 GUI 测试会点哪些按钮
 
 建议使用专用、无私人数据的 Android 36 手机 AVD，保持解锁，测试时不要手动操作。脚本通过 Android 的界面树找到文字、内容描述或控件 ID，点击、滚动或返回，再检查界面或引擎状态。用 `gui --scenario` 接下表的名字可单独复现。设置的两步会成对运行。
@@ -68,8 +73,8 @@ macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Window
 
 打开 [ci.yml](../.github/workflows/ci.yml)，从上往下看。
 
-1. **on** 决定触发时机。PR 创建、更新或重新打开，以及推送到 `master` 或 `ci/**` 分支时运行 `quick --clean`。默认不安装模拟器镜像、不启动模拟器。重复推送会取消同一分支上同类事件的过时构建。
-2. **jobs → verify** 在 Ubuntu 上检出代码，用 Python 自测报告解析器，再准备 JDK、Gradle 缓存和 Android SDK。每次都会重新执行两组 JVM 测试。
+1. **on** 决定触发时机。PR 创建、更新或重新打开，以及推送到 `master` 或 `ci/**` 分支时运行快速检查。默认不安装模拟器镜像、不启动模拟器。重复推送会取消同一分支上同类事件的过时构建。
+2. **jobs → verify** 在 Ubuntu 上检出代码，用 Python 自测报告解析器和发布判断逻辑，再准备 JDK、Gradle 缓存和 Android SDK。推送 `master` 时先执行 **Verify JVM tests**，通过后用该报告继续检查 Lint 与 Debug APK。两段耗时分开显示。其他分支和 PR 在一个步骤内完成相同检查。两组 JVM 单测均强制执行一次。
 3. **steps** 中真正执行检查的是本地也能运行的 [verify.py](../tools/ci/verify.py)。看 PR 的 **Checks → Android verification**，点开第一个失败的步骤检查日志。CI 返回失败状态，是否禁止合并取决于仓库的分支规则。
 4. **Actions → Android CI → 对应运行** 显示测试摘要。下载 **Artifacts** 里的 `verification-…`，解压后打开 `build/verify/<时间>/index.html`。报告保留 14 天。若在获取依赖、启动模拟器等前置步骤就失败，优先看步骤日志。
 5. **Actions → Android CI → Run workflow** 默认运行 `quick --clean`。勾选“加测 Android 36 非界面设备用例”才会启动模拟器并运行 `device --clean`。它已包含快速检查，调用 AndroidJUnitRunner 时排除 GUI 包。GitHub 上没有首页检查和界面操作。报告里的“本模式不运行”表示该项不在本次范围内。
@@ -99,4 +104,21 @@ Android CI 和 GitHub 签名构建通过 `-PciLintBaseline` 使用同一份 [Lin
 
 [ci.yml](../.github/workflows/ci.yml) 只读仓库，生成并检查 Debug 包，上传测试报告。它没有发布密钥，也不会推标签或创建 Release。测试报告中的哈希只对应当次构建。模拟器通过后，USB 断流、实体相机和整夜稳定性仍需单独验证。
 
-[release.yml](../.github/workflows/release.yml) 是独立的交付流程（CD）。现有的 `v*` 标签推送会触发云端重新编译和发布，手动运行也有发布选项。需要直接交付本地已测 APK 时，请沿用手动上传路径，避免推送触发云端构建的标签。此 CI 没有给 Release 增加前置条件。
+[release.yml](../.github/workflows/release.yml) 负责构建候选包及发布。推送 `v*` 标签会触发发布，手动运行时两个发布选项默认关闭。需要直接交付本地已测 APK 时，请沿用手动上传路径，避免推送触发云端构建的标签。
+
+### 测试版如何少等一次编译
+
+一起推送 `master` 和测试标签时，CI 跑 Debug 单测，发布任务同时编译签名包。候选包留在临时运行机上，通过以下检查后才能上传。标签单独推送也适用。
+
+| 打包完成时的情况 | 发布任务的处理 |
+| --- | --- |
+| 测试版，主分支同一提交的单测步骤已通过 | [读取本仓库 CI 的运行记录](../tools/ci/release_gate.py)，在摘要给出原任务链接。后续 Debug Lint 和打包可以继续运行 |
+| 已查到对应 CI 或单测失败、超时 | 停止发布，先修复问题或重跑 CI |
+| 未查到结果、还没跑完、已取消或 GitHub 查询不可用 | 直接用候选包的构建类型补跑 App 和仿真单测，无需等待或反复查询 |
+| 正式版，或出现 `app/src/release`、`app/src/testRelease` 专用代码 | 始终独立跑两组单测。可在本机用 `.\verify.ps1 jvm --variant Release` 复现正式包的测试 |
+
+只接受 `ci.yml` 对 `master` 的 push、完全相同的提交和最近一次运行尝试里名为 **Verify JVM tests** 的成功步骤。比较的是 GitHub 记录的状态，不下载其他任务的文件。PR、其他分支、手动 CI 和本地报告均无法让云端发布跳过单测。此检查只取打包完成时的结果，之后的 Debug Lint 仍有可能失败。Release 构建始终执行 `lintVitalRelease`，正式签名指纹、SHA-256 和 CNB 回读检查保持独立。
+
+两个工作流共用[构建环境](../.github/actions/setup-android/action.yml)。只有 `master` 推送写入 Gradle 和原生工具缓存。NDK 和 CMake 按系统、架构和版本保存，未命中时由 SDK Manager 补装。Gradle 使用相同的缓存格式，能否复用具体编译任务由输入决定。参考 [GitHub 缓存作用域](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache) 和 [Gradle 缓存匹配规则](https://github.com/gradle/actions/blob/main/docs/setup-gradle.md#finding-a-matching-cache-entry)。
+
+要演练发版，在 **Actions → Build & Release APK → Run workflow** 选择 `master`，填入测试版本名，保持 `publish_release`、`publish_cnb` 和 `stable_zero` 全部关闭。核对 **Check matching master JVM tests for beta** 和 **Test the built variant and simulator** 两步，再看 APK 校验与构建产物。演练会使用 Actions 运行序号，仅读取 CNB 清单，不创建标签、GitHub Release 或 CNB 版本。请勿将演练包分发给测试者。

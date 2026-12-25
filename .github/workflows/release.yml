@@ -38,7 +38,8 @@ jobs:
   build:
     name: Build unsigned APK
     if: >-
-      github.repository == 'tifisht/OnStepGuider' && github.actor == 'tifisht' && github.triggering_actor == 'tifisht' &&
+      github.repository_id == '1494665246' && github.actor_id == '134150901' &&
+      github.actor == 'tifisht' && github.triggering_actor == 'tifisht' &&
       ((github.event_name == 'push' && github.event.created && !github.event.deleted && !github.event.forced) ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'))
     outputs:
@@ -121,7 +122,8 @@ jobs:
     name: Verify master and sign APK
     needs: build
     if: >-
-      github.repository == 'tifisht/OnStepGuider' && github.actor == 'tifisht' && github.triggering_actor == 'tifisht' &&
+      github.repository_id == '1494665246' && github.actor_id == '134150901' &&
+      github.actor == 'tifisht' && github.triggering_actor == 'tifisht' &&
       needs.build.result == 'success' && needs.build.outputs.artifact_id != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30

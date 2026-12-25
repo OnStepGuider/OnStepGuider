@@ -38,12 +38,34 @@ class SigningGateTests(unittest.TestCase):
             with patch("require_master.api", side_effect=calls), self.assertRaises(VerificationFailed):
                 require_master.check_refs(*args)
 
+    def signing_env(self):
+        return dict(GITHUB_REPOSITORY=self.repo, GITHUB_REPOSITORY_ID="1494665246", GITHUB_SHA=self.sha,
+                    GITHUB_ACTOR="tifisht", GITHUB_ACTOR_ID="134150901", GITHUB_TRIGGERING_ACTOR="tifisht",
+                    GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/master", TAG="v0.1.1")
+
     def test_other_repository_actor_or_rerun_is_rejected_before_lookup(self):
-        env = dict(GITHUB_REPOSITORY=self.repo, GITHUB_SHA=self.sha, GITHUB_ACTOR="tifisht",
-                   GITHUB_TRIGGERING_ACTOR="tifisht")
-        for key in ("GITHUB_REPOSITORY", "GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR"):
-            with patch.dict(os.environ, dict(env, **{key: "other"})), self.assertRaises(VerificationFailed):
+        env = self.signing_env()
+        for key in ("GITHUB_REPOSITORY_ID", "GITHUB_ACTOR_ID", "GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR"):
+            with self.subTest(key=key), patch.dict(os.environ, dict(env, **{key: "other"})), self.assertRaises(VerificationFailed):
                 require_master.main()
+
+    def test_original_repository_uses_its_current_path_after_transfer(self):
+        for repo in (self.repo, "OnStepGuider/OnStepGuider"):
+            with self.subTest(repo=repo), patch.dict(os.environ, dict(self.signing_env(), GITHUB_REPOSITORY=repo)), \
+                    patch("require_master.check_refs") as refs, patch("require_master.check_review") as review, \
+                    patch("require_master.verified_job", return_value="runs/1/job/2") as job:
+                require_master.main()
+                refs.assert_called_with(repo, self.sha, "workflow_dispatch", "refs/heads/master", "v0.1.1")
+                job.assert_called_once_with(repo, self.sha, complete=True)
+                review.assert_called_once_with(repo, self.sha)
+
+    def test_release_and_cnb_jobs_require_the_original_repository_and_publisher(self):
+        workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
+        for name, count in (("release", 2), ("cnb", 2), ("cnb-retry", 1)):
+            text = (workflows / (name + ".yml")).read_text(encoding="utf-8")
+            for key, value in (("repository_id", "1494665246"), ("actor_id", "134150901"),
+                               ("actor", "tifisht"), ("triggering_actor", "tifisht")):
+                self.assertEqual(text.count(f"github.{key} == '{value}'"), count, name)
 
     def test_only_last_owner_decision_on_current_pr_head_counts(self):
         pr = dict(number=7, base={"ref": "master"}, merged_at="now", user={"login": "other"},

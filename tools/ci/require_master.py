@@ -54,9 +54,11 @@ def check_refs(repo, sha, event, ref, tag):
 
 def main():
     repo, sha = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
-    if (repo != "tifisht/OnStepGuider" or os.environ["GITHUB_ACTOR"] != "tifisht"
+    # Bind signing to the original repository across ownership transfers, never a fork or a reused URL.
+    if (os.getenv("GITHUB_REPOSITORY_ID") != "1494665246" or os.getenv("GITHUB_ACTOR_ID") != "134150901"
+            or os.environ["GITHUB_ACTOR"] != "tifisht"
             or os.environ["GITHUB_TRIGGERING_ACTOR"] != "tifisht"):
-        raise VerificationFailed("Only the owner can initiate or rerun signing.")
+        raise VerificationFailed("Only tifisht can initiate or rerun signing in the original repository.")
     args = repo, sha, os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"], os.environ["TAG"]
     check_refs(*args)
     deadline = time.monotonic() + 15 * 60

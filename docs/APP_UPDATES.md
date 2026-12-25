@@ -78,7 +78,9 @@
 
 ### 发布触发与签名密钥
 
-仅允许 `tifisht` 在 `tifisht/OnStepGuider` 发起和重跑签名、CNB 同步、初始化及补发。所有者创建新的 `v*` 标签会触发[发布工作流](../.github/workflows/release.yml)，手动运行只允许选择 `master` 和未使用的标签。签名前会核对当前 `master`、标签指向、同提交的完整 Android CI 和该提交关联的已合并外部 PR 审批。失败、取消或无法确认时停止。标签误发后请先核对 GitHub Release 和两份 CNB 清单，避免移动或复用旧标签。
+仅允许 `tifisht`（账号 ID `134150901`）在原仓库（GitHub 仓库 ID `1494665246`）发起和重跑签名、CNB 同步、初始化及补发。转移仓库后沿用原 ID，API 请求使用当前仓库路径。Fork 和在旧地址重建的仓库不能通过此检查。
+
+`tifisht` 创建新的 `v*` 标签会触发[发布工作流](../.github/workflows/release.yml)，手动运行只允许选择 `master` 和未使用的标签。签名前会核对当前 `master`、标签指向、同提交的完整 Android CI 和该提交关联的已合并外部 PR 审批。失败、取消或无法确认时停止。标签误发后请先核对 GitHub Release 和两份 CNB 清单，避免移动或复用旧标签。
 
 构建任务没有正式签名凭据，先上传仅保留一天的未签名包。独立签名任务只接收本次构建的指定产物，签名前后核对包名、版本、发布序列与渠道，签名后校验正式证书。下面四项只供签名步骤使用，缺失会停止发布。配置入口位于 **Settings → Secrets and variables → Actions**。
 - `RELEASE_KEYSTORE_BASE64`

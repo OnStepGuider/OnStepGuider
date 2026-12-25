@@ -5,6 +5,7 @@ import com.beichen.guider.camera.DarkSource
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.UvcDenoise
 import com.beichen.guider.camera.astro.AstroFrameConverter
+import com.beichen.guider.camera.astro.WordAlignment
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.exp
@@ -59,7 +60,7 @@ class WideDarkFrameTest {
                 val real = if (star) (1201 * gaussian(x - 84, y - 80)).roundToInt() else 0
                 buffer.put((245 + fixed + real).toShort())
             }
-            val f = AstroFrameConverter.grey16ToLuma(raw, w, h, 12)
+            val f = AstroFrameConverter.grey16ToLuma(raw, w, h, 12, WordAlignment.RIGHT)
             return FrameHub.Frame(f.luma, w, h, 0L, 0L, f.lsbScale,
                 wide = f.wide, wideBits = f.wideBits, darkSource = "camera-A")
         }

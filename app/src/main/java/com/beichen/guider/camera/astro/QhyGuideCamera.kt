@@ -31,7 +31,8 @@ internal fun loadQhyFirmware(context: Context, device: UsbDevice) {
     }
 }
 
-internal class QhyGuideCamera : AstroGuideCamera {
+internal class QhyGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCamera {
+    override val depth = DepthSession()
     override val vendor = AstroVendor.QHY
     @Volatile override var capabilities: AstroCameraCapabilities? = null
         private set
@@ -128,8 +129,12 @@ internal class QhyGuideCamera : AstroGuideCamera {
                     if (discard) {
                         discard = false
                     } else if (running && exp == exposure && gain == gainLevel) {
+                        if (photo != null) {
+                            photo.frame(raw, w, h, false, null)
+                            return@accept
+                        }
                         val frame = qhyLuma(raw, w, h, caps.isColor, binning)
-                        if (running) onFrame(frame.luma, frame.width, frame.height, frame.lsbScale, null, 0)
+                        if (running) onFrame(frame.luma, frame.width, frame.height, frame.lsbScale, frame.wide, frame.wideBits)
                     }
                 }
             } else {

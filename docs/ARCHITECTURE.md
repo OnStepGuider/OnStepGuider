@@ -11,7 +11,7 @@
 ```text
 app/src/main/java/com/beichen/guider/
 ├── camera/    # ZWO / Player One / ToupTek / QHY5-II / UVC / Camera2 驱动、FrameHub 帧分发与降噪
-├── guide/     # 星点检测（对齐 PHD2）、多星追踪、PHD2 导星算法、8/12 位暗场、导星助手与 GuideServer
+├── guide/     # 星点检测（对齐 PHD2）、多星追踪、PHD2 导星算法、16 位天文相机导星及暗场、导星助手与 GuideServer
 ├── dslr/      # 尼康 D5100 FReLIT RAW14 桥接、去马赛克/自动色阶与 16 位 FITS 输出
 ├── link/      # WiFi TCP / USB 串口 / 经典蓝牙 SPP / BLE 与单反 USB PTP / 索尼 PC Remote 链路
 ├── onstep/    # OnStep LX200 协议指令集、历元岁差转换（Epoch）与客户端封装
@@ -28,7 +28,7 @@ app/src/main/java/com/beichen/guider/
 
 - **ABI 限定**：仅编译并打包 `arm64-v8a`（与 ZWO ASI SDK 保持一致，避免 x86/x86_64 导致包体膨胀），CMake 使用 `-DANDROID_STL=c++_static`。
 - **原生 JNI 源码（`app/src/main/cpp/`）**：
-  - `toupcam_guide_jni.cpp` + `toupcam.h`：ToupTek 图谱相机官方 `libtoupcam.so` 的轻量 C++ JNI 桥接（支持 8/12bit 采集与自动黑电平关闭）。
+  - `toupcam_guide_jni.cpp` + `toupcam.h`：ToupTek 图谱相机官方 `libtoupcam.so` 的轻量 C++ JNI 桥接（支持位深回读、高位深采集与自动黑电平关闭）。
   - `frelit/`：尼康 D5100 原生 14 位驱动 `libfrelit_d5100.so`。
 - **打包特殊项**：
   - `jniLibs.useLegacyPackaging = true`：压缩打包 `.so`（显著减小含 `libtoupcam.so` 后的 APK 体积，并兼容 `targetSdk = 30`）。
@@ -37,6 +37,14 @@ app/src/main/java/com/beichen/guider/
   - `androidResources.noCompress` 包含 `wasm`、`js`、`css`、`html`、`json`、`dat`、`eph`、`utf8`、`txt`、`ttf`，确保 Stellarium Web Engine 的 WASM 与星表流式读取稳定。
 
 ---
+
+### 天文相机位深与数据流
+
+- `AstroDepth.kt` 将用户策略、型号能力、当前输出和样本排列分开。旧导星设置 12 迁移为高位深，显式设置的 8 保持不变。新安装使用自动，导星以每帧双字节数据量除以曝光时间估算带宽，预算为 24 MB/s。该预算是保守估计，不代表实测 USB 速度。主相机自动优先宽帧。仅在启动采集时决定格式。
+- 图谱回读像素格式、RAW 格式、位深开关和补零方向。RAW 导星要求能确定精度和排列，否则单色使用 Grey16 或 Grey8，彩色使用灰度预览通道。ZWO 回读 ROI，Player One 回读格式、尺寸和 Bin。两者单独报告 RAW16 时，记录每像素两字节，保留精度未知状态。已适配 QHY5 协议固定 8 位。
+- `DepthSession` 只抽样最初三帧。低位分布只用于提示，推测值不参与像素移位、暗场匹配或 FITS 元数据。已知右对齐样本左移到 16 位，已左对齐或未确认排列的宽帧保持原数值。8 位输入左移 8 位。星点检测、质心、SNR、HFD 和暗场读取无符号 16 位值，屏幕使用独立 8 位预览。
+- 暗场键包含相机来源、输出格式、已知位深、排列、Bin、尺寸、曝光、增益和设备档案。缺少序列号或采集精度未知时，仅在本次连接复用。旧版未标记格式的暗场需要重拍。
+- 主相机通过独立的 `AstroPhotoInbox` 保存原始像素。FITS 的 `BITPIX` 表示文件容器，`PIXFMT` 表示输出格式，`SRCBITS` 和 `BITALIGN` 仅在已知时写入。预览拉伸和导星归一化不会写入照片。
 
 ## 二、UVC 导星引擎与依赖约束
 

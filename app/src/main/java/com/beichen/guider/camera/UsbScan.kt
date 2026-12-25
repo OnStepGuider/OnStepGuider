@@ -57,7 +57,7 @@ object UsbScan {
         /** 设备类 14 或 239，理论上是相机/复合设备 */
         val videoClassDevice: Boolean get() = devClass == CLASS_VIDEO || devClass == CLASS_MISC
 
-        /** 是否命中已适配的天文导星相机驱动 */
+        /** 是否命中已适配的天文相机驱动 */
         val astroVendor: AstroVendor?
             get() = AstroVendorRegistry.classifyVendor(
                 vid = vid,
@@ -216,8 +216,8 @@ object UsbScan {
             return sb.toString()
         }
         if (av != null) {
-            sb.appendLine("天文导星相机：已识别【${av.displayName}】原厂 SDK（支持真实曝光、硬件增益与 Binning）")
-            sb.append("本机预览：支持直连，点击「连接天文相机」即可启动")
+            sb.appendLine("天文相机：已识别【${av.displayName}】原厂 SDK（支持真实曝光、硬件增益与 Binning）")
+            sb.append("点击「选择用途」可用作导星相机或主相机")
             return sb.toString().trimEnd()
         }
         sb.appendLine(
@@ -252,7 +252,7 @@ object UsbScan {
         }
         return buildString {
             appendLine(
-                "共 ${list.size} 个 USB 设备，天文导星相机 ${list.count { it.astroVendor != null }} 个，" +
+                "共 ${list.size} 个 USB 设备，天文相机 ${list.count { it.astroVendor != null }} 个，" +
                     "UVC 相机 ${list.count { it.uvcLike }} 个，UVC 预览可见 ${list.count { ausbcVisible(ctx, it) }} 个"
             )
             list.forEachIndexed { i, d ->

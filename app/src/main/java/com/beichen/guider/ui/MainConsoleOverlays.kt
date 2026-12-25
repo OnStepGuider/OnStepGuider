@@ -795,7 +795,7 @@ fun MainConsoleOverlayHost(
             // 导星相机来源与手动识别抽屉（支持 ZWO / Player One / ToupTek / UVC / 系统相机）
             BeichenSideSheet(
                 visible = state.cameraSourceOpen,
-                title = "导星相机来源与识别",
+                title = "相机来源与识别",
                 onDismiss = { state.cameraSourceOpen = false },
             ) {
                 CameraSourceSheetBody(state, cb)
@@ -1940,7 +1940,7 @@ private fun CameraSourceSheetBody(
             // 3) USB 设备列表（主流天文相机 + UVC + 手动指定厂商驱动）
             val usbList = state.scannedUsbDevices
             SectionHeader(
-                title = "USB 导星相机（${usbList.size}）",
+                title = "USB 相机（${usbList.size}）",
                 subtitle = "支持 ZWO / 玩家一号 / 图谱 / QHY5-II、5L-II 及 UVC",
             )
             if (usbList.isEmpty()) {
@@ -1950,7 +1950,7 @@ private fun CameraSourceSheetBody(
                     color = c.surfaceInput,
                 ) {
                     Text(
-                        text = "未扫描到 USB 设备。\n插上导星相机后点下方「重新扫描」；若无反应请检查 OTG 线缆或使用带供电 HUB。",
+                        text = "未扫描到 USB 设备。\n插上相机后点下方「重新扫描」；若无反应请检查 OTG 线缆或使用带供电 HUB。",
                         color = c.textMuted,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -2024,7 +2024,7 @@ private fun CameraSourceSheetBody(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                if (!authorized) {
+                                if (!authorized && av == null) {
                                     BeichenButton(
                                         text = if (uvcNoAuth && state.externalCamAvailable) "相机权限打开" else "授权",
                                         variant = BeichenButtonVariant.Tonal,
@@ -2038,7 +2038,7 @@ private fun CameraSourceSheetBody(
                                 }
                                 if (av != null) {
                                     BeichenButton(
-                                        text = "连接 ${av.shortTag}",
+                                        text = "选择用途 · ${av.shortTag}",
                                         variant = BeichenButtonVariant.Primary,
                                         height = 32.dp,
                                         fontSize = 11.sp,
@@ -2074,7 +2074,7 @@ private fun CameraSourceSheetBody(
                             }
                             if (manualExpandId == info.device.deviceId) {
                                 Text(
-                                    text = "若该设备为贴牌/新款导星相机，可手动指定对应厂商驱动尝试打开：",
+                                    text = "若该设备为贴牌/新款天文相机，可手动指定对应厂商驱动尝试打开：",
                                     color = c.textMuted,
                                     fontSize = 10.sp,
                                 )

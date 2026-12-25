@@ -2,6 +2,7 @@ package com.beichen.guider.guide
 
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.astro.AstroFrameConverter
+import com.beichen.guider.camera.astro.WordAlignment
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -341,7 +342,7 @@ class StarPhd2ParityTest {
             left[i * 2] = (v and 0xFF).toByte()
             left[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
         }
-        val resL = AstroFrameConverter.grey16ToLuma(left, w, h, sensorBits = 12)
+        val resL = AstroFrameConverter.grey16ToLuma(left, w, h, sensorBits = 12, alignment = WordAlignment.LEFT)
         assertEquals(w, resL.width)
         assertEquals(h, resL.height)
         assertEquals(12, resL.wideBits)
@@ -356,7 +357,8 @@ class StarPhd2ParityTest {
             right[i * 2] = (v and 0xFF).toByte()
             right[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
         }
-        val resR = AstroFrameConverter.grey16ToLuma(right, w, h, sensorBits = 12)
+        val resR = AstroFrameConverter.grey16ToLuma(right, w, h, sensorBits = 12,
+            alignment = WordAlignment.RIGHT)
         for (i in raw12.indices) {
             assertEquals(raw12[i] shl 4, resR.wide!![i].toInt() and 0xFFFF)
             assertEquals(raw12[i] shr 4, resR.luma[i].toInt() and 0xFF)

@@ -9,6 +9,7 @@ from checks import instrumentation
 GUI_PACKAGE = "com.beichen.guider.gui"
 FLOWS = {
     "mount": "连接帮助、赤道仪与高级设置",
+    "astroMain": "天文相机用途、预览与 FITS 拍摄",
     "dslr": "主相机、定时与设备",
     "sky": "星图、搜索与显示设置",
     "preparationTools": "三点极轴、相机来源、设备档案",
@@ -80,7 +81,7 @@ def run_gui(adb, package, out: Path, report, scenario=None):
             start = time.monotonic()
             try:
                 run_case(adb, package, out, name)
-                if name == "guide":
+                if name in ("guide", "astroMain"):
                     capture(adb, package, out, name, failed=False)
                 suite["passed"] += 1
                 case["status"] = "通过"

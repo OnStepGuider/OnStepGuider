@@ -12,7 +12,7 @@ import com.beichen.guider.camera.DarkSource
 /**
  * 统一天文导星相机控制器（ZWO ASI / Player One / ToupTek / QHY）：
  * - 负责 USB 枚举扫描、权限检查、UsbDeviceConnection 生命周期托管；
- * - 根据 [AstroVendorRegistry] 自动创建对应厂商驱动并将 8-bit 亮度帧直推 [FrameHub]；
+ * - 根据 [AstroVendorRegistry] 自动创建对应厂商驱动并将 16 位导星数据和 8 位预览直推 [FrameHub]；
  * - 支持在线调整真实硬件曝光（ms -> us）与增益，无需中断导星闭环；
  * - 作为 [FrameGate] 接入导星脉冲的「硬停采 → 脉冲 → 重启采集」时序：
  *   ZWO / Player One 真停采，图谱连续采集并过滤脉冲期间的帧，QHY 暂停发布。
@@ -45,6 +45,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
     val isRunning: Boolean get() = activeCamera?.isOpen == true
     override val continuousExposureMs: Long get() = (activeCamera as? ToupTekGuideCamera)?.exposureMs ?: 0L
     val recovering: Boolean get() = (activeCamera as? ToupTekGuideCamera)?.recovering == true
+    val format get() = activeCamera?.depth?.current
     val currentCaps: AstroCameraCapabilities? get() = activeCaps
     val currentDevice: UsbDevice? get() = activeDevice
 
@@ -91,16 +92,12 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
             null
         }
 
-        val driver: AstroGuideCamera = when (candidate.vendor) {
-            AstroVendor.ZWO -> ZwoGuideCamera()
-            AstroVendor.PLAYER_ONE -> PlayerOneGuideCamera()
-            AstroVendor.TOUPTEK -> ToupTekGuideCamera { message ->
-                Log.i(TAG, message)
-                onCaptureNotice?.invoke(message)
-            }
-            AstroVendor.QHY -> QhyGuideCamera()
+        val driver = astroDriver(candidate.vendor) { message ->
+            Log.i(TAG, message)
+            onCaptureNotice?.invoke(message)
         }
 
+        driver.depth.mode = com.beichen.guider.util.Prefs(appCtx).guideDepthMode
         val openRes = driver.open(appCtx, candidate.device, conn)
         val caps = openRes.getOrElse { err ->
             runCatching { conn?.close() }
@@ -125,7 +122,8 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
 
         val expUs = exposureMs.coerceIn(10, 30_000).toLong() * 1000L
         val clampedGain = caps.clampGain(gain)
-        val darkSource = DarkSource.usb(candidate.device, caps.modelName)
+        val source = DarkSource.usb(candidate.device, caps.modelName)
+        var darkSource: String? = null
         val summary = "已连接 ${caps.vendor.shortTag} ${caps.modelName}（${caps.sensorWidth}×${caps.sensorHeight}, %.2fµm, 曝光 ${exposureMs}ms, 增益 $clampedGain）"
             .format(caps.pixelSizeUm)
         val started = driver.startCapture(
@@ -140,8 +138,21 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
                     lastFrameH = h
                     onFrameSizeChanged?.invoke(w, h)
                 }
+                val format = driver.depth.current
+                val key = darkSource ?: run {
+                    val id = if (DarkSource.temporary(source) || format.bits == null ||
+                        (format.output == "RAW16" && format.bits != 16 && format.alignment == WordAlignment.UNKNOWN))
+                        DarkSource.temporary() else DarkSource.stable("$source:${format.darkTag}")
+                    darkSource = id
+                    onCaptureNotice?.invoke("${format.description} · 16 位导星")
+                    id
+                }
+                if (wide == null || wideBits !in 8..16 || wide.size < w * h) {
+                    FrameHub.lastError = "天文相机缺少 16 位导星数据"
+                    return@frame
+                }
                 FrameHub.push(luma, w, h, lsbScale, wide, wideBits,
-                    darkSource = darkSource) { activeCamera === driver }
+                    darkSource = key) { activeCamera === driver }
                 if (firstQhyFrame && activeCamera === driver) onStateChanged?.invoke(true, caps, summary)
             },
             onError = error@{ errMsg ->

@@ -1,6 +1,19 @@
 package com.beichen.guider.gui
 
+import android.content.ContentUris
 import android.content.Context
+import android.provider.MediaStore
+import android.view.ViewGroup
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.camera.astro.*
+import com.beichen.guider.ui.AstroMainPanel
+import com.beichen.guider.ui.AstroRoleDialog
+import com.beichen.guider.ui.MainAstroSession
+import com.beichen.guider.ui.theme.BeichenTheme
+import kotlinx.coroutines.awaitCancellation
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -60,7 +73,8 @@ class GuiFlowsTest {
             check(session.edit().putBoolean("backedUp", true).commit())
         }
         for (name in files) check(store(name).edit().clear().commit())
-        check(store("app_updates").edit().putBoolean("auto", false).commit())
+        // Start on a known channel even on v0.x builds that default to beta.
+        check(store("app_updates").edit().putBoolean("auto", false).putString("channel", "stable").commit())
         prefs.apply {
             tributeSplashShown = true
             orientationMode = 2
@@ -134,6 +148,85 @@ class GuiFlowsTest {
         step("连接帮助、赤道仪、指令日志及高级设置返回成功")
     }
 
+    // Only the USB source is synthetic. Exercise the actual chooser, preview, stop and FITS storage.
+    @Test fun astroMain() = flow { main ->
+        page(main, R.id.mainBody)
+        val choosing = mutableStateOf(true)
+        val caps = AstroCameraCapabilities(AstroVendor.TOUPTEK, "Test CMOS", 64, 48, 3.75, false,
+            1000, 30_000_000, 0, 300, sensorBitDepth = 14, supportsWide = true)
+        val camera = MainAstroSession(1, caps.modelName) { _, _, params, preview, started, received ->
+            started(caps, params)
+            val wide = params.depthMode.requestWide(true, caps.supportsWide, 64L * 48, params.exposureUs)
+            val format = toupFormat(wide, true, intArrayOf(3, 14, 0), 1)
+            val pixels = ByteArray(64 * 48 * (if (wide) 2 else 1))
+            for (i in 42 until 64 * 48 step 239) {
+                if (wide) {
+                    pixels[i * 2] = -1
+                    pixels[i * 2 + 1] = 63
+                } else pixels[i] = 127
+            }
+            received(1, AstroPhoto(pixels, 64, 48, wide, null, System.currentTimeMillis(), format), caps, params)
+            if (preview) awaitCancellation()
+        }
+        inst.runOnMainSync {
+            val testView = ComposeView(main).apply {
+                setContent {
+                    BeichenTheme(manageWindow = false) {
+                        if (choosing.value) {
+                            AstroRoleDialog(camera.name, 1, null, null) { choosing.value = it != AstroRole.MAIN }
+                        } else {
+                            androidx.compose.material3.Surface {
+                                AstroMainPanel(camera, Modifier,
+                                    { camera.start(context, main.lifecycleScope, it) },
+                                    { choosing.value = true }, { camera.stop() })
+                            }
+                        }
+                    }
+                }
+            }
+            main.addContentView(testView, ViewGroup.LayoutParams(-1, -1))
+        }
+        expect("作为导星相机")
+        click("作为主相机")
+        expect("高位深")
+        click("8 位")
+        waitFor("切换到 8 位采集") { camera.settings.depthMode == DepthMode.LOW }
+        click("实时预览")
+        expect("主相机预览")
+        check(camera.lastSaved.isEmpty())
+        click("停止")
+        expect("预览已停止")
+        click("自动")
+        waitFor("恢复自动采集") { camera.settings.depthMode == DepthMode.AUTO }
+        click("高位深")
+        waitFor("切换到高位深") { camera.settings.depthMode == DepthMode.HIGH }
+        click("拍摄")
+        expect("已保存 1 张")
+        snapshot()
+        val resolver = context.contentResolver
+        val downloads = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val name = camera.lastSaved.substringAfterLast('/')
+        val uri = resolver.query(downloads, arrayOf("_id"),
+            "_display_name = ? AND owner_package_name = ? AND is_pending = 0",
+            arrayOf(name, context.packageName), null)!!.use {
+            check(it.count == 1 && it.moveToFirst())
+            ContentUris.withAppendedId(downloads, it.getLong(0))
+        }
+        try {
+            val fits = resolver.openInputStream(uri)!!.use { it.readBytes() }
+            val index = 2880 + 2 * 42
+            check(fits.size == 11520 && fits[index] == 0xbf.toByte() && fits[index + 1] == 0xff.toByte())
+            val cards = String(fits, 0, 2880, Charsets.US_ASCII).chunked(80)
+            check(cards.single { it.startsWith("SRCBITS ") }.substring(10).trim() == "14")
+        } finally {
+            resolver.delete(uri, null, null)
+        }
+        scrollTo("重新选择用途")
+        click("重新选择用途")
+        expect("作为导星相机")
+        expect("暂不连接")
+    }
+
     @Test fun dslr() = flow { main ->
         click("主相机")
         page(main, R.id.pageDslrHost)
@@ -182,7 +275,7 @@ class GuiFlowsTest {
 
     @Test fun preparationTools() = flow {
         tool("三点极轴", "三点极轴对准")
-        tool("相机来源", "导星相机来源与识别")
+        tool("相机来源", "相机来源与识别")
         tool("设备档案", "新建设备")
     }
 

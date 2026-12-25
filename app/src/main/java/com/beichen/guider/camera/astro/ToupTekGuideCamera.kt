@@ -5,15 +5,15 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.os.SystemClock
 import android.util.Log
-import com.beichen.guider.util.Prefs
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
  * ToupTek（图谱及 RisingCam / Altair / Ogma / 欧尼等贴牌生态）导星相机驱动。
- * 通过 Android USB fd 直通官方 libtoupcam.so，自动输出无填充 8-bit 灰度帧直推 FrameHub。
+ * 通过 Android USB fd 直通官方 libtoupcam.so，回读采集格式，输出无行填充的 RAW 或灰度帧。
  */
-class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGuideCamera {
+class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val onNotice: (String) -> Unit = {}) : AstroGuideCamera {
+    override val depth = DepthSession()
 
     companion object {
         private const val TAG = "ToupTekGuideCam"
@@ -38,15 +38,9 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
     @Volatile
     private var currentExposureUs: Long = 1_000_000L
 
-    /** 本次会话是否走 12/16bit 宽帧（Grey16） */
+    /** 本次会话是否走每像素两字节的宽帧 */
     @Volatile
     private var wideMode: Boolean = false
-    /** 相机/SDK 报告的原始位深（12/14/16） */
-    @Volatile
-    private var sensorBits: Int = 12
-    /** 用户选了 12bit 但本次退回 8bit 的原因（启动时提示一次） */
-    @Volatile
-    private var bitFallbackNote: String? = null
 
     val exposureMs get() = (currentExposureUs + 999L) / 1000L
     override val isOpen: Boolean get() = handle != 0L && !failed
@@ -85,25 +79,8 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
         val maxExp = q.getOrElse(5) { 5_000_000 }.toLong().coerceAtLeast(minExp)
         val minGain = q.getOrElse(6) { 100 }.coerceAtLeast(0)
         val maxGain = q.getOrElse(7) { 1000 }.coerceAtLeast(minGain)
-        val reportedBits = q.getOrElse(8) { 12 }.coerceIn(8, 16)
-        val supportsWide = q.getOrElse(9) { 0 } != 0 && !isColor
-        val wantBits = Prefs(appCtx).guideBitDepth
-        var wide = false
-        var fallback: String? = null
-        if (wantBits >= 12) {
-            if (!supportsWide) {
-                fallback = if (isColor) "彩色相机不支持 12bit 宽帧，已用 8bit" else "该相机不支持 12bit 宽帧，已用 8bit"
-            } else if (ToupcamGuideJni.nativeSetBitDepth(h, wantBits)) {
-                wide = true
-            } else {
-                fallback = "切换 12bit Grey16 失败，已回退 8bit"
-            }
-        }
-        wideMode = wide
-        sensorBits = reportedBits
-        bitFallbackNote = fallback
-        if (fallback != null) Log.w(TAG, "ToupTek bit depth fallback: $fallback")
-
+        val reportedBits = q.getOrNull(8)?.takeIf { it in 8..16 } ?: 0
+        val supportsWide = q.getOrNull(9) == 1
         val c = AstroCameraCapabilities(
             vendor = AstroVendor.TOUPTEK,
             modelName = modelName,
@@ -117,10 +94,10 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
             maxGain = maxGain,
             supportedBins = listOf(1, 2),
             sensorBitDepth = reportedBits,
-            supports12Bit = supportsWide,
+            supportsWide = supportsWide,
         )
         caps = c
-        Log.i(TAG, "Opened $modelName ${w}x${ht} px=${pxUm}um color=$isColor bits=$reportedBits wide=$wide exp=[$minExp..$maxExp]us gain=[$minGain..$maxGain]")
+        Log.i(TAG, "Opened $modelName ${w}x${ht} px=${pxUm}um color=$isColor maxBits=$reportedBits exp=[$minExp..$maxExp]us gain=[$minGain..$maxGain]")
         return Result.success(c)
     }
 
@@ -136,9 +113,36 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
         if (h == 0L || c == null) return false
         if (captureThread != null) return false
 
-        val chosenBin = AstroFrameConverter.chooseGuideBin(c.sensorWidth, c.sensorHeight, bin, c.supportedBins)
+        val chosenBin = if (photo != null) 1 else AstroFrameConverter.chooseGuideBin(c.sensorWidth, c.sensorHeight, bin, c.supportedBins)
         if (!ToupcamGuideJni.nativeSetBinning(h, chosenBin)) {
             onNotice("ToupTek 设置合并 bin$chosenBin 失败，按当前硬件输出继续")
+        }
+        val pixelsPerFrame = c.sensorWidth.toLong() * c.sensorHeight / chosenBin / chosenBin
+        val wantWide = depth.mode.requestWide(photo != null, c.supportsWide, pixelsPerFrame, exposureUs)
+        var rawPattern = if (wantWide) ToupcamGuideJni.nativeRawPattern(h, true) else null
+        if (rawPattern != null && photo == null) {
+            val probe = toupFormat(true, true, ToupcamGuideJni.nativeDepthInfo(h), chosenBin)
+            // Only use RAW for guiding if we can map its samples to the 16-bit scale.
+            if (probe.bits == null || (probe.bits != 16 && probe.alignment == WordAlignment.UNKNOWN)) rawPattern = null
+        }
+        wideMode = rawPattern != null ||
+            (!c.isColor && wantWide && ToupcamGuideJni.nativeSetBitDepth(h, 16))
+        if (!wideMode && c.isColor && photo != null) {
+            rawPattern = ToupcamGuideJni.nativeRawPattern(h, false)
+            if (rawPattern == null) {
+                onError("图谱相机未报告可用的 Bayer RAW 格式")
+                return false
+            }
+        }
+        if (!wideMode && rawPattern == null) ToupcamGuideJni.nativeSetBitDepth(h, 8)
+        val photoBayer = rawPattern?.takeUnless { it == "YYYY" }
+
+        fun readFormat(): AstroFormat? {
+            val info = ToupcamGuideJni.nativeDepthInfo(h)
+            val raw = rawPattern != null
+            if (info[3] != (if (raw) 1 else 0)) return null
+            if (wideMode && info[4] != 1 || !wideMode && info[4] > 0) return null
+            return toupFormat(wideMode, raw, info, chosenBin)
         }
         val clampedExp = c.clampExposureUs(exposureUs)
         if (!ToupcamGuideJni.nativeSetExposureUs(h, clampedExp)) {
@@ -149,6 +153,10 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
         currentExposureUs = clampedExp
         val clampedGain = c.clampGain(gain)
         if (!ToupcamGuideJni.nativeSetGain(h, clampedGain)) {
+            if (photo != null) {
+                onError("ToupTek 设置主相机增益失败")
+                return false
+            }
             onNotice("ToupTek 设置增益 $clampedGain 失败（相机范围 ${c.minGain}–${c.maxGain}）")
         }
 
@@ -160,10 +168,15 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
         // 在触发模式切换之后读回管线参数，日志里的 trigger 才是实际生效值
         val pipeline = runCatching { ToupcamGuideJni.nativeGetPipelineInfo(h) }.getOrDefault("")
         if (pipeline.isNotBlank()) onNotice("ToupTek 输出管线：$pipeline")
-        bitFallbackNote?.let { onNotice("ToupTek 位深：$it") }
+        val format = readFormat() ?: run {
+            onError("图谱输出格式回读不符，已停止采集")
+            return false
+        }
+        val fallback = !wideMode && (wantWide || depth.mode == DepthMode.HIGH)
+        depth.configure(if (fallback) format.copy(warning = "高位深不可用，已回退 8 位") else format)
         onNotice(
             "ToupTek 取帧方式：${if (useTrigger) "软件触发（单帧曝光）" else "连续视频"}；" +
-                "位深 ${if (wideMode) "12bit（Grey16 宽帧，SDK 原始 ${sensorBits}bit）" else "8bit（Grey8）"}；" +
+                "位深 ${depth.current.description}；" +
                 "曝光 ${clampedExp / 1000} ms，增益 $clampedGain（${c.minGain}–${c.maxGain}），合并 bin$chosenBin"
         )
 
@@ -178,7 +191,12 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
         val worker = Thread({
             val wide = wideMode
             val pixelCount = (c.sensorWidth * c.sensorHeight).coerceAtLeast(640 * 480)
-            val pixels = ByteArray(if (wide) pixelCount * 2 else pixelCount)
+            val pixels = try {
+                ByteArray(if (wide) pixelCount * 2 else pixelCount)
+            } catch (_: OutOfMemoryError) {
+                onError("图谱采集缓冲区内存不足")
+                return@Thread
+            }
             val dims = IntArray(2)
             fun active() = captureThread === Thread.currentThread() && handle == h
 
@@ -254,11 +272,17 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
             }
 
             fun publishFrame() {
-                val frame = if (wide) {
-                    AstroFrameConverter.grey16ToLuma(pixels, dims[0], dims[1], sensorBits)
-                } else {
-                    AstroFrameConverter.raw8ToLuma(pixels, dims[0], dims[1], isColor = false)
+                if (photo != null) {
+                    if (!active()) return
+                    if (dims[0] != c.sensorWidth || dims[1] != c.sensorHeight) {
+                        onError("图谱相机未返回所选的 Bin 1 画幅")
+                    } else {
+                        photo.frame(pixels, dims[0], dims[1], wide, photoBayer)
+                    }
+                    return
                 }
+                depth.observe(pixels, dims[0] * dims[1])
+                val frame = AstroFrameConverter.guideLuma(pixels, dims[0], dims[1], photoBayer != null, depth.current)
                 if (!active()) return
                 frameCount++
                 val st = FrameBrightness.measure(frame.luma, 0, frame.width * frame.height)
@@ -281,9 +305,13 @@ class ToupTekGuideCamera(private val onNotice: (String) -> Unit = {}) : AstroGui
                 ToupcamGuideJni.nativeStop(h)
                 if (!active()) return@withLock false
                 // 流重启后重新固定位深管线（与打开时一致）
-                ToupcamGuideJni.nativeSetBitDepth(h, if (wide) 12 else 8)
+                if (rawPattern != null) {
+                    if (ToupcamGuideJni.nativeRawPattern(h, wide) != rawPattern) return@withLock false
+                } else if (!ToupcamGuideJni.nativeSetBitDepth(h, if (wide) 16 else 8) && wide) {
+                    return@withLock false
+                }
                 ToupcamGuideJni.nativeSetTriggerMode(h, wantTrigger)
-                active() && ToupcamGuideJni.nativeStartPull(h)
+                active() && readFormat() == format && ToupcamGuideJni.nativeStartPull(h)
             }
 
             fun runVideoStream(): String? = try {

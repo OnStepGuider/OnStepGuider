@@ -84,6 +84,16 @@ class StarDetector {
     /** 亮度缓冲区（复用，见 detect 里的说明） */
     private var lumaBuf = IntArray(0)
     private var smoothBuf = IntArray(0)
+
+    // Keep all low bits (especially on 14-bit cameras) without allocating 256 KiB per tracked star.
+    private val wideHistogram = object : ThreadLocal<IntArray>() {
+        override fun initialValue() = IntArray(65536)
+    }
+    private fun histogram(wide: Boolean): IntArray = if (wide)
+        checkNotNull(wideHistogram.get()).also { it.fill(0) } else IntArray(256)
+
+    private fun guideStep(frame: FrameHub.Frame) =
+        (1 shl (16 - frame.wideBits.coerceIn(8, 16))).toDouble()
     /** 合并模式的中间帧（复用，1920×1080 合并 2×2 后只有 518KB） */
     private var binBuf = ByteArray(0)
     /** 饱和平台 BFS 的访问标记（复用，按 stamp 清零，免得每颗亮星都分配 w*h 的数组） */
@@ -211,7 +221,7 @@ class StarDetector {
         if (w < 32 || h < 32) return emptyList()
         if (b == 1) {
             val luma = IntArray(w * h) { wide[it].toInt() and 0xFFFF }
-            return detectLuma(luma, isWide = true, lsbScale = 1.0, w = w, h = h,
+            return detectLuma(luma, isWide = true, sampleStep = guideStep(frame), lsbScale = 1.0, w = w, h = h,
                 maxStars = maxStars, roiX = roiX, roiY = roiY, roiW = roiW, roiH = roiH,
                 binPx = 1, hfdRef = hfdRef)
         }
@@ -237,7 +247,7 @@ class StarDetector {
         val rbY = if (roiW <= 0 || roiH <= 0) 0 else roiY / b
         val rbW = if (roiW <= 0 || roiH <= 0) -1 else max(1, roiW / b)
         val rbH = if (roiW <= 0 || roiH <= 0) -1 else max(1, roiH / b)
-        val stars = detectLuma(luma, isWide = true, lsbScale = 1.0, w = bw, h = bh,
+        val stars = detectLuma(luma, isWide = true, sampleStep = guideStep(frame), lsbScale = 1.0, w = bw, h = bh,
             maxStars = maxStars, roiX = rbX, roiY = rbY, roiW = rbW, roiH = rbH,
             binPx = b, hfdRef = hfdRef)
         return stars.map { it.copy(x = (it.x + 0.5) * b - 0.5, y = (it.y + 0.5) * b - 0.5) }
@@ -272,6 +282,7 @@ class StarDetector {
     private fun detectLuma(
         luma: IntArray,
         isWide: Boolean,
+        sampleStep: Double = 1.0,
         lsbScale: Double,
         w: Int,
         h: Int,
@@ -298,22 +309,18 @@ class StarDetector {
         if (wx1 <= wx0 || wy1 <= wy0) return emptyList()
 
         val area = (wx1 - wx0 + 1) * (wy1 - wy0 + 1)
-        // 粗筛用直方图：8 位 256 格；12/16 位压到 4096 格（>>4）再乘回 16，够定粗筛门槛。
-        val histShift = if (isWide) 4 else 0
-        val histBins = if (isWide) 4096 else 256
-        val hist = IntArray(histBins)
+        val hist = histogram(isWide)
         for (y in wy0..wy1) {
             val row = y * w
-            for (x in wx0..wx1) hist[luma[row + x] ushr histShift]++
+            for (x in wx0..wx1) hist[luma[row + x]]++
         }
 
-        val quantScale = if (isWide) 16.0 else 1.0
-        val bg = percentile(hist, area, 0.5) * quantScale
-        val p16 = percentile(hist, area, 0.16) * quantScale
+        val bg = percentile(hist, area, 0.5)
+        val p16 = percentile(hist, area, 0.16)
         // σ 只用「下半边」估（p50-p16，高斯下正好 1σ）。星点只会把高端抬起来：
         // 密星场里星点像素占得越多，p84 被抬得越狠，σ 就估得越大、门槛跟着变高。
         // 用 p50-p16 就与星点占多少像素无关，门槛只反映真实天空噪声。
-        val sigma = max(if (isWide) 16.0 else 1.0, bg - p16)
+        val sigma = max(sampleStep, bg - p16)
         val minPeakScaled = if (minPeak > 0) minPeak.toDouble() * (if (isWide) 256.0 else 1.0) else 0.0
         val coarseThreshold =
             if (minPeak > 0) max(minPeakScaled, bg + thresholdSigma * sigma)
@@ -437,7 +444,7 @@ class StarDetector {
         if (wide != null && wide.size >= w * h) {
             if (b == 1) {
                 val luma = IntArray(w * h) { wide[it].toInt() and 0xFFFF }
-                return measureLuma(luma, isWide = true, w = w, h = h, x = x, y = y,
+                return measureLuma(luma, isWide = true, sampleStep = guideStep(frame), w = w, h = h, x = x, y = y,
                     lsbScale = 1.0, binPx = 1, geoScale = hfdRefOf(w, h))
             }
             val bw = w / b
@@ -456,7 +463,7 @@ class StarDetector {
                     luma[by * bw + bx] = (sum + (b * b) / 2) / (b * b)
                 }
             }
-            val st = measureLuma(luma, isWide = true, w = bw, h = bh, x = x / b, y = y / b,
+            val st = measureLuma(luma, isWide = true, sampleStep = guideStep(frame), w = bw, h = bh, x = x / b, y = y / b,
                 lsbScale = 1.0, binPx = b, geoScale = hfdRefOf(w, h) / b) ?: return null
             return st.copy(x = (st.x + 0.5) * b - 0.5, y = (st.y + 0.5) * b - 0.5)
         }
@@ -504,7 +511,7 @@ class StarDetector {
 
     /** [measureAt] 的实际实现：在给定亮度缓冲（8 位或 16 位域）里找落点附近的亮度峰，走完整套 findStar */
     private fun measureLuma(
-        luma: IntArray, isWide: Boolean, w: Int, h: Int, x: Double, y: Double,
+        luma: IntArray, isWide: Boolean, w: Int, h: Int, x: Double, y: Double, sampleStep: Double = 1.0,
         lsbScale: Double, binPx: Int, geoScale: Double,
     ): Star? {
         if (w < 32 || h < 32) return null
@@ -521,7 +528,7 @@ class StarDetector {
             }
         }
         // 整帧背景兜底：饱和亮星把局部背景环占满时，findStar 用整帧 p50/σ 当背景
-        val gs = globalBgSigma(luma, w * h, isWide)
+        val gs = globalBgSigma(luma, w * h, isWide, sampleStep)
         return findStar(luma, w, h, bestX, bestY, lsbScale, binPx, geoScale,
             gs[0], gs[1], globalNbg = gs[2], wide = isWide)
     }
@@ -530,23 +537,21 @@ class StarDetector {
      * 整帧背景与噪声（p50 与 p50−p16，与 detectCore 同口径；大帧抽样到约 26 万像素控制开销）。
      * @return [bg, sigma, nbg]：nbg 为实际采样像素数（饱和平台兜底时给 SNR 公式的 1/nbg 项用）
      */
-    private fun globalBgSigma(luma: IntArray, count: Int, isWide: Boolean): DoubleArray {
+    private fun globalBgSigma(luma: IntArray, count: Int, isWide: Boolean, sampleStep: Double): DoubleArray {
         val n = minOf(count, luma.size)
         if (n <= 0) return doubleArrayOf(0.0, 1.0, 1.0)
         val step = if (n > 262_144) n / 262_144 else 1
-        val histShift = if (isWide) 4 else 0
-        val hist = IntArray(if (isWide) 4096 else 256)
+        val hist = histogram(isWide)
         var total = 0
         var i = 0
         while (i < n) {
-            hist[(luma[i] and 0xFFFF) ushr histShift]++
+            hist[luma[i]]++
             total++
             i += step
         }
-        val q = if (isWide) 16.0 else 1.0
-        val bg = percentile(hist, total, 0.5) * q
-        val p16 = percentile(hist, total, 0.16) * q
-        val sigma = max(if (isWide) 16.0 else 1.0, bg - p16)
+        val bg = percentile(hist, total, 0.5)
+        val p16 = percentile(hist, total, 0.16)
+        val sigma = max(sampleStep, bg - p16)
         return doubleArrayOf(bg, sigma, total.toDouble())
     }
 

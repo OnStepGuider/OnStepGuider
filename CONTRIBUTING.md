@@ -41,7 +41,7 @@ macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查
 # 非界面 Android 设备测试
 .\verify.ps1 device --serial emulator-5554
 
-# 首页与全部 11 条 GUI 自动化流程
+# 首页与全部 12 条 GUI 自动化流程
 .\verify.ps1 full --serial emulator-5554
 
 # 单独复现某一条 GUI 流程（如 guide、saveSettings、mount）

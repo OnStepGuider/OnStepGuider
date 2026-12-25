@@ -13,7 +13,7 @@
 
 <p>
   <a href="https://github.com/OnStepGuider/OnStepGuider/releases">
-    <img src="https://img.shields.io/badge/Beta-v0.1.0-7C6AF6?style=flat-square" alt="测试版 v0.1.0" />
+    <img src="https://img.shields.io/badge/Beta-v0.1.1-7C6AF6?style=flat-square" alt="测试版 v0.1.1" />
   </a>
   <a href="https://github.com/OnStepGuider/OnStepGuider/actions/workflows/ci.yml">
     <img src="https://github.com/OnStepGuider/OnStepGuider/actions/workflows/ci.yml/badge.svg?branch=master" alt="Android CI" />
@@ -53,8 +53,11 @@
 
 ## 核心功能
 
-- **自动导星（Autoguiding）**：移植 PHD2 核心导星算法（Hysteresis、ResistSwitch、Lowpass / Lowpass2、ZFilter、PPEC）与检星指标；支持多星追踪、8/12 位按相机隔离暗场、UVC 多帧降噪、丢星手动/自动重选、内置 PHD2 兼容 JSON-RPC 服务（`GuideServer`），切换工作台时后台原地持续运行。
+- **自动导星（Autoguiding）**：移植 PHD2 核心导星算法（Hysteresis、ResistSwitch、Lowpass / Lowpass2、ZFilter、PPEC）与检星指标；支持多星追踪、按相机及采集格式隔离暗场、UVC 多帧降噪、丢星手动/自动重选、内置 PHD2 兼容 JSON-RPC 服务（`GuideServer`），切换工作台时后台原地持续运行。
 - **赤道仪控制（OnStep / OnStepX）**：支持 WiFi TCP、USB 串口、经典蓝牙 SPP 与 BLE 四种链路；提供手机对时、N 星对齐、Home / 停泊、多速率跟踪、限位告警锁定、调焦器与旋转器控制，以及 B1900 / B1950 / J2000 / JNow 历元转换。
+- **天文相机双用途**　启动时已连接或重新插入受支持的相机后，按型号和 USB 编号逐台选择「作为导星相机」或「作为主相机」。取消后可从「相机来源」的 USB 列表点「选择用途」。同一台相机一次只承担一种用途，切换前请停止当前任务。
+- **采集位深**　在导星页点曝光参数，或在天文主相机页选择「自动 / 8 位 / 高位深」。导星自动模式按画幅和曝光估算传输量，拍摄自动模式优先高位深。导星、校准或暗场采集中禁止切换。QHY5 当前只接收 8 位。各天文相机的导星与扣暗场计算统一到 16 位数值范围，8 位输入仍保留原有精度。升级或切换格式后请检查暗场匹配，未匹配时需重拍。
+- **天文主相机拍摄**　在「主相机」页设置曝光（0.001–300 秒，受机型限制）、增益和张数（1–999），点「实时预览」检查构图，停止预览后单拍或连拍。预览为灰度自动拉伸，照片以 Bin 1 保存为 8 位或 16 位容器的 FITS，不套用导星暗场。Android 10 及以上保存到 `Download/OnStepGuider`，更早系统保存到应用外部文件目录的 `DCIM/天文照片`。SDK 无法区分同型号设备时，请只接入其中一台。
 - **主相机拍摄（USB OTG）**：支持尼康标准 PTP 与自动 B 门超长曝光（最长 3600s）、尼康 D5100 原生 14 位 FReLIT RAW14（直出 `.fits` + `.jpg`）、索尼 Alpha USB PC Remote（实验性）；支持 24 小时定时、间隔连拍、OnStep 电调焦联动与手机相册直览。
 - **离线互动星图（Sky Chart）**：基于 Stellarium Web Engine 离线渲染星表、星座与深空影像；支持罗盘指向、多编号搜索与 GOTO 后单反拍照自动解析居中。
 - **三点极轴对准（TPPA）与观测工具**：无需看见北极星，支持导星相机或单反/微单，内置星表与 ASTAP 均支持首点全天盲解；配套 PHD2 导星助手、后台极轴监测及离线双镜观测仿真（手机端与桌面端共用同一模型）。
@@ -68,7 +71,8 @@
 
 | 类别 | 支持范围 | 说明 |
 | --- | --- | --- |
-| **导星相机** | ZWO 振旺 · Player One 玩家一号 · ToupTek 图谱及贴牌生态 · QHY5-II / 5L-II（实验性） · 通用 UVC / Camera2 | 一键扫描分流；图谱单色支持 8/12bit 采集与高位暗场；UVC 支持多帧降噪与格式选择 |
+| **导星相机** | ZWO 振旺 · Player One 玩家一号 · ToupTek 图谱及贴牌生态 · QHY5-II / 5L-II（实验性） · 通用 UVC / Camera2 | 一键扫描分流；天文相机统一使用 16 位导星数据；UVC 支持多帧降噪与格式选择 |
+| **天文主相机（OTG）** | ZWO ASI · Player One · ToupTek · 已适配的 QHY5 | 预览、单拍与连拍，实际位深和曝光范围取决于驱动和机型 |
 | **主相机（OTG）** | 尼康标准 PTP（如 D610） · 尼康 D5100（FReLIT RAW14 / 普通 PTP） · 索尼 Alpha PC Remote（实验性） | 尼康超 30s 自动切 B 门；D5100 原生 14 位输出 FITS/JPEG；切页保活不中断拍摄 |
 | **赤道仪链路** | WiFi TCP · USB OTG 串口（CH340 / CP210x / FTDI / CDC-ACM） · 经典蓝牙 SPP · 蓝牙 BLE | 兼容 OnStep / OnStepX LX200 协议；支持单反页联动 OnStep 电调焦 |
 
@@ -106,7 +110,7 @@
 | --- | --- |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 新开发者入门、环境准备、**架构与硬件红线**、PR 提交流程 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 目录与原生层结构、UVC 引擎设计、FReLIT 构建链路、OnStep 指令速查 |
-| [docs/CI.md](docs/CI.md) | `verify.ps1` 本地检查、11 条 GUI 自动化测试与 GitHub Actions 流程 |
+| [docs/CI.md](docs/CI.md) | `verify.ps1` 本地检查、12 条 GUI 自动化测试与 GitHub Actions 流程 |
 | [docs/GUIDING_ASSISTANT.md](docs/GUIDING_ASSISTANT.md) | 导星助手 PHD2 数值对照、后台极轴监测算法与回归验证 |
 | [simulator/README.md](simulator/README.md) | 离线双镜观测仿真模型、桌面 GUI 与命令行批量回归 |
 | [docs/APP_UPDATES.md](docs/APP_UPDATES.md) | 版本号规则、应用内更新校验、CNB 镜像分发与首发迁移运维 |

@@ -130,7 +130,7 @@ class GuiTests(unittest.TestCase):
 
         with patch("gui.run_case", side_effect=fake_case), patch("gui.capture") as capture:
             self.run_flows()
-        self.assertEqual([c.args[-1] for c in capture.call_args_list], ["saveSettings", "guide"])
+        self.assertEqual([c.args[-1] for c in capture.call_args_list], ["astroMain", "saveSettings", "guide"])
         self.assertEqual(attempts[-2:], ["guide", "restore"])
         self.assertEqual(self.report["tests"]["GUI"]["skipped"], ["reopenSettings"])
         self.assertEqual(self.report["tests"]["GUI"]["failed"], ["saveSettings"])

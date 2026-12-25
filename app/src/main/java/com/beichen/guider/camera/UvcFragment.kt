@@ -322,6 +322,7 @@ class UvcFragment : Fragment() {
     }
 
     private fun isVideoDevice(d: UsbDevice): Boolean {
+        if (com.beichen.guider.camera.astro.AstroVendorRegistry.isSupportedAstroCamera(d)) return false
         if (d.deviceClass == UsbConstants.USB_CLASS_VIDEO) return true
         for (i in 0 until d.interfaceCount) {
             if (d.getInterface(i).interfaceClass == UsbConstants.USB_CLASS_VIDEO) return true

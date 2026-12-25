@@ -21,10 +21,29 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Player One 玩家一号（Ceres-M / Mars-M / Sedna-M / Xena-M / Uranus-C 等）导星相机驱动。
  * 基于官方 playerone-camera-sdk-release.aar（内置独立 SONAME libusb-1.0-po.so）。
  */
-class PlayerOneGuideCamera : AstroGuideCamera {
+class PlayerOneGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCamera {
+    override val depth = DepthSession()
 
     companion object {
         private const val TAG = "PlayerOneGuideCam"
+        // The SDK registers every authorised camera in a process-wide native USB bridge.
+        // Closing the manager detaches all of them, including an active guide camera.
+        @android.annotation.SuppressLint("StaticFieldLeak") // Application context only, released by the last session.
+        private var shared: PlayerOneUsbManager? = null
+        private var users = 0
+
+        @Synchronized private fun acquire(ctx: Context): PlayerOneUsbManager {
+            val manager = shared ?: PlayerOneUsbManager(ctx.applicationContext).also { shared = it }
+            users++
+            return manager
+        }
+
+        @Synchronized private fun release(manager: PlayerOneUsbManager) {
+            if (--users == 0) {
+                shared = null
+                manager.close()
+            }
+        }
     }
 
     override val vendor: AstroVendor = AstroVendor.PLAYER_ONE
@@ -39,6 +58,8 @@ class PlayerOneGuideCamera : AstroGuideCamera {
     private var caps: AstroCameraCapabilities? = null
 
     private val running = AtomicBoolean(false)
+    private var streamWide = false
+    private var photoBayer: String? = null
     private var captureThread: Thread? = null
 
     @Volatile
@@ -70,7 +91,7 @@ class PlayerOneGuideCamera : AstroGuideCamera {
     ): Result<AstroCameraCapabilities> {
         close()
         return try {
-            val mgr = PlayerOneUsbManager(appCtx.applicationContext)
+            val mgr = acquire(appCtx)
             usbManager = mgr
             // 刷新并向 SDK 原生层绑定已获系统授权的 0xA0A0 设备
             val usbList = mgr.refreshDevices()
@@ -84,15 +105,21 @@ class PlayerOneGuideCamera : AstroGuideCamera {
                 return Result.failure(IllegalStateException("Player One 相机尚未完成 USB 授权绑定"))
             }
 
-            // 优先按设备路径或 PID 精确匹配
-            val picked = sdkCameras.firstOrNull { cam ->
-                val p = runCatching { cam.properties }.getOrNull()
-                p != null && (p.localPath == device.deviceName || p.productId == device.productId)
-            } ?: sdkCameras.first()
+            check(usbList.any { it.deviceName == device.deviceName && it.isAuthorized }) {
+                "所选 Player One 相机未授权或已断开"
+            }
+            val picked = sdkCameras.singleOrNull { it.properties.localPath == device.deviceName }
+                ?: when {
+                    usbList.size == 1 -> sdkCameras.singleOrNull()
+                    usbList.count { it.productId == device.productId } == 1 ->
+                        sdkCameras.singleOrNull { it.properties.productId == device.productId }
+                    else -> null
+                }
+                ?: error("无法唯一识别所选 Player One 相机，请断开同型号相机后重试")
 
             picked.open()
-            picked.initialize()
             camera = picked
+            picked.initialize()
 
             val p = picked.properties
             val expAttr = runCatching { picked.getConfigAttributes(PoaConfig.EXPOSURE_MICROSECONDS) }.getOrNull()
@@ -118,6 +145,8 @@ class PlayerOneGuideCamera : AstroGuideCamera {
                 minGain = (gainAttr?.minimum?.asInteger() ?: 0L).toInt().coerceAtLeast(0),
                 maxGain = (gainAttr?.maximum?.asInteger() ?: 500L).toInt().coerceAtLeast(100),
                 supportedBins = bins,
+                sensorBitDepth = p.bitDepth.takeIf { it in 8..16 } ?: 0,
+                supportsWide = PoaImageFormat.RAW16 in p.imageFormats.orEmpty(),
             )
             caps = c
             Log.i(TAG, "Opened $name ${c.sensorWidth}x${c.sensorHeight} px=${c.pixelSizeUm}um color=${c.isColor} bins=$bins")
@@ -141,22 +170,34 @@ class PlayerOneGuideCamera : AstroGuideCamera {
         stopCaptureThread()
 
         return try {
-            val chosenBin = AstroFrameConverter.chooseGuideBin(c.sensorWidth, c.sensorHeight, bin, c.supportedBins)
+            val chosenBin = if (photo != null) 1 else AstroFrameConverter.chooseGuideBin(c.sensorWidth, c.sensorHeight, bin, c.supportedBins)
             currentBin = chosenBin
             val (roiW, roiH) = AstroFrameConverter.alignRoiDimensions(c.sensorWidth, c.sensorHeight, chosenBin)
 
             val fmts = runCatching { cam.properties.imageFormats }.getOrNull().orEmpty()
-            val chosenFmt = when {
+            val wantWide = depth.mode.requestWide(photo != null, c.supportsWide, roiW.toLong() * roiH, exposureUs)
+            val low = when {
                 !c.isColor && PoaImageFormat.MONO8 in fmts -> PoaImageFormat.MONO8
                 PoaImageFormat.RAW8 in fmts -> PoaImageFormat.RAW8
                 PoaImageFormat.MONO8 in fmts -> PoaImageFormat.MONO8
                 else -> PoaImageFormat.RAW8
             }
-
-            cam.setImageBin(chosenBin)
-            cam.setImageFormat(chosenFmt)
-            cam.setImageStartPosition(0, 0)
-            cam.setImageSize(roiW, roiH)
+            fun select(fmt: PoaImageFormat): Boolean = runCatching {
+                cam.setImageBin(chosenBin)
+                cam.setImageFormat(fmt)
+                cam.setImageStartPosition(0, 0)
+                cam.setImageSize(roiW, roiH)
+                val size = cam.imageSize
+                cam.imageFormat == fmt && cam.imageBin == chosenBin && size.width == roiW && size.height == roiH
+            }.getOrDefault(false)
+            streamWide = wantWide && select(PoaImageFormat.RAW16)
+            check(streamWide || select(low)) { "无法确认 Player One 输出格式和尺寸" }
+            val chosenFmt = if (streamWide) PoaImageFormat.RAW16 else low
+            photoBayer = if (photo != null && c.isColor && chosenFmt != PoaImageFormat.MONO8)
+                bayerPattern(cam.properties.bayerPattern?.name) else null
+            depth.configure(AstroFormat(chosenFmt.name, streamWide, hardwareBin = chosenBin,
+                warning = if (!streamWide && (wantWide || depth.mode == DepthMode.HIGH))
+                    "高位深不可用，已回退 8 位" else null))
 
             val clampedExp = c.clampExposureUs(exposureUs)
             val clampedGain = c.clampGain(gain)
@@ -193,12 +234,16 @@ class PlayerOneGuideCamera : AstroGuideCamera {
         val c = caps ?: return
         val onFrame = frameSink ?: return
         val onError = errorSink ?: return
-        val frameBytes = activeRoiW * activeRoiH
-        val needBayerMerge = c.isColor && currentBin == 1
+        val frameBytes = activeRoiW * activeRoiH * (if (streamWide) 2 else 1)
+        val needBayerMerge = c.isColor && currentBin == 1 && depth.current.output != "MONO8"
         fun active(): Boolean = running.get() && captureGen == gen && camera === cam
         val worker = Thread({
-            val directBuf = ByteBuffer.allocateDirect(frameBytes)
-            val copyBuf = ByteArray(frameBytes)
+            val (directBuf, copyBuf) = try {
+                ByteBuffer.allocateDirect(frameBytes) to if (photo == null) ByteArray(frameBytes) else null
+            } catch (_: OutOfMemoryError) {
+                onError("采集缓冲区内存不足")
+                return@Thread
+            }
             var consecutiveTimeouts = 0
             while (active()) {
                 val waitMs = ((currentExposureUs / 1000L) * 2L + 500L).coerceIn(600L, 8000L).toInt()
@@ -210,17 +255,22 @@ class PlayerOneGuideCamera : AstroGuideCamera {
                     val arriveMs = SystemClock.elapsedRealtime()
                     consecutiveTimeouts = 0
                     directBuf.rewind()
-                    directBuf.get(copyBuf, 0, frameBytes)
                     if (arriveMs < freshAtMs) continue  // 重启前就已曝光/缓冲的旧帧
-                    val conv = AstroFrameConverter.raw8ToLuma(copyBuf, activeRoiW, activeRoiH, isColor = needBayerMerge)
+                    if (photo != null) {
+                        if (active()) photo.frame(directBuf, activeRoiW, activeRoiH, streamWide, photoBayer)
+                        continue
+                    }
+                    directBuf.get(checkNotNull(copyBuf), 0, frameBytes)
+                    depth.observe(copyBuf, activeRoiW * activeRoiH)
+                    val conv = AstroFrameConverter.guideLuma(copyBuf, activeRoiW, activeRoiH, needBayerMerge, depth.current)
                     if (active() && conv.width > 0 && conv.height > 0) {
-                        onFrame(conv.luma, conv.width, conv.height, conv.lsbScale, null, 0)
+                        onFrame(conv.luma, conv.width, conv.height, conv.lsbScale, conv.wide, conv.wideBits)
                     }
                 } catch (e: PoaException) {
                     val err = runCatching { e.error }.getOrNull()
                     if (err == PoaError.TIMEOUT) {
                         consecutiveTimeouts++
-                        if (consecutiveTimeouts >= 6) {
+                        if (consecutiveTimeouts >= (if (photo == null) 6 else 2 + (currentExposureUs / 8_000_000L).toInt())) {
                             onError("Player One 取帧连续超时，请检查 OTG 供电")
                             consecutiveTimeouts = 0
                         }
@@ -317,7 +367,8 @@ class PlayerOneGuideCamera : AstroGuideCamera {
         val t = captureThread
         captureThread = null
         if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(1200) }
+            // Keep the handle alive until the last blocking SDK read has returned.
+            runCatching { if (photo != null) t.join() else t.join(1200) }
         }
     }
 
@@ -334,7 +385,7 @@ class PlayerOneGuideCamera : AstroGuideCamera {
         val mgr = usbManager
         usbManager = null
         if (mgr != null) {
-            runCatching { mgr.close() }
+            runCatching { release(mgr) }
         }
     }
 }

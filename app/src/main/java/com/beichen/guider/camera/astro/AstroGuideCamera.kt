@@ -19,10 +19,10 @@ data class AstroCameraCapabilities(
     val minGain: Int,
     val maxGain: Int,
     val supportedBins: List<Int> = listOf(1, 2),
-    /** 相机/SDK 报告的原始位深（8/10/12/14/16）；未知按 8 */
-    val sensorBitDepth: Int = 8,
-    /** 是否支持 12bit/16bit 宽帧采集（ToupTek 单色相机等） */
-    val supports12Bit: Boolean = false,
+    /** 相机/SDK 报告的原始位深（8/10/12/14/16）；未知为 0 */
+    val sensorBitDepth: Int = 0,
+    /** 是否可尝试高位深输出 */
+    val supportsWide: Boolean = false,
 ) {
     fun clampExposureUs(wantedUs: Long): Long =
         wantedUs.coerceIn(minExposureUs.coerceAtLeast(1L), maxExposureUs.coerceAtLeast(minExposureUs.coerceAtLeast(1L)))
@@ -33,9 +33,10 @@ data class AstroCameraCapabilities(
 
 /**
  * 统一天文导星相机驱动接口：
- * 屏蔽 不同厂商的 USB 协议与 SDK 差异，统一输出 8-bit 灰度亮度帧直推 FrameHub。
+ * 屏蔽 不同厂商的 USB 协议与 SDK 差异，提供 16 位导星数据及 8 位显示预览。
  */
 interface AstroGuideCamera {
+    val depth: DepthSession
     val vendor: AstroVendor
     val isOpen: Boolean
     val capabilities: AstroCameraCapabilities?
@@ -52,7 +53,7 @@ interface AstroGuideCamera {
         connection: UsbDeviceConnection?,
     ): Result<AstroCameraCapabilities>
 
-    /** 启动连续导星采集线程，通过 [onFrame] 输出 8-bit 亮度帧（width * height 字节） */
+    /** 启动连续导星采集线程，通过 [onFrame] 输出 16 位导星帧和 8 位显示预览 */
     fun startCapture(
         exposureUs: Long,
         gain: Int,
@@ -85,4 +86,13 @@ interface AstroGuideCamera {
 
     /** 停止采集并释放相机句柄 */
     fun close()
+}
+
+internal fun astroDriver(
+    vendor: AstroVendor, photo: AstroPhotoSink? = null, onNotice: (String) -> Unit = {},
+): AstroGuideCamera = when (vendor) {
+    AstroVendor.ZWO -> ZwoGuideCamera(photo)
+    AstroVendor.PLAYER_ONE -> PlayerOneGuideCamera(photo)
+    AstroVendor.TOUPTEK -> ToupTekGuideCamera(photo, onNotice)
+    AstroVendor.QHY -> QhyGuideCamera(photo)
 }

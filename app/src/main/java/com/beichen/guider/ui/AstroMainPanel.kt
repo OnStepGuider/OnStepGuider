@@ -1,0 +1,221 @@
+package com.beichen.guider.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.GpsFixed
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import com.beichen.guider.camera.astro.*
+import com.beichen.guider.ui.components.*
+import com.beichen.guider.ui.theme.Beichen
+import kotlinx.coroutines.*
+
+@Composable
+internal fun AstroRoleDialog(
+    name: String, deviceId: Int, guideHint: String?, mainHint: String?, choose: (AstroRole?) -> Unit,
+) {
+    val c = Beichen.colors
+    ConsoleDialog({ choose(null) }, DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.padding(horizontal = 14.dp).widthIn(max = 430.dp).fillMaxWidth(),
+            color = c.surface, shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                Text("这台天文相机用来做什么？", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("$name  ·  USB #$deviceId", color = c.accent, fontSize = 13.sp)
+                BeichenButton("作为导星相机", { choose(AstroRole.GUIDE) }, Modifier.fillMaxWidth(),
+                    icon = Icons.Rounded.GpsFixed, enabled = guideHint == null, height = 44.dp, fontSize = 14.sp)
+                Text(guideHint ?: "在导星页选星、校准和跟踪", color = if (guideHint == null) c.textSecondary else c.warn,
+                    fontSize = 12.sp)
+                BeichenButton("作为主相机", { choose(AstroRole.MAIN) }, Modifier.fillMaxWidth(),
+                    icon = Icons.Rounded.PhotoCamera, enabled = mainHint == null, height = 44.dp, fontSize = 14.sp)
+                Text(mainHint ?: "在主相机页预览、单拍或连拍，保存 FITS", color = if (mainHint == null) c.textSecondary else c.warn,
+                    fontSize = 12.sp)
+                BeichenButton("暂不连接", { choose(null) }, Modifier.fillMaxWidth(), BeichenButtonVariant.Ghost)
+            }
+        }
+    }
+}
+
+/** The activity owns this session so changing tabs or rotating does not interrupt a sequence. */
+internal class MainAstroSession<T>(
+    val target: T,
+    val name: String,
+    private val capture: suspend (
+        Context, T, MainExposure, Boolean,
+        suspend (AstroCameraCapabilities, MainExposure) -> Unit,
+        suspend (Int, AstroPhoto, AstroCameraCapabilities, MainExposure) -> Unit,
+    ) -> Unit,
+) {
+    var settings by mutableStateOf(MainExposure(1_000_000, 100, 1))
+    var preview by mutableStateOf<Bitmap?>(null)
+    var status by mutableStateOf("已就绪，预览时不保存照片")
+    var detail by mutableStateOf("Bin 1 · FITS · 仅预览自动拉伸")
+    var lastSaved by mutableStateOf("")
+    var busy by mutableStateOf(false)
+    var failed by mutableStateOf(false)
+    var capability by mutableStateOf<AstroCameraCapabilities?>(null)
+    private var job: Job? = null
+
+    fun stop() { job?.cancel() }
+
+    fun start(context: Context, scope: CoroutineScope, previewOnly: Boolean) {
+        if (busy) return
+        val params = settings
+        failed = false
+        busy = true
+        status = "正在打开主相机…"
+        job = scope.launch {
+            var saved = 0
+            try {
+                withContext(Dispatchers.IO) {
+                    capture(context, target, params, previewOnly, { caps, actual ->
+                        withContext(Dispatchers.Main) {
+                            capability = caps
+                            settings = actual
+                            detail = "${caps.modelName} · ${caps.sensorWidth} × ${caps.sensorHeight} · Bin 1"
+                            status = if (previewOnly) "实时预览 · 不保存" else "正在曝光 1 / ${actual.frames}"
+                        }
+                    }) { index, frame, caps, actual ->
+                        val bitmap = frame.previewBitmap()
+                        currentCoroutineContext().ensureActive()
+                        val path = if (previewOnly) null else frame.saveFits(context, caps.modelName, actual)
+                        if (path != null) saved++
+                        withContext(Dispatchers.Main) {
+                            preview = bitmap
+                            val kind = frame.bayer ?: if (caps.isColor && caps.vendor == AstroVendor.QHY) "RAW" else "灰度"
+                            val depth = frame.format?.description ?: if (frame.wide) "16 位容器" else "8 位"
+                            detail = "${frame.width} × ${frame.height} · $kind · $depth"
+                            if (path != null) {
+                                lastSaved = path
+                                status = if (index < actual.frames) "正在曝光 ${index + 1} / ${actual.frames}" else "已保存 $saved 张"
+                            }
+                        }
+                    }
+                }
+            } catch (_: TimeoutCancellationException) {
+                failed = true
+                status = "主相机等待图像超时，已保存 $saved 张"
+            } catch (e: CancellationException) {
+                status = if (previewOnly) "预览已停止" else "已停止，保存 $saved 张"
+                throw e
+            } catch (e: Throwable) {
+                failed = true
+                status = "主相机失败 · ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                busy = false
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AstroMainPanel(
+    camera: MainAstroSession<*>, modifier: Modifier, start: (Boolean) -> Unit, reassign: () -> Unit, disconnect: () -> Unit,
+) {
+    val c = Beichen.colors
+    val params = camera.settings
+    val name = camera.name
+    var edit by remember(camera) { mutableIntStateOf(-1) }
+    var error by remember(camera) { mutableStateOf("") }
+    val fields = listOf("曝光 (秒)", "增益", "张数")
+    val values = listOf((params.exposureUs / 1e6).toString(), params.gain.toString(), params.frames.toString())
+    if (edit >= 0) BeichenKeypadDialog(
+        title = fields[edit], initialValue = values[edit], allowSign = false, allowDecimal = edit == 0,
+        onDismiss = { edit = -1 },
+        onConfirm = { text ->
+            error = ""
+            when (edit) {
+                0 -> text.toDoubleOrNull()?.takeIf { it in 0.001..300.0 }?.let {
+                    camera.settings = params.copy(exposureUs = (it * 1e6).toLong())
+                } ?: run { error = "曝光范围 0.001–300 秒，以相机支持范围为准" }
+                1 -> text.toIntOrNull()?.takeIf { it >= 0 }?.let {
+                    camera.settings = params.copy(gain = it)
+                } ?: run { error = "增益须为非负整数" }
+                2 -> text.toIntOrNull()?.takeIf { it in 1..999 }?.let {
+                    camera.settings = params.copy(frames = it)
+                } ?: run { error = "请填写 1–999 张" }
+            }
+            edit = -1
+        },
+    )
+    @Composable fun image(mod: Modifier) {
+        Box(mod.clip(RoundedCornerShape(14.dp)).background(Color.Black), contentAlignment = Alignment.Center) {
+            val bitmap = camera.preview
+            if (bitmap != null) Image(bitmap.asImageBitmap(), "主相机预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            else Text(if (camera.busy) "等待第一帧…" else "等待拍摄", color = c.textMuted, fontSize = 14.sp)
+        }
+    }
+    @Composable fun controls(mod: Modifier) {
+        Column(mod.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("主相机 · $name", fontWeight = FontWeight.SemiBold, color = c.textPrimary, fontSize = 15.sp)
+            Text(camera.detail, color = c.textSecondary, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                fields.forEachIndexed { i, label ->
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(label, color = c.textSecondary, fontSize = 11.sp)
+                        BeichenButton(values[i], { edit = i }, Modifier.fillMaxWidth(), enabled = !camera.busy,
+                            fontSize = 14.sp, horizontalPadding = 2.dp)
+                    }
+                }
+            }
+            val caps = camera.capability
+            val maxBits = caps?.sensorBitDepth?.takeIf { it > 0 }?.let { " · 标称 $it 位" }.orEmpty()
+            Text("采集位深$maxBits", color = c.textSecondary, fontSize = 11.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                DepthMode.entries.forEach { mode ->
+                    BeichenButton(mode.label, { camera.settings = params.copy(depthMode = mode) },
+                        Modifier.weight(1f),
+                        if (mode == params.depthMode) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal,
+                        enabled = !camera.busy && (mode != DepthMode.HIGH || caps?.supportsWide != false),
+                        fontSize = 12.sp, horizontalPadding = 2.dp, height = 34.dp)
+                }
+            }
+            Text(error.ifEmpty { camera.status }, color = if (error.isNotEmpty() || camera.failed) c.warn else c.ok, fontSize = 12.sp)
+            if (camera.busy) {
+                BeichenButton("停止", camera::stop, Modifier.fillMaxWidth(), BeichenButtonVariant.Danger, height = 44.dp)
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BeichenButton("实时预览", { error = ""; start(true) }, Modifier.weight(1f), height = 44.dp)
+                    BeichenButton(if (params.frames == 1) "拍摄" else "连拍 ${params.frames} 张",
+                        { error = ""; start(false) }, Modifier.weight(1.35f), BeichenButtonVariant.Primary,
+                        icon = Icons.Rounded.PhotoCamera, height = 44.dp)
+                }
+            }
+            if (camera.lastSaved.isNotEmpty()) Text(camera.lastSaved, color = c.textSecondary, fontSize = 11.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                BeichenButton("重新选择用途", reassign, Modifier.weight(1f), BeichenButtonVariant.Ghost, enabled = !camera.busy)
+                BeichenButton("断开主相机", disconnect, Modifier.weight(1f), BeichenButtonVariant.Ghost, enabled = !camera.busy)
+            }
+        }
+    }
+    BoxWithConstraints(modifier) {
+        val panelWidth = minOf(340.dp, maxWidth * .48f)
+        val panelHeight = maxHeight * .62f
+        if (maxWidth > maxHeight) Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            image(Modifier.weight(1f).fillMaxHeight())
+            controls(Modifier.width(panelWidth).fillMaxHeight())
+        } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            image(Modifier.fillMaxWidth().weight(1f))
+            controls(Modifier.fillMaxWidth().heightIn(max = panelHeight))
+        }
+    }
+}

@@ -425,6 +425,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    internal val mainCameraInUse get() = connecting || isPtpConnected() || observationActive
+
     /** 当前是否保持着已连接的单反 PTP 会话（供 MainActivity 判断，避免 UVC 授权时 recreate() 误断单反） */
     fun isPtpConnected(): Boolean = ::ptp.isInitialized && (ptp.isConnected || frelit != null)
 
@@ -610,6 +612,17 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         } else {
             if (isPortraitScreen) nav.calculateBottomPadding() + 10.dp
             else maxOf(cut.calculateBottomPadding(), 10.dp)
+        }
+
+        val host = activity as? MainActivity
+        val mainCamera = host?.mainAstro
+        if (embedded && host != null && mainCamera != null) {
+            AstroMainPanel(mainCamera,
+                Modifier.fillMaxSize().background(c.bgCanvas).padding(hPad, topPad, hPad, botPad),
+                start = { preview -> mainCamera.start(appCtx, host.lifecycleScope, preview) },
+                reassign = { host.chooseAstro(mainCamera.target) },
+                disconnect = host::releaseMainAstro)
+            return
         }
 
         // 根层：单反取景画面真正铺满屏幕四周（ContentScale.Fit 完整展示不裁边），半透明专业控件悬浮其上
@@ -3060,6 +3073,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun doConnect(dev: UsbDevice, allowFrelit: Boolean = true) {
+        if ((activity as? MainActivity)?.mainAstro != null) {
+            connecting = false
+            return
+        }
         if (connecting) return
         if (frelit != null && frelitDeviceId == dev.deviceId) return
         if (ptp.isConnected && ptp.connectedDevice?.deviceId == dev.deviceId) return

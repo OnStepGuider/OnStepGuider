@@ -18,7 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * ZWO 振旺（ASI120MM / ASI220MM / ASI290MM / ASI174MM / ASI178 / ASI585 等）导星相机驱动。
  * 基于官方 zwocamera.jar + libASICamera2.so + 定制 libusb-1.0.so（arm64-v8a）。
  */
-class ZwoGuideCamera : AstroGuideCamera {
+class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCamera {
+    override val depth = DepthSession()
 
     companion object {
         private const val TAG = "ZwoGuideCam"
@@ -50,6 +51,8 @@ class ZwoGuideCamera : AstroGuideCamera {
     private var caps: AstroCameraCapabilities? = null
 
     private val running = AtomicBoolean(false)
+    private var streamWide = false
+    private var photoBayer: String? = null
     private var captureThread: Thread? = null
 
     @Volatile
@@ -66,9 +69,6 @@ class ZwoGuideCamera : AstroGuideCamera {
 
     @Volatile
     private var activeBin: Int = 1
-
-    @Volatile
-    private var activeImgType: Int = ASIConstants.ASI_IMG_TYPE.ASI_IMG_RAW8
 
     /** 首次启动/硬停采后重启共用的回调与代次（见 [launchWorker]） */
     private var frameSink: ((ByteArray, Int, Int, Double, ShortArray?, Int) -> Unit)? = null
@@ -98,21 +98,28 @@ class ZwoGuideCamera : AstroGuideCamera {
                 return Result.failure(IllegalStateException("ZWO SDK 未枚举到已授权的 ASI 相机（请确认已允许 USB 权限）"))
             }
 
-            // 优先按名称匹配当前插上的 UsbDevice，否则选第 0 台
-            val targetProd = runCatching { device.productName }.getOrNull().orEmpty().lowercase()
-            var pickedProp: ASICameraProperty? = null
-            for (idx in 0 until count) {
-                val ret = ZwoCamera.getCameraProperty(idx)
-                val prop = ret?.obj as? ASICameraProperty ?: continue
-                if (pickedProp == null) pickedProp = prop
-                if (targetProd.isNotBlank() && prop.name?.lowercase()?.contains(targetProd) == true) {
-                    pickedProp = prop
-                    break
-                }
+            // The SDK exposes a model name but no Android device path. Never guess on a hub.
+            val cameras = (0 until count).mapNotNull { idx ->
+                ZwoCamera.getCameraProperty(idx)?.obj as? ASICameraProperty
             }
-            val prop = pickedProp
-                ?: return Result.failure(IllegalStateException("无法读取 ZWO ASI 相机属性"))
+            val usb = appCtx.getSystemService(Context.USB_SERVICE) as android.hardware.usb.UsbManager
+            val attached = usb.deviceList.values.filter { AstroVendorRegistry.classifyDevice(it) == AstroVendor.ZWO }
+            fun model(name: String?) = name.orEmpty().lowercase().filter { it.isLetterOrDigit() }.removePrefix("zwo")
+            val wanted = model(device.productName)
+            val prop = checkNotNull(when {
+                count == 1 && attached.singleOrNull()?.deviceId == device.deviceId -> cameras.singleOrNull()
+                wanted.isEmpty() || cameras.size != count -> null
+                attached.singleOrNull { model(it.productName) == wanted }?.deviceId != device.deviceId -> null
+                else -> cameras.singleOrNull { model(it.name) == wanted }
+            }) { "无法唯一识别所选 ZWO 相机，请检查设备或断开同型号相机后重试" }
 
+            photoBayer = if (photo == null || prop.isColorCam == 0) null else when (prop.bayerPattern) {
+                ASIConstants.ASI_BAYER_PATTERN.ASI_BAYER_RG -> "RGGB"
+                ASIConstants.ASI_BAYER_PATTERN.ASI_BAYER_BG -> "BGGR"
+                ASIConstants.ASI_BAYER_PATTERN.ASI_BAYER_GR -> "GRBG"
+                ASIConstants.ASI_BAYER_PATTERN.ASI_BAYER_GB -> "GBRG"
+                else -> null
+            }
             val cam = ZwoCamera(prop.cameraID)
             val openRc = cam.openCamera()
             if (openRc.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
@@ -154,6 +161,7 @@ class ZwoGuideCamera : AstroGuideCamera {
                 minGain = (gainCap?.minValue ?: 0L).toInt().coerceAtLeast(0),
                 maxGain = (gainCap?.maxValue ?: 500L).toInt().coerceAtLeast(100),
                 supportedBins = bins,
+                supportsWide = prop.supportedVideoFormat?.contains(ASIConstants.ASI_IMG_TYPE.ASI_IMG_RAW16) == true,
             )
             caps = c
             Log.i(TAG, "Opened $name ${c.sensorWidth}x${c.sensorHeight} px=${c.pixelSizeUm}um color=${c.isColor} bins=$bins")
@@ -176,28 +184,42 @@ class ZwoGuideCamera : AstroGuideCamera {
         if (cam == null || c == null) return false
         stopCaptureThread()
 
-        val chosenBin = AstroFrameConverter.chooseGuideBin(c.sensorWidth, c.sensorHeight, bin, c.supportedBins)
+        val chosenBin = if (photo != null) 1 else AstroFrameConverter.chooseGuideBin(c.sensorWidth, c.sensorHeight, bin, c.supportedBins)
         val (roiW, roiH) = AstroFrameConverter.alignRoiDimensions(c.sensorWidth, c.sensorHeight, chosenBin)
-        val imgType = ASIConstants.ASI_IMG_TYPE.ASI_IMG_RAW8
-
+        val raw8 = ASIConstants.ASI_IMG_TYPE.ASI_IMG_RAW8
+        val raw16 = ASIConstants.ASI_IMG_TYPE.ASI_IMG_RAW16
+        val wantWide = depth.mode.requestWide(photo != null, c.supportsWide, roiW.toLong() * roiH, exposureUs)
+        fun select(type: Int): Boolean = runCatching {
+            if (cam.setRoiFormat(roiW, roiH, chosenBin, type).intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS)
+                return@runCatching false
+            val result = cam.getROIFormat()
+            val roi = result.obj as? com.zwo.ASIROIFormat ?: return@runCatching false
+            result.errorCode.intVal == ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS &&
+                roi.imgWidth == roiW && roi.imgHeight == roiH && roi.getiBin() == chosenBin && roi.imgType == type
+        }.getOrDefault(false)
+        streamWide = wantWide && select(raw16)
+        if (!streamWide && !select(raw8)) {
+            onError("ZWO 无法确认输出格式与尺寸，已停止采集")
+            return false
+        }
         activeBin = chosenBin
         activeRoiW = roiW
         activeRoiH = roiH
-        activeImgType = imgType
-
-        val roiRc = cam.setRoiFormat(roiW, roiH, chosenBin, imgType)
-        if (roiRc.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
-            onError("ZWO 设置 ROI(${roiW}x${roiH} bin$chosenBin) 失败：${ASIConstants.ASI_ERROR_CODE.getErrorString(roiRc.intVal)}")
-            return false
-        }
+        depth.configure(AstroFormat(if (streamWide) "RAW16" else "RAW8", streamWide,
+            hardwareBin = chosenBin, warning = if (!streamWide && (wantWide || depth.mode == DepthMode.HIGH))
+                "高位深不可用，已回退 8 位" else null))
 
         val clampedExp = c.clampExposureUs(exposureUs)
         val clampedGain = c.clampGain(gain)
         currentExposureUs = clampedExp
         currentGain = clampedGain
 
-        cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_EXPOSURE, clampedExp, 0)
-        cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_GAIN, clampedGain.toLong(), 0)
+        val expRc = cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_EXPOSURE, clampedExp, 0)
+        val gainRc = cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_GAIN, clampedGain.toLong(), 0)
+        if (photo != null && (expRc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS || gainRc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS)) {
+            onError("ZWO 设置主相机曝光或增益失败")
+            return false
+        }
         // 降低 USB 带宽占用，提升手机 OTG 长时间导星稳定性
         runCatching {
             cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_BANDWIDTHOVERLOAD, 40L, 0)
@@ -228,12 +250,16 @@ class ZwoGuideCamera : AstroGuideCamera {
         val c = caps ?: return
         val onFrame = frameSink ?: return
         val onError = errorSink ?: return
-        val frameBytes = activeRoiW * activeRoiH
+        val frameBytes = activeRoiW * activeRoiH * (if (streamWide) 2 else 1)
         val needBayerMerge = c.isColor && activeBin == 1
         fun active(): Boolean = running.get() && captureGen == gen && camera === cam
         val worker = Thread({
-            val nativeBuf = ASIImageBuffer.allocate(frameBytes)
-            val copyBuf = ByteArray(frameBytes)
+            val (nativeBuf, copyBuf) = try {
+                ASIImageBuffer.allocate(frameBytes) to if (photo == null) ByteArray(frameBytes) else null
+            } catch (_: OutOfMemoryError) {
+                onError("采集缓冲区内存不足")
+                return@Thread
+            }
             var consecutiveTimeouts = 0
             while (active()) {
                 val waitMs = ((currentExposureUs / 1000L) * 2L + 500L).coerceIn(600L, 8000L).toInt()
@@ -251,18 +277,23 @@ class ZwoGuideCamera : AstroGuideCamera {
                         val arriveMs = SystemClock.elapsedRealtime()
                         val bb = nativeBuf.getmByteBuffer()
                         bb.rewind()
-                        bb.get(copyBuf, 0, frameBytes)
                         // 重启前就已曝光/卡在缓冲里的旧帧
                         if (arriveMs < freshAtMs) continue
                         // 若彩色相机已走 MONO_BIN 硬件合并则无需再降采样，否则 2x2 消拜耳纹
-                        val conv = AstroFrameConverter.raw8ToLuma(copyBuf, activeRoiW, activeRoiH, isColor = needBayerMerge)
+                        if (photo != null) {
+                            if (active()) photo.frame(bb, activeRoiW, activeRoiH, streamWide, photoBayer)
+                            continue
+                        }
+                        bb.get(checkNotNull(copyBuf), 0, frameBytes)
+                        depth.observe(copyBuf, activeRoiW * activeRoiH)
+                        val conv = AstroFrameConverter.guideLuma(copyBuf, activeRoiW, activeRoiH, needBayerMerge, depth.current)
                         if (active() && conv.width > 0 && conv.height > 0) {
-                            onFrame(conv.luma, conv.width, conv.height, conv.lsbScale, null, 0)
+                            onFrame(conv.luma, conv.width, conv.height, conv.lsbScale, conv.wide, conv.wideBits)
                         }
                     }
                     ASIConstants.ASI_ERROR_CODE.ASI_ERROR_TIMEOUT -> {
                         consecutiveTimeouts++
-                        if (consecutiveTimeouts >= 6) {
+                        if (consecutiveTimeouts >= (if (photo == null) 6 else 2 + (currentExposureUs / 8_000_000L).toInt())) {
                             onError("ZWO 取帧连续超时，请检查 OTG 线缆与供电")
                             consecutiveTimeouts = 0
                         }
@@ -361,7 +392,8 @@ class ZwoGuideCamera : AstroGuideCamera {
         val t = captureThread
         captureThread = null
         if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(1200) }
+            // Keep the handle alive until the last blocking SDK read has returned.
+            runCatching { if (photo != null) t.join() else t.join(1200) }
         }
     }
 

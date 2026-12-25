@@ -219,13 +219,15 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeQueryCaps(
         if (flag & TOUPCAM_FLAG_RAW16) rawBits = 16;
         else if (flag & TOUPCAM_FLAG_RAW14) rawBits = 14;
         else if (flag & TOUPCAM_FLAG_RAW12) rawBits = 12;
+        else if (flag & TOUPCAM_FLAG_RAW11) rawBits = 11;
         else if (flag & TOUPCAM_FLAG_RAW10) rawBits = 10;
         else if (flag & TOUPCAM_FLAG_RAW12PACK) rawBits = 12;
         else if (flag & TOUPCAM_FLAG_RAW10PACK) rawBits = 10;
         else if (flag & TOUPCAM_FLAG_RAW14PACK) rawBits = 14;
-        if (rawBits <= 0) rawBits = 12;
+        const auto maximum = Toupcam_get_MaxBitDepth(sess->handle);
+        if (maximum >= 8 && maximum <= 16) rawBits = static_cast<int>(maximum);
         out[8] = rawBits;
-        out[9] = sess->mono ? 1 : 0;
+        out[9] = (rawBits > 8 || (rawBits == 0 && sess->mono)) ? 1 : 0;
     }
 
     jintArray arr = env->NewIntArray(10);
@@ -350,6 +352,57 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeStartPull(
     return SUCCEEDED(hr) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jintArray JNICALL
+Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeDepthInfo(
+    JNIEnv* env, jobject, jlong ptr
+) {
+    auto* s = fromPtr(ptr);
+    if (!s || !s->handle) return nullptr;
+    auto option = [&](unsigned id) -> jint {
+        int v = -1;
+        return SUCCEEDED(Toupcam_get_Option(s->handle, id, &v)) ? v : -1;
+    };
+    unsigned code = 0, bits = 0;
+    if (FAILED(Toupcam_get_RawFormat(s->handle, &code, &bits))) bits = 0;
+    jint values[] = {option(TOUPCAM_OPTION_PIXEL_FORMAT), static_cast<jint>(bits),
+                     option(TOUPCAM_OPTION_ZERO_PADDING), option(TOUPCAM_OPTION_RAW),
+                     option(TOUPCAM_OPTION_BITDEPTH)};
+    jintArray result = env->NewIntArray(5);
+    if (result) env->SetIntArrayRegion(result, 0, 5, values);
+    return result;
+}
+
+// Colour captures must keep the Bayer mosaic. Only accept unpacked
+// one/two-byte samples supported by our existing pull buffers. Never guess the CFA.
+JNIEXPORT jstring JNICALL
+Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeRawPattern(
+    JNIEnv* env, jobject, jlong ptr, jboolean wide
+) {
+    auto* s = fromPtr(ptr);
+    if (!s || !s->handle) return nullptr;
+    const auto h = s->handle;
+    const int requested = wide ? 1 : 0;
+    int raw = 0, depth = -1, format = -1;
+    unsigned code = 0, bits = 0;
+    Toupcam_put_Option(h, TOUPCAM_OPTION_RAW, 1);
+    Toupcam_put_Option(h, TOUPCAM_OPTION_BITDEPTH, requested);
+    if (FAILED(Toupcam_get_Option(h, TOUPCAM_OPTION_RAW, &raw)) || raw != 1 ||
+        FAILED(Toupcam_get_Option(h, TOUPCAM_OPTION_BITDEPTH, &depth)) || depth != requested ||
+        FAILED(Toupcam_get_Option(h, TOUPCAM_OPTION_PIXEL_FORMAT, &format)) ||
+        ((format < TOUPCAM_PIXELFORMAT_RAW8 || format > TOUPCAM_PIXELFORMAT_RAW16) && format != TOUPCAM_PIXELFORMAT_RAW11) ||
+        (format == TOUPCAM_PIXELFORMAT_RAW8) != !wide ||
+        FAILED(Toupcam_get_RawFormat(h, &code, &bits)) || bits > 16) return nullptr;
+    char cfa[5] = {};
+    for (int i = 0; i < 4; ++i) cfa[i] = static_cast<char>(code >> (8 * i));
+    if (s->mono) {
+        return std::strcmp("YYYY", cfa) == 0 ? env->NewStringUTF("YYYY") : nullptr;
+    }
+    for (auto pattern : {"RGGB", "GRBG", "GBRG", "BGGR"}) {
+        if (std::strcmp(pattern, cfa) == 0) return env->NewStringUTF(pattern);
+    }
+    return nullptr;
+}
+
 /**
  * 设置采集位深：bits > 8 时切到 16 位 Grey 输出（单色相机 RGB=4 Grey16，BITDEPTH=1），
  * 12bit 传感器在 16 位容器里是左对齐的（raw12 << 4）。必须在 StartPull 之前调用；
@@ -369,6 +422,7 @@ Java_com_beichen_guider_camera_astro_ToupcamGuideJni_nativeSetBitDepth(
         __android_log_print(ANDROID_LOG_WARN, kTag, "SetBitDepth(%d): color camera not supported, keep 8-bit", bits);
         return JNI_FALSE;
     }
+    Toupcam_put_Option(sess->handle, TOUPCAM_OPTION_RAW, 0);
     const int wantDepth = wantWide ? 1 : 0;
     const int wantRgb = wantWide ? 4 : (sess->mono ? 3 : 0);
     const HRESULT hr1 = Toupcam_put_Option(sess->handle, TOUPCAM_OPTION_BITDEPTH, wantDepth);

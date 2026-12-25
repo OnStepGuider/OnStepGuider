@@ -38,20 +38,27 @@ internal class QhyFrames(private val pixels: Int) {
 
 /** 彩色 Bin1 用滑动 2×2 亮度均值去拜耳，保持角秒/像素与设置一致。 */
 internal fun qhyLuma(raw: ByteArray, width: Int, height: Int, color: Boolean, bin: Int): AstroFrameConverter.LumaResult {
-    if (bin == 2 || bin == 4) {
-        val half = AstroFrameConverter.softwareBin2x2(raw, width, height)
-        return if (bin == 2) half else AstroFrameConverter.softwareBin2x2(half.luma, half.width, half.height)
-    }
-    if (!color) return AstroFrameConverter.raw8ToLuma(raw, width, height, false)
-    val out = ByteArray(width * height)
-    for (y in 0 until height) {
-        val row = minOf(y, height - 2) * width
-        for (x in 0 until width) {
-            val i = row + minOf(x, width - 2)
-            val sum = (raw[i].toInt() and 255) + (raw[i + 1].toInt() and 255) +
-                (raw[i + width].toInt() and 255) + (raw[i + width + 1].toInt() and 255)
-            out[y * width + x] = ((sum + 2) ushr 2).toByte()
+    if (bin == 1 && !color) return AstroFrameConverter.guideLuma(raw, width, height, false, AstroFormat("RAW8", false))
+    // Keep the colour camera's sliding 2×2 Bayer window at Bin 1. Do not round
+    // fractional means back to bytes before dark calibration and centroiding.
+    val size = if (bin == 1) 2 else bin
+    val w = width / bin
+    val h = height / bin
+    val words = ShortArray(w * h)
+    val preview = ByteArray(w * h)
+    for (y in 0 until h) {
+        val row = minOf(y * bin, height - size) * width
+        for (x in 0 until w) {
+            var i = row + minOf(x * bin, width - size)
+            var sum = 0
+            repeat(size) {
+                for (dx in 0 until size) sum += raw[i + dx].toInt() and 255
+                i += width
+            }
+            val value = (sum shl 8) / (size * size)
+            words[y * w + x] = value.toShort()
+            preview[y * w + x] = ((value + 128) ushr 8).toByte()
         }
     }
-    return AstroFrameConverter.LumaResult(out, width, height)
+    return AstroFrameConverter.LumaResult(preview, w, h, wide = words, wideBits = 8)
 }

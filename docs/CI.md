@@ -81,10 +81,12 @@ macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Window
 | App 或 Simulator 测试失败 | 查看失败类名和 `gradle.log`，用 `.\gradlew.bat :simulator:test --tests "*ObservatoryTest*"` 等命令单独复现 |
 | Lint 新错误 | 打开 `lint.html`，按文件和行号修复。直接执行 `.\gradlew.bat :app:lintDebug` 可查看全部历史问题 |
 | ARM64 缺库 | 检查 SDK 文件、CMake 输出和 APK 内的 `lib/arm64-v8a/`。文件存在和架构正确仅证明打包成功 |
-| 模拟器启动超时 | 在 Actions 日志中向前查找首条 `FATAL`。若出现 `Not enough space to create userdata partition`，查看磁盘余量和 AVD 数据分区大小。CI 的测试分区为 2048 MB，启动限时 240 秒 |
+| 模拟器启动超时 | 在 Actions 日志中向前查找首条 `FATAL`。若出现 `Not enough space to create userdata partition`，查看安装系统镜像后的磁盘余量。Android 36 镜像可能需要超过 7 GiB 的可用空间，启动限时 240 秒 |
 | Android 测试中断或跳过 | 查 `android.log`。ASTAP 两个用例需要 ARM64 设备及 W08、D05 原版星库，缺少文件会单列为跳过 |
 | 首页启动失败 | 查 `launch.log`。冷启动成功后查询失败会追加 `adb get-state`。若返回 `device`，排查应用及界面加载。若已离线或无法连接，先检查模拟器进程和图形配置 |
 | GUI 失败 | 在报告中展开失败流程，按最后一次点击、截图、`gui-<名字>.log` 和 `.logcat.txt` 定位。若没有进入流程，检查 `gui-prepare.log`。恢复失败查 `gui-restore.log` |
+
+GitHub 托管的临时运行机会卸载项目未使用的 NDK 版本。装好系统镜像后若可用空间仍低于 9 GiB，才会清理该虚拟机预装的 .NET 和 GHCup。自托管机器和本地验证脚本都不会执行这一步。
 
 云端在首屏绘制时曾出现模拟器掉线。Linux CI 使用 `-gpu swangle -feature -Vulkan`，屏幕设为 720 × 1600、280 dpi，以降低绘制负担。Windows 模拟器可能将同一选项回退到 SwiftShader。若出现掉线，可在专用 AVD 启用硬件图形加速，或用 `-gpu host -feature -Vulkan` 启动。查看启动日志里的 `gles_mode_selected` 核对实际渲染器。详见 Android 的[模拟器图形加速说明](https://developer.android.com/studio/run/emulator-acceleration)和[图形故障排查](https://developer.android.com/studio/run/emulator-troubleshooting)。
 

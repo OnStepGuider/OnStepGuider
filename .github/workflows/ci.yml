@@ -53,10 +53,34 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && !inputs.emulator
         run: python -B tools/ci/verify.py quick --clean
 
+      # API 36 can still request a 6 GiB userdata image even with a smaller AVD setting.
+      # Only reclaim packages on the disposable hosted VM, never in a developer's SDK.
+      - name: Reserve space for the emulator on the hosted runner
+        if: runner.environment == 'github-hosted' && (github.event_name != 'workflow_dispatch' || inputs.emulator)
+        shell: bash
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          df -h "$HOME"
+          unused=()
+          for dir in "$ANDROID_HOME"/ndk/*; do
+            if [[ -d "$dir" && "${dir##*/}" != 25.1.8937393 ]]; then
+              unused+=("ndk;${dir##*/}")
+            fi
+          done
+          if (( ${#unused[@]} )); then
+            "$sdkmanager" --uninstall "${unused[@]}"
+          fi
+          "$sdkmanager" 'system-images;android-36;google_apis;x86_64' 'emulator'
+          df -h "$HOME"
+          # Check free space after cache, SDK and image installation.
+          if (( $(df -Pm "$HOME" | awk 'NR==2 {print $4}') < 9216 )); then
+            sudo rm -rf -- /usr/share/dotnet /usr/local/.ghcup
+            df -h "$HOME"
+          fi
+
       - name: Enable KVM for the emulator
         if: github.event_name != 'workflow_dispatch' || inputs.emulator
         run: |
-          df -h "$HOME"
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
@@ -70,8 +94,6 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_6
-          # The default 6 GiB userdata partition can exceed the space left after cache restore.
-          disk-size: 2048M
           emulator-boot-timeout: 240
           disable-animations: true
           # The default software Vulkan path can take down the emulator on first draw.

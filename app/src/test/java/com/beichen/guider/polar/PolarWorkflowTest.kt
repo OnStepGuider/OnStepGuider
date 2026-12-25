@@ -152,12 +152,13 @@ class PolarWorkflowTest {
             var updates = 0
             lateinit var control: PolarAlignController
             control = PolarAlignController(OnStepClient(), solver, this, {
-                state.value = it
                 if (it.action == PolarAlignController.Action.NEXT_POINT) {
                     prompts.add(it.step)
                     control.advance()
                 }
                 if (it.liveError != null) updates++
+                // 在发布完成状态前记下本帧。state.first 可能在另一个线程立即返回。
+                state.value = it
             }, {})
             control.direction = dir
             control.manual = dir == SweepDirection.WEST

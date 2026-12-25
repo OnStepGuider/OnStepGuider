@@ -1,0 +1,112 @@
+# 参与开发与贡献指南
+
+感谢你对「地平线上（OnStepGuider）」感兴趣！本文帮助新开发者快速配好本地环境、了解项目必须遵守的硬件与架构红线，并顺利提交第一个 Pull Request。
+
+---
+
+## 一、环境准备
+
+| 工具 | 要求 | 说明 |
+| --- | --- | --- |
+| **JDK** | 17（推荐）或 21 | Kotlin 2.0.21 与 Gradle 8.13 推荐 JDK 17 |
+| **Android SDK** | `compileSdk = 36`，`Build Tools 35.0.0` | 设置 `ANDROID_HOME` 或在 `local.properties` 填写 `sdk.dir` |
+| **NDK / CMake** | `NDK 25.1.8937393`，`CMake 3.22.1` | 用于编译 ToupTek JNI 与 FReLIT D5100 原生库（仅 `arm64-v8a`） |
+| **Python** | 3.10+ | 仅用标准库，运行统一验证与 CI 脚本 |
+| **Git** | 任意现代版本 | **Windows 请将仓库克隆到纯英文路径**（AGP 不支持中文路径） |
+
+> 本项目已内置 Gradle Wrapper，无需额外安装全局 Gradle。
+
+---
+
+## 二、本地构建与提交前检查
+
+提交 PR 前，请使用与 [Android CI](.github/workflows/ci.yml) 相同的统一入口验证改动：
+
+```powershell
+# 日常快速检查：App 与仿真 JVM 单测 + Android Lint + Debug APK + ARM64 原生库与签名核对
+.\verify.ps1 quick
+
+# 模拟云端干净检出检查（存在未提交改动或 app/simulator/tools 下未跟踪文件时会报错）
+.\verify.ps1 quick --clean
+
+# 修改算法时快速只跑 JVM 单测
+.\gradlew.bat :app:testDebugUnitTest :simulator:test
+```
+
+macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查报告保存在 `build/verify/<UTC 时间>/index.html`。
+
+如果改动涉及界面交互、生命周期或设备端行为，建议启动专用 Android 模拟器再跑设备/GUI 流程：
+
+```powershell
+# 非界面 Android 设备测试
+.\verify.ps1 device --serial emulator-5554
+
+# 首页与全部 11 条 GUI 自动化流程
+.\verify.ps1 full --serial emulator-5554
+
+# 单独复现某一条 GUI 流程（如 guide、saveSettings、mount）
+.\verify.ps1 gui --scenario guide
+```
+
+> 完整的测试分层、GUI 场景列表以及红灯排查指南，请查阅 [**docs/CI.md**](docs/CI.md)。
+
+---
+
+## 三、必读架构与硬件红线
+
+天文外设（USB 相机、串口、单反 PTP）对线程与生命周期非常敏感。修改代码时请严格遵守以下约束：
+
+1. **禁止擅自提高 `targetSdk` 或升级 `AUSBC` 版本**
+   - `app/build.gradle.kts` 将 `targetSdk` 刻意保持为 **`30`**，原因在于 `AUSBC 3.2.x` 内部 `USBMonitor` 构造 `PendingIntent` 未附带 `FLAG_IMMUTABLE`，升到 31+ 会导致 Android 12+ 侧载后注册 UVC 相机崩溃。
+   - `libausbc` / `libuvc` / `libnative` 同步锁定在 **`3.2.3`**（JitPack 上 `3.3.x` 缺失原生模块），且需显式声明 `libuvc:3.2.3` 使其编译期可见。
+2. **导星取景与 `UvcFragment` 必须原地保活**
+   - 切换工作台标签页或旋转屏幕时，**严禁销毁、移除或重新挂载** `previewBox` 及其内部的 `UvcFragment`（重建 USB Surface 会导致 UVC 相机掉线或 native 闪退）。
+   - 所有 libuvc 的打开、关闭、切换分辨率与传输格式操作均在单条专用串行线程执行，预览面固定使用 `SurfaceView`，surface 销毁前同步停流。详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+3. **赤道仪 `:GU#` 状态轮询严格互斥**
+   - 蓝牙、TCP、USB 串口共用一条命令互斥锁。仅当前可见工作台执行状态轮询；切换离开星图时必须立即注销加速度与地磁传感器监听。
+4. **单反会话与长曝光跨页保活**
+   - 离开主相机页时需保持 `PtpCameraLink`、心跳保活、自动 B 门计时及间隔连拍持续运行；`MainActivity` 收到 `USB_DEVICE_ATTACHED` 广播需正确分流，避免导星相机、单反与串口互相抢占。
+5. **保持安全锁定与无人值守保护边界**
+   - 不得绕过或弱化 `LimitAlarm` 全局限位监测与 `LimitLockoutActivity` 安全锁定。
+   - 星图 GOTO 自动解析居中需保留停稳确认（无有效应答不视作停稳）、解析偏差 > 15° 拒绝修正以及切页/退后台自动中止等安全边界。
+6. **不要直接覆盖 Lint 基线**
+   - CI 和发布通过 `-PciLintBaseline` 共用 [app/lint-baseline.xml](app/lint-baseline.xml)（仅包含经逐条审核的 7 条历史问题）。修复历史问题后请删去对应条目；新增 Lint 错误必须在代码中修复，禁止直接重生成基线掩盖问题。
+7. **尊重第三方组件许可边界**
+   - 离线星图使用 **Stellarium Web Engine（AGPL-3.0）**，修改原生排版需按 [tools/stellarium/README.md](tools/stellarium/README.md) 保留补丁与对应源码说明。
+   - 尼康 D5100 原生 14 位驱动融合自 **FReLIT（PolyForm Noncommercial 1.0.0，仅限非商业用途）**，相关声明文件见 `app/src/main/assets/licenses/`，切勿删除或挪作商业分发。
+
+---
+
+## 四、测试与回归建议
+
+- **优先写可离线复现的 JVM 测试**：导星算法、星点检测、极轴数学、OnStep 协议解析、PTP/PC Remote 模拟事务与更新策略均可在无真机环境下通过 `:app:testDebugUnitTest` 覆盖。
+- **善用离线双镜观测仿真**：涉及检星、导星闭环、极轴漂移或星表解析的改动，推荐使用 `:simulator:test` 和 `Observatory` 构造固定种子场景做对比回归（详见 [simulator/README.md](simulator/README.md) 与 [docs/GUIDING_ASSISTANT.md](docs/GUIDING_ASSISTANT.md)）。
+- **新增 GUI 测试流程**：涉及关键用户路径时，可在 `app/src/androidTest/java/com/beichen/guider/gui/GuiFlowsTest.kt` 补充用例并在 `tools/ci/gui.py` 的 `FLOWS` 登记。
+- **实机验证如实标注**：USB 断流、实体相机出帧、FReLIT / 索尼真机握手与整夜稳定性无法被模拟器完全替代；若某项硬件改动仅通过模拟测试、尚未实机验证，请在 PR 说明中明确注明。
+
+---
+
+## 五、PR 提交与文档分工
+
+### 提交流程建议
+1. 从最新 `master` 拉出独立功能或修复分支（如 `feat/...`、`fix/...`、`docs/...`）。
+2. 提交信息保持简洁清晰（推荐 Conventional Commits 风格，如 `feat:`、`fix:`、`test:`、`ci:`、`docs:`），一个 PR 尽量聚焦一个明确主题。
+3. PR 描述中请说明：**改动背景与方案**、**本地已运行的验证命令与结果**、**涉及硬件或 UI 时附关键日志/截图**。
+
+### 文档放在哪里（重要）
+为了避免 [README.md](README.md) 再次膨胀成杂乱的长文，请按以下约定维护文档：
+
+- **[README.md](README.md)**：只保留项目门面信息（定位、核心亮点、预览图、设备一览、下载与导航入口），**不要将单次 Bug 修复记录或长篇操作教程直接堆入 README**。
+- **`docs/` 目录**：与代码强绑定的技术架构、算法说明、CI 测试和发版文档（如 [ARCHITECTURE.md](docs/ARCHITECTURE.md)、[CI.md](docs/CI.md)、[GUIDING_ASSISTANT.md](docs/GUIDING_ASSISTANT.md)、[APP_UPDATES.md](docs/APP_UPDATES.md)），**随代码 PR 同步更新**。
+- **[GitHub Wiki](https://github.com/tifisht/OnStepGuider/wiki)**（正式开源后上线）：面向普通天文用户的操作手册与设备接入教程。如果 PR 改变了用户可见的操作方式，请在 PR 描述中注明需要同步更新的 Wiki 章节，由维护者统一维护。
+- **[app/src/main/assets/release-notes.txt](app/src/main/assets/release-notes.txt)**：面向终端用户的当版更新摘要（打包进 APK 并自动同步到 Release 与应用内更新提示），通常在准备打标签发布前整理，详见 [填写本版更新内容](docs/APP_UPDATES.md#填写本版更新内容)。
+
+---
+
+## 六、延伸阅读
+
+- [项目架构、驱动细节与 OnStep 指令速查](docs/ARCHITECTURE.md)
+- [从一次提交学会看 CI（本地验证与 GUI 自动化）](docs/CI.md)
+- [导星助手 PHD2 对照与回归测试](docs/GUIDING_ASSISTANT.md)
+- [离线双镜观测仿真说明](simulator/README.md)
+- [应用更新、CNB 分发与发布流程](docs/APP_UPDATES.md)

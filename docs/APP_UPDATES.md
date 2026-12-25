@@ -74,6 +74,30 @@
 4. 匿名核对两份清单。手动演练正式标签，确认新序列取 `max(Gradle 基准, 两个渠道最大代码 + 1)`，不再叠加原 Actions 序号。首次两份为空时是 `1`。按上节正式步骤只发布新正式版，测试版保持空白直至准备好代码大于 `1` 的新测试包。
 5. 旧测试用户按迁移提示备份并自行重装，或等待新序列的代码超过本机。新包会拒绝旧发布序列清单，即使旧包数字更高。手动检查会绕过旧的忽略记录和检查时间。首次已有新安装后，不要将两个渠道切回旧序列。
 
+## GitHub Actions 签名与 CNB 镜像配置
+
+### 发布触发与签名密钥
+
+推送以 `v` 开头的版本标签会触发 [APK 发布工作流](../.github/workflows/release.yml)（例如 `git tag v1.0.0-beta.1 && git push origin v1.0.0-beta.1`），自动在云端运行测试、打包 APK 并创建对应 GitHub Release（`v0.*` 或含连字符的版本自动标记为 **Pre-release**）。详见 [CI 与 CD 怎么分工](CI.md#ci-与-cd-怎么分工)。
+
+如需输出正式签名包，在仓库 **Settings → Secrets and variables → Actions** 中配置以下四个机密变量（未配置时仅构建可侧载的预发布调试签名包，不会上传到 CNB）：
+- `RELEASE_KEYSTORE_BASE64`
+- `RELEASE_KEYSTORE_PASSWORD`
+- `RELEASE_KEY_ALIAS`
+- `RELEASE_KEY_PASSWORD`
+
+### CNB 仓库与令牌权限
+
+| 仓库 | 用途 | GitHub Actions 密钥 | 所需权限 |
+| --- | --- | --- | --- |
+| [app](https://cnb.cool/OnStepGuider/app) | 私有源码，单向同步 GitHub 的 `master` | `CNB_APP_TOKEN` | 代码读写 + 基础信息只读 |
+| [releases](https://cnb.cool/OnStepGuider/releases/-/releases) | 公开正式版 APK 与 SHA-256 | `CNB_RELEASES_TOKEN` | 代码读写 + 版本发布读写 |
+| [beta](https://cnb.cool/OnStepGuider/beta/-/releases) | 公开测试版 APK 与 SHA-256 | `CNB_BETA_TOKEN` | 代码读写 + 版本发布读写 |
+| [api](https://cnb.cool/OnStepGuider/api) | [正式版清单](https://cnb.cool/OnStepGuider/api/-/git/raw/main/app/stable.json) 与 [测试版清单](https://cnb.cool/OnStepGuider/api/-/git/raw/main/app/beta.json) | `CNB_API_TOKEN` | 代码读写 |
+
+- [CNB sync](../.github/workflows/cnb.yml) 在推送到 GitHub `master` 时检查目标仓库的路径和私有状态，仅快进推送该分支。请在 GitHub 开发，避免直接修改 CNB 镜像。需要重试时可在 Actions 手动运行；仅首次建库时勾选 `initialize`（在独立目录中初始化空的公开仓库并跳过已有内容）。
+- 四个 CNB 令牌分别限定到表中对应的单一仓库。轮换时先更新对应的 Actions Secret，验证成功后再撤销旧令牌。
+
 ## 客户端校验与测试
 
 [正式清单](https://cnb.cool/OnStepGuider/api/-/git/raw/main/app/stable.json)和[测试清单](https://cnb.cool/OnStepGuider/api/-/git/raw/main/app/beta.json)使用 `schema=1`，必须与所选渠道一致。客户端限定清单不超过 64 KiB，安装包不超过 512 MiB。APK URL 必须完全符合对应仓库、标签和 `OnStepGuider-v<版本名>.apk`，仅允许一次指向 `https://asset.cnb.cool` 的附件跳转。客户端不携带发布凭据。

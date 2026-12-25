@@ -1,309 +1,184 @@
-# 地平线上（OnStepGuider）
+<div align="center">
 
-> 当前开发版本为 **V1.5.40**，版本号遵循语义化规范 `MAJOR.MINOR.PATCH`。
+<img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="112" alt="地平线上 OnStepGuider Logo" />
 
-> **发版约定**　顶栏显示 `versionName`，正式首发可从较高的测试名称调整为较低的正式名称。同包同签名覆盖安装时，两个渠道共用持续递增的 Android `versionCode`。
-> 本地构建的默认值在 `app/build.gradle.kts`。发布构建从标签读取名称，并根据源码、Actions 序号和两份 CNB 清单分配版本代码。详见[应用更新和首发迁移](docs/APP_UPDATES.md)。
+<h1>地平线上 · OnStepGuider</h1>
 
-面向 **OnStep / OnStepX** 赤道仪与深空天文摄影的原生 Android 一体化控制应用（Kotlin + Jetpack Compose）。
+<p><strong>面向 OnStep / OnStepX 赤道仪与深空天文摄影的原生 Android 一体化控制应用</strong></p>
 
-在手机端整合 **UVC 导星闭环、赤道仪全功能控制、主相机 USB PTP 控制（含自动 B 门超长曝光）与离线互动星图** 四个工作台，摆脱笔记本电脑即可在野外完成寻星、对焦、导星与长时间曝光拍摄。
+<p>
+  在手机端整合自动导星、赤道仪控制、主相机拍摄、离线互动星图、三点极轴与离线双镜仿真，<br/>
+  摆脱笔记本电脑，在野外完成寻星、对轴、导星与长曝光拍摄。
+</p>
+
+<p>
+  <a href="https://github.com/tifisht/OnStepGuider/releases">
+    <img src="https://img.shields.io/badge/Version-V1.5.40-7C6AF6?style=flat-square" alt="Version V1.5.40" />
+  </a>
+  <a href="https://github.com/tifisht/OnStepGuider/actions/workflows/ci.yml">
+    <img src="https://github.com/tifisht/OnStepGuider/actions/workflows/ci.yml/badge.svg?branch=master" alt="Android CI" />
+  </a>
+  <img src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024%20%C2%B7%20arm64--v8a)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 7.0+ arm64-v8a" />
+  <img src="https://img.shields.io/badge/Kotlin%20%C2%B7%20Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin and Jetpack Compose" />
+</p>
+
+<p>
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#核心功能">核心功能</a> ·
+  <a href="#设备支持">设备支持</a> ·
+  <a href="#下载与安装">下载安装</a> ·
+  <a href="https://github.com/tifisht/OnStepGuider/wiki">使用手册 (Wiki)</a> ·
+  <a href="CONTRIBUTING.md">参与开发</a>
+</p>
+
+</div>
+
+---
+
+## 界面预览
+
+<div align="center">
+  <img src="docs/assets/preview-guiding.png" width="92%" alt="导星工作台实时闭环预览" />
+  <br/>
+  <sub>导星工作台：实时 RMS 误差曲线、多星追踪、100×100 星点放大窗、散点图与悬浮方向键</sub>
+</div>
+
+<br/>
+
+| 离线互动星图（Stellarium 引擎 · GOTO 自动居中） | 导星助手（PHD2 指标对齐 · 后台极轴监测） |
+| :---: | :---: |
+| <img src="docs/assets/preview-skychart.png" width="100%" alt="离线互动星图" /> | <img src="docs/assets/preview-guiding-assistant.png" width="100%" alt="导星助手报告" /> |
 
 ---
 
 ## 核心功能
 
-### 工具中心
-
-点顶栏的四格图标打开工具中心。按要做的事选择入口。
-
-| 分组 | 入口 | 用途 |
-| --- | --- | --- |
-| 拍摄准备 | 三点极轴、相机来源、设备档案 | 对准极轴、连接导星相机、切换焦距和像元配置 |
-| 导星检查 | 星点侦测、校准数据、导星助手 | 看星点与校准质量，边导星边估算极轴误差，测量漂移与空程 |
-| 故障排查 | 链路总览、相机诊断、指令监视 | 核对连接与参数、检查出帧、查看赤道仪指令收发 |
-
-- 「使用引导」按当前设备状态继续。「外观配色」可选择锁定、日出日落或三时段配色。
-- 需要重新校准时，停止导星，在「校准数据」中点「清除校准」并确认。下次开始导星会自动校准。
-- 「导星助手 → 极轴监测」默认随导星采集，无需停止拍摄。连续 2 分钟、至少 20 帧后显示当前方向的极轴误差投影和可信度。单方向漂移小也可能失准，调节前请用三点对极轴复核。
-- 「主动测量」在正式拍摄前使用，采样时暂停导星修正。推荐 2–10 分钟。追加空程测试会移动赤纬轴。仅双轴有高精度位置反馈的设备才需打开「双轴高精度编码器」。
-- 「测量报告」按设备保留三份记录。助手根据 PHD2 的视宁度估算给出两轴最小移动量、曝光或采样间隔、像素合并和赤纬算法建议。可分别应用最小移动量、可靠的空程补偿和低通2设置。演示记录单独保存，仅供查看。详见[导星助手说明与测试](docs/GUIDING_ASSISTANT.md)。
-
-### 取景与快捷操作
-
-- **一键连接导星相机（V1.3.2）**：「工具 → 相机来源」顶部的「一键连接相机」按钮自动完成「扫描 → 选通道 → 打开 → 等待真实出画面」。普通 OTG / UVC 相机优先走**系统 Camera2 外部相机通道**——只要一次「相机」权限、不需要 USB 授权框（和那些能直接出画面的 OTG 相机 App 一样）；系统没把它注册成外部相机时才降级到「USB 授权 + AUSBC」，普通用户无需再在识别策略 / 授权 / UVC 打开 / 手动识别之间反复尝试；繁琐选项收进「高级」折叠。本次同时修复了「显示已连接却不出画面」的问题：连接状态改为以真实出帧为准（AUSBC 的 `isCameraOpened()` 会在未出帧时误报），授权后等待真实出帧，超时后有限回退，并给出诊断指引。
-- **导星**可以点击或拖动曲线旁的把手，在完整面板、误差曲线和收起之间切换。收起后，从右侧靠内的画面向左划即可拉出，屏幕最边缘留给系统返回。小屏点方向键入口会先收起曲线。
-- **丢星后**可以等原主星回来，也可以直接点另一颗星或按「自动选星」。软件会用下一帧确认新星，以它的当前位置恢复导星，保留校准。点空或选星失败时会继续找原主星。若已达到设置的丢星停止帧数，请重新开始导星。
-- **单反**点取景空白处或「净屏」收起参数，点「参数」或再次点空白恢复。右划收起，靠右向内左划展开，短划切换一档，长划直达。中间档可调快门与 ISO。净屏仍可按快门、停止拍摄和取消定时。
-- **星图**点天体查看详情，点空白清除选中并收起坐标栏，再点空白恢复。拖动和双指缩放不会切换净屏。
-- **STOP** 沿用赤道仪的 `:Q#` 命令，针对 GOTO 和导星脉冲。恒星跟踪、导星任务和相机曝光各有独立的停止操作。
-
-### 1. 导星（Autoguiding）
-- **多品牌导星相机驱动**：
-  - **ZWO 振旺**（ASI120MM / 220MM / 290MM / 174MM / 178 / 585 等，官方 Android SDK，支持真实硬件曝光、增益、Binning）
-  - **Player One 玩家一号**（Ceres-M / Mars-M / Sedna-M / Xena-M 等，官方 AAR SDK，独立 SONAME `libusb-1.0-po.so`）
-  - **ToupTek 图谱及贴牌生态**（GPM462M/C、GPM585M、RisingCam、Altair、Ogma、欧尼等，官方 `libtoupcam.so` + 轻量 C++ JNI）
-    - 校准和导星修正期间持续预览，等架台稳定后再用完整曝光测量星点。若取帧持续超时或 SDK 连续报错，同一次中断最多尝试恢复采集两次。若提示已断开或恢复失败，请检查 USB 连接和供电，重新连接后选星。
-  - **QHY5-II、QHY5L-II-M / C（实验性，待实机验证）**。USB OTG 直连，支持硬件曝光、增益、软件 Bin 1/2/4 和彩色转灰度。在「工具 → 相机来源」选择「一键连接相机」。冷启动会向相机 RAM 加载临时固件，设备从 `1618:0920` 变为 `1618:0921` 后可能再次申请授权。请等到预览出图再选星。如果连接失败，请保留「高级 → 复制诊断」中的 USB 编号、传感器型号与报错。暂未接入 QHY5III、同编号的其他传感器和相机 ST-4 输出。固件与时序表见 [来源说明](app/src/main/assets/qhy/NOTICE.txt)。
-  - **通用 UVC 与手机 Camera2**（SVBONY SV105 / SV205、免驱 USB 摄像头及手机自带相机）
-  - 插上 USB 自动按 VID/PID 精准分流（隔离单反 PTP、赤道仪串口、AM5 串口、电调焦）；
-- **星点检测与多星追踪**：背景直方图噪声估计 + 亚像素加权质心、多星追踪（`MultiStarTracker`）、跟丢自动重捕；
-- **PHD2 算法移植**：内置 Hysteresis、ResistSwitch、Lowpass / Lowpass2、ZFilter、PPEC 等导星算法，以及基于焦距 / 像元 / Binning 的物理角秒换算、2×2 校准矩阵与 Dec 空程补偿；
-- **实时监控**：误差曲线、散点图、星点剖面 / HFD 监控与内置 `GuideServer` 服务；
-- **使用引导**可从导星页未连接时的按钮或「工具中心 → 使用引导」打开。它会根据相机画面、赤道仪连接和选星状态提示下一步。没有设备时可用演示模式练习，正式导星需要手动开始。
-- **切页保活**：切换至赤道仪、单反或星图页面时，导星预览与导星闭环持续在后台原地运行不中断。
-
-#### UVC 导星降噪
-
-在导星画面左下角点 **降噪**，也可以在接相机前预设。设置用于 USB 直连 UVC 和 Android Camera2 识别为外置的相机。天文相机原厂 SDK、手机内置相机、单反和演示画面沿用原流程。
-
-- **多帧平均** 默认最多 4 帧，可选单帧或最多 8 帧。在 100–250 ms 出帧窗口内抽取亮度数据并包含最新一帧。低帧率时按实际收到的帧数处理，不等满额。导星页的「间隔」控制取帧节奏，不会延长 UVC 的硬件曝光。脉冲、切换相机或分辨率后重新取样。
-- **剔除热像素** 默认开启，只处理周围亮度平坦的孤立亮点。**3 × 3 中值滤波** 默认关闭，开启后对整个画面内部取邻域中值，可能削弱小星点。拍暗场时自动绕过降噪，保留原始亮度。导星时先平均，再扣除匹配的暗场，最后处理孤立噪点或做中值滤波。
-- **预览亮度** 可选原始亮度、约 2 倍增强或自动拉伸。只改变显示，校准和导星继续使用同一份处理后的亮度数据。调整降噪前请停止校准和导星，预览亮度可随时调整。
-- 建议先在「暗场」确认参数匹配，自动选取未饱和恒星，观察主星 SNR、星点位置和丢星情况。若星点消失，先关闭中值滤波，再对比单帧和关闭热像素剔除后的表现。
-
-### 2. 赤道仪控制（OnStep / OnStepX）
-- **四种通信链路**：
-  | 方式 | 协议 / 实现 | 默认参数 | 说明 |
-  | --- | --- | --- | --- |
-  | WiFi | TCP 直连 | `192.168.0.1:9999` | 支持赤道仪 AP 热点或局域网 STA 模式 |
-  | USB 串口 | OTG 串口 | `9600, 8N1`（可调） | 支持 CH340 / CP210x / FTDI / CDC-ACM（ESP32 等） |
-  | 蓝牙 SPP | 经典蓝牙串口 | SPP UUID `00001101-…` | 适配 HC-05 / HC-06 / ESP32 经典蓝牙 |
-  | 蓝牙 BLE | GATT 透传 | 自动匹配 NUS / 可写特征 | 适配 HM-10 / nRF / ESP32 BLE |
-- **完整控制中心**：手机对时、N 星对齐、Home / 停泊、恒星/月球/太阳/King 跟踪与微调、3×3 方向手控、调焦器与旋转器控制、B1900 / B1950 / J2000 / JNow 历元坐标转换与 Goto / Sync、多站点与限位配置；
-- **轮询互斥保护**：仅当前可见页面执行 `:GU#` 状态轮询，避免多页面并发争抢同一串口/蓝牙互斥锁。
-
-### 3. 单反 / 微单相机控制（USB OTG PTP）
-
-#### 望远镜拍摄与对焦
-
-- 连接天文望远镜时，在「单反」页调节快门和 ISO。横屏和竖屏均不提供光圈调节。
-- 「单反 → 对焦」（左侧对焦框图标）可单独使用 OnStep 电调焦。先在「赤道仪」连接已配置调焦器的 OnStep 控制器，回到对焦面板按住「− / +」移动，松手请求停止，每次最多按住 3 秒。可点「刷新」读取位置，或点「停止调焦」。这个入口不需要相机支持 AF，也不直接驱动独立 USB 电调焦器。
-- 望远镜手动调焦时开启实时取景，用 1×、2×、4× 放大中心画面观察焦点。放大仅影响预览。使用电子镜头时点「镜头 AF」向相机发出对焦请求。
-- 电调焦控制已做模拟协议测试，仍需实机验证。分享诊断报告前请遮盖序列号。
-
-#### 索尼 Alpha · USB PC Remote（实验性）
-
-优先适配 **α7 IV（ILCE-7M4 / A7M4）** 和较新的机身。应用按相机返回的能力协商 SDIO 3.0 或 2.0，没有按型号限制连接。协议测试使用模拟数据，实体机兼容性仍待验证。
-
-1. 在相机上退出回放，切换到静态照片、单张拍摄。建议先用 M 档、手动对焦和 1 秒曝光试拍。
-2. 使用支持数据传输的 USB 线连接支持 OTG 的 Android 设备。在相机上选择「遥控拍摄」或「电脑遥控 / PC Remote」。MTP、海量存储和 USB 直播模式无法用于遥控。
-3. 应用按机身能力显示「SD」「手机」「双存」或「待确认」，不会修改机身保存设置。α7 II（ILCE-7M2）等没有保存目的地菜单的机身请选择 [USB 连接 → 电脑遥控](https://helpguide.sony.net/ilc/1450/v1/zh-cn/contents/TP0000244413.html)。首次建议单张 JPEG 试拍，确认手机收到照片后再拍摄重要内容。Android 10 及以上保存到 `Download/OnStepGuider`，更早版本使用应用专属 DCIM/单反照片目录。等待接收完成再拔线，手机接收模式不保证机身也有副本。
-4. 打开应用「单反」页，点连接图标并允许 USB 访问。确认型号、快门与 ISO 后开启取景，试拍并按应用显示的保存位置检查照片。取景、对焦、参数写入和 B 门取决于机身及当前拍摄模式。部分旧机需在机身调节参数后刷新。
-5. 如果连接失败，关闭其他占用相机的应用，重新插拔并确认 USB 模式。可在「诊断」查看型号、固件、握手和属性读取结果。分享报告前请遮盖序列号。
-
-参见索尼 α7 IV 的[遥控拍摄连接说明](https://helpguide.sony.net/ilc/2110/v1/zh-cn/contents/TP1000656546.html)和[遥控拍摄设置](https://helpguide.sony.net/ilc/2110/v1/zh-cn/contents/TP1000659904.html)。
-
-#### 尼康与标准 PTP
-- 面向 **尼康单反（如 D610）** 及标准 PTP 机身的原生 Android USB Host 驱动（`PtpCameraLink`）；
-- 支持快门和 ISO 调节、电量读取、LiveView 实时取景、最新照片预览与下载到手机；
-- **深空自动 B 门（Bulb）超长曝光**：
-  - 超过机身常规快门上限（30s）时自动切换至 **Bulb（`0xFFFFFFFF`）** 模式，支持单张最长 **3600s**（内置 `60s / 120s / 180s / 300s` 快捷挡位及自定义输入）；
-  - 通过 `0x9207` 开启快门、单调时钟精准计时并定时轮询 `0x90C7` 保活，到期或手动中止时强制发送 `0x920C TerminateCapture` 安全关闭快门并等待写卡就绪；
-- 支持 24 小时制定时启动与连续间隔拍摄，切页时 PTP 会话与拍摄任务全程保活。
-
-#### 尼康 D5100：FReLIT 1.3.0 原生 14 位 RAW14（V1.5.29）
-- 融合 [Cubeastron/FReLIT-D5100-Main](https://github.com/Cubeastron/FReLIT-D5100-Main) v1.3.0 的 Android OTG 驱动（底层协议基于 [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS)，许可 **PolyForm Noncommercial 1.0.0**，仅限非商业用途；声明见 `app/src/main/assets/licenses/THIRD_PARTY_FRELIT.txt`）。
-- **仅支持尼康 D5100**（`VID 04B0 / PID 0429`，机身固件 **v1.01b**，模式拨盘置于 **M**）。D610、D850 等其它机身不兼容，继续走原有 PTP 路径。插上 D5100 后在「单反」页连接：应用自动尝试 FReLIT；若固件/接口不匹配，会记录原因并**自动回退普通 PTP 驱动**。
-- 驱动会临时进入 PTP 服务模式，在相机 RAM 内运行配套 FR80 程序（1792 字节负载，SHA-256/CRC32 与上游构建一致），把 IMX071 切到原生 14 位 MODE 0，输出 **4928×3264 RGGB14** 全幅原始帧（小端 16 位右对齐，32,169,984 字节/帧）。断开时由原生层执行 CMD_CLEANUP 并恢复 Live View、快门、存储介质与电脑控制设置；请在应用内断开并等待提示后再拔线。
-- **拍摄**：点红色快门，直接按设定的曝光时长曝光并读取整幅 RAW14；快门范围 **232 µs – 3600 s**（原生定时，无需 B 门二次触发），长曝光期间显示进度并可随时点快门取消（机身约 0.5–0.8 s 回到空闲并丢弃该帧）。`ISO` 输入框在 FReLIT 模式下表示 **增益 0–300**（默认 100）。
-- **出片**：每次拍摄自动保存到手机「单反照片」目录：
-  - `.jpg`：由 14 位 RAW 自动色阶（99.5 分位白点 + 灰世界白平衡 + 2.2 gamma）双线性去马赛克得到全幅 JPEG（内存不足时回退 2×2 超像素半幅）；
-  - `.fits`：16 位 FITS（`BZERO=32768`、`BAYERPAT='RGGB    '`、`EXPTIME/GAIN`），行序按 FITS 惯例底向上，可直接用 Siril / PixInsight / ASTAP 处理。
-- **实时预览**：取景按钮连续以 0.1 s 曝光读取全幅并降采样显示；受 USB 2.0 带宽限制约 1 帧/1–2 秒，仅用于构图对焦确认（不替代导星相机取景）。FReLIT 驱动占用整台相机，三点极轴页的机身测光仍走普通 PTP，FReLIT 模式下请勿同时使用；对焦马达控制在该模式下暂不可用。
-- **连接方式切换（V1.5.30）**：D5100 默认连接走 FReLIT RAW14；三点极轴的「单反 · 拍照回传」依赖普通 PTP 单反会话，需在「单反」页 → 设备 → **尼康 D5100 连接方式** 选「普通 PTP」，断开并重连 D5100 后再重新进入三点极轴。极轴页检测到 FReLIT 占用时会直接提示该操作。
-- **源码与构建**：上游驱动 C++ 源码与固件生成脚本归档于 `third_party/frelit/`；`tools/gen_frelit_native.py` 按上游 `android/build.py` 同一套变换生成 `app/src/main/cpp/frelit/`（Rust 像素/快门函数逐行移植为 C++ `frelit_pixels.cpp` 并保留原始测试向量语义），由 CMake 编译为 `libfrelit_d5100.so`（arm64-v8a）。驱动内所有 USB 调用在单一后台线程串行执行，空闲每 4 秒心跳。
-
-### 4. 离线互动星图（Sky Chart）
-- 内置星表、星座连线、深空天体（DSO）与太阳系天体位置计算；
-- 支持手势缩放/平移、罗盘指向（切页自动停用传感器省电）、目标搜索与一键发送 GOTO / Sync 到赤道仪。
-- **GOTO 后自动解析居中（V1.5.34，默认开启，可在星图设置里关闭）**：选好天体点 GOTO 后，赤道仪转到位并停稳等待 1.2 秒，用**单反主相机**拍一张 2 秒 JPEG，由内置星表解析出画面中心实际指向，与目标比较后**自动**修正 GOTO 指令并重转，最多 4 次（含首次，不需要用户再次确认或手动控制望远镜），偏差 ≤ 40″ 视为居中（结果用 Toast 提示实测偏差）；运行中随时可按全局 `■ STOP` 中止。太阳目标不自动居中；单反未连接、正忙或被 FReLIT 独占时自动退回普通 GOTO 并提示原因。单反需走普通 PTP，焦距/像元尺寸/binning 沿用三点极轴页「单反」的参数（未保存时用「单反」页设置）。**安全边界（V1.5.37）**：只有 `:D` 有效回报静止或连续两次确认停稳才拍照，转动状态连续无应答会中止并请求停止（提示「无法确认赤道仪已停稳」）；解析中心与指令指向相差超过 15° 视为误配/指向异常，绝不据此发送修正 GOTO；切换页面、退到后台或关闭星图会立即中止自动居中并停 GOTO；单次 GOTO 最长等待 5 分钟。
-
-### 5. 天文野外交互设计
-- **单窗口四页横向切换**：竖屏底部常驻 Dock（支持轻扫切页）+ 横屏双栏自适应布局；
-- **218° 深蓝极光主题 + 夜间红光滤镜**：全局一键红光护眼，保护暗适应视力；
-- 顶栏常驻连接状态、追踪/锁定胶囊与急停 `■ STOP`（`:Q#`）。
+- **自动导星（Autoguiding）**：移植 PHD2 核心导星算法（Hysteresis、ResistSwitch、Lowpass / Lowpass2、ZFilter、PPEC）与检星指标；支持多星追踪、8/12 位按相机隔离暗场、UVC 多帧降噪、丢星手动/自动重选、内置 PHD2 兼容 JSON-RPC 服务（`GuideServer`），切换工作台时后台原地持续运行。
+- **赤道仪控制（OnStep / OnStepX）**：支持 WiFi TCP、USB 串口、经典蓝牙 SPP 与 BLE 四种链路；提供手机对时、N 星对齐、Home / 停泊、多速率跟踪、限位告警锁定、调焦器与旋转器控制，以及 B1900 / B1950 / J2000 / JNow 历元转换。
+- **主相机拍摄（USB OTG）**：支持尼康标准 PTP 与自动 B 门超长曝光（最长 3600s）、尼康 D5100 原生 14 位 FReLIT RAW14（直出 `.fits` + `.jpg`）、索尼 Alpha USB PC Remote（实验性）；支持 24 小时定时、间隔连拍、OnStep 电调焦联动与手机相册直览。
+- **离线互动星图（Sky Chart）**：基于 Stellarium Web Engine 离线渲染星表、星座与深空影像；支持罗盘指向、多编号搜索与 GOTO 后单反拍照自动解析居中。
+- **三点极轴对准（TPPA）与观测工具**：无需看见北极星，支持导星相机或单反/微单，内置星表与 ASTAP 均支持首点全天盲解；配套 PHD2 导星助手、后台极轴监测及离线双镜观测仿真（手机端与桌面端共用同一模型）。
+- **天文野外交互**：单窗口四页横向切换与横竖屏自适应布局；支持锁定、日出日落及三时段自动配色，提供一键全局夜间红光护眼滤镜与常驻 `:Q#` 急停按钮。
 
 ---
 
-### 6. 三点极轴对准（TPPA）
+## 设备支持
 
-在 **工具中心 → 三点极轴** 打开。进入本页时，导星页的 UVC 相机保持连接和出帧（极轴页以全屏覆盖层叠在主界面上，不重建相机会话），因此极轴页能直接显示导星相机画面，返回导星页也不会再次弹出分辨率窗口；切到后台再回来会回到导星页并重新连接相机。流程参考 [N.I.N.A. 三点极轴插件](https://github.com/isbeorn/nina.plugin.polaralignment/blob/master/PolarAlignment/FAQ.md) 和 [IndigoObservatory Android 采样流程](https://github.com/Indigo2233/IndigoObservatory/blob/main/docs/POLAR_ALIGNMENT_DIAGNOSTICS.md)。不需要看见北极星。
+> 各类相机的 USB 模式设置、驱动分流、UVC 降噪与供电提示将在正式开源后随 [使用手册 (GitHub Wiki)](https://github.com/tifisht/OnStepGuider/wiki) 一并上线。
 
-1. 停止导星和拍摄计划，先粗调极轴、对焦并校准手机时间。选高度超过 15°、远离正东正西及天顶的星区。检查转轴全程的线缆、限位、翻转和碰撞风险。
-2. 选择 **导星相机** 或 **单反 / 微单**。按实际光路填写焦距和像元尺寸。内置星表和 ASTAP 均支持首点全天盲解（对齐 NINA TPPA，不依赖赤道仪当前读数）：起点坐标未知、未校准或回报 +90° 占位值时，第 1 点直接由画面星图确定真实指向，再进入后续转轴与解析。视场内至少需要 4 颗可匹配的星，星少时可换天区、手工填写近似起点，或使用更深的星表。
-3. **自动转轴** 会开启恒星速跟踪，从当前视场采第 1 点，再让 OnStep 沿赤经轴同向转两次。默认每次 15°，可选 5°–40°。这与原版 NINA TPPA 一致：测量与调整期间始终保持恒星速跟踪、不会停止跟踪（NINA 仅在流程结束时按「Stop Tracking when done」选项关闭跟踪，本应用结束后保留跟踪）。**手动采点** 需自行保持跟踪和赤纬不变，按提示转动赤经轴并确认停稳。没有架台读数时填写站点经纬度（东经为正）。起点赤经、赤纬（度）填近似值为可选，留空则首点自动全天盲解。
-4. 自动转轴后，应用先确认停轴和恒星跟踪，再核对实际位移。每次曝光前检查连续 3 秒的坐标稳定性。架台仍在减速时会继续复查，状态异常时停止测量。若三点间架台报告的赤纬变化偏大，请检查赤纬轴是否锁紧。
-5. 附近匹配失败时，应用会优先用同一张照片尝试全天盲解。取图失败或重试仍未解出时，保持当前指向，点 **原位重拍**。已完成至少一点、位置已确认且仍留在本页时，停止后可按提示续测。若转动中断或位置无法核实，请检查架台后重新测量。
-6. 三点完成后保持跟踪，只微调高度和方位螺丝。单反拍照回传默认 **测完按需刷新**，调节后点 **刷新一次**。导星相机和实时取景默认 **测完连续微调**，连续两帧进入容差时停止刷新，容差设为 0 可持续刷新。两种方式均可在测量前切换。若视场不适合校正或误差过大，请换天区或粗调后重测。
-7. 点击 **STOP** 或离开页面可中止流程。退出页面后需重新测量。自动模式结束后保留恒星速跟踪。若连接中断或无法确认停轴，请直接在架台上停机。可先在连接页开启演示模式练习。
+| 类别 | 支持范围 | 说明 |
+| --- | --- | --- |
+| **导星相机** | ZWO 振旺 · Player One 玩家一号 · ToupTek 图谱及贴牌生态 · QHY5-II / 5L-II（实验性） · 通用 UVC / Camera2 | 一键扫描分流；图谱单色支持 8/12bit 采集与高位暗场；UVC 支持多帧降噪与格式选择 |
+| **主相机（OTG）** | 尼康标准 PTP（如 D610） · 尼康 D5100（FReLIT RAW14 / 普通 PTP） · 索尼 Alpha PC Remote（实验性） | 尼康超 30s 自动切 B 门；D5100 原生 14 位输出 FITS/JPEG；切页保活不中断拍摄 |
+| **赤道仪链路** | WiFi TCP · USB OTG 串口（CH340 / CP210x / FTDI / CDC-ACM） · 经典蓝牙 SPP · 蓝牙 BLE | 兼容 OnStep / OnStepX LX200 协议；支持单反页联动 OnStep 电调焦 |
 
-> V1.5.30：单反/微单相机画面底部改为显示取帧时间（时:分:秒）；此前该处把内部帧标识（曝光开始毫秒时间）显示成了「帧序号」。
-> **V1.5.38** 新增导星期间的后台极轴监测，显示误差投影与可信度，观测跨度足够时估算总偏差。导星助手支持实时漂移统计、可选赤纬空程测试、历史报告和逐项应用参数建议。丢星后可直接点选或自动选择新星，保留原星自动回捕能力。
-> V1.5.40：单反专业取景横屏右下角新增手机照片文件夹快捷入口——存储目标为「手机」时，快门按钮与最新照片缩略图之间显示文件夹按钮，点击即可打开手机照片保存目录（PTP / FReLIT 为应用 `DCIM/单反照片`，索尼 Android 10+ 为公共 `Download/OnStepGuider`），以缩略图网格浏览、点开看大图，并支持复制文件夹路径；目录为空时给出保存位置提示。
-> V1.5.37：加固星图「GOTO 后自动解析居中」的无人值守流程（虚拟赤道仪 + 单反时序仿真暴露的问题）——① 转动中 `:D` 连续无应答/作答中断时，旧逻辑按宽限期当作「已到位」直接开始 2 秒曝光，可能拍到拖线或在赤道仪仍转动时发下一次 GOTO；现在无有效应答不算静止，连续 6 秒无应答即判「无法确认赤道仪已停稳」，立即请求 `:Q` 停止并提示检查连接与架台（单次 GOTO 最长等待由 3 分钟放宽到 5 分钟，覆盖中天翻转等长行程）。② 解析结果与本次指令指向相差超过 15°（盲解误配 / 赤道仪指向异常）时不再按偏差反推修正 GOTO（旧逻辑可能发出几十度的意外转动），改为中止并说明原因。③ 自动居中期间切换页面、退到后台或关闭星图，立即取消闭环并发送 `:Q` 停 GOTO，避免后台继续驱动赤道仪。④ 普通 GOTO 转动期间禁止再次点击 GOTO（此前会被固件以「正在移动/正在执行其它 GOTO」拒绝）。
-> V1.5.36：① 检星 SNR / HFD 严格对齐 PHD2 `star.cpp`：修正 SNR 分母应使用背景环像素数 `nbg`（此前误用光圈内像素数 `n`）；阈值按 PHD2 取整 `(unsigned short)(mean_bg + 3σ + 0.5)`；假星判据使用整数平滑峰值；饱和判断区分 8bit（1/191）与 ≥12bit（32/65535）；背景环窗口按 PHD2 直接裁到图像边界。新增 8bit / 12bit 两条通路的 PHD2 公式独立复算测试。② 图谱（ToupTek）单色导星相机新增 8bit / 12bit 采集选择（曝光/增益对话框内）：识别并显示相机型号、SDK 原始位深；12bit 走 Grey16 宽帧（ToupTek 12bit 左对齐于 16 位，满阱 65520），检星器直接按 16 位域计算阈值/质心/HFD/SNR，不再被 8bit 量化削平；切换位深自动重连相机，彩色相机或不支持时自动回退 8bit 并提示。
-> V1.5.35：修复「亮星选不上」——图谱等 8 位导星相机里，亮星核心被削平成一片 255 的饱和平台：平台像素在检星候选里成百上千个并列，之前只取前 160 个候选送进单星测量，一颗大亮星就能把名额占满（平台 >160 像素时整帧一颗星都检不出）；同时单星测量的背景环落在平台上（均值 255、σ=0 → 质量为 0），所以自动选星无亮星可选、手动点亮星只提示「几乎只有背景噪声」。现在候选先按距离做非极大值抑制，饱和像素按「饱和平台」整体找中心（平台外取背景环，被污染时用整帧背景兜底）再算质心/HFD/SNR；饱和亮星的 HFD 上限单独放宽（避免亮星被当坏星过滤、锁上后导星每帧丢星）。另：相机画面自动白点的 99.5% 分位统计排除饱和像素，避免大亮星饱和平台在 0.5% 上下波动时整帧显示忽亮忽暗（变暗、对比度变高）。
-> V1.5.34：① 修复图谱（ToupTek）导星相机画面隔几秒突然变暗、对比度变高的现象——根因是相机/SDK 的自动黑电平调整（`BLACKLEVEL_AUTOADJUST` 按光学暗区 OB 电平周期性重设基线）等自动亮度功能在长曝光下漂移，现在 JNI 打开相机与每次开始拉流前都显式关闭自动黑电平调整、传感器输出归零、连续自动白平衡、触发模式自动曝光，并把读回值写入管线日志；导星取帧时记录均值/中位/99%/最大亮度，发生 ≥25% 突变时写入 App 日志便于现场确认。② 星图 GOTO 新增「GOTO 后自动解析居中」：单反主相机拍照 + 星表解析闭环修正指向，可在星图设置中关闭。
-> V1.5.33：修复选星与并发小问题——自动选星/取帧检星前补齐 SNR/HFD 参数同步（此前参数页改过门槛后，自动选星仍按检测器旧门槛过滤）；手动点星实测、自动选星改为带“代次”校验，点星后立刻开始导星/校准、再次点别处或断线清空时，迟到的实测结果不再覆盖锁定点；图谱启动日志补全管线/取帧方式/曝光/增益/binning/相机增益范围，并在首帧记录亮度分布（中位/99%/最大），便于排查低增益短曝光“没星”。
-> V1.5.32：修复图谱（ToupTek）导星相机三个问题——① 画面每隔几秒闪黑：关闭 SDK 默认的 LINEAR/CURVE 预览色调映射（亮星核心被压平扩散，被判饱和后自动选星/点选落空），binning 从饱和相加改为 0x80 均值合并；新增软件触发单帧取帧模式（连续视频模式会随机卡死并需 Stop/Start 重启），取不到帧先原地重触发、再重启流、最后自动回退连续模式；NOFRAME/NOPACKET 超时事件不再当成流错误（长曝光误报会重启流导致黑屏）；恢复后过滤明显发黑的残帧。
-> V1.5.31：修复内置观测仿真暴露的星表解析问题——过曝饱和星不再从匹配中剔除（M45 默认 360mm/6s 等亮星野曾因 8/12 颗饱和只剩 4 颗暗星而盲解失败）；三角形种子改为 18→40→60 颗逐级放宽且候选星扩到 160 颗（600mm 窄视场仅 6 颗暗星时曾匹配 0 颗）；盲解要求至少 5 颗（或 60%）匹配，拒绝 4/6 类误配。
+---
 
-#### 使用单反或微单校准
+## 下载与安装
 
-选择 **单反 / 微单**。未连接时点 **前往主相机连接单反**，用 USB 连接机身后，从工具中心重新打开三点极轴。使用主镜焦距和机身像元尺寸，单反参数与导星相机分开保存。
+- **GitHub Releases**：前往 [Releases 页面](https://github.com/tifisht/OnStepGuider/releases) 下载最新正式版或预发布 APK（仅支持 `arm64-v8a`，Android 7.0+）。
+- **国内镜像（CNB）**：[正式版发布页](https://cnb.cool/OnStepGuider/releases/-/releases) · [测试版发布页](https://cnb.cool/OnStepGuider/beta/-/releases)
+- **应用内更新**：安装后可在 **工具中心 → 应用更新**（或点击首页版本号）切换正式版 / 测试版通道，检查更新并离线回看本版说明。详见 [应用更新与首发迁移](docs/APP_UPDATES.md)。
 
-- **拍照回传** 适合暗星较多的天区。在机身选择全尺寸 JPEG，按实际设置填写曝光和合并倍率。测量时会暂停机身取景，每个采样点及微调刷新时都要重新拍照。应用自动通过 USB 读取本次新照片，无需单独开启回传。取图失败后可保持指向原位重拍。
-  - [尼康 D5100](https://download.nikonimglib.com/archive2/HP6u700oHFx902StEFU60H4nPV10/D5100_NT%28Sc%2906.pdf#page=69) 按 **MENU → 拍摄菜单 → 图像品质 → JPEG 精细**，同一菜单下选 **图像尺寸 → 大（L，4928 × 3264）**。建议先用单独的 JPEG 测试。等待机身写入或传输期间，应用会重复查询照片，无需再次按快门。
-  - 索尼机身需将电脑遥控的保存目的地设为包含电脑的选项，并确保传输格式包含 JPEG。
-- **实时取景** 适合机身支持 USB 实时取景、画面中能看到足够星点的情况。点 **开启取景**，关闭机身数码变焦，填写取景范围对应的原图宽度。例如全幅取景对应 6000 × 4000 像素时填 6000。曝光由机身控制，应用使用每次停稳后新读取的取景画面，不触发拍照。若取景存在裁切、黑边或暗星不足，建议改用拍照回传。
+> 多台 USB 设备同时接入手机时，建议使用**带独立供电的 OTG Hub**；也可通过 WiFi / 蓝牙连接赤道仪，将 USB 口留给相机。
 
-测量期间使用同一机身和画面来源，断连或无新画面时不会自动改用导星相机。演示模式仍使用合成星场。
+---
 
-尼康单反（D610 等）取图说明：拍照回传优先让机身把照片存入 SDRAM 并立即取回，取走后自动释放该 SDRAM 图像（对齐 libgphoto2 流程），避免残留图像阻塞实时取景或下一次拍摄；若机身拒绝 SDRAM 拍摄会自动回退为存卡拍摄，再从卡上取回新文件。拍摄忙（DeviceBusy/InvalidStatus）时会短重试。若仍取不到图，可在主相机页打开「诊断」，报告中的「最近取图」会列出拍摄返回码、事件句柄、对象信息、下载结果与 SDRAM 释放情况。
+## 文档导航
 
-#### ASTAP 解析与星库管理
+### 用户手册（GitHub Wiki · 开源后上线）
 
-支持 Android 8.0 及以上 ARM64 环境。APK 内含[官方 ASTAP Android CLI](https://sourceforge.net/projects/astap-program/files/android/)（Han Kleijn，MPL 2.0），源码见 [han-k59/astap](https://github.com/han-k59/astap)。引擎和 CSV 亮星表随包提供，ASTAP 分区星库单独安装。
+> 仓库目前尚未公开发布，完整用户手册将在正式开源后同步上线至 GitHub Wiki。
 
-进入 **工具中心 → 三点极轴 → 管理星库**（也可点右上角云图标）。输入实际拍摄图像的像素高度，结合焦距、传感器像元尺寸和拍摄 Bin 查看推荐。使用缩图回传时，请按原始拍摄尺寸估算。实际解析会计入应用内部的缩放。
+| 指南 | 内容 |
+| --- | --- |
+| [Wiki 首页](https://github.com/tifisht/OnStepGuider/wiki) | 使用手册总览与观测入门路线 |
+| [快速上手与硬件准备](https://github.com/tifisht/OnStepGuider/wiki/Quick-Start-and-Hardware) | 工具中心、手势与净屏、赤道仪四种连接、供电与安全边界 |
+| [导星相机、降噪与暗场](https://github.com/tifisht/OnStepGuider/wiki/Autoguiding-and-Cameras) | 一键连接、各品牌导星相机、UVC 分辨率/降噪、丢星重选与导星助手 |
+| [主相机拍摄与对焦](https://github.com/tifisht/OnStepGuider/wiki/Main-Camera-DSLR) | OnStep 电调焦、索尼 PC Remote、尼康 PTP/B 门、D5100 FReLIT RAW14 |
+| [三点极轴（TPPA）与 ASTAP](https://github.com/tifisht/OnStepGuider/wiki/Three-Point-Polar-Alignment) | 7 步标准对轴流程、单反校准与 ASTAP 星库推荐 |
+| [离线星图与观测仿真](https://github.com/tifisht/OnStepGuider/wiki/Sky-Chart-and-Simulation) | GOTO 自动解析居中、安全边界与双镜仿真入门 |
+| [历史版本变更记录](https://github.com/tifisht/OnStepGuider/wiki/Changelog) | 近期各版本修复细节与演进归档 |
 
-| 星库 | 推荐垂直视场 | 压缩包大小 |
-|---|---|---|
-| D50 | 0.2° 到 0.3° | 901 MB |
-| D20 | 0.3° 到 0.6° | 400 MB |
-| D05 | 0.6° 到 3° | 102 MB |
-| G05 | 3° 到 20° | 102 MB |
-| W08 | 20° 以上 | 327 KB |
+### 开发者与维护文档（仓库内）
 
-推荐表优先考虑下载体积。选中星库后点击 **下载并启用**，中断后可以继续下载。也可以从 [ASTAP 官方目录](https://sourceforge.net/projects/astap-program/files/star_databases/) 获取对应的原始 ZIP，点击 **导入 ZIP**。请勿解压或重新打包。D20、D50 优先尝试[IndigoObservatory镜像](https://github.com/Indigo2233/IndigoObservatory/blob/main/app/src/main/java/com/indigo/mobileobservatory/astrometry/PlateSolveModels.kt)。通过 SHA-256 校验并完成解压后可离线使用。星库和交互星图的数据相互独立。
+| 文档 | 内容 |
+| --- | --- |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 新开发者入门、环境准备、**架构与硬件红线**、PR 提交流程 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 目录与原生层结构、UVC 引擎设计、FReLIT 构建链路、OnStep 指令速查 |
+| [docs/CI.md](docs/CI.md) | `verify.ps1` 本地检查、11 条 GUI 自动化测试与 GitHub Actions 流程 |
+| [docs/GUIDING_ASSISTANT.md](docs/GUIDING_ASSISTANT.md) | 导星助手 PHD2 数值对照、后台极轴监测算法与回归验证 |
+| [simulator/README.md](simulator/README.md) | 离线双镜观测仿真模型、桌面 GUI 与命令行批量回归 |
+| [docs/APP_UPDATES.md](docs/APP_UPDATES.md) | 版本号规则、应用内更新校验、CNB 镜像分发与首发迁移运维 |
 
-- **附近解析** 使用约 8° 搜索半径，适合已知大致指向的架台。
-- **首点全天盲解** 允许在未知起点坐标时测量，仍需正确的视场参数。后续按上一点和转轴角预测位置，使用附近解析。手动模式无需连接架台；自动转轴仍需连接 OnStep 以发送转轴指令，但不再要求赤道仪已校准或指向读数有效。
-- 导星相机和主相机拍摄的三点极轴图像均可用内置亮星表离线解析，同样支持首点全天盲解。页面显示实际加载的星表和星数。解析时先匹配当前视场，匹配不足时逐步扩大搜索范围或转全天搜索。
-- 在 **管理星库 → 使用内置星表** 可随时切回内置亮星表，并保留已下载的自定义 CSV。自定义 CSV 无效时会提示并回退到内置星表。选择 ASTAP 后，解析失败时不会自动切换引擎。演示模式始终使用模拟星场。
+---
 
-设备测试使用 `AstapDeviceTest`。在 ARM64 调试应用的 `cache` 下分别放置官方 W08 和 D05 压缩包，命名为 `astap-test.zip` 和 `astap-d05.zip`，再运行 `:app:connectedDebugAndroidTest`。未提供对应文件时跳过该项。测试以应用亮星表生成两组已知中心的合成图像，验证 ZIP 安装、盲解、附近解析和 WCS 投影方向。
+## 参与开发与快速构建
 
-## 离线观测仿真
+欢迎提交 Issue 和 Pull Request！开始改代码前请先阅读 [**CONTRIBUTING.md**](CONTRIBUTING.md) 了解架构约束（如 `targetSdk = 30`、UVC 原地保活与 Lint 基线约定）。
 
-在 **工具中心 → 观测仿真** 查看主镜和导星镜的同步画面。两台相机共用一台虚拟赤道仪，使用项目内置星图。可调整光污染、月光、视宁度、双镜参数和跟踪误差。此入口与真实设备和原演示模式隔离。
+### 环境要求
 
-电脑端可用 JDK 17 运行 `./gradlew :simulator:installDist`，再从 `simulator/build/install/simulator/` 启动 `bin/simulator --gui`。Windows 用户可以双击 `gui.bat`。省略 `--gui` 可批量导出 FITS、预览图和 CSV。手机和电脑共用相同的场景配置。详见[仿真使用与回归测试说明](simulator/README.md)。
+- **JDK 17**（推荐）或 21 · **Python 3.10+** · **Git**
+- **Android SDK**：`compileSdk = 36`，`Build Tools 35.0.0`，`NDK 25.1.8937393`，`CMake 3.22.1`
+- Windows 下请将仓库放在**纯英文路径**（AGP 不支持含中文目录）
 
-## 目录结构
+### 常用验证命令
+
+日常开发推荐使用与 [Android CI](.github/workflows/ci.yml) 一致的统一入口（报告输出至 `build/verify/`）：
+
+```powershell
+# 1. 日常快速验证（App 与仿真 JVM 单测 + Lint + Debug APK + ARM64 原生库校验）
+.\verify.ps1 quick
+
+# 2. 连接专用 Android 模拟器后运行非界面设备测试 / 全量 GUI 流程
+.\verify.ps1 device
+.\verify.ps1 full
+```
+
+macOS / Linux 将 `.\verify.ps1` 替换为 `python3 -B tools/ci/verify.py`；仅构建 Debug APK 或单跑 JVM 单测也可直接执行 `./gradlew assembleDebug testDebugUnitTest :simulator:test`。更多排查与 GUI 流程说明详见 [docs/CI.md](docs/CI.md)。
+
+### 项目结构
 
 ```text
-app/src/main/java/com/beichen/guider/
-├── camera/   UVC（libuvc 串行引擎，V1.5.13 起；V1.5.14 加固；V1.5.15 默认 1080p + 分辨率窗口）、Camera2 相机取流、帧中转与渲染
-├── guide/    星点检测、多星追踪、PHD2 导星算法、校准矩阵、监控视图与 GuideServer
-├── dslr/     FReLIT D5100 RAW14 桥接、RAW 去马赛克/自动色阶与 FITS 输出
-├── link/     WiFi TCP / USB 串口 / 蓝牙 SPP / 蓝牙 BLE 与单反 USB PTP 链路
-├── onstep/   OnStep LX200 协议指令集、历元岁差转换（Epoch）与客户端封装
-├── sky/      离线星表、深空天体/太阳系计算、星图渲染引擎与搜索
-├── ui/       单窗口主舞台（MainActivity）、四大工作台 Fragment 与 Compose 组件/主题
-├── util/     参数持久化、屏幕适配与设备配置
-└── demo/     演示/调试辅助
+OnStepGuider/
+├── app/src/main/java/com/beichen/guider/
+│   ├── camera/    # ZWO / Player One / ToupTek / QHY / UVC / Camera2 取流与帧分发
+│   ├── guide/     # 星点检测、多星追踪、PHD2 导星算法、暗场、导星助手与 GuideServer
+│   ├── dslr/      # 尼康 D5100 FReLIT RAW14 桥接、去马赛克与 FITS 输出
+│   ├── link/      # WiFi TCP / USB 串口 / 蓝牙 SPP / BLE 与单反 USB PTP 链路
+│   ├── onstep/    # OnStep LX200 协议封装与历元岁差转换
+│   ├── polar/     # 三点极轴（TPPA）工作流、内置星表解析与 ASTAP 封装
+│   ├── sim/       # 离线双镜观测仿真核心（与 :simulator 模块共享源码）
+│   ├── sky/       # 离线星图桥接、天体计算与搜索
+│   ├── ui/        # 单窗口主舞台、四大工作台页面与 Jetpack Compose 组件/主题
+│   ├── update/    # 应用内更新策略、清单校验与安装引导
+│   ├── util/      # 持久化配置、设备档案与屏幕适配
+│   └── demo/      # 无设备演示星场与测试桩
+├── app/src/main/cpp/  # ToupTek JNI 桥接与 FReLIT D5100 原生驱动（CMake / arm64-v8a）
+├── simulator/         # 桌面端离线双镜仿真 GUI 与批处理回归工具
+├── docs/              # 架构、CI、导星助手与发布运维文档
+└── tools/             # CI 验证脚本、CNB 发布工具、Stellarium 补丁与 FReLIT 生成脚本
 ```
 
 ---
 
-## 环境要求与构建
+## 开源致谢与许可说明
 
-### 工具链
-- **JDK**: 17 或 21（Kotlin 2.0.21 建议使用 JDK 17 / 21）
-- **Gradle**: 8.13（工程已内置 Gradle Wrapper）
-- **Android SDK / NDK**: `compileSdk = 36`，`minSdk = 24`，`targetSdk = 30`，`NDK 25.1.8937393`，`CMake 3.22.1`
+本项目站在众多优秀开源天文项目的肩膀上，在此致谢：
 
-> **依赖与目标版本说明**：
-> - 工程路径请使用纯英文/数字目录（Windows 下 AGP 不支持含中文路径）。
-> - UVC 相机引擎（V1.5.13 起）：`UvcFragment` 直接驱动 libuvc 的 `USBMonitor` + `UVCCamera`，所有 native 开关/切分辨率/切格式操作都串行在一条专用线程上（替代 AUSBC `CameraClient` 的异步 close/open 重开模型），修复「连接 UVC 即闪退」「改分辨率瞬间闪退」；`libausbc 3.2.3` 仍作为原生库载体保留，其 POM 把 `libuvc` 标为 runtime，需在 `app/build.gradle.kts` 显式声明 `libuvc:3.2.3` 才能编译期可见。
-> - UVC 连接/切换加固（V1.5.14）：预览面改用 `SurfaceView`（surface 销毁前同步停流，避免 native 持有失效窗口）；ui 启动不再重复重建 `UvcFragment`；`getSupportedSizeList()` 前先调 `getSupportedSize()` 拿到描述符尺寸表；切分辨率/格式失败不再自动 destroy+重开；保存的分辨率若在当前格式下不支持会自动回退「自动（≤640×480）」。
-> - **UVC 默认 1920×1080 + 分辨率窗口（V1.5.15）**：首次安装/升级后默认分辨率 1920×1080（旧版「自动 0×0」一次性迁移，校准指纹同步不丢校准）；接入 UVC 相机真正出首帧后自动弹出「UVC 相机分辨率」窗口（每次连接弹一次），列出相机支持的各档（高→低）并可直接切换分辨率与传输格式，选中立即生效；画面左下角「分辨率」胶囊仍可随时再次打开。该窗口仅在接入 UVC 相机时存在/弹出，系统相机、天文 SDK 与演示模式不可用；相机不支持 1920×1080 时仍会自动回退到自动档。
-> - **UVC 切换与恢复（V1.5.16）**：切换分辨率或传输格式时，在同一 USB 授权下串行释放旧预览并新建原生相机实例，连续收到 3 帧完整画面后才保存设置。6 秒内未通过验证会尝试恢复原设置，首次连接时退回自动档。旧版未经验证的自选档会在首次接入时回到自动档。若预览启动时进程异常退出，重连会按 USB 厂商和产品编号避开未完成的档位，保存恢复成功的分辨率和格式，无需清除应用数据。若没有其他档位，可手动点击「一键连接相机」再试。请在停止导星和校准后切换。因 libuvc 3.2.3 预览复制限制，过滤高度非 8 的倍数或宽度为奇数的档位。
-> - **UVC 传输格式可选**：设置 → 光学 → 「UVC 相机画面」或画面左下角分辨率胶囊 →「传输格式」，可选 自动（MJPEG 优先、失败回退 YUYV）/ MJPEG（压缩、省带宽）/ YUYV（未压缩、星点质心更稳），启动识别/旋转时会自动回退到可选格式并提示。
-> - UVC 相机依赖固定在 `AUSBC 3.2.3`（`libausbc` / `libuvc` / `libnative` 同步锁定，避免 JitPack 上 3.3.x 原生模块缺失问题）。
-> - 因 AUSBC 3.2.x 内部 `USBMonitor` 构造 `PendingIntent` 未附带 `FLAG_IMMUTABLE`，`targetSdk` 刻意保持 `30` 以确保 Android 12+ 侧载安装后 UVC 相机正常注册。
-
-### 命令行构建与测试
-
-日常开发建议使用和 GitHub Actions 相同的入口。Windows 在项目根目录运行 `.\verify.ps1 quick`，macOS / Linux 运行 `python3 -B tools/ci/verify.py quick`。需要 Python 3.10+、JDK 17 和 Android SDK。检查涵盖 App、仿真模块、Lint、APK 签名和 ARM64 原生库。报告保存在 `build/verify/`。
-
-启动专用 Android 模拟器后，运行 `.\verify.ps1 device` 加测非界面设备用例。要在本地连同首页和 11 条 GUI 流程一起检查，运行 `.\verify.ps1 full`。只想复现选星、校准、导星到停止，可用 `.\verify.ps1 gui --scenario guide`。详见 [CI 入门、GUI 用例与失败排查](docs/CI.md)。
-
-仅构建 Debug APK 和执行 App 单测也可直接使用 Gradle。
-
-```bash
-# macOS / Linux
-./gradlew assembleDebug testDebugUnitTest
-
-# Windows (cmd / PowerShell)
-.\gradlew.bat assembleDebug testDebugUnitTest
-```
-
-构建产物位于：`app/build/outputs/apk/debug/app-debug.apk`
-
-单元测试覆盖 PHD2 导星算法、历元岁差转换、OnStep 协议解析、尼康 PTP / B 门编解码及索尼 PC Remote 模拟事务。
-
-### GitHub Actions 持续集成与发布
-
-[Android CI](.github/workflows/ci.yml) 在 PR、推送到 `master` 或 `ci/**` 分支时运行 `quick --clean`，无需启动模拟器。手动运行时可选 `device` 加测非界面设备用例。首页检查和 GUI 自动化仅在本地运行。CI 只上传验证报告，无需发布密钥，不会创建 Release。
-
-仓库已配置 [release.yml](.github/workflows/release.yml)：每当推送以 `v` 开头的版本标签（例如 `v0.1.0-pre.1`）时，自动在云端运行单元测试、打包 APK 并创建对应 GitHub Release（`v0.*` 或含 `-pre`/`-beta`/`-rc` 的标签自动标记为 **Pre-release**）。
-
-```bash
-git tag v0.1.0-pre.1
-git push origin v0.1.0-pre.1
-```
-
-> 如需在 Release 中输出正式签名包，只需在仓库 **Settings → Secrets and variables → Actions** 中配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_KEYSTORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD` 四个机密变量即可自动切换为正式签名构建；未配置时自动构建可直接侧载安装的预发布 APK。
-
-### CNB 国内镜像与分发
-
-| 仓库 | 用途 | GitHub Actions 密钥 |
-| --- | --- | --- |
-| [app](https://cnb.cool/OnStepGuider/app) | 私有源码，单向同步 GitHub 的 `master` | `CNB_APP_TOKEN` |
-| [releases](https://cnb.cool/OnStepGuider/releases/-/releases) | 公开正式版 APK 与 SHA-256 | `CNB_RELEASES_TOKEN` |
-| [beta](https://cnb.cool/OnStepGuider/beta/-/releases) | 公开测试版 APK 与 SHA-256 | `CNB_BETA_TOKEN` |
-| [api](https://cnb.cool/OnStepGuider/api) | [正式版清单](https://cnb.cool/OnStepGuider/api/-/git/raw/main/app/stable.json) 和 [测试版清单](https://cnb.cool/OnStepGuider/api/-/git/raw/main/app/beta.json) | `CNB_API_TOKEN` |
-
-[CNB sync](.github/workflows/cnb.yml) 在推送到 GitHub `master` 时检查目标仓库的路径和私有状态，仅快进推送这一个分支。请在 GitHub 开发，避免直接修改镜像。需要重试时可在 Actions 中手动运行。仅首次建库时勾选 `initialize`，它会在独立目录中初始化空的公开仓库，跳过已有内容。
-
-四个 CNB 令牌分别限定到表中对应的一个仓库，均需代码读写权限。`app` 另需基础信息只读权限，`releases` 和 `beta` 另需版本发布读写权限。轮换时更新对应的 Actions Secret，验证成功后再撤销旧令牌。
-
-点击 **工具中心 → 应用更新** 或首页版本号，可选择正式版、测试版，设置自动检查和手动检查。检查不会自动下载。确认下载后，校验通过再点安装，由 Android 询问。旧调试包的迁移与备份方法见[首发指南](docs/APP_UPDATES.md)。
-
-**打标签前**，更新 [本版更新说明](app/src/main/assets/release-notes.txt)，每行写一条用户能感知的变化。说明随 APK 打包，自动用于 GitHub Release、CNB 发布页和应用内更新提示。详见[填写说明](docs/APP_UPDATES.md#填写本版更新内容)。
-
-**公开发布前**，请确认沿用正式签名。推送 `v1.0.0` 这类标签会触发正式版流程，`v0.*` 或带连字符的版本（如 `v1.0.0-rc.1`）进入测试版。手动构建时 `publish_release` 控制 GitHub Release，同时勾选 `publish_cnb` 才分发到 CNB。仅在手动发布不含连字符的 `v0.x` 正式版时勾选 `stable_zero`。调试构建不会上传到 CNB。
-
-GitHub Release 成功后，流程上传正式签名 APK 及校验文件，匿名回读并核对两个文件的摘要，最后更新对应清单。首次发布前 `available` 为 `false`。发布前复核两份清单，禁止跨渠道复用或回退版本代码。若发布中断，请检查已有附件与构建产物是否一致。附件可能已公开，清单会保留上次验证通过的版本。
-
----
-
-## 硬件使用提示
-
-1. **多 USB 外设供电**：若同时通过手机 USB-C 口接入 UVC 导星相机、单反相机或 USB 串口，请使用**带独立供电的 OTG Hub**；也可使用 WiFi / 蓝牙控制赤道仪，将 USB 口留给相机。
-2. **导星前开启跟踪**：赤道仪需先开启恒星跟踪（`:Te#` / `:TQ#`）再执行校准与导星。
-3. **尼康单反 >30s B 门**：请将相机机顶模式转盘旋至 **`M` 档**，并关闭机身自动 ISO；在 App 中输入大于 `30` 的秒数即可自动启用 B 门计时拍摄。
-
----
-
-## 常用 OnStep 指令速查
-
-| 功能 | 指令 | 说明 |
-| --- | --- | --- |
-| 脉冲导星 | `:MG<w/e/n/s><ms>#` | 返回 `1`/`0`；静默版为 `:Mg<dir><ms>#` |
-| 方向点动 / 急停 | `:Mw# :Me# :Mn# :Ms#` / `:Q#` | 单轴停止为 `:Qw#` `:Qe#` `:Qn#` `:Qs#` |
-| 导星速率档 | `:Rn#` / `:GX90#` | 设置速率档位 / 查询当前脉冲导星速率 |
-| 跟踪控制 | `:Te#` / `:Td#` / `:TQ#` | 开跟踪 / 关跟踪 / 恒星时速率 |
-| 状态与坐标 | `:GU#` / `:GR#` / `:GD#` | 查状态标志串、当前 RA / Dec |
-| Goto / Sync | `:Sr...#` `:Sd...#` `:MS#` / `:CM#` | 设置目标坐标并指向 / 同步 |
+- [OnStep / OnStepX](https://github.com/hjd1964/OnStepX) · [PHD2](https://github.com/OpenPHDGuiding/phd2)（导星算法与导星助手参照，见 [THIRD_PARTY_PHD2_GA.txt](app/src/main/assets/licenses/THIRD_PARTY_PHD2_GA.txt)）
+- [Stellarium Web Engine](https://github.com/Stellarium/stellarium-web-engine)（离线星图引擎，**AGPL-3.0**，声明与重建说明见 [THIRD_PARTY_STELLARIUM_WEB_ENGINE.txt](app/src/main/assets/stellarium/THIRD_PARTY_STELLARIUM_WEB_ENGINE.txt) 与 [tools/stellarium/README.md](tools/stellarium/README.md)）
+- [ASTAP](https://github.com/han-k59/astap)（Android CLI 离线解析引擎，**MPL-2.0**，见 [ASTAP-MPL-2.0.txt](app/src/main/assets/licenses/ASTAP-MPL-2.0.txt)）
+- [N.I.N.A. TPPA](https://github.com/isbeorn/nina.plugin.polaralignment) · [IndigoObservatory](https://github.com/Indigo2233/IndigoObservatory)（三点极轴流程与星库镜像参考）
+- [FReLIT-D5100-Main](https://github.com/Cubeastron/FReLIT-D5100-Main) / [FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS)（尼康 D5100 原生 14 位驱动，**PolyForm Noncommercial 1.0.0**，仅限非商业用途，见 [THIRD_PARTY_FRELIT.txt](app/src/main/assets/licenses/THIRD_PARTY_FRELIT.txt)）
+- [Open Astro Project](https://github.com/openastroproject/openastro) & QHYCCD SDK（QHY5-II 时序与临时固件来源，见 [NOTICE.txt](app/src/main/assets/qhy/NOTICE.txt)）
 
 ---
 
 ## 贡献者（Contributors）
 
 - **泡面不放辣就好了**：项目提出者与初期维护者，负责整体工程框架搭建及核心底层算法撰写（导星算法、协议封装与星图底层框架等）。
-- **tifisht**：后期加入维护，负责缺陷排查与修复（Bug Fix）、现代界面与交互优化、硬件外设适配（单反 USB PTP / 自动 B 门 / 多设备兼容）及项目管理。
+- **tifisht**：后期加入维护，负责缺陷排查与修复、现代界面与交互优化、硬件外设适配（单反 USB PTP / 自动 B 门 / 多设备兼容）及项目管理。
 
+> 期待更多天文与 Android 开发者加入，欢迎先看 [CONTRIBUTING.md](CONTRIBUTING.md) 并提交你的第一个 PR！

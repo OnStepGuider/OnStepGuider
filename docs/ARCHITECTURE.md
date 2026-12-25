@@ -1,0 +1,104 @@
+# 技术架构、驱动约束与指令速查
+
+本文档面向开发者，集中记录「地平线上（OnStepGuider）」的模块结构、原生层构建、UVC / FReLIT / ASTAP 等底层实现细节，以及常用 OnStep LX200 指令速查。
+
+---
+
+## 一、工程模块与原生层
+
+### Kotlin 源码结构
+
+```text
+app/src/main/java/com/beichen/guider/
+├── camera/    # ZWO / Player One / ToupTek / QHY5-II / UVC / Camera2 驱动、FrameHub 帧分发与降噪
+├── guide/     # 星点检测（对齐 PHD2）、多星追踪、PHD2 导星算法、8/12 位暗场、导星助手与 GuideServer
+├── dslr/      # 尼康 D5100 FReLIT RAW14 桥接、去马赛克/自动色阶与 16 位 FITS 输出
+├── link/      # WiFi TCP / USB 串口 / 经典蓝牙 SPP / BLE 与单反 USB PTP / 索尼 PC Remote 链路
+├── onstep/    # OnStep LX200 协议指令集、历元岁差转换（Epoch）与客户端封装
+├── polar/     # 三点极轴（TPPA）工作流、内置星表盲解与 ASTAP 调用封装
+├── sim/       # 离线双镜观测仿真核心（被 :simulator JVM 模块直接复用）
+├── sky/       # 离线星图 WebView 桥接、天体计算、目标搜索与 GOTO 自动解析居中
+├── ui/        # 单窗口主舞台（MainActivity）、四大工作台 Fragment 与 Compose 组件/主题
+├── update/    # CNB 清单拉取、APK 签名与 SHA-256 校验、跨渠道更新策略
+├── util/      # 参数持久化、设备档案与横竖屏适配
+└── demo/      # 无设备演示星场与测试辅助
+```
+
+### 原生库与打包约束（`app/build.gradle.kts`）
+
+- **ABI 限定**：仅编译并打包 `arm64-v8a`（与 ZWO ASI SDK 保持一致，避免 x86/x86_64 导致包体膨胀），CMake 使用 `-DANDROID_STL=c++_static`。
+- **原生 JNI 源码（`app/src/main/cpp/`）**：
+  - `toupcam_guide_jni.cpp` + `toupcam.h`：ToupTek 图谱相机官方 `libtoupcam.so` 的轻量 C++ JNI 桥接（支持 8/12bit 采集与自动黑电平关闭）。
+  - `frelit/`：尼康 D5100 原生 14 位驱动 `libfrelit_d5100.so`。
+- **打包特殊项**：
+  - `jniLibs.useLegacyPackaging = true`：压缩打包 `.so`（显著减小含 `libtoupcam.so` 后的 APK 体积，并兼容 `targetSdk = 30`）。
+  - `keepDebugSymbols` 保留 `libusb-1.0.so`（ZWO 依赖，避免 strip 破坏符号）和 `libastap_cli.so`（按 Android 原生库规则打包的独立 PIE 可执行程序）。
+  - Player One 官方 AAR 使用独立 SONAME `libusb-1.0-po.so`，避免与 ZWO 冲突。
+  - `androidResources.noCompress` 包含 `wasm`、`js`、`css`、`html`、`json`、`dat`、`eph`、`utf8`、`txt`、`ttf`，确保 Stellarium Web Engine 的 WASM 与星表流式读取稳定。
+
+---
+
+## 二、UVC 导星引擎与依赖约束
+
+普通 OTG / UVC 导星相机通过「一键连接相机」优先走系统 Camera2 外部相机通道；当系统未注册为外部相机时，降级到 USB 授权 + `UvcFragment`（基于 libuvc）。
+
+### 为什么锁定 `AUSBC 3.2.3` 与 `targetSdk = 30`
+- `AUSBC 3.2.3`（`libausbc` / `libuvc` / `libnative`）在 `app/build.gradle.kts` 中通过 `resolutionStrategy.force` 强制同步锁定，避免 JitPack 上 `3.3.x` 原生模块缺失（404）。
+- `libausbc 3.2.3` 的 POM 将 `libuvc` 标为 runtime 依赖，因此在 `dependencies` 中显式声明 `libuvc:3.2.3` 以保证编译期直接调用 `USBMonitor` 与 `UVCCamera`。
+- `AUSBC 3.2.x` 内部 `USBMonitor` 构造 `PendingIntent` 未附带 `FLAG_IMMUTABLE`，因此 `targetSdk` 必须保持为 **`30`**，确保 Android 12+ 侧载安装后正常注册 UVC 相机。
+
+### 线程模型、预览面与自愈机制
+- **串行引擎**：`UvcFragment` 直接驱动 libuvc 的 `USBMonitor` + `UVCCamera`，所有 native 开关、切换分辨率与切换传输格式均串行在一条专用线程执行，替代 AUSBC `CameraClient` 的异步 close/open 模型，消除连接与切档闪退。
+- **预览面与生命周期**：固定使用 `SurfaceView`（surface 销毁前同步停流，避免 native 持有失效窗口）；主界面切页与旋屏期间原地保活，不重复重建 `UvcFragment`。
+- **尺寸探测与过滤**：调用 `getSupportedSizeList()` 前先调用 `getSupportedSize()` 获取描述符尺寸表；因 libuvc 3.2.3 预览复制限制，自动过滤**高度非 8 的倍数**或**宽度为奇数**的档位。
+- **默认分辨率与回退**：默认优先尝试 `1920×1080`，相机不支持或当前格式下不支持已保存分辨率时自动回退「自动（≤640×480）」。
+- **切档验证与崩溃避坑**：切换分辨率或传输格式（自动 / MJPEG / YUYV）时，在同一 USB 授权下串行释放旧预览并新建原生相机实例，**连续收到 3 帧完整画面后才保存设置**；6 秒内未通过验证自动恢复原设置（首次连接退回自动档）。若预览启动期间进程异常退出，重连时按 USB VID/PID 避开未完成档位并保存恢复成功的档位。
+
+---
+
+## 三、尼康 D5100 FReLIT 原生驱动构建
+
+本项目融合了 [Cubeastron/FReLIT-D5100-Main](https://github.com/Cubeastron/FReLIT-D5100-Main) v1.3.0 的 Android OTG 驱动（底层协议基于 [Narrowcat/FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS)，许可 **PolyForm Noncommercial 1.0.0**，仅限非商业用途；声明见 [THIRD_PARTY_FRELIT.txt](../app/src/main/assets/licenses/THIRD_PARTY_FRELIT.txt)）。
+
+- **上游源码归档**：位于 `third_party/frelit/`。
+- **代码生成**：`tools/gen_frelit_native.py` 按上游 `android/build.py` 的同一套变换生成 `app/src/main/cpp/frelit/`（Rust 像素/快门函数逐行移植为 C++ `frelit_pixels.cpp` 并保留原始测试向量语义）。
+- **编译产物**：由 CMake 编译为 `libfrelit_d5100.so`（`arm64-v8a`）。
+- **运行时行为**：仅匹配尼康 D5100（`VID 04B0 / PID 0429`，机身固件 `v1.01b`），在相机 RAM 内运行 1792 字节 FR80 负载（SHA-256 / CRC32 与上游一致），输出 `4928×3264 RGGB14`（小端 16 位右对齐，32,169,984 字节/帧）。所有 USB 调用在单一后台线程串行执行，空闲每 4 秒心跳；断开时执行 `CMD_CLEANUP` 恢复机身状态。
+
+---
+
+## 四、离线星图与 ASTAP 设备测试
+
+### Stellarium Web Engine
+离线星图基于 [Stellarium Web Engine](https://github.com/Stellarium/stellarium-web-engine)（**AGPL-3.0**）。常规 Android 构建直接打包仓库内已生成的 JS 和 WASM；如需修改星图原生标签避让排版并重新编译，请见 [tools/stellarium/README.md](../tools/stellarium/README.md)。
+
+### ASTAP 设备测试（`AstapDeviceTest`）
+APK 内含官方 ASTAP Android CLI（MPL-2.0，源码见 [han-k59/astap](https://github.com/han-k59/astap)）。
+在真机或 ARM64 调试环境中执行 ASTAP 集成测试：
+1. 在调试应用的 `cache` 目录下放置官方 W08 和 D05 原始 ZIP 压缩包，分别命名为 `astap-test.zip` 与 `astap-d05.zip`。
+2. 运行 `:app:connectedDebugAndroidTest`（未提供对应压缩包时该测试项自动跳过）。
+3. 测试会基于内置亮星表生成两组已知中心的合成图像，验证 ZIP 安装校验、首点全天盲解、附近解析与 WCS 投影方向。
+
+---
+
+## 五、常用 OnStep LX200 指令速查
+
+| 功能 | 指令 | 说明 |
+| --- | --- | --- |
+| 脉冲导星 | `:MG<w/e/n/s><ms>#` | 返回 `1`/`0`；静默版为 `:Mg<dir><ms>#`（纯写出不等待应答） |
+| 方向点动 / 急停 | `:Mw# :Me# :Mn# :Ms#` / `:Q#` | 单轴停止为 `:Qw#` `:Qe#` `:Qn#` `:Qs#` |
+| 导星速率档 | `:Rn#` / `:GX90#` | 设置速率档位 / 查询当前脉冲导星速率 |
+| 跟踪控制 | `:Te#` / `:Td#` / `:TQ#` | 开跟踪 / 关跟踪 / 恒星时速率 |
+| 状态与坐标 | `:GU#` / `:GR#` / `:GD#` | 查状态标志串、当前 RA / Dec |
+| 转动状态 | `:D#` | 查询赤道仪是否仍在 GOTO 转动（自动解析居中依赖有效停稳回报） |
+| Goto / Sync | `:Sr...#` `:Sd...#` `:MS#` / `:CM#` | 设置目标坐标并指向 / 同步 |
+
+---
+
+## 六、相关技术文档
+
+- [CONTRIBUTING.md](../CONTRIBUTING.md)：开发环境、架构红线与 PR 规范
+- [CI.md](CI.md)：统一验证脚本、11 条本地 GUI 自动化流程与 GitHub Actions 说明
+- [GUIDING_ASSISTANT.md](GUIDING_ASSISTANT.md)：导星助手 PHD2 数值对照与后台极轴监测
+- [APP_UPDATES.md](APP_UPDATES.md)：应用内更新校验、CNB 镜像分发与首发迁移
+- [simulator/README.md](../simulator/README.md)：离线双镜观测仿真模型与桌面回归工具

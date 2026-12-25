@@ -8,11 +8,27 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 import publish
+import retry
 import sync
 import versioning
 
 
 class DistributionTests(unittest.TestCase):
+    def test_retry_checks_github_and_signed_apk(self):
+        tag = "v1.5.40-beta.1"
+        release = {"tag_name": tag, "draft": False, "prerelease": True}
+        certs = "Signer #1 certificate SHA-256 digest: " + retry.SIGNER.lower()
+        info = "package: name='com.beichen.guider' versionCode='164' versionName='1.5.40-beta.1'"
+        resources = 'resource 0x1 integer/update_generation\n  () 0\nresource 0x2 string/update_channel\n  () "beta"\n'
+        args = [tag, release, certs, info, resources, 0]
+        self.assertEqual(retry.validate(*args), ("beta", 164, False))
+        for index, value in [(1, dict(release, draft=True)), (1, dict(release, prerelease=False)),
+                             (2, certs + "\n" + certs), (2, certs[:-1]), (3, info.replace("guider", "other")),
+                             (3, info.replace("beta.1", "beta.2")), (3, info + "\napplication-debuggable"),
+                             (4, resources.replace("beta", "stable")), (5, 1)]:
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                retry.validate(*args[:index], value, *args[index+1:])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -1,0 +1,40 @@
+name: Retry CNB distribution
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '补发 GitHub 已发布的原签名 APK 到对应 CNB 渠道'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: release-apk
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Fetch existing GitHub Release and verify signed APK
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/cnb/retry.py
+      - name: Resume verified CNB distribution
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_API_TOKEN }}
+          CNB_RELEASE_TOKEN: ${{ secrets[steps.meta.outputs.channel == 'beta' && 'CNB_BETA_TOKEN' || 'CNB_RELEASES_TOKEN'] }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          STABLE_ZERO: ${{ steps.meta.outputs.stable_zero }}
+        run: python3 -B tools/cnb/publish.py

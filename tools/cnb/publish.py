@@ -1,7 +1,9 @@
 """Publish release assets, then advance only the verified channel manifest."""
 import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -14,6 +16,29 @@ from versioning import MAX_CODE, channel_for, project_versions, read_channels
 
 def digest(stream):
     return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def api_call(stage, url, token, data=None):
+    """Identify failures without exposing bearer tokens or upload URLs in CI."""
+    try:
+        return request(url, token) if data is None else request(url, token, data)
+    except HTTPError as error:
+        if stage == "lookup" and error.code == 404:
+            return None
+        details = ""
+        try:
+            body = json.loads(error.read(4096))
+            code = body.get("errcode")
+            if type(code) is int:
+                details = f", errcode {code}"
+            message = body.get("errmsg")
+            if (stage in ("lookup", "create", "ticket") and isinstance(message, str)
+                    and re.fullmatch(r"[\w .,\u3000-\u9fff()-]{1,180}", message)
+                    and not re.search(r"[\w-]{25,}", message) and token not in message):
+                details += " " + message
+        except (ValueError, AttributeError):
+            pass
+        raise RuntimeError(f"CNB {stage} failed (HTTP {error.code}{details})") from None
 
 
 def verify_download(url, expected):
@@ -29,12 +54,9 @@ def verify_download(url, expected):
 
 
 def release_for(base, token, tag, beta):
-    try:
-        release = request(f"{base}/tags/{tag}", token)
-    except HTTPError as error:
-        if error.code != 404:
-            raise
-        release = request(base, token, {
+    release = api_call("lookup", f"{base}/tags/{tag}", token)
+    if release is None:
+        release = api_call("create", base, token, {
             "tag_name": tag, "target_commitish": "main", "name": f"地平线上 {tag}",
             "body": ("请下载 APK 和对应的 .sha256 文件，校验一致后安装。"
                      "旧调试签名或本机版本代码更高时无法直接覆盖。"
@@ -50,7 +72,7 @@ def upload(base, token, release, file):
     if any(a["name"] == file.name for a in release.get("assets") or []):
         return  # A retry must still verify the existing public bytes.
     endpoint = f"{base}/{release['id']}"
-    ticket = request(f"{endpoint}/asset-upload-url", token, {
+    ticket = api_call("ticket", f"{endpoint}/asset-upload-url", token, {
         "asset_name": file.name, "size": file.stat().st_size, "overwrite": False, "ttl": 0,
     })
     verify = urljoin(endpoint + "/", ticket["verify_url"])
@@ -62,7 +84,7 @@ def upload(base, token, release, file):
         })
         with build_opener(NoRedirect).open(put, timeout=300):
             pass
-    request(verify, token, {})
+    api_call("confirmation", verify, token, {})
 
 
 def publish(root, channel, tag, code, apk, token, *, stable_zero=False, generation=0):

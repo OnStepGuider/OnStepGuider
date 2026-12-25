@@ -90,7 +90,9 @@ macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查
 
 ### 当前的私有协作边界
 
-本仓库同时承担 Android 签名与 CNB 分发。个人私有仓库的协作者拥有写权限，可通过修改工作流使用仓库级凭据。当前只给能够管理发布凭据的维护者写权限。普通贡献者可通过约定的私下渠道提交脱敏的故障报告、测试结果或补丁，由维护者审核后导入功能分支。不要在 Issue 或 PR 里粘贴密钥、站点坐标或未脱敏的日志。已获仓库访问权限的成员可使用[设备故障表单](.github/ISSUE_TEMPLATE/equipment.yml)。
+组织默认仓库权限为 `None`。普通贡献者按需单独授予本仓库的 `Read` 权限，可克隆代码、下载 Actions 构建产物、提交 Issue 和参与讨论。私有 Fork 当前关闭。只读成员可以在本地分支开发，用 `git format-patch origin/master..HEAD` 导出补丁，通过约定的私下渠道发给维护者审核。只有受信任且能管理发布凭据的维护者才应获得写权限。
+
+已有本地副本可运行 `git remote set-url origin https://github.com/OnStepGuider/OnStepGuider.git` 更新 HTTPS 地址。报告设备问题请使用[设备故障表单](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml)，提交前遮盖密钥、站点坐标及日志中的个人信息。
 
 维护者打开外部补丁前先审阅工作流、构建脚本、依赖、原生库与发布脚本的变化。在不含发布密钥的隔离环境验证后再导入。由维护者代开的 PR 请记录原作者与实际审阅人。当前没有 GitHub 原生强制合并检查，合并前需人工确认最新 PR 提交、审核结果和 **Android verification**。详见[签名与权限边界](docs/APP_UPDATES.md#发布触发与签名密钥)。
 
@@ -105,7 +107,7 @@ macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查
 
 - **[README.md](README.md)**：只保留项目门面信息（定位、核心亮点、预览图、设备一览、下载与导航入口），**不要将单次 Bug 修复记录或长篇操作教程直接堆入 README**。
 - **`docs/` 目录**：与代码强绑定的技术架构、算法说明、CI 测试和发版文档（如 [ARCHITECTURE.md](docs/ARCHITECTURE.md)、[CI.md](docs/CI.md)、[GUIDING_ASSISTANT.md](docs/GUIDING_ASSISTANT.md)、[APP_UPDATES.md](docs/APP_UPDATES.md)），**随代码 PR 同步更新**。
-- **[GitHub Wiki](https://github.com/tifisht/OnStepGuider/wiki)**（正式开源后上线）：面向普通天文用户的操作手册与设备接入教程。如果 PR 改变了用户可见的操作方式，请在 PR 描述中注明需要同步更新的 Wiki 章节，由维护者统一维护。
+- **[GitHub Wiki](https://github.com/OnStepGuider/OnStepGuider/wiki)**（正式开源后上线）：面向普通天文用户的操作手册与设备接入教程。如果 PR 改变了用户可见的操作方式，请在 PR 描述中注明需要同步更新的 Wiki 章节，由维护者统一维护。
 - **[app/src/main/assets/release-notes.txt](app/src/main/assets/release-notes.txt)**：面向终端用户的当版更新摘要（打包进 APK 并自动同步到 Release 与应用内更新提示），通常在准备打标签发布前整理，详见 [填写本版更新内容](docs/APP_UPDATES.md#填写本版更新内容)。
 
 ---

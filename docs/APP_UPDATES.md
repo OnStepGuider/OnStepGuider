@@ -88,7 +88,7 @@
 - `RELEASE_KEY_ALIAS`
 - `RELEASE_KEY_PASSWORD`
 
-**权限限制**　分开运行机只能减少可信工作流的凭据暴露范围。当前仓库仍使用仓库级 Secrets，修改工作流的写权限等同于可使用这些凭据。普通贡献者暂勿加入此仓库。GitHub 个人私有仓库当前套餐不支持分支与标签规则集、环境密钥隔离或强制审批。CODEOWNERS、审核检查和签名条件均无法阻止直接推送或改写工作流。更改仓库归属或开放写权限前，先解决[凭据隔离](https://docs.github.com/en/actions/reference/security/secure-use)并复核所有者限制。外部 Actions 必须固定到完整提交 SHA。
+**权限限制**　独立签名任务只能减少可信工作流的凭据暴露范围。当前仓库仍使用仓库级 Secrets，修改工作流的写权限等同于可使用这些凭据。普通贡献者仅授予 `Read`，并确认没有通过团队继承更高权限。只读成员可以下载未过期的签名演练产物。当前 GitHub Free 组织私有仓库不支持分支与标签规则集、环境密钥隔离或强制审批。CODEOWNERS、审核检查和签名条件均无法阻止直接推送或改写工作流。开放写权限前，先解决[凭据隔离](https://docs.github.com/en/actions/reference/security/secure-use)并复核发布人限制。外部 Actions 必须固定到完整提交 SHA。
 
 ### CNB 仓库与令牌权限
 

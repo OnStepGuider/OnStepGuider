@@ -12,11 +12,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/tifisht/OnStepGuider/releases">
+  <a href="https://github.com/OnStepGuider/OnStepGuider/releases">
     <img src="https://img.shields.io/badge/Beta-v0.1.0-7C6AF6?style=flat-square" alt="测试版 v0.1.0" />
   </a>
-  <a href="https://github.com/tifisht/OnStepGuider/actions/workflows/ci.yml">
-    <img src="https://github.com/tifisht/OnStepGuider/actions/workflows/ci.yml/badge.svg?branch=master" alt="Android CI" />
+  <a href="https://github.com/OnStepGuider/OnStepGuider/actions/workflows/ci.yml">
+    <img src="https://github.com/OnStepGuider/OnStepGuider/actions/workflows/ci.yml/badge.svg?branch=master" alt="Android CI" />
   </a>
   <img src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024%20%C2%B7%20arm64--v8a)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 7.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin%20%C2%B7%20Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin and Jetpack Compose" />
@@ -27,7 +27,7 @@
   <a href="#核心功能">核心功能</a> ·
   <a href="#设备支持">设备支持</a> ·
   <a href="#下载与安装">下载安装</a> ·
-  <a href="https://github.com/tifisht/OnStepGuider/wiki">使用手册 (Wiki)</a> ·
+  <a href="https://github.com/OnStepGuider/OnStepGuider/wiki">使用手册 (Wiki)</a> ·
   <a href="CONTRIBUTING.md">参与开发</a>
 </p>
 
@@ -64,7 +64,7 @@
 
 ## 设备支持
 
-> 各类相机的 USB 模式设置、驱动分流、UVC 降噪与供电提示将在正式开源后随 [使用手册 (GitHub Wiki)](https://github.com/tifisht/OnStepGuider/wiki) 一并上线。
+> 各类相机的 USB 模式设置、驱动分流、UVC 降噪与供电提示将在正式开源后随 [使用手册 (GitHub Wiki)](https://github.com/OnStepGuider/OnStepGuider/wiki) 一并上线。
 
 | 类别 | 支持范围 | 说明 |
 | --- | --- | --- |
@@ -76,7 +76,7 @@
 
 ## 下载与安装
 
-- **GitHub Releases**：前往 [Releases 页面](https://github.com/tifisht/OnStepGuider/releases) 下载最新正式版或预发布 APK（仅支持 `arm64-v8a`，Android 7.0+）。
+- **GitHub Releases**：前往 [Releases 页面](https://github.com/OnStepGuider/OnStepGuider/releases) 下载最新正式版或预发布 APK（仅支持 `arm64-v8a`，Android 7.0+）。
 - **国内镜像（CNB）**：[正式版发布页](https://cnb.cool/OnStepGuider/releases/-/releases) · [测试版发布页](https://cnb.cool/OnStepGuider/beta/-/releases)
 - **应用内更新**：安装后可在 **工具中心 → 应用更新**（或点击首页版本号）切换正式版 / 测试版通道，检查更新并离线回看本版说明。详见 [应用更新与首发迁移](docs/APP_UPDATES.md)。
 
@@ -92,13 +92,13 @@
 
 | 指南 | 内容 |
 | --- | --- |
-| [Wiki 首页](https://github.com/tifisht/OnStepGuider/wiki) | 使用手册总览与观测入门路线 |
-| [快速上手与硬件准备](https://github.com/tifisht/OnStepGuider/wiki/Quick-Start-and-Hardware) | 工具中心、手势与净屏、赤道仪四种连接、供电与安全边界 |
-| [导星相机、降噪与暗场](https://github.com/tifisht/OnStepGuider/wiki/Autoguiding-and-Cameras) | 一键连接、各品牌导星相机、UVC 分辨率/降噪、丢星重选与导星助手 |
-| [主相机拍摄与对焦](https://github.com/tifisht/OnStepGuider/wiki/Main-Camera-DSLR) | OnStep 电调焦、索尼 PC Remote、尼康 PTP/B 门、D5100 FReLIT RAW14 |
-| [三点极轴（TPPA）与 ASTAP](https://github.com/tifisht/OnStepGuider/wiki/Three-Point-Polar-Alignment) | 7 步标准对轴流程、单反校准与 ASTAP 星库推荐 |
-| [离线星图与观测仿真](https://github.com/tifisht/OnStepGuider/wiki/Sky-Chart-and-Simulation) | GOTO 自动解析居中、安全边界与双镜仿真入门 |
-| [历史版本变更记录](https://github.com/tifisht/OnStepGuider/wiki/Changelog) | 近期各版本修复细节与演进归档 |
+| [Wiki 首页](https://github.com/OnStepGuider/OnStepGuider/wiki) | 使用手册总览与观测入门路线 |
+| [快速上手与硬件准备](https://github.com/OnStepGuider/OnStepGuider/wiki/Quick-Start-and-Hardware) | 工具中心、手势与净屏、赤道仪四种连接、供电与安全边界 |
+| [导星相机、降噪与暗场](https://github.com/OnStepGuider/OnStepGuider/wiki/Autoguiding-and-Cameras) | 一键连接、各品牌导星相机、UVC 分辨率/降噪、丢星重选与导星助手 |
+| [主相机拍摄与对焦](https://github.com/OnStepGuider/OnStepGuider/wiki/Main-Camera-DSLR) | OnStep 电调焦、索尼 PC Remote、尼康 PTP/B 门、D5100 FReLIT RAW14 |
+| [三点极轴（TPPA）与 ASTAP](https://github.com/OnStepGuider/OnStepGuider/wiki/Three-Point-Polar-Alignment) | 7 步标准对轴流程、单反校准与 ASTAP 星库推荐 |
+| [离线星图与观测仿真](https://github.com/OnStepGuider/OnStepGuider/wiki/Sky-Chart-and-Simulation) | GOTO 自动解析居中、安全边界与双镜仿真入门 |
+| [历史版本变更记录](https://github.com/OnStepGuider/OnStepGuider/wiki/Changelog) | 近期各版本修复细节与演进归档 |
 
 ### 开发者与维护文档（仓库内）
 

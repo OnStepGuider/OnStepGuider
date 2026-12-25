@@ -71,6 +71,12 @@ android {
         compose = true
     }
 
+    // Keep existing compatibility findings visible in regular lint and release builds.
+    // The CI baseline contains only individually reviewed errors, never whole rules.
+    if (providers.gradleProperty("ciLintBaseline").isPresent) {
+        lint { baseline = file("lint-baseline.xml") }
+    }
+
     packaging {
         resources.excludes += setOf("META-INF/LICENSE*", "META-INF/NOTICE*")
         jniLibs {

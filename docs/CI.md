@@ -1,0 +1,94 @@
+# 从一次提交学会看 CI
+
+比如你改了图谱相机的暗场处理，合作者改了导星算法。Git 能合并两份文本，合并后的程序能不能正确扣暗场、选星、发导星脉冲，要靠测试来回答。持续集成（CI）把这些检查放在每次合并前后自动执行。
+
+## 先在本机跑一次
+
+需要 Git、Python 3.10 以上、JDK 17 和 Android SDK。Python 只用标准库，Gradle 使用仓库内的 Wrapper。设置 `ANDROID_HOME` 或在 `local.properties` 指定 `sdk.dir`。云端安装 Android 36、Build Tools 35.0.0、NDK 25.1.8937393、CMake 3.22.1。首次运行会下载依赖。
+
+```powershell
+# 日常开发，有本地修改也可以运行
+.\verify.ps1 quick
+
+# 在干净的 Git 检出里模拟 CI，遇到未提交改动或未跟踪构建输入会失败
+.\verify.ps1 quick --clean
+
+# 在 Android Studio 启动专用模拟器后，额外安装 APK 并跑设备和 GUI 测试
+adb devices
+.\verify.ps1 full --serial emulator-5554
+
+# 单独复现一条 GUI 流程，同样先执行 quick 并核对已安装 APK
+.\verify.ps1 gui --scenario guide
+.\verify.ps1 gui --scenario saveSettings
+```
+
+macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Windows 也可直接运行 `python -B tools/ci/verify.py quick`。只有一个模拟器时可以省略 `--serial`。脚本会覆盖安装同包名的 Debug 应用和测试包，请用测试专用 AVD。它只接受 Android 模拟器，不向实体手机安装应用。
+
+| 检查 | quick | full |
+| --- | --- | --- |
+| 重新执行 App 和仿真模块的 JVM 测试 | ✓ | ✓ |
+| Android Lint、编译主 APK 与测试 APK | ✓ | ✓ |
+| 核对包名、版本、签名、SHA-256 和 11 个 ARM64 原生库的 ELF 头 | ✓ | ✓ |
+| 核对已安装 APK 的 SHA-256，运行 AndroidJUnitRunner | — | ✓ |
+| 冷启动首页，连续两次检查前台状态、页面容器和预览控件 | — | ✓ |
+| 操作界面、跨进程检查设置、用演示星场校准和导星 | — | ✓ |
+
+运行结束打开终端最后打印的 `build/verify/<UTC 时间>/index.html`，或查看同目录的 `report.json`。退出码 0 表示本轮检查通过。报告同时会说明哪些项目没有执行。
+
+## 模拟器会点哪些按钮
+
+建议使用专用、无私人数据的 Android 36 手机 AVD，保持解锁，测试时不要手动操作。云端使用 Pixel 6、Google APIs、x86_64。脚本通过 Android 的界面树找到文字、内容描述或控件 ID，点击、滚动或返回，再检查界面或引擎状态。用 `gui --scenario` 接下表的名字可单独复现。设置的两步会成对运行。
+
+| 名字 | 实际检查 |
+| --- | --- |
+| `mount` | 连接帮助、赤道仪、指令日志、高级设置的站点与时间、限位、停放与零位、调焦与旋转，返回导星页 |
+| `dslr` | 主相机的定时触发、设备信息和返回 |
+| `sky` | 首次位置提示、打开和关闭搜索与显示设置、返回 |
+| `preparationTools` | 工具中心进入三点极轴、相机来源、设备档案 |
+| `guidingTools` | 星点侦测、校准数据、导星助手的主动测量、极轴监测、测量报告 |
+| `diagnostics` | 链路总览、相机诊断、指令监视 |
+| `shortcuts` | 使用引导、观测仿真及其设置、外观配色 |
+| `cameraPanels` | 打开暗场库和 UVC 降噪面板，确认拍摄及多帧平均选项可见 |
+| `saveSettings` | 数字键盘把取帧间隔从 0.3 秒改成 0.4 秒，检查设置四页。取消隐藏散点图应保持原样，保存后才应隐藏 |
+| `reopenSettings` | 用新进程读回 0.4 秒，确认散点图仍隐藏，再用界面恢复两项设置 |
+| `guide` | 进入无设备演示、自动选星、启动双轴校准和导星。检查至少 3 帧有效采样、模拟修正脉冲、RMS 数字和曲线变化。点停止后，确认星场继续出帧且 2 秒内没有新脉冲 |
+
+每条流程由 [gui.py](../tools/ci/gui.py) 启动独立的测试进程。准备和恢复不计入用例数。开始前，在应用私有目录备份 `guider_prefs` 和 `sky_site`，使用横屏、关闭服务端、跳过致敬页的测试配置。结束时尝试恢复这两组偏好。若模拟器被强制关机，下次执行会沿用保留的备份。请用专用 AVD，其他应用数据、系统弹窗和首次运行权限不在恢复范围。
+
+报告的 GUI 部分可以展开每条操作记录。导星成功会尝试保存 `gui-guide.png`。断言失败时会尽量保留当前 App 截图、当时可见的控件和筛选过的 Logcat。崩溃或超时可能只留下最后几步。失败后继续跑独立流程，保存失败则跳过依赖它的重启检查，整个任务仍然失败。分享本机报告前先检查截图和日志。
+
+前几组检查页面能否进入、显示关键控件和退出。打开三点极轴、暗场或相机设置没有实际转轴、扣暗场或拍照。导星使用 App 的无设备演示及正式导星引擎。实际 USB 传输、赤道仪运动、长时间丢星恢复、其他屏幕方向仍需另测。
+
+新增流程时，在 [GuiFlowsTest.kt](../app/src/androidTest/java/com/beichen/guider/gui/GuiFlowsTest.kt) 中添加用例，在 [gui.py](../tools/ci/gui.py) 的 `FLOWS` 登记同名方法，再用 `gui --scenario 方法名` 检查。可参考 [GuiDriver.kt](../app/src/androidTest/java/com/beichen/guider/gui/GuiDriver.kt) 的点击与等待方法。普通 Android 测试会排除这个包，GUI 测试只在显式启用后执行。
+
+## 在 GitHub 里读一次结果
+
+打开 [ci.yml](../.github/workflows/ci.yml)，从上往下看。
+
+1. **on** 决定触发时机。PR 创建、更新或重新打开，以及推送到 `master` 或 `ci/**` 分支时跑 full。其他功能分支可通过 PR 触发。重复推送会取消同一分支上同类事件的过时构建。
+2. **jobs → verify** 在 Ubuntu 上检出代码，用 Python 自测报告解析器，再准备 JDK、Gradle 缓存和 Android SDK。每次都会重新执行两组 JVM 测试。
+3. **steps** 中真正执行检查的是本地也能运行的 [verify.py](../tools/ci/verify.py)。看 PR 的 **Checks → Android verification**，点开第一个失败的步骤检查日志。CI 返回失败状态，是否禁止合并取决于仓库的分支规则。
+4. **Actions → Android CI → 对应运行** 显示测试摘要。下载 **Artifacts** 里的 `verification-…`，解压后打开 `build/verify/<时间>/index.html`。报告保留 14 天。若在获取依赖、启动模拟器等前置步骤就失败，优先看步骤日志。
+5. 工作流进入默认分支后，可选 **Actions → Android CI → Run workflow**。默认勾选模拟器跑 full，取消勾选只跑 quick。
+
+延伸阅读可参考 GitHub 的[工作流语法](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)、[手动运行](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)和[构建产物说明](https://docs.github.com/en/actions/tutorials/store-and-share-data)。
+
+## 如果检查变红
+
+| 现象 | 排查入口 |
+| --- | --- |
+| 本机能编译，云端缺类或缺文件 | 在仓库根目录运行 `git status --short --untracked-files=all -- app simulator tools`，检查漏交的源码和文件名大小写 |
+| App 或 Simulator 测试失败 | 查看失败类名和 `gradle.log`，用 `.\gradlew.bat :simulator:test --tests "*ObservatoryTest*"` 等命令单独复现 |
+| Lint 新错误 | 打开 `lint.html`，按文件和行号修复。直接执行 `.\gradlew.bat :app:lintDebug` 可查看全部历史问题 |
+| ARM64 缺库 | 检查 SDK 文件、CMake 输出和 APK 内的 `lib/arm64-v8a/`。文件存在和架构正确仅证明打包成功 |
+| Android 测试中断或跳过 | 查 `android.log`。ASTAP 两个用例需要 ARM64 设备及 W08、D05 原版星库，缺少文件会单列为跳过 |
+| 首页启动失败 | 查 `launch.log` 和 `adb devices`。若 Windows 上软件渲染的模拟器进程退出，可在 AVD 设置中使用硬件图形加速后重试 |
+| GUI 失败 | 在报告中展开失败流程，按最后一次点击、截图、`gui-<名字>.log` 和 `.logcat.txt` 定位。若没有进入流程，检查 `gui-prepare.log`。恢复失败查 `gui-restore.log` |
+
+CI 使用 [Lint 基线](../app/lint-baseline.xml) 记录 7 条现存错误，涉及 ASTAP 对 Android 7 的兼容性、导航栏主题、返回键处理和目标 SDK。仅 CI 入口启用基线，修复后应删除对应条目。不要为通过检查直接覆盖基线。详见 [Android Lint 文档](https://developer.android.com/studio/write/lint)。
+
+## CI 与 CD 怎么分工
+
+[ci.yml](../.github/workflows/ci.yml) 只读仓库，生成并检查 Debug 包，上传测试报告。它没有发布密钥，也不会推标签或创建 Release。测试报告中的哈希只对应当次构建。模拟器通过后，USB 断流、实体相机和整夜稳定性仍需单独验证。
+
+[release.yml](../.github/workflows/release.yml) 是独立的交付流程（CD）。现有的 `v*` 标签推送会触发云端重新编译和发布，手动运行也有发布选项。需要直接交付本地已测 APK 时，请沿用手动上传路径，避免推送触发云端构建的标签。此 CI 没有给 Release 增加前置条件。

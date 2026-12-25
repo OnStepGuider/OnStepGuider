@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<issues format="6" by="lint 8.13.0" type="baseline">
+
+    <issue
+        id="MissingSuperCall"
+        message="Overriding method should call `super.onBackPressed`">
+        <location file="src/main/java/com/beichen/guider/ui/LimitLockoutActivity.kt"/>
+    </issue>
+
+    <issue
+        id="NewApi"
+        message="Call requires API level 26 (current min is 24): `java.lang.ProcessBuilder#redirectOutput`">
+        <location file="src/main/java/com/beichen/guider/polar/astap/AstapSolver.kt"/>
+    </issue>
+
+    <issue
+        id="NewApi"
+        message="Call requires API level 26 (current min is 24): `java.lang.Process#isAlive`">
+        <location file="src/main/java/com/beichen/guider/polar/astap/AstapSolver.kt"/>
+    </issue>
+
+    <issue
+        id="NewApi"
+        message="Call requires API level 26 (current min is 24): `java.lang.Process#destroyForcibly`">
+        <location file="src/main/java/com/beichen/guider/polar/astap/AstapSolver.kt"/>
+    </issue>
+
+    <issue
+        id="NewApi"
+        message="Call requires API level 26 (current min is 24): `java.lang.Process#isAlive`">
+        <location file="src/main/java/com/beichen/guider/polar/astap/AstapSolver.kt"/>
+    </issue>
+
+    <issue
+        id="NewApi"
+        message="`android:windowLightNavigationBar` requires API level 27 (current min is 26)">
+        <location file="src/main/res/values/themes.xml"/>
+    </issue>
+
+    <issue
+        id="ExpiredTargetSdkVersion"
+        message="Google Play requires that apps target API level 33 or higher.">
+        <location file="build.gradle.kts"/>
+    </issue>
+</issues>

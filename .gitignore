@@ -30,3 +30,4 @@
 
 # 本地临时构建/脚本数据（不入库）
 /.testbuild/
+/tools/ci/__pycache__/

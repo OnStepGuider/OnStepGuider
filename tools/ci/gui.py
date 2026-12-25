@@ -1,0 +1,102 @@
+"""Run UI cases in separate AndroidJUnitRunner processes on a verified, dedicated emulator."""
+from pathlib import Path
+import re
+import subprocess
+import time
+
+from checks import instrumentation
+
+GUI_PACKAGE = "com.beichen.guider.gui"
+FLOWS = {
+    "mount": "连接帮助、赤道仪与高级设置",
+    "dslr": "主相机、定时与设备",
+    "sky": "星图、搜索与显示设置",
+    "preparationTools": "三点极轴、相机来源、设备档案",
+    "guidingTools": "星点侦测、校准数据、导星助手",
+    "diagnostics": "链路总览、相机诊断、指令监视",
+    "shortcuts": "使用引导、观测仿真、外观配色",
+    "cameraPanels": "暗场和 UVC 降噪面板",
+    "saveSettings": "设置四页、取消与保存",
+    "reopenSettings": "重启后读回与恢复设置",
+    "guide": "演示选星、校准、导星和停止",
+}
+
+
+def selected_cases(scenario):
+    if scenario in ("saveSettings", "reopenSettings"):
+        return ["saveSettings", "reopenSettings"]
+    return [scenario] if scenario else list(FLOWS)
+
+
+def capture(adb, package, out: Path, name, *, failed=True):
+    """Best effort. A crash can leave no window to capture. Never dump unrelated apps."""
+    for suffix, args in (
+        ("png", ["exec-out", "run-as", package, "cat", "cache/ci-gui-screen.png"]),
+        ("logcat.txt", ["logcat", "-d", "-t", "300", "OnStepGuiTest:I", "AndroidRuntime:E", "*:S"]),
+    ):
+        if not failed and suffix != "png":
+            continue
+        try:
+            data = subprocess.check_output([*adb, *args], timeout=15, stderr=subprocess.DEVNULL)
+            if suffix == "png" and not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                continue
+            (out / f"gui-{name}.{suffix}").write_bytes(data)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def run_case(adb, package, out: Path, name):
+    path = out / f"gui-{name}.log"
+    print(f"[GUI] {name} · {FLOWS.get(name, name)}", flush=True)
+    command = [*adb, "shell", "am", "instrument", "-w", "-r", "-e", "ciGui", "1",
+               "-e", "class", f"{GUI_PACKAGE}.GuiFlowsTest#{name}",
+               f"{package}.test/androidx.test.runner.AndroidJUnitRunner"]
+    with path.open("wb") as log:
+        subprocess.run(command, check=True, timeout=310 if name == "guide" else 120,
+                       stdout=log, stderr=subprocess.STDOUT)
+    log = path.read_text(encoding="utf-8", errors="replace")
+    result = instrumentation(log)
+    if (result != {"passed": 1, "failed": [], "skipped": []}
+            or f"INSTRUMENTATION_STATUS: test={name}\n" not in log):
+        reason = re.search(r"(?m)^INSTRUMENTATION_STATUS: stack=(.*)$", log)
+        raise ValueError(reason.group(1) if reason else f"缺少 {name} 的成功记录")
+
+
+def run_gui(adb, package, out: Path, report, scenario=None):
+    # Each am instrument invocation restarts the target app. Do not launch MainActivity from
+    # the host between saving and reopening, and never count a missing/ignored case as a pass.
+    suite = report["tests"]["GUI"] = {"passed": 0, "failed": [], "skipped": []}
+    details = report["gui"] = []
+    cases = selected_cases(scenario)
+    try:
+        run_case(adb, package, out, "prepare")
+        for name in cases:
+            case = {"name": name, "title": FLOWS[name]}
+            details.append(case)
+            if name == "reopenSettings" and "saveSettings" in suite["failed"]:
+                suite["skipped"].append(name)
+                case["status"] = "上一步保存失败，未执行"
+                continue
+            start = time.monotonic()
+            try:
+                run_case(adb, package, out, name)
+                if name == "guide":
+                    capture(adb, package, out, name, failed=False)
+                suite["passed"] += 1
+                case["status"] = "通过"
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                capture(adb, package, out, name)
+                suite["failed"].append(name)
+                case["status"] = "失败"
+                report["errors"].append(f"GUI {name} · {exc}")
+            case["seconds"] = round(time.monotonic() - start, 1)
+            path = out / f"gui-{name}.log"
+            if path.is_file():
+                case["steps"] = re.findall(r"(?m)^INSTRUMENTATION_STATUS: gui=(.*)$",
+                                           path.read_text(encoding="utf-8", errors="replace"))
+            print(f"[GUI] {name} · {case['status']} · {case['seconds']} s", flush=True)
+    finally:
+        try:
+            run_case(adb, package, out, "restore")
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            report["errors"].append(f"恢复模拟器设置失败，保留备份供下次重试 · {exc}")

@@ -1,0 +1,85 @@
+name: Android CI
+
+# CI only. Tags and publication are handled separately by release.yml.
+on:
+  pull_request:
+  push:
+    branches: [master, 'ci/**']
+  workflow_dispatch:
+    inputs:
+      emulator:
+        description: '运行 Android 36 模拟器和 GUI 流程（取消勾选只跑 quick）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Keep a manual full run independent of pushes to the same branch.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Android verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Test the CI result readers
+        run: python -B -m unittest discover -s tools/ci -v
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Install Android SDK, NDK and CMake
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;35.0.0' 'ndk;25.1.8937393' 'cmake;3.22.1'
+
+      - name: Verify app, simulator, lint and APK
+        if: github.event_name == 'workflow_dispatch' && !inputs.emulator
+        run: python -B tools/ci/verify.py quick --clean
+
+      - name: Enable KVM for the emulator
+        if: github.event_name != 'workflow_dispatch' || inputs.emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # full includes all quick checks. Build once, then install and hash that APK.
+      - name: Verify Android and GUI flows on the emulator
+        if: github.event_name != 'workflow_dispatch' || inputs.emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: python -B tools/ci/verify.py full --clean
+
+      - name: Keep test results even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/verify/
+            app/build/reports/tests/testDebugUnitTest/
+            simulator/build/reports/tests/test/
+          retention-days: 14
+          if-no-files-found: warn

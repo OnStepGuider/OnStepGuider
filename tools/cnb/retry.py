@@ -18,8 +18,9 @@ def validate(tag, release, certs, badging, resources, generation):
     channel = channel_for(tag, stable_zero)
     if release["prerelease"] is not (channel == "beta"):
         raise ValueError("Unexpected GitHub release channel")
-    signers = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)$", certs, re.M)
-    if [s.upper() for s in signers] != [SIGNER]:
+    # Build Tools 37 reports "V2 Signer:" where 36 reports "Signer #1".
+    signers = re.findall(r"^(?:Signer #1|V2 Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})$", certs, re.M)
+    if certs.count("certificate SHA-256 digest:") != 1 or [s.upper() for s in signers] != [SIGNER]:
         raise ValueError("Unexpected signing certificate")
     meta = re.match(r"package: name='com\.beichen\.guider' versionCode='(\d+)' versionName='([^']+)'", badging)
     if (not meta or meta[2] != tag[1:] or not 1 <= int(meta[1]) <= MAX_CODE

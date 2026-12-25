@@ -260,6 +260,23 @@ git push origin v0.1.0-pre.1
 
 > 如需在 Release 中输出正式签名包，只需在仓库 **Settings → Secrets and variables → Actions** 中配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_KEYSTORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD` 四个机密变量即可自动切换为正式签名构建；未配置时自动构建可直接侧载安装的预发布 APK。
 
+### CNB 国内镜像与分发
+
+| 仓库 | 用途 | GitHub Actions 密钥 |
+| --- | --- | --- |
+| [app](https://cnb.cool/OnStepGuider/app) | 私有源码，单向同步 GitHub 的 `master` | `CNB_APP_TOKEN` |
+| [releases](https://cnb.cool/OnStepGuider/releases/-/releases) | 公开正式版 APK 与 SHA-256 | `CNB_RELEASES_TOKEN` |
+| [beta](https://cnb.cool/OnStepGuider/beta/-/releases) | 公开测试版 APK 与 SHA-256 | `CNB_BETA_TOKEN` |
+| [api](https://cnb.cool/OnStepGuider/api) | [正式版清单](https://cnb.cool/OnStepGuider/api/-/git/raw/main/app/stable.json) 和 [测试版清单](https://cnb.cool/OnStepGuider/api/-/git/raw/main/app/beta.json) | `CNB_API_TOKEN` |
+
+[CNB sync](.github/workflows/cnb.yml) 在推送到 GitHub `master` 时检查目标仓库的路径和私有状态，仅快进推送这一个分支。请在 GitHub 开发，避免直接修改镜像。需要重试时可在 Actions 中手动运行。仅首次建库时勾选 `initialize`，它会在独立目录中初始化空的公开仓库，跳过已有内容。
+
+四个 CNB 令牌分别限定到表中对应的一个仓库，均需代码读写权限。`app` 另需基础信息只读权限，`releases` 和 `beta` 另需版本发布读写权限。轮换时更新对应的 Actions Secret，验证成功后再撤销旧令牌。
+
+**公开发布前**，请确认使用与已安装版本相同的正式签名，并递增 Gradle 的 `versionCode`。推送 `v1.5.41` 这类标签会触发正式版流程，`v0.*` 或带连字符的版本（如 `v1.5.41-rc.1`）进入测试版。手动构建需要同时勾选 `publish_release` 和 `publish_cnb` 才会公开分发。调试构建不会上传到 CNB。
+
+GitHub Release 成功后，流程上传正式签名 APK 及校验文件，匿名回读并核对两个文件的摘要，最后更新对应清单。首次发布前 `available` 为 `false`。同渠道禁止回退版本代码或用不同内容覆盖同一版本。若发布中断，请检查已有附件与构建产物是否一致。附件可能已公开，清单会保留上次验证通过的版本。
+
 ---
 
 ## 硬件使用提示

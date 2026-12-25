@@ -24,6 +24,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Test channel routing and private mirror guard
+        run: python3 -B -m unittest discover -s tools/cnb -v
       - name: Push master to private CNB app
         env:
           CNB_TOKEN: ${{ secrets.CNB_APP_TOKEN }}

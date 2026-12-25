@@ -26,6 +26,8 @@ def request(url, token, data=None):
         "Authorization": f"Bearer {token}", "Content-Type": "application/json",
     }, data=None if data is None else json.dumps(data).encode())
     with urllib.request.build_opener(NoRedirect).open(req, timeout=45) as response:
+        if "/asset-upload-confirmation/" in url:
+            return None
         return json.loads(response.read() or b"null")
 
 

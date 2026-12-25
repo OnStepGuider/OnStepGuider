@@ -16,6 +16,11 @@ on:
         required: false
         default: false
         type: boolean
+      publish_cnb:
+        description: '正式签名且发布 GitHub Release 时，同时公开发布到 CNB'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -38,14 +43,18 @@ jobs:
       - name: Resolve version metadata
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
             TAG_NAME="${GITHUB_REF_NAME}"
             SHOULD_RELEASE="true"
           else
-            TAG_NAME="${{ inputs.tag }}"
-            SHOULD_RELEASE="${{ inputs.publish_release }}"
+            TAG_NAME="$INPUT_TAG"
+            SHOULD_RELEASE="$INPUT_PUBLISH"
           fi
+          [[ "$TAG_NAME" =~ ^v[0-9]+(\.[0-9]+)*(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || { echo "Invalid version tag"; exit 1; }
 
           VERSION_NAME="${TAG_NAME#v}"
           # 兼容既有 CI 编号，同时保证安装包可从上一版本升级。
@@ -119,6 +128,8 @@ jobs:
               -PappVersionCode="$VERSION_CODE" \
               --no-daemon
             cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
+            "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify "dist/${APK_NAME}"
+            echo "release_signed=true" >> "$GITHUB_OUTPUT"
             SIGN_TYPE="Release 正式签名"
           else
             echo "No release keystore secret configured: building installable pre-release debug-signed APK"
@@ -165,3 +176,17 @@ jobs:
           files: |
             dist/${{ steps.build.outputs.apk_name }}
             dist/${{ steps.build.outputs.apk_name }}.sha256
+
+      - name: Publish signed APK and verified manifest to CNB
+        if: steps.meta.outputs.should_release == 'true' && (github.event_name == 'push' || inputs.publish_cnb) && steps.build.outputs.release_signed == 'true'
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_API_TOKEN }}
+          CNB_RELEASE_TOKEN: ${{ secrets[steps.meta.outputs.prerelease == 'true' && 'CNB_BETA_TOKEN' || 'CNB_RELEASES_TOKEN'] }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          CHANNEL: ${{ steps.meta.outputs.prerelease == 'true' && 'beta' || 'stable' }}
+        run: python3 tools/cnb/publish.py
+
+      - name: Skip public distribution of debug builds
+        if: steps.meta.outputs.should_release == 'true' && (github.event_name == 'push' || inputs.publish_cnb) && steps.build.outputs.release_signed != 'true'
+        run: echo "::warning::No release keystore configured. APK and manifest were not published to CNB."

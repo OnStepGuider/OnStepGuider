@@ -75,3 +75,14 @@ INSTRUMENTATION_STATUS_CODE: {status}
         self.assertFalse(json.loads((self.root / "report.json").read_text(encoding="utf-8"))["ok"])
         self.assertIn("missing &lt;input&gt;", (self.root / "index.html").read_text(encoding="utf-8"))
         self.assertIn("失败", (self.root / "summary.md").read_text(encoding="utf-8"))
+
+    def test_report_distinguishes_excluded_checks_from_missing_results(self):
+        from unittest.mock import patch
+        for mode, excluded in (("quick", 2), ("device", 1), ("full", 0)):
+            data = dict(errors=["build failed"], tests={}, utc="0", mode=mode, seconds=1)
+            with self.subTest(mode=mode), patch("builtins.print"), \
+                    patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": ""}):
+                write_report(self.root, data)
+                html = (self.root / "index.html").read_text(encoding="utf-8")
+                self.assertEqual(html.count("本模式不运行"), excluded)
+                self.assertEqual(html.count("未运行或无结果"), 4 - excluded)

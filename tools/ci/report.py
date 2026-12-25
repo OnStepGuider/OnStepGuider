@@ -12,10 +12,12 @@ def write_report(out: Path, data: dict):
     title = f"OnStepGuider · {data['mode']} · {status} · {data['seconds']} s"
     summary = [f"## {title}", "", "| 测试 | 通过 | 失败 | 跳过 |", "|---|---:|---:|---:|"]
     rows, notes = [], []
+    excluded = {"quick": {"Android", "GUI"}, "device": {"GUI"}, "gui": {"Android"}}
     for name in ("App JVM", "Simulator JVM", "Android", "GUI"):
         suite = data["tests"].get(name)
         if not suite:
-            rows.append([name, "未运行或无结果", "—", "—"])
+            label = "本模式不运行" if name in excluded.get(data["mode"], ()) else "未运行或无结果"
+            rows.append([name, label, "—", "—"])
             continue
         rows.append([name, suite["passed"], len(suite["failed"]), len(suite["skipped"])])
         notes.extend(f"失败 · {item}" for item in suite["failed"])

@@ -231,7 +231,7 @@ app/src/main/java/com/beichen/guider/
 
 日常开发建议使用和 GitHub Actions 相同的入口。Windows 在项目根目录运行 `.\verify.ps1 quick`，macOS / Linux 运行 `python3 -B tools/ci/verify.py quick`。需要 Python 3.10+、JDK 17 和 Android SDK。检查涵盖 App、仿真模块、Lint、APK 签名和 ARM64 原生库。报告保存在 `build/verify/`。
 
-启动专用 Android 模拟器后，运行 `.\verify.ps1 full` 加测设备用例和 11 条 GUI 流程。只想复现选星、校准、导星到停止，可用 `.\verify.ps1 gui --scenario guide`。报告里能展开点击步骤，查看导星截图和失败日志。详见 [CI 入门、GUI 用例与失败排查](docs/CI.md)。
+启动专用 Android 模拟器后，运行 `.\verify.ps1 device` 加测非界面设备用例。要在本地连同首页和 11 条 GUI 流程一起检查，运行 `.\verify.ps1 full`。只想复现选星、校准、导星到停止，可用 `.\verify.ps1 gui --scenario guide`。详见 [CI 入门、GUI 用例与失败排查](docs/CI.md)。
 
 仅构建 Debug APK 和执行 App 单测也可直接使用 Gradle。
 
@@ -249,7 +249,7 @@ app/src/main/java/com/beichen/guider/
 
 ### GitHub Actions 持续集成与发布
 
-[Android CI](.github/workflows/ci.yml) 在 PR、推送到 `master` 或 `ci/**` 分支时自动跑 full，包括模拟器操作。手动运行可取消勾选模拟器，只跑 quick。CI 只上传验证报告，无需发布密钥，不会创建 Release。
+[Android CI](.github/workflows/ci.yml) 在 PR、推送到 `master` 或 `ci/**` 分支时运行 `quick --clean`，无需启动模拟器。手动运行时可选 `device` 加测非界面设备用例。首页检查和 GUI 自动化仅在本地运行。CI 只上传验证报告，无需发布密钥，不会创建 Release。
 
 仓库已配置 [release.yml](.github/workflows/release.yml)：每当推送以 `v` 开头的版本标签（例如 `v0.1.0-pre.1`）时，自动在云端运行单元测试、打包 APK 并创建对应 GitHub Release（`v0.*` 或含 `-pre`/`-beta`/`-rc` 的标签自动标记为 **Pre-release**）。
 

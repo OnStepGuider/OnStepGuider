@@ -41,6 +41,40 @@ class GuiTests(unittest.TestCase):
             adb.assert_called_once()
             self.assertEqual(adb.call_args.args[-2:], ("getprop", "ro.kernel.qemu"))
 
+    def test_device_runs_instrumentation_without_opening_home_or_running_gui(self):
+        import verify
+        report = {"tests": {}, "apk": {"file": "debug.apk", "sha256": "abc"}}
+        replies = ["1", "Success", "Success", "package:/data/app/base.apk", "abc  base.apk"]
+        with patch("verify.sdk_dir", return_value=self.out), patch("verify.output", side_effect=replies), \
+                patch("verify.subprocess.run") as runner, patch("verify.instrumentation") as parse, \
+                patch("verify.check_home") as home, patch("verify.run_gui") as flows:
+            verify.device_tests(self.out, report, "emulator-5554", mode="device")
+        runner.assert_called_once()
+        command = runner.call_args.args[0]
+        self.assertIn("instrument", command)
+        i = command.index("notPackage")
+        self.assertEqual(command[i-1:i+2], ["-e", "notPackage", gui.GUI_PACKAGE])
+        self.assertNotIn("ciGui", command)
+        self.assertIs(report["tests"]["Android"], parse.return_value)
+        home.assert_not_called()
+        flows.assert_not_called()
+
+    def test_local_full_and_single_scenario_still_run_gui(self):
+        import verify
+        for mode, scenario in [("full", None), ("gui", "guide")]:
+            report = {"tests": {}, "apk": {"file": "debug.apk", "sha256": "abc"}}
+            replies = ["1", "Success", "Success", "package:/data/app/base.apk", "abc  base.apk"]
+            with self.subTest(mode=mode), patch("verify.sdk_dir", return_value=self.out), \
+                    patch("verify.output", side_effect=replies), patch("verify.subprocess.run") as runner, \
+                    patch("verify.instrumentation"), patch("verify.check_home") as home, \
+                    patch("verify.run_gui") as flows:
+                verify.device_tests(self.out, report, "emulator-5554", mode=mode, scenario=scenario)
+                self.assertEqual(runner.called, mode == "full")
+                self.assertEqual(home.called, mode == "full")
+                flows.assert_called_once()
+                if scenario:
+                    self.assertEqual(flows.call_args.args[-1], scenario)
+
     def test_home_query_failure_reports_device_state_and_keeps_launch_log(self):
         import verify
         for state, reason in [("device", "仍在线"), ("offline", "无法连接"),

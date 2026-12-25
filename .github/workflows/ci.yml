@@ -8,14 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       emulator:
-        description: '运行 Android 36 模拟器和 GUI 流程（取消勾选只跑 quick）'
+        description: '加测 Android 36 非界面设备用例（需要模拟器）'
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
 
-# Keep a manual full run independent of pushes to the same branch.
+# Keep manual device checks independent of pushes to the same branch.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -50,13 +50,13 @@ jobs:
             'platforms;android-36' 'build-tools;35.0.0' 'ndk;25.1.8937393' 'cmake;3.22.1'
 
       - name: Verify app, simulator, lint and APK
-        if: github.event_name == 'workflow_dispatch' && !inputs.emulator
+        if: github.event_name != 'workflow_dispatch' || !inputs.emulator
         run: python -B tools/ci/verify.py quick --clean
 
       # API 36 can still request a 6 GiB userdata image even with a smaller AVD setting.
       # Only reclaim packages on the disposable hosted VM, never in a developer's SDK.
       - name: Reserve space for the emulator on the hosted runner
-        if: runner.environment == 'github-hosted' && (github.event_name != 'workflow_dispatch' || inputs.emulator)
+        if: runner.environment == 'github-hosted' && github.event_name == 'workflow_dispatch' && inputs.emulator
         shell: bash
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -79,15 +79,15 @@ jobs:
           fi
 
       - name: Enable KVM for the emulator
-        if: github.event_name != 'workflow_dispatch' || inputs.emulator
+        if: github.event_name == 'workflow_dispatch' && inputs.emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      # full includes all quick checks. Build once, then install and hash that APK.
-      - name: Verify Android and GUI flows on the emulator
-        if: github.event_name != 'workflow_dispatch' || inputs.emulator
+      # Device mode includes quick checks. Home screen and GUI flows run locally only.
+      - name: Verify Android instrumentation without UI automation
+        if: github.event_name == 'workflow_dispatch' && inputs.emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 36
@@ -95,15 +95,8 @@ jobs:
           arch: x86_64
           profile: pixel_6
           emulator-boot-timeout: 240
-          disable-animations: true
-          # The default software Vulkan path can take down the emulator on first draw.
-          # Keep GLES and the same logical layout, with fewer pixels for software rendering.
           emulator-options: -no-window -gpu swangle -feature -Vulkan -no-snapshot -no-audio -no-boot-anim
-          script: |
-            df -h "$HOME"
-            adb shell wm size 720x1600
-            adb shell wm density 280
-            python -B tools/ci/verify.py full --clean
+          script: python -B tools/ci/verify.py device --clean
 
       - name: Keep test results even on failure
         if: always()

@@ -129,7 +129,7 @@ def check_home(adb, out):
     raise ValueError("首页未能保持前台状态或未加载导星预览控件")
 
 
-def device_tests(out, report, serial, scenario=None):
+def device_tests(out, report, serial, *, mode="device", scenario=None):
     apk = report["apk"]
     adb = [str(sdk_dir() / "platform-tools" / ("adb.exe" if os.name == "nt" else "adb"))]
     if not serial:
@@ -139,13 +139,13 @@ def device_tests(out, report, serial, scenario=None):
         serial = candidates[0]
     adb += ["-s", serial]
     if not re.fullmatch("emulator-[0-9]+", serial) or output(*adb, "shell", "getprop", "ro.kernel.qemu") != "1":
-        raise ValueError("full 和 gui 只安装到 Android 模拟器")
+        raise ValueError("设备测试只安装到 Android 模拟器")
     for package in (ROOT / apk["file"], APP / "outputs/apk/androidTest/debug/app-debug-androidTest.apk"):
         print(output(*adb, "install", "-r", "-t", package, timeout=180))
     installed = output(*adb, "shell", "pm", "path", PACKAGE).removeprefix("package:")
     if output(*adb, "shell", "sha256sum", installed).split()[0] != apk["sha256"]:
         raise ValueError("模拟器安装包与本次构建的文件不一致")
-    if scenario:
+    if mode == "gui":
         run_gui(adb, PACKAGE, out, report, scenario)
         return
     print("Running AndroidJUnitRunner…", flush=True)
@@ -155,9 +155,10 @@ def device_tests(out, report, serial, scenario=None):
                         PACKAGE + ".test/androidx.test.runner.AndroidJUnitRunner"],
                        check=True, timeout=600, stdout=stream, stderr=subprocess.STDOUT)
     report["tests"]["Android"] = instrumentation(log.read_text(encoding="utf-8", errors="replace"))
-    check_home(adb, out)
-    report["home"] = True
-    run_gui(adb, PACKAGE, out, report)
+    if mode == "full":
+        check_home(adb, out)
+        report["home"] = True
+        run_gui(adb, PACKAGE, out, report)
 
 
 def verify(args, out, report):
@@ -193,8 +194,8 @@ def verify(args, out, report):
         errors.append("缺少 Lint 报告")
     if not errors:
         report["apk"] = inspect_apk(out)
-        if args.mode in ("full", "gui"):
-            device_tests(out, report, args.serial, args.scenario)
+        if args.mode in ("device", "full", "gui"):
+            device_tests(out, report, args.serial, mode=args.mode, scenario=args.scenario)
     for suite, tests in report["tests"].items():
         if tests["failed"] or not tests["passed"]:
             errors.append(f"{suite} 有失败项或没有通过的测试")
@@ -204,7 +205,9 @@ def verify(args, out, report):
 
 def main():
     parser = argparse.ArgumentParser(description="OnStepGuider CI")
-    parser.add_argument("mode", choices=("quick", "full", "gui"), default="quick", nargs="?")
+    parser.add_argument("mode", choices=("quick", "device", "full", "gui"), default="quick", nargs="?",
+                        help="quick: build and JVM tests; device: add non-UI instrumentation; "
+                             "full: add home and GUI tests locally; gui: local scenario")
     parser.add_argument("--scenario", choices=FLOWS, help="run a single GUI flow after quick checks")
     parser.add_argument("--serial", default=os.getenv("ANDROID_SERIAL"), help="emulator-5554")
     parser.add_argument("--clean", action="store_true", help="require a clean Git checkout")

@@ -13,8 +13,11 @@
 # 在干净的 Git 检出里模拟 CI，遇到未提交改动或未跟踪构建输入会失败
 .\verify.ps1 quick --clean
 
-# 在 Android Studio 启动专用模拟器后，额外安装 APK 并跑设备和 GUI 测试
+# 在 Android Studio 启动专用模拟器后，额外安装 APK 并跑非界面设备测试
 adb devices
+.\verify.ps1 device --serial emulator-5554
+
+# 本地完整验证，再加测首页与 11 条 GUI 流程
 .\verify.ps1 full --serial emulator-5554
 
 # 单独复现一条 GUI 流程，同样先执行 quick 并核对已安装 APK
@@ -24,20 +27,20 @@ adb devices
 
 macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Windows 也可直接运行 `python -B tools/ci/verify.py quick`。只有一个模拟器时可以省略 `--serial`。脚本会覆盖安装同包名的 Debug 应用和测试包，请用测试专用 AVD。它只接受 Android 模拟器，不向实体手机安装应用。
 
-| 检查 | quick | full |
-| --- | --- | --- |
-| 重新执行 App 和仿真模块的 JVM 测试 | ✓ | ✓ |
-| Android Lint、编译主 APK 与测试 APK | ✓ | ✓ |
-| 核对包名、版本、签名、SHA-256 和 11 个 ARM64 原生库的 ELF 头 | ✓ | ✓ |
-| 核对已安装 APK 的 SHA-256，运行 AndroidJUnitRunner | — | ✓ |
-| 冷启动首页，连续两次检查前台状态、页面容器和预览控件 | — | ✓ |
-| 操作界面、跨进程检查设置、用演示星场校准和导星 | — | ✓ |
+| 检查 | quick（云端默认） | device（云端手动可选） | full（仅本地） |
+| --- | --- | --- | --- |
+| 重新执行 App 和仿真模块的 JVM 测试 | ✓ | ✓ | ✓ |
+| Android Lint、编译主 APK 与测试 APK | ✓ | ✓ | ✓ |
+| 核对包名、版本、签名、SHA-256 和 11 个 ARM64 原生库的 ELF 头 | ✓ | ✓ | ✓ |
+| 核对已安装 APK 的 SHA-256，运行非界面 Android 测试 | — | ✓ | ✓ |
+| 冷启动首页，连续两次检查前台状态、页面容器和预览控件 | — | — | ✓ |
+| 操作界面、跨进程检查设置、用演示星场校准和导星 | — | — | ✓ |
 
 运行结束打开终端最后打印的 `build/verify/<UTC 时间>/index.html`，或查看同目录的 `report.json`。退出码 0 表示本轮检查通过。报告同时会说明哪些项目没有执行。
 
-## 模拟器会点哪些按钮
+## 本地 GUI 测试会点哪些按钮
 
-建议使用专用、无私人数据的 Android 36 手机 AVD，保持解锁，测试时不要手动操作。云端使用 Pixel 6、Google APIs、x86_64。脚本通过 Android 的界面树找到文字、内容描述或控件 ID，点击、滚动或返回，再检查界面或引擎状态。用 `gui --scenario` 接下表的名字可单独复现。设置的两步会成对运行。
+建议使用专用、无私人数据的 Android 36 手机 AVD，保持解锁，测试时不要手动操作。脚本通过 Android 的界面树找到文字、内容描述或控件 ID，点击、滚动或返回，再检查界面或引擎状态。用 `gui --scenario` 接下表的名字可单独复现。设置的两步会成对运行。
 
 | 名字 | 实际检查 |
 | --- | --- |
@@ -53,7 +56,7 @@ macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Window
 | `reopenSettings` | 用新进程读回 0.4 秒，确认散点图仍隐藏，再用界面恢复两项设置 |
 | `guide` | 进入无设备演示、自动选星、启动双轴校准和导星。检查至少 3 帧有效采样、模拟修正脉冲、RMS 数字和曲线变化。点停止后，确认星场继续出帧且 2 秒内没有新脉冲 |
 
-每条流程由 [gui.py](../tools/ci/gui.py) 启动独立的测试进程。准备和恢复不计入用例数。开始前，在应用私有目录备份 `guider_prefs` 和 `sky_site`，使用横屏、关闭服务端、跳过致敬页的测试配置。结束时尝试恢复这两组偏好。若模拟器被强制关机，下次执行会沿用保留的备份。请用专用 AVD，其他应用数据、系统弹窗和首次运行权限不在恢复范围。
+每条流程由 [gui.py](../tools/ci/gui.py) 启动独立的测试进程。准备和恢复不计入用例数。开始前，在应用私有目录备份 `guider_prefs` 和 `sky_site`，设置为横屏、关闭服务端，初始取帧间隔为 0.3 秒。结束时尝试恢复这两组偏好。若模拟器被强制关机，下次执行会沿用保留的备份。请用专用 AVD，其他应用数据、系统弹窗和首次运行权限不在恢复范围。
 
 报告的 GUI 部分可以展开每条操作记录。导星成功会尝试保存 `gui-guide.png`。断言失败时会尽量保留当前 App 截图、当时可见的控件和筛选过的 Logcat。崩溃或超时可能只留下最后几步。失败后继续跑独立流程，保存失败则跳过依赖它的重启检查，整个任务仍然失败。分享本机报告前先检查截图和日志。
 
@@ -65,11 +68,11 @@ macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Window
 
 打开 [ci.yml](../.github/workflows/ci.yml)，从上往下看。
 
-1. **on** 决定触发时机。PR 创建、更新或重新打开，以及推送到 `master` 或 `ci/**` 分支时跑 full。其他功能分支可通过 PR 触发。重复推送会取消同一分支上同类事件的过时构建。
+1. **on** 决定触发时机。PR 创建、更新或重新打开，以及推送到 `master` 或 `ci/**` 分支时运行 `quick --clean`。默认不安装模拟器镜像、不启动模拟器。重复推送会取消同一分支上同类事件的过时构建。
 2. **jobs → verify** 在 Ubuntu 上检出代码，用 Python 自测报告解析器，再准备 JDK、Gradle 缓存和 Android SDK。每次都会重新执行两组 JVM 测试。
 3. **steps** 中真正执行检查的是本地也能运行的 [verify.py](../tools/ci/verify.py)。看 PR 的 **Checks → Android verification**，点开第一个失败的步骤检查日志。CI 返回失败状态，是否禁止合并取决于仓库的分支规则。
 4. **Actions → Android CI → 对应运行** 显示测试摘要。下载 **Artifacts** 里的 `verification-…`，解压后打开 `build/verify/<时间>/index.html`。报告保留 14 天。若在获取依赖、启动模拟器等前置步骤就失败，优先看步骤日志。
-5. 工作流进入默认分支后，可选 **Actions → Android CI → Run workflow**。默认勾选模拟器跑 full，取消勾选只跑 quick。
+5. **Actions → Android CI → Run workflow** 默认运行 `quick --clean`。勾选“加测 Android 36 非界面设备用例”才会启动模拟器并运行 `device --clean`。它已包含快速检查，调用 AndroidJUnitRunner 时排除 GUI 包。GitHub 上没有首页检查和界面操作。报告里的“本模式不运行”表示该项不在本次范围内。
 
 延伸阅读可参考 GitHub 的[工作流语法](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)、[手动运行](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)和[构建产物说明](https://docs.github.com/en/actions/tutorials/store-and-share-data)。
 
@@ -86,9 +89,9 @@ macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Window
 | 首页启动失败 | 查 `launch.log`。冷启动成功后查询失败会追加 `adb get-state`。若返回 `device`，排查应用及界面加载。若已离线或无法连接，先检查模拟器进程和图形配置 |
 | GUI 失败 | 在报告中展开失败流程，按最后一次点击、截图、`gui-<名字>.log` 和 `.logcat.txt` 定位。若没有进入流程，检查 `gui-prepare.log`。恢复失败查 `gui-restore.log` |
 
-GitHub 托管的临时运行机会卸载项目未使用的 NDK 版本。装好系统镜像后若可用空间仍低于 9 GiB，才会清理该虚拟机预装的 .NET 和 GHCup。自托管机器和本地验证脚本都不会执行这一步。
+仅手动勾选设备测试时，GitHub 托管的临时运行机会卸载项目未使用的 NDK 版本。装好系统镜像后若可用空间仍低于 9 GiB，才会清理该虚拟机预装的 .NET 和 GHCup。自托管机器和本地验证脚本都不会执行这一步。
 
-云端在首屏绘制时曾出现模拟器掉线。Linux CI 使用 `-gpu swangle -feature -Vulkan`，屏幕设为 720 × 1600、280 dpi，以降低绘制负担。Windows 模拟器可能将同一选项回退到 SwiftShader。若出现掉线，可在专用 AVD 启用硬件图形加速，或用 `-gpu host -feature -Vulkan` 启动。查看启动日志里的 `gles_mode_selected` 核对实际渲染器。详见 Android 的[模拟器图形加速说明](https://developer.android.com/studio/run/emulator-acceleration)和[图形故障排查](https://developer.android.com/studio/run/emulator-troubleshooting)。
+手动设备测试使用 Android 36、Pixel 6、Google APIs、x86_64，Linux 模拟器使用 `-gpu swangle -feature -Vulkan`。Windows 模拟器可能将同一选项回退到 SwiftShader。若本机出现掉线，可在专用 AVD 启用硬件图形加速，或用 `-gpu host -feature -Vulkan` 启动。查看启动日志里的 `gles_mode_selected` 核对实际渲染器。详见 Android 的[模拟器图形加速说明](https://developer.android.com/studio/run/emulator-acceleration)和[图形故障排查](https://developer.android.com/studio/run/emulator-troubleshooting)。
 
 CI 使用 [Lint 基线](../app/lint-baseline.xml) 记录 7 条现存错误，涉及 ASTAP 对 Android 7 的兼容性、导航栏主题、返回键处理和目标 SDK。仅 CI 入口启用基线，修复后应删除对应条目。不要为通过检查直接覆盖基线。详见 [Android Lint 文档](https://developer.android.com/studio/write/lint)。
 

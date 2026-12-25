@@ -64,6 +64,8 @@ import com.beichen.guider.guide.AlgoSpecs
 import com.beichen.guider.guide.AssistantReport
 import com.beichen.guider.guide.AssistantSetup
 import com.beichen.guider.guide.CalibAlert
+import com.beichen.guider.guide.DarkFrameManager
+import com.beichen.guider.guide.DarkFrameStack
 import com.beichen.guider.guide.GuideEngine
 import com.beichen.guider.guide.GuideSample
 import com.beichen.guider.guide.GuideServer
@@ -779,32 +781,44 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             refreshPadUi()
         }
 
-        server = GuideServer(lifecycleScope, object : GuideServer.Hooks {
-            override fun appState(): String = serverRunState()
+        server = GuideServer(lifecycleScope, engine, object : GuideServer.Hooks {
             override fun isConnected(): Boolean = Core.client.isReady()
-            override fun isCalibrated(): Boolean = engine.calibrated
+            override fun hasCamera(): Boolean = when {
+                prefs.demoMode -> DemoHarness.running
+                useAstroCam -> astroCam?.isRunning == true
+                useUvc -> uvcFragment()?.opened() == true
+                else -> cam?.isRunning == true
+            }
+            override fun darkCapturing(): Boolean = this@MainActivity.darkCapturing
             override fun pixelScale(): Double = prefs.pixelScale
-            override fun lockPosition(): DoubleArray? = engine.lockPosition()
-            override fun setLockPosition(x: Double, y: Double): Boolean = engine.setLockPosition(x, y)
             override fun lastErrors(): DoubleArray? = lastErr
-            override fun startLoop(): Boolean = true
-            override fun stopCapture(): Boolean {
-                engine.stop()
-                lifecycleScope.launch { Core.client.fire(OnStepCmd.STOP_ALL) }
-                return true
-            }
-
-            override fun startGuide(): Boolean {
-                if (!Core.client.isReady()) return false
-                engine.startGuiding()
-                return true
-            }
-
             override fun exposureMs(): Int = prefs.exposureMs
-            override fun setExposureMs(ms: Int) {
+            override suspend fun setExposureMs(ms: Int): Boolean {
+                if (useAstroCam) {
+                    val camera = astroCam ?: return false
+                    val caps = camera.currentCaps ?: return false
+                    if (caps.clampExposureUs(ms * 1000L) != ms * 1000L) return false
+                    val device = camera.currentDevice
+                    if (!withContext(Dispatchers.IO) { camera.updateExposureMs(ms) } ||
+                        device !== camera.currentDevice) return false
+                } else if (ms !in 100..30_000) return false
                 prefs.exposureMs = ms
-                runOnUiThread { refreshExpoChip() }
+                FrameHub.configureGap(ms)
+                FrameHub.expectedFrameGapMs = if (useAstroCam) ms else 0
+                overlayState.exposureSec = (ms / 1000.0).toString()
+                refreshExpoChip()
+                return true
             }
+
+            override fun guideOutput() = prefs.guideOutput
+            override fun setGuideOutput(enabled: Boolean) {
+                prefs.guideOutput = enabled
+                overlayState.guideOutput = enabled
+                if (overlayState.assistantOpen) refreshAssistant()
+                appendLog(if (enabled) "远程已启用导星输出" else "远程已关闭导星输出，仅监测")
+            }
+
+            override fun captureChanged() = updateCameraHint()
 
             override val versionName: String
                 get() = "地平线上 " + (packageManager.getPackageInfo(packageName, 0).versionName ?: "")
@@ -1614,6 +1628,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun updateCameraHint() {
         val hint = when {
+            FrameHub.remoteStopped -> "远程已停止采集，点「恢复采集」重新出图"
             toupStreamActive() -> toupCameraHint(FrameHub.isStreamFresh(), astroCam?.recovering == true)
             FrameHub.isCameraFresh() || cam?.isRunning == true -> null
             else -> "选择相机来源"
@@ -1636,6 +1651,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun refreshGuideIntro() {
         if (!::engine.isInitialized) return
+        if (FrameHub.remoteStopped) {
+            renderedEntry = null
+            b.btnGuide.text = "恢复采集"
+            return
+        }
         val status = currentIntro()
         if (overlayState.introOpen || overlayState.toolsOpen || overlayState.assistantOpen) overlayState.intro = status
         if (overlayState.assistantOpen) refreshAssistant()
@@ -1736,8 +1756,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /** 暗场采集中：临时屏蔽暗场减法，避免把待合成的原始帧减掉 */
     @Volatile
     private var darkCapturing = false
-    /** 暗场采集到的原始帧（盖镜头拍摄） */
-    private val darkFrames = ArrayList<ByteArray>()
+    private val darkDir by lazy { File(getExternalFilesDir(Environment.DIRECTORY_DCIM), "dark_library") }
+    private val darkLibrary by lazy { DarkFrameManager.Library(darkDir, cacheDir) }
+    private fun darkKey(frame: FrameHub.Frame) =
+        DarkFrameManager.key(frame, prefs.exposureMs, prefs.astroGain, prefs.binning, DeviceStore.currentName(this))
     /** 暗场采集进行中的协程 */
     private var darkCaptureJob: kotlinx.coroutines.Job? = null
 
@@ -1856,26 +1878,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             toast("暗场拍摄中，请稍候…")
             return
         }
-        val dm = com.beichen.guider.guide.DarkFrameManager
-        val darkDir = File(getExternalFilesDir(Environment.DIRECTORY_DCIM), "dark_library")
-        val expMs = prefs.exposureMs
-        val gain = prefs.astroGain
-        val bin = prefs.binning
-        val frameW = when {
-            prefs.demoMode -> 640
-            else -> FrameHub.latest?.width ?: 640
-        }
-        val frameH = when {
-            prefs.demoMode -> 480
-            else -> FrameHub.latest?.height ?: 480
-        }
-
-        // 尝试从暗场库加载与当前参数匹配的 master dark
-        val loaded = dm.load(darkDir, frameW, frameH, expMs, gain, bin)
-        if (loaded != null && dm.current()?.matches(frameW, frameH, expMs, gain, bin) != true) {
-            dm.setCurrent(loaded, prefs.darkEnabled)
-            updateDarkChip()
-        }
+        val dm = DarkFrameManager
+        val key = FrameHub.latest?.let(::darkKey)
+        val master = dm.current()?.takeIf { key != null && it.key.matches(key) }
 
         val countInput = EditText(this).apply {
             setText("20")
@@ -1890,7 +1895,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val status = TextView(this).apply {
             textSize = 13f
             setTextColor(getColor(com.beichen.guider.R.color.text_secondary))
-            text = buildDarkStatusText(dm.current(), expMs, gain, bin, frameW, frameH)
+            text = buildDarkStatusText(master, key)
         }
         // 「是否启用暗场库」总开关：勾选=导星时自动减暗场。
         // 绑定 prefs.darkEnabled 并即时生效——不必等「开始拍摄」，也不要求已经拍过暗场。
@@ -1901,8 +1906,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             setTextColor(getColor(com.beichen.guider.R.color.text_primary))
             setOnCheckedChangeListener { _, checked ->
                 prefs.darkEnabled = checked
-                com.beichen.guider.guide.DarkFrameManager.enabled =
-                    checked && com.beichen.guider.guide.DarkFrameManager.current() != null
+                dm.enabled = checked && dm.current() != null
                 updateDarkChip()
             }
         }
@@ -1931,12 +1935,17 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .setPositiveButton("开始拍摄", { _, _ ->
                 val n = countInput.text.toString().trim().toIntOrNull()?.coerceIn(3, 60) ?: 20
                 prefs.darkEnabled = enableBox.isChecked
-                dm.enabled = enableBox.isChecked
-                startDarkCapture(n)
+                startDarkCapture(n, key)
             })
             .setNeutralButton("清除暗场", { _, _ ->
-                dm.current()?.let { dm.delete(darkDir, it) }
-                dm.clearCurrent()
+                if (master == null || dm.current() !== master) {
+                    toast("没有匹配当前设置的暗场")
+                    return@setNeutralButton
+                }
+                if (!darkLibrary.remove(master)) {
+                    toast("暗场文件删除失败")
+                    return@setNeutralButton
+                }
                 prefs.darkEnabled = false
                 updateDarkChip()
                 toast("已清除当前暗场")
@@ -1945,116 +1954,95 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .showWithMountStop()
     }
 
-    private fun buildDarkStatusText(
-        dark: com.beichen.guider.guide.DarkFrameManager.MasterDark?,
-        expMs: Int, gain: Int, bin: Int, w: Int, h: Int,
-    ): String = if (dark == null) {
-        "当前暗场：无（拍一张中值合成的暗场可消除热噪声）\n当前导星参数：${w}×${h} · ${expMs}ms · 增益 $gain · bin$bin"
-    } else {
-        val match = dark.matches(w, h, expMs, gain, bin)
-        "当前暗场：${dark.width}×${dark.height} · ${dark.exposureMs}ms · 增益 ${dark.gain} · bin${dark.bin}（${dark.frameCount} 帧合成）\n" +
-            "参数匹配：${if (match) "✓ 匹配当前导星设置" else "✗ 与当前导星参数不符，请重新拍摄"}\n" +
-            "当前导星参数：${w}×${h} · ${expMs}ms · 增益 $gain · bin$bin"
+    private fun buildDarkStatusText(dark: DarkFrameManager.MasterDark?, key: DarkFrameManager.Key?): String {
+        if (key == null) return "等待导星相机出图后确认暗场尺寸和位深"
+        val bits = key.wideBits.takeIf { it > 0 } ?: 8
+        val scope = if (com.beichen.guider.camera.DarkSource.temporary(key.darkSource))
+            "相机无可用序列号，本次连接内有效，重连需重拍" else "档案 · ${key.profile.ifBlank { "默认" }}"
+        val setup = "${key.width}×${key.height} · ${bits}bit · ${key.exposureMs}ms · 增益 ${key.gain} · bin${key.bin}\n$scope"
+        if (dark != null) return "当前暗场匹配（${dark.frameCount} 帧合成）\n$setup"
+        val hint = "\n请按当前相机、档案和位深拍摄。旧版未标记来源的暗场不会自动套用。"
+        return "当前暗场：无\n$setup$hint"
     }
 
-    /** 拍摄 N 帧暗场（盖镜头），中值合成 master dark 并持久化。 */
-    private fun startDarkCapture(count: Int) {
-        if (!Core.client.isReady() && !prefs.demoMode && FrameHub.latest == null) {
-            toast("请先连接导星相机再拍暗场")
+    private fun startDarkCapture(count: Int, key: DarkFrameManager.Key?) {
+        val first = FrameHub.latest
+        if (first == null || !FrameHub.isCameraFresh()) {
+            toast("请先连接导星相机，等待新画面")
             return
         }
-        darkCaptureJob?.cancel()
-        darkFrames.clear()
+        if (key == null || key != darkKey(first)) {
+            toast("相机参数已变化，请重新打开暗场设置")
+            return
+        }
+        if (darkCapturing) return
         darkCapturing = true
         FrameHub.configureUvc(prefs.uvcDenoise, rawDark = true)
+        val baseline = FrameHub.latest?.seq ?: first.seq
+        val bits = key.wideBits.takeIf { it > 0 } ?: 8
         updateDarkChip()
-        toast("暗场拍摄开始：请用镜头盖完全遮光，共 $count 帧")
-        appendLog("暗场拍摄开始：${prefs.exposureMs}ms · 增益 ${prefs.astroGain} · 共 $count 帧（中值合成）")
-        val expMs = prefs.exposureMs
-        val gain = prefs.astroGain
-        val bin = prefs.binning
-        val darkDir = File(getExternalFilesDir(Environment.DIRECTORY_DCIM), "dark_library")
+        toast("暗场拍摄开始，请用镜头盖完全遮光，共 $count 帧")
+        appendLog("暗场拍摄开始：${bits}bit · ${key.exposureMs}ms · 增益 ${key.gain} · 共 $count 帧")
         darkCaptureJob = lifecycleScope.launch {
             try {
-                var got = 0
-                var lastSeq = FrameHub.latest?.seq ?: -1L
-                // 用实际出帧自带的宽高（UVC 从 NV21 长度反解），不用 640×480 兜底值，
-                // 否则合成只取左上角一小块，且导星时参数匹配不上。
-                var capW = 0
-                var capH = 0
-                while (isActive && got < count) {
-                    // 等一帧新的（拍摄间隔 ≥ 曝光周期）
-                    val f = FrameHub.latest
-                    if (f != null && f.seq > lastSeq) {
-                        lastSeq = f.seq
-                        if (capW <= 0) {
-                            capW = f.width
-                            capH = f.height
-                        }
-                        // 采集期间若用户切了分辨率，尺寸不一致的帧丢弃，保证中值合成同一尺寸
-                        if (f.width == capW && f.height == capH) {
-                            darkFrames.add(f.data.copyOf())
-                            got++
+                val master = withContext(Dispatchers.IO) {
+                    DarkFrameStack(cacheDir, key).use { stack ->
+                        var lastSeq = baseline
+                        val timeout = FrameHub.frameWaitMs(maxOf(10_000L, 2L * key.exposureMs + 3000))
+                        var lastSample = android.os.SystemClock.elapsedRealtime()
+                        while (stack.count < count) {
+                            delay(120)
+                            val frame = FrameHub.latest
+                            check(frame != null && darkKey(frame) == key) { "相机已断开或参数改变，请重新采集" }
+                            if (frame.seq <= lastSeq) {
+                                check(android.os.SystemClock.elapsedRealtime() - lastSample < timeout) {
+                                    "等待新帧超时，请检查相机"
+                                }
+                                continue
+                            }
+                            lastSeq = frame.seq
+                            stack.add(frame)
+                            lastSample = android.os.SystemClock.elapsedRealtime()
                             withContext(Dispatchers.Main) {
-                                chipDark?.text = "暗场 $got/$count"
-                                appendLog("暗场采样 $got/$count（${capW}×${capH}）")
+                                chipDark?.text = "暗场 ${stack.count}/$count"
+                                appendLog("暗场采样 ${stack.count}/$count（${key.width}×${key.height}）")
                             }
                         }
-                    }
-                    delay(120)
-                }
-                if (!isActive) return@launch
-                if (capW <= 0 || darkFrames.isEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        toast("暗场合成失败：没采到有效帧")
-                        appendLog("暗场合成失败：采集期间没有拿到有效帧")
-                    }
-                    return@launch
-                }
-                withContext(Dispatchers.Main) {
-                    chipDark?.text = "合成中…"
-                    toast("正在中值合成暗场…")
-                }
-                val master = withContext(Dispatchers.IO) {
-                    com.beichen.guider.guide.DarkFrameManager.buildAndInstall(
-                        darkFrames, capW, capH, expMs, gain, bin, darkDir
-                    )
-                }
-                withContext(Dispatchers.Main) {
-                    if (master != null) {
-                        // 尊重弹窗顶部的「是否启用暗场库」开关：勾选才真正启用减法
-                        com.beichen.guider.guide.DarkFrameManager.enabled = prefs.darkEnabled
-                        updateDarkChip()
-                        if (prefs.darkEnabled) {
-                            toast("暗场完成：${darkFrames.size} 帧中值合成，已启用")
-                            appendLog("暗场完成：${capW}×${capH} · ${darkFrames.size} 帧中值合成，已保存并启用")
-                        } else {
-                            toast("暗场完成：${darkFrames.size} 帧中值合成（未启用，勾选开关后生效）")
-                            appendLog("暗场完成：${capW}×${capH} · ${darkFrames.size} 帧中值合成，已保存但未启用")
-                        }
-                    } else {
-                        toast("暗场合成失败：没有有效亮度帧")
-                        appendLog("暗场合成失败：中值合成未返回 master dark")
+                        withContext(Dispatchers.Main) { chipDark?.text = "合成中…" }
+                        val combined = stack.combine()
+                        check(FrameHub.latest?.let(::darkKey) == key) { "相机参数改变，请重新采集" }
+                        check(darkLibrary.store(combined)) { "无法保存暗场，请检查存储空间" }
+                        combined
                     }
                 }
+                val active = FrameHub.latest?.let(::darkKey) == key
+                if (active) darkLibrary.install(master, prefs.darkEnabled)
+                val state = if (active && prefs.darkEnabled) "已启用" else "未启用"
+                val message = "暗场完成：${bits}bit · $count 帧中值合成，已保存，$state"
+                toast(message)
+                appendLog(message)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = "暗场采集失败：${e.message}"
+                toast(message)
+                appendLog(message)
             } finally {
                 darkCapturing = false
                 FrameHub.configureUvc(prefs.uvcDenoise)
-                darkFrames.clear()
-                withContext(Dispatchers.Main) { updateDarkChip() }
+                updateDarkChip()
             }
         }
     }
 
     private fun updateDarkChip() {
-        val dm = com.beichen.guider.guide.DarkFrameManager
-        val d = dm.current()
-        val f = FrameHub.latest
-        val matched = f != null && d?.matches(f.width, f.height, prefs.exposureMs, prefs.astroGain, prefs.binning) == true
+        val dm = DarkFrameManager
+        val key = FrameHub.latest?.let(::darkKey)
+        val matched = key != null && dm.current()?.key?.matches(key) == true
         val label = when {
             darkCapturing -> "暗场…"
             dm.enabled && matched -> "暗场✓"
-            dm.enabled && f != null -> "暗场不符"
+            prefs.darkEnabled && key != null -> "暗场不符"
             else -> "暗场"
         }
         if (chipDark?.text != label) chipDark?.text = label
@@ -2127,6 +2115,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 断开当前导星相机（不退出演示模式以外的其他模块，保持赤道仪与单反连接） */
     private fun disconnectGuideCamera() {
+        darkCaptureJob?.cancel()
         pendingManualAstro = null
         qhyBootJob?.cancel()
         oneTapWatchJob?.cancel()
@@ -2431,6 +2420,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             DemoHarness.reset()
             DemoHarness.start(lifecycleScope) { bmp ->
                 demoImage?.setImageBitmap(bmp)
+                if (!darkCapturing) updateDarkChip()
                 b.tvCameraHint.visibility = View.GONE
             }
 
@@ -3278,28 +3268,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         applyDisplayPrefs()
         syncServer()
         syncActiveCameraProfile()
-        // 注入暗场减法钩子：导星帧在入库前减去中值合成的 master dark（PHD2 Dark Library 逻辑）
-        // 先按当前曝光/gain/bin 恢复上次保存的 master dark，保证重启后暗场仍然生效。
-        runCatching {
-            val dm = com.beichen.guider.guide.DarkFrameManager
-            val darkDir = File(getExternalFilesDir(Environment.DIRECTORY_DCIM), "dark_library")
-            var restored = dm.load(darkDir, FrameHub.latest?.width ?: 640, FrameHub.latest?.height ?: 480,
-                prefs.exposureMs, prefs.astroGain, prefs.binning)
-            // 兜底：尺寸未知时在暗场库里按「曝光/gain/bin」找一张匹配的
-            if (restored == null) {
-                restored = dm.listLibrary(darkDir).firstOrNull {
-                    kotlin.math.abs(it.exposureMs - prefs.exposureMs) <= 1 &&
-                        it.gain == prefs.astroGain && it.bin == prefs.binning
-                }
-            }
-            dm.setCurrent(restored, prefs.darkEnabled)
-            updateDarkChip()
-        }
-        FrameHub.framePreprocess = { data, w, h ->
-            if (darkCapturing) data
-            else com.beichen.guider.guide.DarkFrameManager.apply(
-                data, w, h, prefs.exposureMs, prefs.astroGain, prefs.binning
-            )
+        // 首帧到达才知道驱动实际采用的位深、画幅和相机。按该帧选择暗场库。
+        FrameHub.framePreprocess = { frame ->
+            val key = darkKey(frame)
+            darkLibrary.select(key, prefs.darkEnabled)
+            DarkFrameManager.apply(frame, key)
         }
         FrameHub.configureUvc(prefs.uvcDenoise, rawDark = darkCapturing)
         // 从连接赤道仪页切换了演示模式开关：重新应用（应用星场/模拟赤道仪的启停）
@@ -3401,6 +3374,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
 
         b.btnGuide.setOnClickListener {
+            if (FrameHub.remoteStopped) {
+                lifecycleScope.launch {
+                    if (!withContext(Dispatchers.IO) { FrameHub.resumeRemoteCapture() }) {
+                        toast("相机恢复采集失败，请重新连接")
+                    }
+                    updateCameraHint()
+                }
+                return@setOnClickListener
+            }
             when (engine.state) {
                 GuideState.GUIDING, GuideState.ACQUIRING, GuideState.CALIBRATING,
                 GuideState.STAR_LOST, GuideState.ASSISTANT -> {
@@ -4265,12 +4247,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     // ------------------------------------------------------------------ 状态
 
     private fun showSample(s: GuideSample) {
-        b.traceView.addSample(s.errX, s.errY)
-        b.scatterView.addPoint(s.errX, s.errY)
-        lastErr = doubleArrayOf(s.raCorrPx, s.decCorrPx)
+        b.traceView.addSample(s.raErrorPx, s.decErrorPx)
+        b.scatterView.addPoint(s.raErrorPx, s.decErrorPx)
+        lastErr = doubleArrayOf(s.raErrorPx, s.decErrorPx)
 
-        val raArc = -s.raCorrPx * prefs.pixelScale
-        val decArc = -s.decCorrPx * prefs.pixelScale
+        val raArc = s.raErrorPx * prefs.pixelScale
+        val decArc = s.decErrorPx * prefs.pixelScale
         applyRmsSize(false)
         b.tvRms.text = "RMS %.2f″".format(s.rmsArcsec)
         refreshHudHandleText()
@@ -4516,13 +4498,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             mode = prefs.orientationMode,
             forceLock = prefs.lockOrientationWhileGuiding && guidingActive,
         )
-        server.notifyAppState(serverRunState())
+        server.notifyAppState(st)
         updateButtons()
-        // 一进校准就把曲线/散点清空：校准期间不发导星样本，留着上一轮的图会一直停在
-        // 「RA 4.5 DEC 4.0 总 6.1px」这种旧点上，看着像星点真跑了那么远
-        if (st == GuideState.CALIBRATING && lastGuideState != GuideState.CALIBRATING) {
+        // 本机和远程启动都从新会话开始。丢星回捕、重复请求稳定时保留本次曲线。
+        if (st != lastGuideState && (st == GuideState.ACQUIRING || st == GuideState.CALIBRATING)) {
             b.traceView.clear()
             b.scatterView.clear()
+            lastErr = null
         }
         lastGuideState = st
         // 校准结束/中断后把「校准进度」那行还原成常规的 RMS/比例行
@@ -4544,15 +4526,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.tvRms.textSize = if (calibrating) (rmsBaseSize * 0.68f).coerceAtLeast(12f) else rmsBaseSize
     }
 
-    private fun serverRunState(): String = when (engine.state) {
-        GuideState.IDLE -> "Stopped"
-        GuideState.ACQUIRING -> "Looping"
-        GuideState.CALIBRATING -> "Calibrating"
-        GuideState.GUIDING -> "Guiding"
-        GuideState.STAR_LOST -> "LostLock"
-        GuideState.ASSISTANT -> "Calibrating"
-        GuideState.ERROR -> "LostLock"
-    }
 
     private fun updateButtons() {
         refreshGuideIntro()

@@ -114,14 +114,15 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
         return try {
             val chars = manager.getCameraCharacteristics(cameraId)
             val external = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_EXTERNAL
-            val uvc = if (external) FrameHub.UvcInput() else null
+            val source = if (external) DarkSource.temporary() else DarkSource.stable("camera2:$cameraId")
+            val uvc = if (external) FrameHub.UvcInput(darkSource = source) else null
             frameSize = pickSize(chars)
             val st = tv.surfaceTexture ?: return false
             st.setDefaultBufferSize(frameSize.width, frameSize.height)
             reader?.close()
             reader = ImageReader.newInstance(
                 frameSize.width, frameSize.height, ImageFormat.YUV_420_888, 3
-            ).also { r -> r.setOnImageAvailableListener({ pushFrame(it, uvc) }, ensureHandler()) }
+            ).also { r -> r.setOnImageAvailableListener({ pushFrame(it, uvc, source) }, ensureHandler()) }
 
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(cam: CameraDevice) {
@@ -221,7 +222,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
 
     // ------------------------------------------------------------------ 帧
 
-    private fun pushFrame(r: ImageReader, uvc: FrameHub.UvcInput?) {
+    private fun pushFrame(r: ImageReader, uvc: FrameHub.UvcInput?, source: String) {
         val img = try {
             r.acquireLatestImage()
         } catch (_: Throwable) {
@@ -252,7 +253,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
                 }
             }
             if (uvc != null) uvc.push(out, w, h) { reader === r }
-            else FrameHub.push(out, w, h)
+            else FrameHub.push(out, w, h, darkSource = source) { reader === r }
         } catch (_: Throwable) {
         } finally {
             try {

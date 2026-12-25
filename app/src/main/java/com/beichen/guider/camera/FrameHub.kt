@@ -30,13 +30,15 @@ object FrameHub {
         /** 实际参与平均的原始帧数。0 表示非外置 UVC 来源。 */
         val uvcSamples: Int = 0,
         /**
-         * 12/14/16 位相机的原始宽帧（16 位域，0–65535，非 8 位截断）。仅导星相机在 12bit 模式下提供：
+         * 12/14/16 位相机的宽帧（16 位域，0–65535，非 8 位截断）。启用暗场时为校正后的数据。
          * 检星器优先用它算阈值/质心/HFD/SNR，避免 8 位量化把亮星削平、SNR 精度下降；
-         * [data] 仍是对应的 8 位预览/暗场帧。
+         * [data] 是同一份宽帧的 8 位预览。
          */
         val wide: ShortArray? = null,
         /** [wide] 的源位深（12/14/16；0 = 非宽帧） */
         val wideBits: Int = 0,
+        /** 采集来源。无序列号的 USB 相机只在当前连接内复用暗场。 */
+        val darkSource: String = "",
     )
 
     /** 超过这么久没有新帧，就认为相机没在工作（拔了、供电不足、崩了） */
@@ -111,6 +113,49 @@ object FrameHub {
 
     fun resumePublishing() { publishPaused = false }
 
+    // stop_capture 的停采独立于脉冲闸门。导星任务退出时 forceResume 不能将其误打开。
+    @Volatile var remoteStopped = false
+        private set
+    private var stoppedSource: FrameGate? = null
+
+    @Synchronized
+    fun stopRemoteCapture() {
+        if (remoteStopped) return
+        val source = synchronized(uvcLock) {
+            remoteStopped = true
+            uvcEpoch = Any()
+            latest = null
+            lastFrameAt = 0
+            frameGate
+        }
+        // 连续流相机只停应用取帧，不能用中断拉流的方式模拟硬停采。
+        if (source != null && source.continuousExposureMs <= 0 &&
+            runCatching { source.stopCapture() }.getOrDefault(false)) {
+            synchronized(uvcLock) {
+                if (source === frameGate && remoteStopped) stoppedSource = source
+            }
+        }
+    }
+
+    @Synchronized
+    fun resumeRemoteCapture(): Boolean {
+        if (!remoteStopped) return true
+        val source = synchronized(uvcLock) { stoppedSource }
+        if (source != null && source === frameGate && !runCatching { source.startCapture() }.getOrDefault(false))
+            return false
+        synchronized(uvcLock) {
+            clearRemoteStop()
+            lastPushMs = 0L
+            uvcEpoch = Any()
+        }
+        return true
+    }
+
+    private fun clearRemoteStop() {
+        remoteStopped = false
+        stoppedSource = null
+    }
+
     // ---------------- 硬停采/重启（PHD2：停采 → 脉冲 → 重启采集 → 丢旧帧）
 
     /** 当前相机源注册的硬停采闸门；null = 只能走软件闸门（UVC / QHY / Camera2 等） */
@@ -130,6 +175,7 @@ object FrameHub {
     /** 相机源启动采集成功后注册硬停采闸门（演示相机 / 天文 SDK 相机） */
     fun setFrameGate(g: FrameGate) {
         synchronized(uvcLock) {
+            if (frameGate !== g) clearRemoteStop()
             postPulse = null
             frameGate = g
         }
@@ -139,6 +185,7 @@ object FrameHub {
     fun clearFrameGate(g: FrameGate) {
         synchronized(uvcLock) {
             if (frameGate === g) {
+                clearRemoteStop()
                 frameGate = null
                 postPulse = null
             }
@@ -217,6 +264,7 @@ object FrameHub {
 
     /** 单测用：清掉闸门与暂停状态（不触碰相机源） */
     internal fun resetGateStateForTest() {
+        clearRemoteStop()
         frameGate = null
         postPulse = null
         captureStoppedForPulse = false
@@ -247,12 +295,9 @@ object FrameHub {
     @Volatile
     var onPreviewOnly: ((Frame) -> Unit)? = null
 
-    /**
-     * 帧预处理钩子（暗场减法）：相机送来的原始帧在入 latest/onNewFrame 之前先过一遍。
-     * 返回处理后的 data；由导星页在启用暗场时注入。签名 (data,w,h)->data。
-     */
+    /** 预处理同时获得两个像素平面。采集暗场时旁路，预览和导星消费相同的结果。 */
     @Volatile
-    var framePreprocess: ((ByteArray, Int, Int) -> ByteArray)? = null
+    var framePreprocess: ((Frame) -> Frame)? = null
 
     private var seq = 0L
     private var lastPushMs = 0L
@@ -297,6 +342,7 @@ object FrameHub {
     fun push(
         data: ByteArray, width: Int, height: Int, lsbScale: Double = 256.0,
         wide: ShortArray? = null, wideBits: Int = 0,
+        darkSource: String = "",
         active: () -> Boolean = { true },
     ) {
         if (width <= 0 || height <= 0 || !active()) return
@@ -305,20 +351,22 @@ object FrameHub {
         val now = System.currentTimeMillis()
         recordArrival(width, height, now)
         val exposure = gate?.continuousExposureMs ?: 0L
-        if ((publishPaused && exposure == 0L) || now - lastPushMs < minIntervalMs) return
+        if (remoteStopped || (publishPaused && exposure == 0L) || now - lastPushMs < minIntervalMs) return
         lastPushMs = now
         val arrivedNs = System.nanoTime()
-        val pixels = (framePreprocess?.invoke(data, width, height) ?: data).copyOf()
+        val raw = Frame(data, width, height, now, 0L, lsbScale, wide = wide, wideBits = wideBits,
+            darkSource = darkSource)
+        val processed = if (collectingDark) raw else framePreprocess?.invoke(raw) ?: raw
+        // 相机可能复用亮度缓冲。已扣暗场的亮度平面由预处理独占，无需再次拷贝。
+        val pixels = if (processed.data === data) data.copyOf() else processed.data
         synchronized(uvcLock) {
             if (epoch !== uvcEpoch || gate !== frameGate || !active()) return
             if (publishPaused || postPulse?.ready(arrivedNs, exposure) == false) {
-                if (exposure > 0L) onPreviewOnly?.invoke(
-                    Frame(pixels, width, height, now, seq, lsbScale, wide = wide, wideBits = wideBits)
-                )
+                if (exposure > 0L) onPreviewOnly?.invoke(processed.copy(data = pixels, seq = seq))
                 return
             }
             postPulse = null
-            publish(Frame(pixels, width, height, now, ++seq, lsbScale, wide = wide, wideBits = wideBits))
+            publish(processed.copy(data = pixels, seq = ++seq))
         }
     }
 
@@ -327,7 +375,7 @@ object FrameHub {
     }
 
     /** 一个流一个累积器。空间滤波移出 USB 回调，处理不完就跳过，禁止排队回放旧帧。 */
-    internal class UvcInput(private val worker: Executor = uvcWorker) {
+    internal class UvcInput(private val worker: Executor = uvcWorker, private val darkSource: String = "") {
         private val average = UvcAverage()
         private val busy = AtomicBoolean()
 
@@ -336,7 +384,7 @@ object FrameHub {
             val epoch = uvcEpoch
             if (!active()) return
             recordArrival(width, height, now)
-            if (publishPaused) return
+            if (remoteStopped || publishPaused) return
             val options = denoise
             val raw = collectingDark
             val sample = average.offer(data, width, height, now, minIntervalMs,
@@ -345,14 +393,16 @@ object FrameHub {
             worker.execute {
                 try {
                     if (epoch !== uvcEpoch || !active()) return@execute
+                    val frame = Frame(sample.luma, width, height, now, 0L, uvcSamples = sample.frames,
+                        darkSource = darkSource)
                     val pixels = if (raw) sample.luma else {
-                        val dark = framePreprocess?.invoke(sample.luma, width, height) ?: sample.luma
+                        val dark = framePreprocess?.invoke(frame)?.data ?: sample.luma
                         UvcSpatialFilter.apply(dark, width, height, options)
                     }
                     synchronized(uvcLock) {
                         // 脉冲、切流或拍暗场可能发生在滤波过程中，不能把旧图交给下一次测量。
                         if (epoch !== uvcEpoch || publishPaused || !active()) return@execute
-                        publish(Frame(pixels, width, height, now, ++seq, uvcSamples = sample.frames))
+                        publish(frame.copy(data = pixels, seq = ++seq))
                     }
                 } finally {
                     busy.set(false)
@@ -398,6 +448,7 @@ object FrameHub {
 
     fun reset() {
         synchronized(uvcLock) {
+            clearRemoteStop()
             uvcEpoch = Any()
             postPulse = null
             latest = null

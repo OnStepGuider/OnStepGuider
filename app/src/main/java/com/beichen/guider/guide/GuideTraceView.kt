@@ -14,7 +14,7 @@ import kotlin.math.max
 
 /**
  * 导星误差曲线：横轴是最近 N 次采样，纵轴是像素误差。
- * 青线 = 赤经方向（画面 x），橙线 = 赤纬方向（画面 y），
+ * 青线 = 校准后的赤经误差，橙线 = 校准后的赤纬误差，
  * 上下 ±range 像素，看曲线贴着中轴走就说明导得稳。
  */
 class GuideTraceView @JvmOverloads constructor(
@@ -56,11 +56,11 @@ class GuideTraceView @JvmOverloads constructor(
         textSize = 20f
     }
 
-    fun addSample(errX: Double, errY: Double) {
+    fun addSample(raPx: Double, decPx: Double) {
         if (xErr.size >= maxSamples) xErr.removeFirst()
         if (yErr.size >= maxSamples) yErr.removeFirst()
-        xErr.addLast(errX.toFloat())
-        yErr.addLast(errY.toFloat())
+        xErr.addLast(raPx.toFloat())
+        yErr.addLast(decPx.toFloat())
 
         // 纵轴自适应，至少 ±3 像素
         var peak = 3f

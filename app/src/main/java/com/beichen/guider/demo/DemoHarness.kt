@@ -332,7 +332,7 @@ object DemoHarness {
                     // 渲染期间可能已经退出演示，不能把最后一帧送进刚重置的实机通道。
                     synchronized(this@DemoHarness) {
                         if (!isActive) return@launch
-                        FrameHub.push(frame, W, H)
+                        FrameHub.push(frame, W, H, darkSource = "demo")
                     }
                     val bmp = toBitmap(frame)
                     withContext(Dispatchers.Main) { onFrame(bmp) }

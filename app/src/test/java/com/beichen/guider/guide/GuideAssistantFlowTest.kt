@@ -1,12 +1,8 @@
 package com.beichen.guider.guide
 
-import android.content.Context
-import android.content.ContextWrapper
-import android.content.SharedPreferences
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.util.Prefs
-import java.lang.reflect.Proxy
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.exp
 import kotlin.math.roundToInt
@@ -15,29 +11,9 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GuideAssistantFlowTest {
-    private class MemorySettings : ContextWrapper(null) {
-        val values = mutableMapOf<String, Any>("pulse_rate_x" to 0.25f, "expo_ms" to 150,
-            "guide_output" to false)
-        private val editor = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences.Editor::class.java)) {
-                proxy, method, args ->
-            if (method.name.startsWith("put")) values[args[0] as String] = args[1]
-            if (method.name == "apply") null else proxy
-        } as SharedPreferences.Editor
-        private val storage = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) {
-                _, method, args ->
-            when (method.name) {
-                "edit" -> editor
-                "contains" -> values.containsKey(args[0])
-                else -> values[args[0]] ?: args[1]
-            }
-        } as SharedPreferences
-        override fun getApplicationContext(): Context = this
-        override fun getSharedPreferences(name: String?, mode: Int) = storage
-    }
-
     private val messages = CopyOnWriteArrayList<String>()
     private val commands = CopyOnWriteArrayList<String>()
-    private val settings = MemorySettings()
+    private val settings = GuideTestSettings()
     private val prefs = Prefs(settings)
     private lateinit var engine: GuideEngine
     private var starX = 240

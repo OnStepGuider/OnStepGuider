@@ -44,19 +44,21 @@ class UvcInputTest {
     }
 
     @Test fun darkCaptureIsRawAndGuideReceivesSameFilteredFrameAsPreview() {
-        val input = FrameHub.UvcInput(Executor { it.run() })
+        val input = FrameHub.UvcInput(Executor { it.run() }, darkSource = "camera-A")
         val data = ByteArray(9) { 20 }.also { it[4] = 250.toByte() }
         var calls = 0
         var shown: FrameHub.Frame? = null
         FrameHub.onNewFrame = { shown = it }
-        FrameHub.framePreprocess = { pixels, _, _ ->
+        FrameHub.framePreprocess = { frame ->
+            val pixels = frame.data
             calls++
             assertEquals(250, pixels[4].toInt() and 255)
-            ByteArray(pixels.size) { (pixels[it] - 15).toByte() }
+            frame.copy(data = ByteArray(pixels.size) { (pixels[it] - 15).toByte() })
         }
         FrameHub.configureUvc(UvcDenoise(median = true), rawDark = true)
         input.push(data, 3, 3) { true }
         assertArrayEquals(data, shown!!.data)
+        assertEquals("camera-A", shown!!.darkSource)
         assertEquals(0, calls)
         FrameHub.configureUvc(UvcDenoise(frames = 1))
         input.push(data, 3, 3) { true }

@@ -72,6 +72,7 @@ class UvcFragment : Fragment() {
     private var ctrlBlock: USBMonitor.UsbControlBlock? = null
     // UsbControlBlock 只弱引用设备，销毁相机克隆句柄后 monitor 也会移除映射。
     private var openedDevice: UsbDevice? = null
+    private var darkSource = ""
     private val openedDeviceId get() = openedDevice?.deviceId ?: -1
     @Volatile private var closingSelf = false
 
@@ -151,6 +152,7 @@ class UvcFragment : Fragment() {
                 if (cam != null) closeCameraInternal(notify = true, reason = "切换 UVC 相机")
                 if (openedDeviceId != device.deviceId) {
                     releaseControlBlock()
+                    darkSource = DarkSource.usb(device, "uvc")
                     blocked = false
                 }
                 this@UvcFragment.ctrlBlock = ctrlBlock
@@ -477,7 +479,7 @@ class UvcFragment : Fragment() {
                     }
                 } ?: error("没有支持的安全分辨率或传输格式")
                 if (destroyed || !surfaceReady || !holder.surface.isValid) return
-                val trial = UvcTrial(stream)
+                val trial = UvcTrial(stream, "${darkSource}_${stream.format}")
                 c.setFrameCallback(IFrameCallback { buf -> onNativeFrame(trial, buf) }, UVCCamera.PIXEL_FORMAT_YUV420SP)
                 c.setPreviewDisplay(holder)
                 runCatching { c.setAutoFocus(true) }

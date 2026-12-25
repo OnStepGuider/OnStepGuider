@@ -1,28 +1,36 @@
 package com.beichen.guider.guide
 
-import java.io.File
+import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.camera.DarkSource
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.File
 import java.util.Arrays
-import kotlin.math.max
+import kotlin.math.abs
 import kotlin.math.min
 
-/**
- * 暗场（Dark Frame）管理 —— 逻辑对齐 PHD2 的 Dark Library：
- *
- * 1. 暗场必须在「镜头盖遮光」下拍摄，且与导星帧使用相同的曝光时长、增益、bin、分辨率；
- * 2. 采集 N 帧后按像素做中值合成（median combine）得到 master dark：
- *    中值比均值更能剔除单帧的宇宙射线/热像素尖峰，这是 PHD2 的作法；
- * 3. 导星时从每一帧逐像素减去 master dark，结果 clamp 到 [0,255]，
- *    消掉热噪声/暗电流，提升 SNR；
- * 4. 暗场按「尺寸 + 曝光ms + 增益 + bin」匹配，参数不一致时拒绝应用（PHD2 同样按这套 key 归档）。
- *
- * 这里只处理 8 位灰度帧（FrameHub 的 data），和导星检星用的是同一份数据，减完直接进检星，
- * 所以显示画面与导星计算一致，不会出现「看到的和算的不是一帧」。
- */
+/** 暗场与检星使用同一量化域，按相机、档案、位深和拍摄参数分别选库。 */
 object DarkFrameManager {
+    data class Key(
+        val width: Int, val height: Int, val exposureMs: Int, val gain: Int, val bin: Int,
+        val wideBits: Int = 0, val darkSource: String = "", val profile: String = "",
+    ) {
+        val stride get() = if (wideBits == 0) 1 else 2
+        val planeBytes: Int get() {
+            val pixels = width.toLong() * height
+            require(width > 0 && height > 0 && pixels <= Int.MAX_VALUE / stride)
+            return pixels.toInt() * stride
+        }
 
-    /** 暗场库元数据 + 像素数据 */
+        fun matches(other: Key) = width == other.width && height == other.height &&
+            abs(exposureMs.toLong() - other.exposureMs) <= 1 && gain == other.gain && bin == other.bin &&
+            wideBits == other.wideBits && darkSource == other.darkSource && profile == other.profile
+    }
+
+    /** 以实际送达的宽帧为准，SDK 切换失败时可能回退 8 位。 */
+    fun key(frame: FrameHub.Frame, exposureMs: Int, gain: Int, bin: Int, profile: String = "") =
+        Key(frame.width, frame.height, exposureMs, gain, bin, frame.wideBits, frame.darkSource, profile)
+
     data class MasterDark(
         val width: Int,
         val height: Int,
@@ -30,26 +38,24 @@ object DarkFrameManager {
         val gain: Int,
         val bin: Int,
         val frameCount: Int,
+        /** 每像素 1 字节，或 2 字节小端无符号数（与 Frame.wide 一样已对齐至 16 位域）。 */
         val data: ByteArray,
         val createdAt: Long,
+        val wideBits: Int = 0,
+        val darkSource: String = "",
+        val profile: String = "",
     ) {
-        /** 是否与当前导星参数匹配（PHD2：曝光/gain/bin/尺寸都必须一致） */
-        fun matches(w: Int, h: Int, expMs: Int, g: Int, binValue: Int): Boolean =
-            width == w && height == h &&
-                kotlin.math.abs(exposureMs - expMs) <= 1 &&   // 允许 1ms 舍入误差
-                gain == g && bin == binValue
+        val key = Key(width, height, exposureMs, gain, bin, wideBits, darkSource, profile)
+        fun matches(w: Int, h: Int, expMs: Int, g: Int, binValue: Int) =
+            key.matches(Key(w, h, expMs, g, binValue))
     }
 
-    /** 进程内当前 master dark（从文件加载或刚合成） */
-    @Volatile
-    private var currentDark: MasterDark? = null
-
-    /** 是否启用暗场减法（用户开关） */
-    @Volatile
-    var enabled: Boolean = false
-
+    @Volatile private var currentDark: MasterDark? = null
+    @Volatile var enabled: Boolean = false
     private const val DARK_DIR = "dark_library"
-    private const val MAGIC = 0x4441524B // 'DARK'
+    private const val MAGIC = 0x4441524B // 旧版 DARK
+    private const val WIDE_MAGIC = 0x44574B31 // DWK1
+    private const val SCOPED_MAGIC = 0x444B5332 // DKS2
 
     fun current(): MasterDark? = currentDark
 
@@ -58,138 +64,190 @@ object DarkFrameManager {
         enabled = dark != null && applyEnabled
     }
 
-    fun clearCurrent() {
-        currentDark = null
-        enabled = false
+    fun clearCurrent() = setCurrent(null)
+
+    /** 只在实际相机、位深或参数变化时查盘，不用启动时猜的 640×480 去挑一张暗场。 */
+    class Library(private val dir: File, private val sessionCache: File = dir) {
+        private var selected: Key? = null
+        private fun root(key: Key) = if (DarkSource.temporary(key.darkSource)) sessionCache else dir
+        fun store(master: MasterDark) = save(root(master.key), master)
+
+        @Synchronized
+        fun select(key: Key, useDark: Boolean) {
+            if (selected == key) {
+                enabled = useDark && currentDark != null
+                return
+            }
+            setCurrent(load(root(key), key), useDark)
+            selected = key
+        }
+
+        @Synchronized
+        fun install(master: MasterDark, useDark: Boolean) {
+            setCurrent(master, useDark)
+            selected = master.key
+        }
+
+        @Synchronized
+        fun remove(master: MasterDark): Boolean {
+            if (!delete(root(master.key), master)) return false
+            if (currentDark === master) clearCurrent()
+            selected = null
+            return true
+        }
     }
 
-    /**
-     * 逐像素中值合成。
-     *
-     * 关键：UVC（AUSBC）给的原始帧是 NV21，字节数 = width*height*3/2，
-     * 其中前 width*height 字节是亮度(Y)平面，正是检星器实际使用的部分。
-     * 旧实现用 `it.size == width*height` 过滤，把 NV21 帧全判为无效 →
-     * "无有效暗场帧" → 合成失败。这里放宽为 `size >= width*height`，
-     * 只取前 width*height 字节的亮度平面做中值合成，兼容纯灰度帧与 NV21 帧。
-     */
+    /** NV21 只取前 width × height 字节亮度。 */
     fun medianCombine(frames: List<ByteArray>, width: Int, height: Int): ByteArray {
-        val plane = width * height
-        require(plane > 0) { "无效暗场尺寸" }
+        val plane = Key(width, height, 0, 0, 1).planeBytes
         val valid = frames.filter { it.size >= plane }
         require(valid.isNotEmpty()) { "无有效暗场帧" }
-        if (valid.size == 1) return valid[0].copyOf(plane)
-        val out = ByteArray(plane)
-        val buf = IntArray(valid.size)
-        val odd = valid.size % 2 == 1
-        val mid = valid.size / 2
-        for (i in 0 until plane) {
-            for (j in valid.indices) buf[j] = valid[j][i].toInt() and 0xFF
-            Arrays.sort(buf, 0, valid.size)
-            out[i] = (if (odd) buf[mid] else ((buf[mid - 1] + buf[mid]) / 2)).toByte()
+        return ByteArray(plane).also { combineBlock(valid, 1, plane, it, 0) }
+    }
+
+    private fun ByteArray.unsigned16(offset: Int) =
+        (this[offset].toInt() and 255) or ((this[offset + 1].toInt() and 255) shl 8)
+
+    /** 先还原整像素再排序，不能对 16 位像素的高低字节分别取中值。 */
+    internal fun combineBlock(frames: List<ByteArray>, stride: Int, bytes: Int, out: ByteArray, offset: Int) {
+        val buf = IntArray(frames.size)
+        val mid = buf.size / 2
+        for (i in 0 until bytes step stride) {
+            for (j in frames.indices) {
+                val f = frames[j]
+                buf[j] = if (stride == 1) f[i].toInt() and 255 else f.unsigned16(i)
+            }
+            Arrays.sort(buf)
+            val value = if (buf.size % 2 == 1) buf[mid] else (buf[mid - 1] + buf[mid]) / 2
+            out[offset + i] = value.toByte()
+            if (stride == 2) out[offset + i + 1] = (value ushr 8).toByte()
         }
-        return out
     }
 
-    /** 合成并安装 master dark，同时落盘。 */
-    fun buildAndInstall(
-        frames: List<ByteArray>,
-        width: Int,
-        height: Int,
-        exposureMs: Int,
-        gain: Int,
-        binValue: Int,
-        dir: File,
-    ): MasterDark? {
-        if (width <= 0 || height <= 0) return null
-        val master = runCatching { medianCombine(frames, width, height) }.getOrNull() ?: return null
-        val md = MasterDark(
-            width = width, height = height, exposureMs = exposureMs, gain = gain,
-            bin = binValue, frameCount = frames.size, data = master,
-            createdAt = System.currentTimeMillis(),
-        )
-        runCatching { save(dir, md) }
-        setCurrent(md, applyEnabled = true)
-        return md
-    }
-
-    /** 从帧里减去 master dark（返回新数组，不修改入参） */
+    /** 8 位亮度饱和减法，不改变 NV21 色度平面。 */
     fun subtract(frame: ByteArray, dark: ByteArray): ByteArray {
-        val n = min(frame.size, dark.size)
-        val out = ByteArray(frame.size)
-        for (i in frame.indices) {
-            out[i] = if (i < n) {
-                val v = (frame[i].toInt() and 0xFF) - (dark[i].toInt() and 0xFF)
-                max(0, min(255, v)).toByte()
-            } else frame[i]
+        val out = frame.copyOf()
+        for (i in 0 until min(frame.size, dark.size)) {
+            val v = (frame[i].toInt() and 255) - (dark[i].toInt() and 255)
+            out[i] = v.coerceAtLeast(0).toByte()
         }
         return out
     }
 
-    /** 用当前 master dark 处理一帧；参数不匹配或未启用则原样返回。 */
     fun apply(frame: ByteArray, width: Int, height: Int, exposureMs: Int, gain: Int, bin: Int): ByteArray {
         val d = currentDark ?: return frame
-        if (!enabled || !d.matches(width, height, exposureMs, gain, bin)) return frame
-        // 亮度平面 = width*height。frame 可能是 NV21(×1.5) 或纯灰度(×1)，
-        // 只要亮度平面够长就能减；subtract 内部按 min 长度处理，色度平面原样保留。
-        val plane = width * height
-        if (frame.size < plane || d.data.size < plane) return frame
+        if (!enabled || !d.matches(width, height, exposureMs, gain, bin) ||
+            frame.size < width * height || d.data.size != width * height) return frame
         return subtract(frame, d.data)
     }
 
-    // ---------------- 持久化 -------------------------------------------------------
-
-    private fun libraryDir(dir: File): File {
-        val d = File(dir, DARK_DIR)
-        if (!d.exists()) d.mkdirs()
-        return d
+    fun apply(frame: FrameHub.Frame, key: Key): FrameHub.Frame {
+        val d = currentDark ?: return frame
+        if (!enabled || !d.key.matches(key) || frame.width != key.width || frame.height != key.height ||
+            frame.wideBits != key.wideBits || frame.darkSource != key.darkSource ||
+            d.data.size != key.planeBytes || frame.data.size < key.width * key.height) return frame
+        if (key.wideBits == 0) {
+            if (frame.wide != null) return frame
+            return frame.copy(data = subtract(frame.data, d.data))
+        }
+        val raw = frame.wide ?: return frame
+        val pixels = key.width * key.height
+        if (raw.size < pixels) return frame
+        val wide = ShortArray(pixels)
+        val preview = ByteArray(pixels)
+        for (i in 0 until pixels) {
+            val v = ((raw[i].toInt() and 0xffff) - d.data.unsigned16(2 * i)).coerceAtLeast(0)
+            wide[i] = v.toShort()
+            preview[i] = (v ushr 8).toByte()
+        }
+        return frame.copy(data = preview, wide = wide)
     }
 
-    private fun fileName(m: MasterDark): String =
-        "dark_%dx%d_%dms_g%d_b%d.bin".format(m.width, m.height, m.exposureMs, m.gain, m.bin)
+    private fun fileName(k: Key): String {
+        val base = "dark_%dx%d_%dms_g%d_b%d".format(k.width, k.height, k.exposureMs, k.gain, k.bin)
+        if (k.profile.isNotEmpty() || k.wideBits == 0 && k.darkSource.isNotEmpty()) {
+            val id = DarkSource.stable("${k.darkSource.length}:${k.darkSource}${k.profile}")
+            return "${base}_s${k.wideBits}_$id.bin"
+        }
+        if (k.wideBits == 0) return "$base.bin"
+        require(k.wideBits in 8..16 && k.darkSource.all { it.isLetterOrDigit() || it == '-' || it == '_' })
+        return "${base}_w${k.wideBits}_${k.darkSource}.bin"
+    }
 
     fun save(dir: File, dark: MasterDark): Boolean = runCatching {
-        val f = File(libraryDir(dir), fileName(dark))
-        DataOutputStream(f.outputStream().buffered()).use { out ->
-            out.writeInt(MAGIC)
-            out.writeInt(dark.width)
-            out.writeInt(dark.height)
-            out.writeInt(dark.exposureMs)
-            out.writeInt(dark.gain)
-            out.writeInt(dark.bin)
-            out.writeInt(dark.frameCount)
-            out.writeLong(dark.createdAt)
-            out.writeInt(dark.data.size)
-            out.write(dark.data)
+        val key = dark.key
+        require(dark.data.size == key.planeBytes)
+        val library = File(dir, DARK_DIR).also { it.mkdirs() }
+        val target = File(library, fileName(key))
+        val tmp = File.createTempFile("master", ".tmp", library)
+        try {
+            DataOutputStream(tmp.outputStream().buffered()).use { out ->
+                if (key.profile.isNotEmpty() || key.wideBits == 0 && key.darkSource.isNotEmpty()) {
+                    out.writeInt(SCOPED_MAGIC)
+                    out.writeInt(key.wideBits)
+                    out.writeUTF(key.darkSource)
+                    out.writeUTF(key.profile)
+                } else if (key.wideBits == 0) out.writeInt(MAGIC)
+                else {
+                    out.writeInt(WIDE_MAGIC)
+                    out.writeInt(key.wideBits)
+                    out.writeUTF(key.darkSource)
+                }
+                out.writeInt(dark.width)
+                out.writeInt(dark.height)
+                out.writeInt(dark.exposureMs)
+                out.writeInt(dark.gain)
+                out.writeInt(dark.bin)
+                out.writeInt(dark.frameCount)
+                out.writeLong(dark.createdAt)
+                out.writeInt(dark.data.size)
+                out.write(dark.data)
+            }
+            tmp.renameTo(target)
+        } finally {
+            tmp.delete()
         }
-        true
     }.getOrDefault(false)
 
-    fun load(dir: File, width: Int, height: Int, exposureMs: Int, gain: Int, bin: Int): MasterDark? {
-        val probe = MasterDark(width, height, exposureMs, gain, bin, 0, ByteArray(0), 0)
-        val f = File(libraryDir(dir), fileName(probe))
-        if (!f.exists()) return null
-        return readFile(f)
+    fun load(dir: File, width: Int, height: Int, exposureMs: Int, gain: Int, bin: Int) =
+        load(dir, Key(width, height, exposureMs, gain, bin))
+
+    fun load(dir: File, key: Key): MasterDark? {
+        val library = File(dir, DARK_DIR)
+        for (delta in intArrayOf(0, -1, 1)) {
+            val file = File(library, fileName(key.copy(exposureMs = key.exposureMs + delta)))
+            if (file.isFile) readFile(file, key)?.let { return it }
+        }
+        return null
     }
 
-    /** 列出暗场库里的所有文件（供 UI 展示/清理） */
-    fun listLibrary(dir: File): List<MasterDark> {
-        val d = File(dir, DARK_DIR)
-        if (!d.exists()) return emptyList()
-        return d.listFiles { f -> f.name.startsWith("dark_") && f.name.endsWith(".bin") }
-            .orEmpty().mapNotNull { f -> runCatching { readFile(f) }.getOrNull() }
-    }
+    fun listLibrary(dir: File): List<MasterDark> =
+        File(dir, DARK_DIR).listFiles { f -> f.name.startsWith("dark_") && f.name.endsWith(".bin") }
+            .orEmpty().mapNotNull { readFile(it, null) }
 
-    private fun readFile(f: File): MasterDark? = runCatching {
+    private fun readFile(f: File, expected: Key?): MasterDark? = runCatching {
         DataInputStream(f.inputStream().buffered()).use { io ->
-            if (io.readInt() != MAGIC) return null
-            val w = io.readInt(); val h = io.readInt()
-            val exp = io.readInt(); val g = io.readInt(); val b = io.readInt()
-            val cnt = io.readInt(); val created = io.readLong(); val size = io.readInt()
-            val data = ByteArray(size); io.readFully(data)
-            MasterDark(w, h, exp, g, b, cnt, data, created)
+            val format = io.readInt()
+            val bits = when (format) {
+                MAGIC -> 0
+                WIDE_MAGIC -> io.readInt().also { require(it in 8..16) }
+                SCOPED_MAGIC -> io.readInt().also { require(it == 0 || it in 8..16) }
+                else -> return null
+            }
+            val source = if (format == MAGIC) "" else io.readUTF()
+            val profile = if (format == SCOPED_MAGIC) io.readUTF() else ""
+            val key = Key(io.readInt(), io.readInt(), io.readInt(), io.readInt(), io.readInt(), bits, source, profile)
+            if (expected != null && !key.matches(expected)) return null
+            val count = io.readInt()
+            val created = io.readLong()
+            val size = io.readInt()
+            if (count <= 0 || size != key.planeBytes || io.available() != size) return null
+            val data = ByteArray(size)
+            io.readFully(data)
+            MasterDark(key.width, key.height, key.exposureMs, key.gain, key.bin, count, data, created, bits, source, profile)
         }
     }.getOrNull()
 
     fun delete(dir: File, dark: MasterDark): Boolean =
-        runCatching { File(libraryDir(dir), fileName(dark)).delete() }.getOrDefault(false)
+        runCatching { File(File(dir, DARK_DIR), fileName(dark.key)).delete() }.getOrDefault(false)
 }

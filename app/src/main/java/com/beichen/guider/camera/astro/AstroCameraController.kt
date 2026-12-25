@@ -7,6 +7,7 @@ import android.hardware.usb.UsbManager
 import android.util.Log
 import com.beichen.guider.camera.FrameGate
 import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.camera.DarkSource
 
 /**
  * 统一天文导星相机控制器（ZWO ASI / Player One / ToupTek / QHY）：
@@ -124,6 +125,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
 
         val expUs = exposureMs.coerceIn(10, 30_000).toLong() * 1000L
         val clampedGain = caps.clampGain(gain)
+        val darkSource = DarkSource.usb(candidate.device, caps.modelName)
         val summary = "已连接 ${caps.vendor.shortTag} ${caps.modelName}（${caps.sensorWidth}×${caps.sensorHeight}, %.2fµm, 曝光 ${exposureMs}ms, 增益 $clampedGain）"
             .format(caps.pixelSizeUm)
         val started = driver.startCapture(
@@ -138,7 +140,8 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
                     lastFrameH = h
                     onFrameSizeChanged?.invoke(w, h)
                 }
-                FrameHub.push(luma, w, h, lsbScale, wide, wideBits) { activeCamera === driver }
+                FrameHub.push(luma, w, h, lsbScale, wide, wideBits,
+                    darkSource = darkSource) { activeCamera === driver }
                 if (firstQhyFrame && activeCamera === driver) onStateChanged?.invoke(true, caps, summary)
             },
             onError = error@{ errMsg ->

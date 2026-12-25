@@ -105,6 +105,18 @@ class MultiStarTracker {
 
     val primary: GuideStarRef? get() = stars.firstOrNull()
 
+    /** 抖动只平移参考坐标，真实质心及副星相对主星的搜索位置不变。 */
+    internal fun shiftReferences(move: DitherMove): DoubleArray {
+        val p = checkNotNull(primary)
+        for (star in stars) {
+            star.refX += move.dx
+            star.refY += move.dy
+        }
+        distStats.clear()
+        stabilizing = false
+        return doubleArrayOf(p.refX, p.refY)
+    }
+
     fun clear() {
         stars.clear()
         starsUsed = 0

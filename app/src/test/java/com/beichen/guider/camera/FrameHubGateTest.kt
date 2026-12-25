@@ -44,6 +44,48 @@ class FrameHubGateTest {
         FrameHub.push(ByteArray(4), 2, 2)
     }
 
+    @Test fun stopCaptureSurvivesPulseCleanupAndRestartsOnlyTheSameDevice() {
+        val gate = FakeGate()
+        FrameHub.setFrameGate(gate)
+        pushFrame()
+        assertTrue(FrameHub.isCameraFresh())
+        FrameHub.stopRemoteCapture()
+        FrameHub.stopRemoteCapture()
+        FrameHub.forceResume()
+        pushFrame()
+        assertNull(FrameHub.latest)
+        assertFalse(FrameHub.isCameraFresh())
+        assertEquals(1, gate.stops)
+        assertEquals(0, gate.starts)
+        gate.startResult = false
+        assertFalse(FrameHub.resumeRemoteCapture())
+        assertTrue(FrameHub.remoteStopped)
+        gate.startResult = true
+        assertTrue(FrameHub.resumeRemoteCapture())
+        pushFrame()
+        assertTrue(FrameHub.isCameraFresh())
+        FrameHub.stopRemoteCapture()
+        val replacement = FakeGate()
+        FrameHub.clearFrameGate(gate)
+        FrameHub.setFrameGate(replacement)
+        assertTrue(FrameHub.resumeRemoteCapture())
+        assertEquals(2, gate.starts)
+        assertEquals(0, replacement.starts)
+    }
+
+    @Test fun stopCaptureBlocksContinuousFramesWithoutInterruptingUsb() {
+        val gate = FakeGate(continuousExposureMs = 200)
+        FrameHub.setFrameGate(gate)
+        FrameHub.stopRemoteCapture()
+        pushFrame()
+        assertNull(FrameHub.latest)
+        assertEquals(0, gate.stops)
+        assertTrue(FrameHub.resumeRemoteCapture())
+        pushFrame()
+        assertTrue(FrameHub.isCameraFresh())
+        assertEquals(0, gate.starts)
+    }
+
     @Test
     fun continuousStreamKeepsPreviewAndDoesNotPublishGuideSamplesAcrossPulse() {
         val gate = FakeGate("ToupTek", continuousExposureMs = 1)

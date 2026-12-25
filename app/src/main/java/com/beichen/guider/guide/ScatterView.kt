@@ -53,9 +53,9 @@ class ScatterView @JvmOverloads constructor(
         textSize = 18f
     }
 
-    fun addPoint(errX: Double, errY: Double) {
+    fun addPoint(raPx: Double, decPx: Double) {
         if (pts.size >= maxPoints) pts.removeFirst()
-        pts.addLast(errX.toFloat() to errY.toFloat())
+        pts.addLast(raPx.toFloat() to decPx.toFloat())
         postInvalidateOnAnimation()
     }
 
@@ -101,7 +101,7 @@ class ScatterView @JvmOverloads constructor(
             if (r > range) break
             canvas.drawCircle(cx, cy, r * pxPerUnit, ringPaint)
             if (!compact || r == 1f) {
-                val lbl = "%.0f".format(r)
+                val lbl = if (r % 1f == 0f) r.toInt().toString() else "%.1f".format(r)
                 val tx = cx + r * pxPerUnit + 2f * d
                 if (tx + ringTextPaint.measureText(lbl) < w - 3f * d) {
                     canvas.drawText(lbl, tx, cy - 2f * d, ringTextPaint)
@@ -117,7 +117,7 @@ class ScatterView @JvmOverloads constructor(
         var n = 0
         for (p in pts) {
             val x = cx + p.first * pxPerUnit
-            val y = cy + p.second * pxPerUnit
+            val y = cy - p.second * pxPerUnit
             canvas.drawCircle(x, y, 2.2f, raPaint)
             if (first) {
                 canvas.drawLine(cx, cy, x, y, decPaint)

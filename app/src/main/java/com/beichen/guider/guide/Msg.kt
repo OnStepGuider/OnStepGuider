@@ -89,13 +89,13 @@ object Msg {
 
     /** scope.cpp:706 "Your %s is preventing PHD from making adequate corrections..." */
     fun maxPulseTooSmall(axis: String, ms: Int) =
-        "%s 最大脉冲 %.0fms 偏小，正在挡住修正量：PHD2 遇到这种情况会建议恢复默认 2500ms".format(axis, ms)
+        "${axis}最大脉冲 ${ms}ms 偏小，正在挡住修正量，建议检查设置或恢复默认 2500ms"
     /** scope.cpp:668 / 683 "PHD2 is not able to make sufficient corrections in ..." */
     fun cantCorrect(axis: String) =
         "%s 修正量不足：已经用到最大脉冲还压不住。检查导星线是否缠住、重新校准、排查赤道仪机械".format(axis)
     /** scope.cpp:718 "Even using the maximum moves, PHD2 can't properly correct..." */
     fun cantCorrectAtMax(axis: String, ms: Int) =
-        "%s 就算用满 %.0fms 也追不上这次的星点位移，导星精度会一直受影响".format(axis, ms)
+        "${axis}就算用满 ${ms}ms 也追不上这次的星点位移，导星精度会一直受影响"
 
     // ---------------------------------------------------------------- 校准与当前设置不一致（mount.cpp:1280-1306）
 

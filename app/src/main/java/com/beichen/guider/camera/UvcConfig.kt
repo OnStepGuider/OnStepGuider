@@ -84,8 +84,8 @@ internal class UvcAttempt(
 }
 
 /** 每次启动都创建独立的回调和计数器。只有本次流连续交付完整帧才确认配置。 */
-internal class UvcTrial(val stream: UvcStream) {
-    val input = FrameHub.UvcInput()
+internal class UvcTrial(val stream: UvcStream, source: String = "") {
+    val input = FrameHub.UvcInput(darkSource = source)
     // 原生回调串行复用，仅取亮度，平均器在本次回调内完成读取。
     val luma by lazy(LazyThreadSafetyMode.NONE) { ByteArray(stream.width * stream.height) }
     // 仅 worker 访问；未验证时连续点选只执行最后一档。

@@ -26,6 +26,38 @@ class ChecksTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             junit(self.root, path.stat().st_mtime_ns + 1)
 
+    def test_matrix_is_a_subset_and_reports_reproducible_case_ids(self):
+        path = self.root / "TEST-matrix.xml"
+        path.write_text("""<testsuite tests="4">
+            <testcase classname="Other" name="outside"/>
+            <testcase classname="Matrix" name="observe[M45-DARK-GUIDED-s321]"/>
+            <testcase classname="Matrix" name="observe[M31-MOON-GAPS-s323]"><failure/></testcase>
+            <testcase classname="Matrix" name="observe[M42-CITY-GUIDED-s322]"><skipped/></testcase>
+            </testsuite>""")
+        tests = junit(self.root, 0, "Matrix")
+        self.assertEqual(tests["passed"], 2)
+        self.assertEqual(tests["matrix"], dict(passed=1, failed=["Matrix.observe[M31-MOON-GAPS-s323]"],
+                                                skipped=["Matrix.observe[M42-CITY-GUIDED-s322]"]))
+        with self.assertRaises(ValueError):
+            junit(self.root, 0, "Disappeared")
+        path.write_text(path.read_text().replace("M45-DARK-GUIDED-s321", "M31-MOON-GAPS-s323"))
+        with self.assertRaises(ValueError):
+            junit(self.root, 0, "Matrix")
+
+    def test_matrix_summary_and_html_identify_the_failure_without_double_counting(self):
+        from unittest.mock import patch
+        case = "Matrix.select[RAW12_R-CITY-bin2-dark-s17]"
+        suite = dict(passed=6, failed=[case], skipped=[], matrix=dict(passed=2, failed=[case], skipped=[]))
+        data = dict(errors=["regression"], tests={"App JVM": suite}, utc="0", mode="jvm", variant="Debug", seconds=1)
+        with patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": str(self.root / "summary.md")}), \
+                patch("builtins.print"):
+            write_report(self.root, data)
+        for filename in ("summary.md", "index.html"):
+            text = (self.root / filename).read_text(encoding="utf-8")
+            self.assertIn("相机与导星模拟 · 通过 2 · 失败 1", text)
+            self.assertIn(case, text)
+        self.assertIn("| App JVM | 6 | 1 | 0 |", (self.root / "summary.md").read_text(encoding="utf-8"))
+
     @staticmethod
     def android_log(*codes):
         parts = []

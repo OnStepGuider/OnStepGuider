@@ -94,12 +94,19 @@ class SplitVerificationTests(unittest.TestCase):
 
     def test_local_reuse_requires_a_fresh_successful_report_and_clean_identical_sources(self):
         initial = dict(commit="abc", dirty=False)
-        suites = {name: dict(passed=1, failed=[], skipped=[]) for name in verify.JVM_SUITES}
+        suites = {name: dict(passed=1, failed=[], skipped=[], matrix=dict(passed=1, failed=[], skipped=[]))
+                  for name in verify.JVM_SUITES}
         data = dict(**initial, variant="Debug", tests=suites, ok=True)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
             path.write_text(json.dumps(data))
             self.assertEqual(verify.reuse_jvm(path, initial), suites)
+            for matrix in [{}, dict(passed=1, failed=[], skipped=["missing"]), dict(passed=2, failed=[], skipped=[])]:
+                bad = {name: dict(suite, matrix=matrix) for name, suite in suites.items()}
+                path.write_text(json.dumps(dict(data, tests=bad)))
+                with self.subTest(matrix=matrix), self.assertRaises(ValueError):
+                    verify.reuse_jvm(path, initial)
+            path.write_text(json.dumps(data))
             with self.assertRaises(ValueError):
                 verify.reuse_jvm(path, dict(initial, dirty=True))
             for changes in [dict(commit="def"), dict(dirty=True), dict(ok=False), dict(variant="Release"),

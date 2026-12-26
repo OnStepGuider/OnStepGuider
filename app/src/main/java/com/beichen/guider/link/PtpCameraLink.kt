@@ -1,6 +1,8 @@
 package com.beichen.guider.link
 
 import android.content.Context
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
@@ -721,14 +723,22 @@ class PtpCameraLink(private val ctx: Context) {
     fun connect(dev: UsbDevice): String {
         // 若旧连接存在，先快速断开（不阻塞 10s 等待已失效连接）
         disconnect(graceful = isConnected && consecutiveIoErrors == 0)
+        ConnectionDiagnostics.ptp(CameraState.OPENING, dev.vendorId, dev.productId)
         val mgr = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager
-            ?: return "取不到 USB 服务".also { lastError = it }
+            ?: return "取不到 USB 服务".also {
+                ConnectionDiagnostics.ptp(CameraState.USB_FAILED)
+                lastError = it
+            }
         usbManager = mgr
         if (!mgr.hasPermission(dev)) {
+            ConnectionDiagnostics.ptp(CameraState.PERMISSION_DENIED)
             return "未授权：请先点授权按钮".also { lastError = it }
         }
         val conn = mgr.openDevice(dev)
-            ?: return "openDevice 失败：可能被其他 App 占用".also { lastError = it }
+            ?: return "openDevice 失败：可能被其他 App 占用".also {
+                ConnectionDiagnostics.ptp(CameraState.USB_FAILED)
+                lastError = it
+            }
 
         var picked: UsbInterface? = null
         var out: UsbEndpoint? = null
@@ -759,10 +769,12 @@ class PtpCameraLink(private val ctx: Context) {
             }
         }
         if (picked == null || out == null || input == null) {
+            ConnectionDiagnostics.ptp(CameraState.INTERFACE_FAILED)
             conn.close()
             return "找不到 PTP 接口（需要 bulk in/out 端点）".also { lastError = it }
         }
         if (!conn.claimInterface(picked, true)) {
+            ConnectionDiagnostics.ptp(CameraState.INTERFACE_FAILED)
             conn.close()
             return "claimInterface 失败：接口被占用".also { lastError = it }
         }
@@ -797,6 +809,7 @@ class PtpCameraLink(private val ctx: Context) {
             // 2) 打开 PTP 会话（规范要求 OpenSession 使用 TID=0）
             val opened = openSessionRobust()
             if (!opened.first) {
+                ConnectionDiagnostics.ptp(CameraState.SESSION_FAILED)
                 disconnect(graceful = false)
                 return "OpenSession 失败（已重试 3 次，可关闭系统 MTP/相册占用后重试）"
                     .also { lastError = it }
@@ -833,6 +846,7 @@ class PtpCameraLink(private val ctx: Context) {
                 })
                 val failure = remote.open()
                 if (failure != null || !isConnected) {
+                    ConnectionDiagnostics.ptp(CameraState.SESSION_FAILED)
                     disconnect(graceful = true)
                     return (failure ?: "索尼 USB 连接已断开").also { lastError = it }
                 }
@@ -862,8 +876,10 @@ class PtpCameraLink(private val ctx: Context) {
             val name = deviceInfo?.let { "${it.manufacturer} ${it.model}".trim() }.takeUnless { it.isNullOrBlank() }
                 ?: runCatching { dev.productName }.getOrNull()?.takeUnless { it.isBlank() }
                 ?: "USB 相机"
+            ConnectionDiagnostics.ptp(CameraState.CONNECTED, dev.vendorId, dev.productId)
             "OK:已连接 $name (VID %04X PID %04X)".format(dev.vendorId, dev.productId)
         } catch (t: Throwable) {
+            ConnectionDiagnostics.ptp(CameraState.OPEN_FAILED, error = t)
             Log.e(TAG, "connect failed", t)
             disconnect(graceful = false)
             "连接异常：${t.message ?: t.javaClass.simpleName}".also { lastError = it }
@@ -967,6 +983,7 @@ class PtpCameraLink(private val ctx: Context) {
         claimInterface?.let { runCatching { conn?.releaseInterface(it) } }
         runCatching { conn?.close() }
         connection = null
+        if (conn != null) ConnectionDiagnostics.ptp(CameraState.CLOSED)
         claimInterface = null
         bulkOut = null
         bulkIn = null
@@ -1060,6 +1077,12 @@ class PtpCameraLink(private val ctx: Context) {
     /** 记录传输失败并在确认物理掉线 / 连续失败时触发断联通知 */
     private fun recordIoFailure(reason: String, deviceGone: Boolean) {
         consecutiveIoErrors++
+        val state = when {
+            deviceGone -> CameraState.UNPLUGGED
+            consecutiveIoErrors >= MAX_CONSECUTIVE_IO_ERRORS -> CameraState.SESSION_LOST
+            else -> CameraState.IO_ERROR
+        }
+        ConnectionDiagnostics.ptp(state, failures = consecutiveIoErrors)
         lastError = reason
         if (deviceGone || consecutiveIoErrors >= MAX_CONSECUTIVE_IO_ERRORS) {
             val wasConnected = isConnected
@@ -1364,6 +1387,7 @@ class PtpCameraLink(private val ctx: Context) {
         consecutiveIoErrors = 0
         // 若相机回报会话已失效，及时通知上层（避免假连接）
         if (resp.code == RC_SESSION_NOT_OPEN && opCode != OC_OPEN_SESSION) {
+            ConnectionDiagnostics.ptp(CameraState.SESSION_LOST)
             val wasConnected = isConnected
             closeLocalResources()
             if (wasConnected) onConnectionLost?.invoke("相机已关闭 PTP 会话 (0x2003)")

@@ -58,7 +58,7 @@ interface AstroGuideCamera {
         exposureUs: Long,
         gain: Int,
         bin: Int,
-        onFrame: (luma: ByteArray, width: Int, height: Int, lsbScale: Double, wide: ShortArray?, wideBits: Int) -> Unit,
+        onFrame: (AstroFrameConverter.LumaResult) -> Unit,
         onError: (String) -> Unit,
     ): Boolean
 

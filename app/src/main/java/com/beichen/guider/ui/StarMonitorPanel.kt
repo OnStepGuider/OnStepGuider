@@ -207,6 +207,7 @@ class StarMonitorPanel(
     /** 把一帧监测数据铺到面板上 */
     private fun bind(m: StarMonitor?) {
         if (m == null) {
+            tvHead.text = "主星峰值 —"
             tvSub.text = "没有画面：先让相机出图（工具 → 相机来源）"
             rowBox.removeAllViews()
             rowBox.addView(TextView(act).apply {
@@ -229,7 +230,8 @@ class StarMonitorPanel(
                     0, 2, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
             }
-            head.append("主星 SNR ")
+            head.append(m.primaryPeak?.detail ?: "主星峰值 —")
+            head.append("\nSNR ")
             val s0 = head.length
             head.append("%.1f".format(m.primarySnr))
             // PHD2 口径：SNR<10 黄、<6 红（手册 p6 / p30）

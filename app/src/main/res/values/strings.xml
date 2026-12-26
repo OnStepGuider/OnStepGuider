@@ -18,7 +18,6 @@
     <string name="guide_start">开始导星</string>
     <string name="guide_stop">停止导星</string>
     <string name="calibrate">校准</string>
-    <string name="settings">参数</string>
     <string name="tools">工具</string>
     <string name="mount_control">赤道仪控制</string>
     <string name="sky_chart">星图</string>

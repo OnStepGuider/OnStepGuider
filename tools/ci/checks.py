@@ -31,8 +31,9 @@ def counts(cases):
             "skipped": [name for name, status in cases if status == "skipped"]}
 
 
-def junit(directory: Path, started_ns: int):
+def junit(directory: Path, started_ns: int, matrix_class=None):
     cases = []
+    matrix = []
     for path in sorted(directory.glob("TEST-*.xml")):
         # The two JVM tasks use --rerun. A failed compilation can leave old XML behind.
         if path.stat().st_mtime_ns < started_ns:
@@ -48,7 +49,16 @@ def junit(directory: Path, started_ns: int):
             else:
                 status = "skipped" if case.find("skipped") is not None else "passed"
             cases.append((name, status))
-    return counts(cases)
+            if case.attrib["classname"] == matrix_class:
+                matrix.append((name, status))
+    result = counts(cases)
+    if matrix_class:
+        if not matrix:
+            raise ValueError(f"未运行模拟场景 {matrix_class}")
+        if len({name for name, _ in matrix}) != len(matrix):
+            raise ValueError(f"模拟场景名称重复 {matrix_class}")
+        result["matrix"] = counts(matrix)
+    return result
 
 
 def instrumentation(log: str):

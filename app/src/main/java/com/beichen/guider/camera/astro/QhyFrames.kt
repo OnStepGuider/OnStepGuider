@@ -46,19 +46,27 @@ internal fun qhyLuma(raw: ByteArray, width: Int, height: Int, color: Boolean, bi
     val h = height / bin
     val words = ShortArray(w * h)
     val preview = ByteArray(w * h)
+    val peaks = ShortArray(w * h)
     for (y in 0 until h) {
         val row = minOf(y * bin, height - size) * width
         for (x in 0 until w) {
             var i = row + minOf(x * bin, width - size)
             var sum = 0
+            var peak = 0
             repeat(size) {
-                for (dx in 0 until size) sum += raw[i + dx].toInt() and 255
+                for (dx in 0 until size) {
+                    val v = raw[i + dx].toInt() and 255
+                    sum += v
+                    peak = maxOf(peak, v)
+                }
                 i += width
             }
             val value = (sum shl 8) / (size * size)
+            peaks[y * w + x] = (peak shl 8).toShort()
             words[y * w + x] = value.toShort()
             preview[y * w + x] = ((value + 128) ushr 8).toByte()
         }
     }
-    return AstroFrameConverter.LumaResult(preview, w, h, wide = words, wideBits = 8)
+    return AstroFrameConverter.LumaResult(preview, w, h, wide = words, wideBits = 8,
+        sourceWide = peaks)
 }

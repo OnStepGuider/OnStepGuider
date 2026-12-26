@@ -54,7 +54,7 @@ class GuiderHudStateTest {
             for (scale in listOf(1f, 1.3f, 1.6f, 2f)) {
                 val bar = consoleBarLayout(width, scale)
                 if (!bar.compact) continue
-                val tabs = width - 239 - bar.linkWidth - bar.trackWidth
+                val tabs = width - 214 - bar.linkWidth - bar.trackWidth
                 org.junit.Assert.assertTrue("width=$width scale=$scale", tabs >= 4 * 28)
             }
         }

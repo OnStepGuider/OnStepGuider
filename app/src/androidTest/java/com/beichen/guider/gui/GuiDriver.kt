@@ -72,6 +72,10 @@ internal class GuiDriver {
 
     fun has(key: String) = find(key) != null
 
+    fun hasTextStartingWith(prefix: String) = root()?.search {
+        it.text?.startsWith(prefix) == true
+    } != null
+
     fun expect(key: String, timeout: Long = 10_000) = waitFor("出现 $key", timeout) { has(key) }
     fun gone(key: String) = waitFor("关闭 $key") { root() != null && !has(key) }
 

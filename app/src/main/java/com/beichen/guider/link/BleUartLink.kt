@@ -1,6 +1,7 @@
 package com.beichen.guider.link
 
 import android.annotation.SuppressLint
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -54,7 +55,7 @@ class BleUartLink(
     private var running = false
 
     @SuppressLint("MissingPermission")
-    override fun open() {
+    override fun open() = ConnectionDiagnostics.opening(this) {
         val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
             ?: throw IllegalIOException("本机没有蓝牙服务")
         val adapter = manager.adapter ?: throw IllegalIOException("本机没有蓝牙适配器")

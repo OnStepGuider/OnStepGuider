@@ -1,6 +1,8 @@
 package com.beichen.guider.camera
 
 import android.content.Context
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.os.Bundle
@@ -102,6 +104,7 @@ class UvcFragment : Fragment() {
             if (active !== trial || buf == null) return
             val stream = trial.stream
             if (buf.capacity() != stream.bytes) {
+                ConnectionDiagnostics.uvc(CameraState.INVALID_FRAME, stream)
                 trial.acceptFrame(buf.capacity())
                 return
             }
@@ -114,8 +117,9 @@ class UvcFragment : Fragment() {
                 confirmStream(stream)
                 trial.pendingRequest?.let { reconfigure(it) }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             // 不向 native 回调线程抛异常。无有效帧时由 worker 超时回退。
+            ConnectionDiagnostics.uvc(CameraState.INVALID_FRAME, trial.stream, t)
         }
     }
 
@@ -134,6 +138,7 @@ class UvcFragment : Fragment() {
             if (device == null) return
             postWorker {
                 if (device.deviceId == openedDeviceId) {
+                    ConnectionDiagnostics.uvc(CameraState.UNPLUGGED, confirmed)
                     closeCameraInternal(notify = true, reason = "UVC 相机已拔出")
                     releaseControlBlock()
                 }
@@ -167,6 +172,7 @@ class UvcFragment : Fragment() {
             if (device == null) return
             postWorker {
                 if (device.deviceId == openedDeviceId && ctrlBlock === this@UvcFragment.ctrlBlock) {
+                    ConnectionDiagnostics.uvc(CameraState.IO_ERROR, confirmed)
                     closeCameraInternal(notify = true, reason = "UVC 连接已断开")
                     releaseControlBlock()
                 }
@@ -174,6 +180,7 @@ class UvcFragment : Fragment() {
         }
 
         override fun onCancel(device: UsbDevice?) {
+            ConnectionDiagnostics.uvc(CameraState.PERMISSION_DENIED)
             permBlockedUntil = SystemClock.elapsedRealtime() + 30_000L
             postWorker { notifyUi("USB 相机授权被拒绝") }
         }
@@ -463,6 +470,7 @@ class UvcFragment : Fragment() {
                 if (destroyed || !surfaceReady || !holder.surface.isValid) return
                 val c = UVCCamera()
                 cam = c
+                ConnectionDiagnostics.uvc(CameraState.OPENING)
                 c.open(cb)
                 publishSizes(c)
                 val choices = attempt.candidates(sizesMjpeg, sizesYuyv)
@@ -476,6 +484,7 @@ class UvcFragment : Fragment() {
                         c.setPreviewSize(candidate.width, candidate.height, 10, 60, candidate.format, 1.0f)
                         true
                     } catch (_: IllegalArgumentException) {
+                        ConnectionDiagnostics.uvc(CameraState.STREAM_REJECTED, candidate)
                         false
                     }
                 } ?: error("没有支持的安全分辨率或传输格式")
@@ -487,13 +496,16 @@ class UvcFragment : Fragment() {
                 runCatching { c.setAutoWhiteBlance(true) }
                 active = trial
                 c.startPreview()
+                ConnectionDiagnostics.uvc(CameraState.STARTED, stream)
                 runCatching { c.updateCameraParams() }
                 postWorker(delayMs = 6_000L) {
                     if (!destroyed && surfaceReady && active === trial && confirmed == null) {
+                        ConnectionDiagnostics.uvc(CameraState.TIMEOUT, stream)
                         recoverStream(attempt, "等待有效帧超时")
                     }
                 }
             } catch (t: Throwable) {
+                ConnectionDiagnostics.uvc(CameraState.START_FAILED, active?.stream, t)
                 recoverStream(attempt, t.message ?: "启动失败")
             }
         }
@@ -503,6 +515,7 @@ class UvcFragment : Fragment() {
         val saved = prefs.confirmUvc(deviceKey, stream.config)
         pendingWrite = null
         confirmed = stream
+        ConnectionDiagnostics.uvc(CameraState.CONNECTED, stream)
         onFrameSizeChanged?.invoke(stream.width, stream.height)
         notifyUi("UVC 首帧 ${stream.width}×${stream.height}（${UvcFormats.formatLabel(stream.format)}）")
         if (!saved) notifyUi("UVC 设置保存失败")
@@ -511,6 +524,7 @@ class UvcFragment : Fragment() {
     private fun recoverStream(attempt: UvcAttempt, reason: String) {
         val fallback = attempt.fallback()
         if (fallback != null && !destroyed && surfaceReady) {
+            ConnectionDiagnostics.uvc(CameraState.FALLBACK)
             notifyUi("UVC 切换失败（$reason），正在恢复预览")
             startStream(fallback)
         } else {
@@ -529,7 +543,9 @@ class UvcFragment : Fragment() {
     }
 
     private fun releaseCamera() {
+        val previous = active
         active = null
+        previous?.input?.detach()
         confirmed = null
         val c = cam ?: return
         cam = null
@@ -549,6 +565,7 @@ class UvcFragment : Fragment() {
             pendingWrite = null
         }
         if (notify && was) onCameraStateChanged?.invoke(false, reason)
+        if (was) ConnectionDiagnostics.uvc(CameraState.CLOSED)
     }
 
     private fun publishSizes(c: UVCCamera) {

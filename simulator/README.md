@@ -16,7 +16,10 @@
 .\bin\simulator.bat --config examples\full-moon.properties --frames 4 --images all --out runs\moon
 .\bin\simulator.bat --preset M31 --set sky=18 --set guide.angle=60 --seed 42 --frames 5 --out runs\m31
 .\bin\simulator.bat --config runs\m31\scenario.properties --frames 5 --out runs\replay
+.\bin\simulator.bat replay C:\logs\OnStepGuider.zip
 ```
+
+用 `replay` 对[开发者模式](../docs/DEVELOPER_MODE.md)导出的导星帧重跑全图检星，追加 `--raw` 可对照扣暗场、空间滤波前的亮度。仅读取本地 ZIP，不连接设备。
 
 每个 `--frames` 单位对应一次主镜曝光。省略时运行一帧。默认主镜 6 秒，导星镜 1.5 秒，20 帧主镜共推进 120 秒和 80 次导星。运行速度取决于计算耗时。两个快门各自按曝光时间连续工作，导星曝光可跨越多个主镜帧。主镜本次曝光期间没有新的导星读数时显示「曝光中」。
 

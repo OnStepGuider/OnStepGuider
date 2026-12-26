@@ -1,0 +1,218 @@
+package com.beichen.guider.diagnostics
+
+import com.beichen.guider.camera.UvcFormats
+import com.beichen.guider.camera.UvcStream
+import com.beichen.guider.camera.astro.AstroFormat
+import com.beichen.guider.camera.astro.AstroVendor
+import com.beichen.guider.camera.astro.DepthMode
+import com.beichen.guider.camera.astro.FrameBrightness
+import com.beichen.guider.link.BleUartLink
+import com.beichen.guider.link.BtSppLink
+import com.beichen.guider.link.OnStepLink
+import com.beichen.guider.link.TcpLink
+import com.beichen.guider.link.UsbSerialLink
+import com.beichen.guider.onstep.OnStepClient
+import com.beichen.guider.onstep.OnStepCmd
+
+/**
+ * The only text originating outside this file is classified before use. Never subscribe
+ * to onIo/onLog: they may contain locations, endpoints, paths and full device responses.
+ * The sink must enqueue only. Its failures must not interrupt camera or mount I/O.
+ */
+internal object ConnectionDiagnostics {
+    private val lastSample = mutableMapOf<String, Long>()
+
+    @Volatile
+    var sink: ((event: String, fields: String) -> Unit)? = null
+        set(value) = synchronized(lastSample) {
+            lastSample.clear()
+            field = value
+        }
+
+    // Keys come only from finite enums and fixed categories. No per-device identifiers.
+    private inline fun emit(event: String, key: String? = null, fields: () -> String) {
+        val target = sink ?: return
+        try {
+            if (key != null) synchronized(lastSample) {
+                if (target !== sink) return
+                val now = System.nanoTime()
+                val prev = lastSample[key]
+                if (prev != null && now - prev < 1_000_000_000L) return
+                lastSample[key] = now
+            }
+            target(event, fields())
+        } catch (_: Exception) {
+            // Even a failed recording must leave the connection untouched.
+        }
+    }
+
+    fun transport(link: OnStepLink?) = when (link) {
+        is TcpLink -> "TCP"
+        is UsbSerialLink -> "USB"
+        is BleUartLink -> "BLE"
+        is BtSppLink -> "SPP"
+        null -> "NONE"
+        else -> "OTHER"
+    }
+
+    enum class MountState { ATTACH, CONNECTED, DISCONNECTED, DETACH, OPEN_FAILED }
+    enum class IoResult { REPLY, WRITTEN, TIMEOUT, FAILED, CANCELLED, OFFLINE }
+
+    fun mountLink(link: OnStepLink, state: MountState, since: Long? = null, error: Throwable? = null) = emit("mount_link") {
+        "transport=${transport(link)}\tstate=$state" + exception(error) +
+            if (since == null) "" else "\tms=${(System.nanoTime() - since) / 1_000_000}"
+    }
+
+    inline fun opening(link: OnStepLink, open: () -> Unit) {
+        if (sink == null) return open()
+        val started = System.nanoTime()
+        try {
+            open()
+        } catch (e: Exception) {
+            mountLink(link, MountState.OPEN_FAILED, started, e)
+            throw e
+        }
+    }
+
+    private fun group(command: String) = when (command.take(3)) {
+        ":MG", ":Mg" -> "pulse"
+        ":GU", ":GX", ":D", ":GW" -> "status"
+        ":GR", ":GD", ":GA", ":GZ" -> "position"
+        ":Sr", ":Sd", ":MS", ":MA", ":MN", ":MP" -> "goto"
+        ":CM", ":CS" -> "sync"
+        ":Me", ":Mw", ":Mn", ":Ms" -> "motion"
+        else -> when (command.take(2)) {
+            ":Q" -> "stop"
+            ":T" -> "track"
+            ":F" -> "focus"
+            ":h" -> "home_park"
+            ":G" -> "read"
+            ":S" -> "set"
+            else -> "other"
+        }
+    }
+
+    fun mountIo(
+        client: OnStepClient, link: OnStepLink?, command: String, result: IoResult,
+        ms: Long = 0, timeoutMs: Long = 0, error: Throwable? = null, simulated: Boolean = false,
+    ) {
+        if (sink == null) return
+        val type = if (simulated) "DEMO" else transport(link)
+        val group = group(command)
+        emit("mount_io", "io:$type:$group:$result") {
+            "transport=$type\tgroup=$group\tresult=$result\tms=$ms\ttimeout_ms=$timeoutMs" +
+                "\ttx=${client.txCount}\trx=${client.rxCount}\ttimeouts=${client.timeoutCount}" + exception(error)
+        }
+    }
+
+    // Reuse only existing :GU observations. Never poll the mount on behalf of recording.
+    inline fun mountStatus(simulated: Boolean, read: () -> OnStepCmd.Status) {
+        emit("mount_status", if (simulated) "status:demo" else "status:real") {
+            val s = read()
+            "simulated=$simulated\ttracking=${s.tracking}\tslewing=${s.slewing}\tparked=${s.parked}" +
+                "\thome=${s.atHome}\tguide=${s.guideActive}\tpulse=${s.pulseGuideActive}\trate=${s.trackingRate.name}" +
+                "\tpulse_rate=${s.pulseRateSelect ?: -1}\tguide_rate=${s.guideRateSelect ?: -1}\terror_code=${s.errorCode ?: -1}"
+        }
+    }
+
+    enum class CameraState {
+        OPENING, PERMISSION_DENIED, USB_FAILED, INTERFACE_FAILED, SESSION_FAILED, OPEN_FAILED,
+        CONNECTED, STARTED, START_FAILED, CAPTURE_FAILED, INVALID_FRAME, TIMEOUT, IO_ERROR,
+        STREAM_REJECTED, FALLBACK, SESSION_LOST, UNPLUGGED, CLOSED, CANCELLED,
+        PAUSED, SOFT_PAUSE, RESUMED, RESUME_FAILED,
+    }
+
+    private fun exception(error: Throwable?) =
+        if (error == null) "" else "\terror=${error.javaClass.simpleName}"
+
+    private fun ids(vid: Int?, pid: Int?) =
+        if (vid == null || pid == null) "" else "\tvid=$vid\tpid=$pid"
+
+    private fun role(main: Boolean) = if (main) "MAIN" else "GUIDE"
+
+    fun astroLink(
+        vendor: AstroVendor, state: CameraState, main: Boolean = false,
+        vid: Int? = null, pid: Int? = null, error: Throwable? = null,
+    ) {
+        if (sink == null) return
+        val key = when (state) {
+            CameraState.PAUSED, CameraState.SOFT_PAUSE, CameraState.RESUMED, CameraState.RESUME_FAILED,
+            CameraState.INVALID_FRAME, CameraState.CAPTURE_FAILED -> "astro:$main:$vendor:$state"
+            else -> null
+        }
+        emit("astro_link", key) {
+            "role=${role(main)}\tvendor=$vendor\tstate=$state" + ids(vid, pid) + exception(error)
+        }
+    }
+
+    fun astroSettings(
+        vendor: AstroVendor, main: Boolean, mode: DepthMode, exposureUs: Long? = null,
+        gain: Int? = null, bin: Int? = null, accepted: Boolean? = null,
+    ) = emit("astro_settings") {
+        buildString {
+            append("role=${role(main)}\tvendor=$vendor\tmode=$mode")
+            exposureUs?.let { append("\texposure_us=$it") }
+            gain?.let { append("\tgain=$it") }
+            bin?.let { append("\tbin=$it") }
+            accepted?.let { append("\taccepted=$it") }
+        }
+    }
+
+    fun output(format: AstroFormat) = when (format.output) {
+        "RAW8", "RAW16", "Grey8", "Grey16", "MONO8" -> format.output
+        else -> "UNKNOWN"
+    }
+
+    fun astroFrame(
+        vendor: AstroVendor, main: Boolean, width: Int, height: Int, format: AstroFormat,
+        guideBits: Int? = null,
+    ) {
+        if (sink == null) return
+        emit("astro_frame", "frame:$main:$vendor") {
+            "role=${role(main)}\tvendor=$vendor\twidth=$width\theight=$height\toutput=${output(format)}" +
+                "\tbits=${format.bits ?: 0}\testimate=${format.estimate ?: 0}\talignment=${format.alignment.name}" +
+                "\thw_bin=${format.hardwareBin}\twarning=${format.warning != null}" +
+                if (guideBits == null) "" else "\tguide_bits=$guideBits"
+        }
+    }
+
+    enum class StreamPhase {
+        START_TRIGGER, START_VIDEO, PULL_ERROR, DARK_REJECTED, RECOVERED,
+        RESTART_TRIGGER, RESTART_VIDEO, FALLBACK_VIDEO, RESTART_FAILED,
+    }
+
+    fun toupStream(main: Boolean, phase: StreamPhase, code: Int? = null) {
+        if (sink == null) return
+        val key = if (phase == StreamPhase.PULL_ERROR) "pull:$main" else null
+        emit("toup_stream", key) {
+            "role=${role(main)}\tphase=$phase" + if (code == null) "" else "\tcode=$code"
+        }
+    }
+
+    fun toupBrightness(index: Int, stats: FrameBrightness.Stats, shift: Boolean) {
+        if (sink == null) return
+        emit("toup_brightness", if (shift) "toup:shift" else "toup:sample") {
+            "frame=$index\tshift=$shift\tmean=${stats.mean}\tmedian=${stats.median}\tp99=${stats.p99}\tmax=${stats.max}"
+        }
+    }
+
+    fun uvc(state: CameraState, stream: UvcStream? = null, error: Throwable? = null) = emit(
+        "uvc_link", if (state == CameraState.INVALID_FRAME) "uvc:frame" else null,
+    ) {
+        val fields = if (stream == null) "" else {
+            val format = when (stream.format) {
+                UvcFormats.FRAME_MJPEG -> "MJPEG"
+                UvcFormats.FRAME_YUYV -> "YUYV"
+                else -> "UNKNOWN"
+            }
+            "\twidth=${stream.width}\theight=${stream.height}\tformat=$format"
+        }
+        "state=$state" + fields + exception(error)
+    }
+
+    fun ptp(
+        state: CameraState, vid: Int? = null, pid: Int? = null, error: Throwable? = null, failures: Int? = null,
+    ) = emit("ptp_link", if (state == CameraState.IO_ERROR) "ptp:io" else null) {
+        "state=$state" + ids(vid, pid) + exception(error) + if (failures == null) "" else "\tfailures=$failures"
+    }
+}

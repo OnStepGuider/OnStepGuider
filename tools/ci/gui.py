@@ -17,8 +17,9 @@ FLOWS = {
     "diagnostics": "链路总览、相机诊断、指令监视",
     "shortcuts": "应用更新、使用引导、观测仿真、外观配色",
     "cameraPanels": "暗场和 UVC 降噪面板",
-    "saveSettings": "设置四页、取消与保存",
+    "saveSettings": "导星菜单、选星阈值与五页设置",
     "reopenSettings": "重启后读回与恢复设置",
+    "developer": "开发者十连点、抓帧、选星与诊断包",
     "guide": "演示选星、校准、导星和停止",
 }
 
@@ -81,7 +82,7 @@ def run_gui(adb, package, out: Path, report, scenario=None):
             start = time.monotonic()
             try:
                 run_case(adb, package, out, name)
-                if name in ("guide", "astroMain"):
+                if name in ("guide", "astroMain", "reopenSettings", "developer"):
                     capture(adb, package, out, name, failed=False)
                 suite["passed"] += 1
                 case["status"] = "通过"

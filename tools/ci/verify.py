@@ -20,7 +20,10 @@ from report import write_report
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "app/build"
 PACKAGE = "com.beichen.guider"
-JVM_SUITES = ("App JVM", "Simulator JVM")
+JVM_SUITES = {
+    "App JVM": "com.beichen.guider.guide.GuideSensorMatrixTest",
+    "Simulator JVM": "com.beichen.guider.sim.ObservatoryMatrixTest",
+}
 
 
 def output(*args, timeout=60):
@@ -72,6 +75,11 @@ def reuse_jvm(path, initial):
         if (type(suite["passed"]) is not int or suite["passed"] < 1 or suite["failed"] != []
                 or not isinstance(suite["skipped"], list)):
             raise ValueError("不能复用缺失或失败的单测结果")
+        matrix = suite.get("matrix", {})
+        if (not isinstance(matrix, dict) or type(matrix.get("passed")) is not int
+                or not 0 < matrix["passed"] <= suite["passed"]
+                or matrix.get("failed") != [] or matrix.get("skipped") != []):
+            raise ValueError("不能复用未完整通过模拟场景的单测报告")
     return suites
 
 
@@ -201,7 +209,7 @@ def verify(args, out, report):
         directories = (APP / f"test-results/test{args.variant}UnitTest", ROOT / "simulator/build/test-results/test")
         for name, directory in zip(JVM_SUITES, directories):
             try:
-                report["tests"][name] = junit(directory, started_ns)
+                report["tests"][name] = junit(directory, started_ns, JVM_SUITES[name])
             except (ValueError, ET.ParseError) as exc:
                 errors.append(f"{name} · {exc}")
     if args.mode != "jvm":
@@ -209,6 +217,10 @@ def verify(args, out, report):
     for suite, tests in report["tests"].items():
         if tests["failed"] or not tests["passed"]:
             errors.append(f"{suite} 有失败项或没有通过的测试")
+        if suite in JVM_SUITES:
+            matrix = tests.get("matrix", {})
+            if not matrix.get("passed") or matrix.get("skipped"):
+                errors.append(f"{suite} 模拟场景缺失或有跳过项")
     if (args.clean or args.reuse_jvm) and source_info() != initial:
         errors.append("验证期间工作区或提交发生变化")
 

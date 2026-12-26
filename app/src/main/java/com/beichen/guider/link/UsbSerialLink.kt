@@ -1,6 +1,7 @@
 package com.beichen.guider.link
 
 import android.content.Context
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import com.hoho.android.usbserial.driver.UsbSerialPort
@@ -45,7 +46,7 @@ class UsbSerialLink(
         }
     }
 
-    override fun open() {
+    override fun open() = ConnectionDiagnostics.opening(this) {
         val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
         val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(manager)
         val driver = drivers.firstOrNull { d ->

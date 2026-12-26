@@ -1,6 +1,7 @@
 package com.beichen.guider.link
 
 import android.content.Context
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -39,7 +40,7 @@ class TcpLink(
     @Volatile
     private var running = false
 
-    override fun open() {
+    override fun open() = ConnectionDiagnostics.opening(this) {
         val s = Socket()
         s.tcpNoDelay = true
         bindToWifi(s)

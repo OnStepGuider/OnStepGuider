@@ -12,6 +12,8 @@ object AstroFrameConverter {
         val wide: ShortArray? = null,
         /** 源位深，未知宽帧使用容器位数，0 表示仅预览 */
         val wideBits: Int = 0,
+        /** 仅合并时保留每格最大原始采样，导星设置可以在采集中更改。 */
+        val sourceWide: ShortArray? = null,
     )
 
     /** 导星理想最大像素宽（过大会拖慢质心扫描且徒增 USB 带宽） */
@@ -108,6 +110,7 @@ object AstroFrameConverter {
         val w = width / bin
         val h = height / bin
         val shift = format.shift
+        val peaks = if (bin > 1) ShortArray(w * h) else null
         val words = ShortArray(w * h)
         val preview = ByteArray(w * h)
         fun value(i: Int): Int = if (stride == 1) (src[i].toInt() and 255) shl 8
@@ -116,15 +119,21 @@ object AstroFrameConverter {
         for (y in 0 until h) {
             var i = y * bin * width
             repeat(w) {
-                val v = if (bin == 1) value(i) else
-                    (value(i) + value(i + 1) + value(i + width) + value(i + width + 1) + 2) ushr 2
+                val v = if (bin == 1) value(i) else {
+                    val a = value(i)
+                    val b = value(i + 1)
+                    val c = value(i + width)
+                    val d = value(i + width + 1)
+                    peaks!![dst] = maxOf(maxOf(a, b), maxOf(c, d)).toShort()
+                    (a + b + c + d + 2) ushr 2
+                }
                 words[dst] = v.toShort()
                 preview[dst++] = (v ushr 8).toByte()
                 i += bin
             }
         }
         // wideBits is also the dark-map storage discriminator. Unknown RAW16 uses its word size.
-        return LumaResult(preview, w, h, 256.0, words, format.bits ?: 16)
+        return LumaResult(preview, w, h, 256.0, words, format.bits ?: 16, peaks)
     }
 
     /** 把相机 ROI 宽度对齐到 8 的倍数、高度对齐到 2 的倍数（ZWO/PlayerOne 硬件 ROI 要求） */

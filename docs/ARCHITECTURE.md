@@ -43,6 +43,8 @@ app/src/main/java/com/beichen/guider/
 - `AstroDepth.kt` 将用户策略、型号能力、当前输出和样本排列分开。旧导星设置 12 迁移为高位深，显式设置的 8 保持不变。新安装使用自动，导星以每帧双字节数据量除以曝光时间估算带宽，预算为 24 MB/s。该预算是保守估计，不代表实测 USB 速度。主相机自动优先宽帧。仅在启动采集时决定格式。
 - 图谱回读像素格式、RAW 格式、位深开关和补零方向。RAW 导星要求能确定精度和排列，否则单色使用 Grey16 或 Grey8，彩色使用灰度预览通道。ZWO 回读 ROI，Player One 回读格式、尺寸和 Bin。两者单独报告 RAW16 时，记录每像素两字节，保留精度未知状态。已适配 QHY5 协议固定 8 位。
 - `DepthSession` 只抽样最初三帧。低位分布只用于提示，推测值不参与像素移位、暗场匹配或 FITS 元数据。已知右对齐样本左移到 16 位，已左对齐或未确认排列的宽帧保持原数值。8 位输入左移 8 位。星点检测、质心、SNR、HFD 和暗场读取无符号 16 位值，屏幕使用独立 8 位预览。
+- 「导星 ▾ → 导星设置 → 选星」通过 [StarSaturation](../app/src/main/java/com/beichen/guider/guide/StarSaturation.kt) 配置导星检星器。饱和阈值输入 0 恢复自动（8 位 250，宽帧 64000），手动取 2–100 的整数百分比，按采集位深向上取整。自动选星优先使用低于亮度上限（默认 90%）的星，缺少此类目标时仍排除饱和星。顶部削平检测默认开启，RAW8 沿用 8 位判据。关闭此项仍检查亮度。独立解算和观测仿真沿用默认值。
+- 星空图像合并时保留各格峰值，扣暗场时复用原始采样，UVC 使用多帧平均后、空间滤波前的读数。检星时按星核位置回查，质心仍使用校正后的像素。HUD 与星点侦测显示本帧实际匹配主星的原始 ADU 和满量程占比。已锁定的星短暂过曝时保持跟踪，丢星后等待未饱和星回到搜索范围。回归用例见 [GuideSaturationTest](../app/src/test/java/com/beichen/guider/guide/GuideSaturationTest.kt) 和 [GuideReselectTest](../app/src/test/java/com/beichen/guider/guide/GuideReselectTest.kt)。
 - 暗场键包含相机来源、输出格式、已知位深、排列、Bin、尺寸、曝光、增益和设备档案。缺少序列号或采集精度未知时，仅在本次连接复用。旧版未标记格式的暗场需要重拍。
 - 主相机通过独立的 `AstroPhotoInbox` 保存原始像素。FITS 的 `BITPIX` 表示文件容器，`PIXFMT` 表示输出格式，`SRCBITS` 和 `BITALIGN` 仅在已知时写入。预览拉伸和导星归一化不会写入照片。
 

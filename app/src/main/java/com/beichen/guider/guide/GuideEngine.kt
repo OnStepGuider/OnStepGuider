@@ -146,9 +146,6 @@ class GuideEngine(
         /** 显式指定的锁定点最多认多久（10 分钟），过期就当没设过，改以星点自身位置为参考 */
         private const val LOCK_TTL_MS = 10 * 60 * 1000L
 
-        /** 峰值到这个值就按「接近饱和」处理：auto-select 第一遍会跳过（star.cpp:1078 的 90% 饱和线） */
-        private const val NEAR_SAT_PEAK = 230
-
         /**
          * 点击选星的「吸附半径」（相机像素）：落点这么近已经有检出的星，就直接锁在它身上（质心更准）。
          * 超出这个半径也不再拒绝 —— 锁定点就放在你点的位置，再去实测（见 selectStarAt）。
@@ -415,17 +412,13 @@ class GuideEngine(
     var lockPx: DoubleArray? = null
         private set
 
-    /**
-     * 用户 / 服务器显式指定的锁定点（PHD2 的 SetLockPosition）。
-     * 只有它存在时，导星才会把星点往这个点带；自动选星时参考点就是星点自己，
-     * 不会出现「开始导星先把星点拽到画面中心」。
-     */
-    @Volatile
-    private var userLockPx: DoubleArray? = null
+    /** 只有用户点选或服务器明确指定的目标可以覆盖自动选星的饱和限制。 */
+    private data class Selection(val position: DoubleArray, val explicit: Boolean, val at: Long = System.currentTimeMillis())
 
-    /** 指定锁定点的时间戳：太老的锁定点不再采信（换过视场/重开过相机，老点会把星硬拽过去） */
     @Volatile
-    private var userLockAt: Long = 0L
+    private var selection: Selection? = null
+
+    private fun activeSelection() = selection?.takeIf { System.currentTimeMillis() - it.at < LOCK_TTL_MS }
 
     fun lockPosition(): DoubleArray? = lockPx
 
@@ -440,8 +433,7 @@ class GuideEngine(
     /** 导星中不允许改锁定点：参考点一动，误差基准就乱了 */
     fun setLockPosition(x: Double, y: Double): Boolean {
         if (state != GuideState.IDLE && state != GuideState.ERROR) return false
-        userLockPx = doubleArrayOf(x, y)
-        userLockAt = System.currentTimeMillis()
+        selection = Selection(doubleArrayOf(x, y), explicit = true)
         lockPx = doubleArrayOf(x, y)
         return true
     }
@@ -596,6 +588,7 @@ class GuideEngine(
      * Min HFD / Max HFD / Min SNR（guider_multistar.h 的配置字段）。
      */
     private fun syncDetectorParams() {
+        detector.saturation = prefs.starSaturation
         detector.minSnr = prefs.minStarSnr
         detector.minHfd = prefs.minStarHfd
         detector.maxHfd = prefs.maxStarHfd
@@ -638,10 +631,8 @@ class GuideEngine(
             lost = res?.primaryFound == false,
             refined = res?.refined ?: false,
             rows = rows,
-            // 主星在 tracker 里只存 snr/hfd/mass，饱和标记还在这一帧的检出结果里，
-            // 取离主星位置最近的那颗读 saturated
-            primarySaturated = if (p == null) false
-            else stars.minByOrNull { hypot(it.x - p.x, it.y - p.y) }?.saturated ?: false,
+            primarySaturated = tracker.primaryMeasurement?.saturated == true,
+            primaryPeak = tracker.primaryMeasurement?.sourcePeak,
         )
         monitor = m
         starLost = m.lost
@@ -682,7 +673,9 @@ class GuideEngine(
     @Synchronized
     private fun setState(s: GuideState) {
         pendingReselect = null
+        val previous = state
         state = s
+        GuideDiagnostics.emit("guide_state") { "from=${previous.name}\tto=${s.name}\tlatestSeq=${FrameHub.latest?.seq ?: 0L}" }
         when (s) {
             GuideState.IDLE, GuideState.ERROR -> settling.finish("Guiding stopped")
             GuideState.GUIDING -> settling.begin()
@@ -692,6 +685,9 @@ class GuideEngine(
     }
 
     // ------------------------------------------------------------------ 校准
+
+    /** 校准上一张实际测量的帧。脉冲回执到达时，相机可能已经产生更新的画面。 */
+    private var calibrationSeq = 0L
 
     /**
      * 「校准」这个独立入口。界面上已经没有校准按钮了（和 PHD2 一样，第一次导星时自动校准），
@@ -713,6 +709,7 @@ class GuideEngine(
      */
     private suspend fun calibrateNow(roi: IntArray? = null): Boolean {
         return try {
+            calibrationSeq = 0L
             setState(GuideState.CALIBRATING)
             refreshGuideRate()
             syncDetectorParams()
@@ -721,6 +718,9 @@ class GuideEngine(
             val stepMs = calStepMs()
             val distCrit = calibrationDistancePx()
             val pxPerSec = prefs.guideArcsecPerMs * 1000.0 / max(0.1, prefs.pixelScale)
+            GuideDiagnostics.emit("calibration") {
+                "status=start\tstepMs=$stepMs\ttargetPx=$distCrit\tmaxSteps=$CAL_MAX_STEPS\tpxPerSec=$pxPerSec"
+            }
             onMessage(
                 ("校准开始（PHD2 状态机：西→东回位→清 Dec 回差→北→南回位→南微调）：" +
                     "固定步长 %d ms，目标累计 %.0f px，每段最多 %d 步；当前速率 %.2f px/s").format(
@@ -728,12 +728,14 @@ class GuideEngine(
                 )
             )
 
-            val p0 = measureStar(null, roi) ?: run {
-                return calibFailAlert(
-                    Msg.CAL_CANNOT_START + "（画面里没找到可用星点：调焦/曝光后再试）",
-                    "PHD2 校准从锁定星点开始；当前画面没有可用的导星。"
-                )
-            }
+            val selectionId = GuideDiagnostics.selectionId()
+            val (first, stars) = grabStars(max(3000L, prefs.exposureMs + 1500L), roi, selectionId)
+                ?: return calibFailAlert("no_frame", Msg.CAL_CANNOT_START + "，未收到相机画面")
+            calibrationSeq = first.seq
+            val choice = chooseStartingStar(first, stars, activeSelection()?.takeIf { roi == null }, selectionId)
+            val p0 = choice.star ?: return calibFailAlert("selection", choice.message)
+            lockPx = doubleArrayOf(p0.x, p0.y)
+            onStars(stars, p0)
 
             // 校准时的赤纬：SanityCheckCalibration 的速率比校验（xRate/yRate≈cos(dec)）与赤纬补偿都要用
             val calDec = runCatching { readDecDeg() }.getOrNull()
@@ -764,6 +766,7 @@ class GuideEngine(
                 // 当前步数 > 60 才失败，也就是最多能发出第 61 针；照抄这个边界
                 if (westSteps > CAL_MAX_STEPS) {
                     return calibFailAlert(
+                        "ra_distance",
                         Msg.calRaFailed(westDist, distCrit, westSteps, CAL_MAX_STEPS),
                         "PHD2: RA Calibration Failed: star did not move enough（West step %d, dist=%.1f px）"
                             .format(westSteps, westDist)
@@ -908,6 +911,7 @@ class GuideEngine(
                     break
                 }
                 return calibFailAlert(
+                    "backlash",
                     "清除回差失败：星点移动不足（累计 %.1f px < %.1f px）".format(blCum, BL_MIN_CLEARING_DISTANCE),
                     "PHD2: Backlash Clearing Failed: star did not move enough（%d 针，累计 %.1fpx）".format(blSteps, blCum)
                 )
@@ -919,6 +923,7 @@ class GuideEngine(
                 // 同西向：scope.cpp:1548 的 `m_calibrationSteps++ > MAX_CALIBRATION_STEPS` 后置自增
                 if (northSteps > CAL_MAX_STEPS) {
                     return calibFailAlert(
+                        "dec_distance",
                         Msg.calDecFailed(northDist, distCrit, northSteps, CAL_MAX_STEPS),
                         "PHD2: DEC Calibration Failed: star did not move enough（North step %d, dist=%.1f px）"
                             .format(northSteps, northDist)
@@ -1028,6 +1033,7 @@ class GuideEngine(
                 onMessage("实测/理论 = %.2f，偏差偏大：核对导星档位、焦距和像元尺寸是否填对".format(ratio))
             }
             if (westDist < 2.0 || northDist < 2.0) {
+                GuideDiagnostics.emit("calibration") { "seq=$calibrationSeq\tstatus=failed\treason=short_axis" }
                 onMessage(
                     if (westDist < 2.0) Msg.calRaFailed(westDist, distCrit, westSteps, CAL_MAX_STEPS)
                     else Msg.calDecFailed(northDist, distCrit, northSteps, CAL_MAX_STEPS)
@@ -1065,7 +1071,11 @@ class GuideEngine(
             tracker.clear()
             true
         } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
+            if (e is kotlinx.coroutines.CancellationException) {
+                GuideDiagnostics.emit("calibration") { "seq=$calibrationSeq\tstatus=cancelled" }
+                throw e
+            }
+            GuideDiagnostics.emit("calibration") { "seq=$calibrationSeq\tstatus=failed\treason=exception" }
             calibFail = "校准中断：${e.message}"
             calibStatus = calibFail
             setState(GuideState.ERROR)
@@ -1102,14 +1112,14 @@ class GuideEngine(
      * 也不会量到停采前就卡在 SDK 缓冲里的旧帧。相机源不支持硬停采时由软件闸门（暂停发布）兜底。
      */
     private suspend fun pulsePaused(
-        dir: Char, ms: Int, tag: String = "", settleMs: Int = prefs.settleMs
+        dir: Char, ms: Int, seq: Long, tag: String = "", settleMs: Int = prefs.settleMs
     ): Boolean {
         if (ms <= 0) return true
         FrameHub.stopCaptureForPulse()
         notePulseGate()
         return try {
             val t0 = System.currentTimeMillis()
-            val ok = pulseCmd(dir, ms, tag)
+            val ok = pulseCmd(dir, ms, seq, tag)
             val remain = ms.toLong() - (System.currentTimeMillis() - t0)
             if (remain > 0) delay(remain)
             if (ok && settleMs > 0) delay(settleMs.coerceIn(0, 2000).toLong())
@@ -1139,7 +1149,8 @@ class GuideEngine(
     }
 
     /** 校准失败：按 PHD2 pFrame->Alert() 的做法，写日志/状态栏 → 切 ERROR → 弹失败弹窗；恒返回 false */
-    private fun calibFailAlert(message: String, detail: String = ""): Boolean {
+    private fun calibFailAlert(reason: String, message: String, detail: String = ""): Boolean {
+        GuideDiagnostics.emit("calibration") { "seq=$calibrationSeq\tstatus=failed\treason=$reason" }
         calibFail = message
         calibStatus = message
         setState(GuideState.ERROR)
@@ -1149,8 +1160,9 @@ class GuideEngine(
 
     /** 发一针校准脉冲，然后按 PHD2 行为等星点重新量到（校准中丢星只等待，不中止） */
     private suspend fun calibPulseMeasure(dir: Char, ms: Int, name: String, cur: Star): Star? {
-        if (!pulsePaused(dir, ms, "（$name）")) {
+        if (!pulsePaused(dir, ms, calibrationSeq, "（$name）")) {
             calibFailAlert(
+                "pulse",
                 "校准失败：赤道仪对脉冲没有应答（$name），检查串口/USB 线",
                 "PHD2: PulseGuide command to mount has failed（$name 段，%d ms）".format(ms)
             )
@@ -1296,13 +1308,17 @@ class GuideEngine(
      *
      * 返回 true = 这一针按下去了（有回执或链路探活成功）；false = 链路/赤道仪没应答。
      */
-    private suspend fun pulseCmd(dir: Char, ms: Int, tag: String = ""): Boolean {
+    private suspend fun pulseCmd(dir: Char, ms: Int, seq: Long, tag: String = ""): Boolean {
         if (ms <= 0) return true
+        fun report(result: String) {
+            GuideDiagnostics.emit("pulse") { "seq=$seq\tdir=$dir\tms=$ms\tresult=$result" }
+        }
         val command = OnStepCmd.pulseGuide(dir, ms)
         if (pulseAckMode == 2) {
             // 已知这台不回 :MG：只写出命令、不等回执（fire 不期待应答），
             // 脉冲时长由 pulsePaused 按 ms 等待，不再白等 ms+2500ms 超时再加一次 :GU 探活
             val wrote = client.fire(command)
+            report(if (wrote) "unconfirmed" else "write_failed")
             if (!wrote) onMessage("脉冲 $command${tag} 写不出去：链路可能断了（查蓝牙/串口线）")
             return wrote
         }
@@ -1312,6 +1328,7 @@ class GuideEngine(
         try {
             client.cmd(command, ms.toLong() + 2500L)
             pulseAckMode = 1
+            report("ack")
             return true
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -1320,12 +1337,14 @@ class GuideEngine(
         }
         return if (linkAlive()) {
             pulseAckMode = 2
+            report("link_alive")
             onMessage(
                 "赤道仪不回 $command 的回执（这一步固件是静默执行，Guide.command.cpp 里小写 :Mg 就写 Returns: Nothing）：" +
                     "按已发出处理，是否真的走了看画面位移"
             )
             true
         } else {
+            report("link_down")
             onMessage("脉冲 $command${tag} 没有回执，且状态查询也不回：链路断了（查蓝牙/串口线）")
             false
         }
@@ -1377,6 +1396,7 @@ class GuideEngine(
             ci.calDecDeg, if (ci.calDecKnown) 1 else 0, ci.imageScaleAtCal
         ).joinToString(",")
         prefs.calibrationRecord = rec
+        GuideDiagnostics.calibration(calibrationSeq, "saved", ci)
         onCalibrationSaved?.invoke()
     }
 
@@ -1510,11 +1530,13 @@ class GuideEngine(
                         )
                 )
 
-                val (frame0, stars0) = grabStars(max(3000L, prefs.exposureMs + 1500L), roi) ?: run {
+                val selectionId = GuideDiagnostics.selectionId()
+                val (frame0, stars0) = grabStars(max(3000L, prefs.exposureMs + 1500L), roi, selectionId) ?: run {
                     onMessage(Msg.GUIDE_CANNOT_START)
                     setState(GuideState.ERROR); return@launch
                 }
                 if (stars0.isEmpty()) {
+                    GuideDiagnostics.selection(selectionId, frame0, stars0, detector, "start", null)
                     onMessage(
                         Msg.CAL_CANNOT_START + "（本帧一颗星都没检出：门槛 SNR≥%.0f、HFD %.1f–%.1f，先调焦/加曝光）"
                             .format(prefs.minStarSnr, prefs.minStarHfd, prefs.maxStarHfd)
@@ -1535,23 +1557,23 @@ class GuideEngine(
                     }
                     rememberSelection(star)
                 }
-                val userLock = userLockPx?.takeIf {
-                    roi == null && System.currentTimeMillis() - userLockAt < LOCK_TTL_MS
-                }
-                val lockStart = userLock ?: doubleArrayOf(frame0.width / 2.0, frame0.height / 2.0)
-                val picked = tracker.register(stars0, lockStart[0], lockStart[1], frame0.width, frame0.height) ?: run {
-                    onMessage(Msg.AUTOSELECT_FAILED)
+                val target = activeSelection()?.takeIf { roi == null }
+                val choice = chooseStartingStar(frame0, stars0, target, selectionId)
+                val picked = choice.star ?: run {
+                    onMessage(choice.message)
                     setState(GuideState.ERROR); return@launch
                 }
-                if (userLock != null) {
-                    // 用户/服务器显式指定过锁定点：保持这个点，把星点往那儿带
-                    tracker.stars.first().apply { refX = userLock[0]; refY = userLock[1] }
-                } else {
-                    tracker.stars.first().apply { refX = picked.x; refY = picked.y }
+                tracker.register(stars0, picked.x, picked.y, frame0.width, frame0.height)
+                target?.position?.let { point ->
+                    tracker.stars.first().apply { refX = point[0]; refY = point[1] }
                 }
-                lockPx = userLock ?: doubleArrayOf(picked.x, picked.y)
-                onStars(stars0, picked)
+                lockPx = target?.position ?: doubleArrayOf(picked.x, picked.y)
+                calibInfo?.let { GuideDiagnostics.calibration(frame0.seq, "active", it) }
+                GuideDiagnostics.emit("guide") {
+                    "seq=${frame0.seq}\tstatus=locked\tdetected=${stars0.size}\ttotal=${tracker.stars.size}\t${GuideDiagnostics.star(picked)}"
+                }
                 publishMonitor(stars0, frame0.seq, null)
+                onStars(stars0, picked)
                 onMessage(
                     "锁定主星 SNR %.1f HFD %.1f Mass %.0f，登记副星 %d 颗（用星上限 %d）"
                         .format(picked.snr, picked.hfd, picked.mass, tracker.stars.size - 1, prefs.maxStars)
@@ -1617,6 +1639,9 @@ class GuideEngine(
                         settling.frameGap()
                         polarEstimate = polar.reset("相机帧中断，重新采集")
                         noFrameCount++
+                        GuideDiagnostics.emit("frame_gap") {
+                            "afterSeq=$lastSeq\tstate=${state.name}\tcount=$noFrameCount\texposureMs=${prefs.exposureMs}"
+                        }
                         onMessage(
                             if ((FrameHub.frameGate?.continuousExposureMs ?: 0L) > 0L)
                                 "等待完整曝光，暂停导星修正（已等 $noFrameCount 次）"
@@ -1634,14 +1659,16 @@ class GuideEngine(
                     if (request != null) polarEstimate = polar.reset("重新选星，重新采集")
                     if (request != null && frame.seq <= request.afterSeq) continue
                     val wideSearch = (lostFrames + 1) % 3 == 0
+                    val reselectId = if (request != null) GuideDiagnostics.selectionId() else null
+                    detector.saturation = prefs.starSaturation
                     val stars = when {
-                        request is Reselect.Auto -> detector.detect(frame, bin = prefs.detectBin)
                         // 由检测器的 MAX_EVAL 限制候选数，避免点选和回捕只能用最亮的 12 颗。
-                        request != null || wideSearch -> detector.detect(frame, maxStars = Int.MAX_VALUE, bin = prefs.detectBin)
+                        request != null || wideSearch -> detector.detect(frame, maxStars = Int.MAX_VALUE, bin = prefs.detectBin,
+                            onRejected = GuideDiagnostics.rejections(frame.seq, reselectId))
                         else -> detectGuide(frame)
                     }
                     if (!isActive) return@launch
-                    if (request != null && reselectOnFrame(request, frame, stars)) {
+                    if (request != null && reselectOnFrame(request, frame, stars, reselectId)) {
                         settling.finish("Guide star changed")
                         lostFrames = 0
                         algRa.reset()
@@ -1672,6 +1699,7 @@ class GuideEngine(
                         polarEstimate = polar.reset("抖动后重新采集")
                     }
                     val res = tracker.track(stars)
+                    GuideDiagnostics.tracking(frame.seq, stars.size, res, tracker, lostFrames, wideSearch)
                     if (settling.active) {
                         val distance = if (res.primaryFound && !res.massRejected) hypot(res.offsetX, res.offsetY) else null
                         settling.measure(frame.seq, distance)
@@ -1690,6 +1718,9 @@ class GuideEngine(
                             if (lostFrames == 3) onMessage(Msg.RECOVERING)
                             val re = tracker.reacquire(stars, 120.0)
                             if (re != null) {
+                                GuideDiagnostics.emit("guide") {
+                                    "seq=${frame.seq}\tstatus=recovered\twide=true\tsearchPx=120\t${GuideDiagnostics.star(re)}"
+                                }
                                 settling.finish("Lock position changed during recovery")
                                 lockPx = doubleArrayOf(re.x, re.y)
                                 tracker.primary?.let {
@@ -1749,13 +1780,9 @@ class GuideEngine(
                         continue
                     }
 
-                    val p = tracker.primary
-                    val matched = Star(
-                        p?.x ?: 0.0, p?.y ?: 0.0, p?.snr ?: 0.0, 0,
-                        p?.hfd ?: 0.0, p?.mass ?: 0.0,
-                    )
-                    onStars(stars, matched)
+                    val matched = tracker.primaryMeasurement ?: continue
                     publishMonitor(stars, frame.seq, res)
+                    onStars(stars, matched)
 
                     // 多星合并后的相机偏移（相对锁定点）
                     val ex = res.offsetX
@@ -1845,7 +1872,7 @@ class GuideEngine(
                             if (raMsInt != 0 && prefs.guideOutput) {
                                 val dir = if (raMsInt > 0) 'w' else 'e'
                                 motionEndNs = System.nanoTime() + abs(raMsInt) * 1_000_000L
-                                if (pulseCmd(dir, abs(raMsInt))) pulseRaMs = raMsInt else ackOk = false
+                                if (pulseCmd(dir, abs(raMsInt), frame.seq)) pulseRaMs = raMsInt else ackOk = false
                             }
                             if (decMsInt != 0 && prefs.guideOutput) {
                                 val dirNow = if (decMsInt > 0) 1 else -1
@@ -1854,7 +1881,7 @@ class GuideEngine(
                                 val duration = abs(decMsInt) + extra
                                 val dir = if (decMsInt > 0) 'n' else 's'
                                 motionEndNs = max(motionEndNs, System.nanoTime() + duration * 1_000_000L)
-                                val ok = pulseCmd(dir, duration)
+                                val ok = pulseCmd(dir, duration, frame.seq)
                                 if (ok) {
                                     pulseDecMs = dirNow * duration
                                     // 换向补偿用于消除空程，不计入预期星位移。
@@ -1915,6 +1942,14 @@ class GuideEngine(
                     }
                     lastErrArcsec = errArc
                     updateRms(errArc)
+
+                    GuideDiagnostics.emit("correction") {
+                        "seq=${frame.seq}\terrorArcsec=$errArc\trmsArcsec=$lastRmsArcsec" +
+                            "\traCorrPx=${corr[0]}\tdecCorrPx=${corr[1]}\traOutPx=$raOut\tdecOutPx=$decOut" +
+                            "\toutput=$output\tdecMode=${mode.name}\tdecInverted=$decInverted\tdecFactor=$decFactor" +
+                            "\traRequestMs=$raMsInt\tdecRequestMs=$decMsInt\traMs=$pulseRaMs\tdecMs=$pulseDecMs\tok=$pulseOk" +
+                            "\t${GuideDiagnostics.algorithm("ra", algRa)}\t${GuideDiagnostics.algorithm("dec", algDec)}"
+                    }
 
                     onSample(
                         GuideSample(
@@ -2029,8 +2064,7 @@ class GuideEngine(
         val inverted = resume && guideDecInverted
         val old = job
         val prior = if (resume) tracker.primary?.let { Star(it.x, it.y, it.snr, 0, it.hfd, it.mass) }
-            else userLockPx?.takeIf { System.currentTimeMillis() - userLockAt < LOCK_TTL_MS }
-                ?.let { Star(it[0], it[1], 0.0, 0) }
+            else activeSelection()?.position?.let { Star(it[0], it[1], 0.0, 0) }
         if (resume && prior == null) return
         val seconds = durationSec.coerceIn(if (backlash) 120 else 15, 600)
         stop()
@@ -2069,9 +2103,14 @@ class GuideEngine(
                         prefs.maxDecPulseMs + prefs.decBacklashMs) else 0
                     delay(tail + max(150L, prefs.settleMs.toLong()))
                 }
-                val (first, stars) = grabStars(wait) ?: error("等待相机图像超时")
-                val ref = (if (prior != null) assistantMatch(stars, prior, maxMovePixels())
-                    else chooseAutoStar(first, stars).star) ?: error("没有找到原星或合适星点，请重新选星")
+                val selectionId = if (prior == null) GuideDiagnostics.selectionId() else null
+                val (first, stars) = grabStars(wait, selectionId = selectionId) ?: error("等待相机图像超时")
+                val ref = if (prior != null) {
+                    assistantMatch(stars, prior, maxMovePixels()) ?: error("没有找到原星，请重新选星")
+                } else {
+                    val choice = chooseAutoStar(first, stars, selectionId)
+                    choice.star ?: error(choice.message)
+                }
                 onStars(stars, ref)
                 var current = StarFrame(ref, first.timestampMs, first.width, first.height)
                 var seq = first.seq
@@ -2103,6 +2142,7 @@ class GuideEngine(
                     val star = assistantMatch(all, current.star, min(maxMovePixels(), 10.0))
                     onStars(all, star)
                     if (star == null) {
+                        GuideDiagnostics.emit("assistant") { "seq=$seq\tstatus=lost\tdetected=${all.size}" }
                         check(++missing < 3) { "无法确认同一颗星，测量已停止" }
                         continue
                     }
@@ -2112,6 +2152,9 @@ class GuideEngine(
                     val dy = star.y - ref.y
                     val axis = if (axes) projectErrorToAxes(w, n, dx, dy) else doubleArrayOf(-dx, -dy)
                     val t = (f.timestampMs - first.timestampMs) / 1000.0
+                    GuideDiagnostics.emit("assistant") {
+                        "seq=$seq\tstatus=drift\tsec=$t\tdx=$dx\tdy=$dy\tcalibrated=$axes\t${GuideDiagnostics.star(star)}"
+                    }
                     points.add(DriftPoint(t, -axis[0], -axis[1], star))
                     assistantRemainingSec = (seconds - t.toInt()).coerceAtLeast(1)
                     if (t.toInt() != lastAnalysis) {
@@ -2138,9 +2181,14 @@ class GuideEngine(
                             stage = { assistantStage = it }) { dir, ms, prev, px ->
                             if (!prefs.guideOutput || !mountSafe()) return@runAssistantBacklash null
                             currentCoroutineContext().ensureActive()
-                            if (!pulsePaused(dir, ms, "（导星助手）")) return@runAssistantBacklash null
+                            if (!pulsePaused(dir, ms, seq, "（导星助手）")) return@runAssistantBacklash null
                             val (f, all) = grabStars(wait) ?: return@runAssistantBacklash null
+                            seq = f.seq
                             val star = assistantMatch(all, prev.star, px * 1.5 + 3)
+                            GuideDiagnostics.emit("assistant") {
+                                "seq=$seq\tstatus=backlash\tfound=${star != null}" +
+                                    if (star == null) "" else "\t${GuideDiagnostics.star(star)}"
+                            }
                             onStars(all, star)
                             star?.let { StarFrame(it, f.timestampMs, f.width, f.height) }
                         }
@@ -2260,26 +2308,34 @@ class GuideEngine(
         return null
     }
 
-    private fun initialStars(frame: FrameHub.Frame, roi: IntArray?): List<Star> {
-        if (roi == null) return detector.detect(frame, bin = prefs.detectBin)
+    // 先取全候选再筛选，避免最亮的 12 颗恰好全饱和时漏掉可用的暗星。
+    private fun initialStars(frame: FrameHub.Frame, roi: IntArray?, selectionId: Long? = null): List<Star> {
+        val rejected = GuideDiagnostics.rejections(frame.seq, selectionId)
+        if (roi == null) return detector.detect(frame, maxStars = Int.MAX_VALUE, bin = prefs.detectBin,
+            onRejected = rejected)
         val x = max(0, roi[0])
         val y = max(0, roi[1])
         val right = minOf(frame.width.toLong(), roi[0].toLong() + roi[2]).toInt()
         val bottom = minOf(frame.height.toLong(), roi[1].toLong() + roi[3]).toInt()
         if (right <= x || bottom <= y) return emptyList()
-        return detector.detect(frame, 12, x, y, right - x, bottom - y, prefs.detectBin)
+        return detector.detect(frame, Int.MAX_VALUE, x, y, right - x, bottom - y, prefs.detectBin, rejected)
             .filter { it.x >= x && it.x < right && it.y >= y && it.y < bottom }
     }
 
     /** 取一帧 + 检出星点列表（自动选星、登记副星要用完整列表） */
-    private suspend fun grabStars(timeoutMs: Long = 3000, roi: IntArray? = null): Pair<FrameHub.Frame, List<Star>>? {
+    private suspend fun grabStars(
+        timeoutMs: Long = 3000, roi: IntArray? = null, selectionId: Long? = null,
+    ): Pair<FrameHub.Frame, List<Star>>? {
         FrameHub.consumerActive = true
         // 自动选星等路径不经过导星启动，必须先把参数页里的 SNR / HFD 门槛同步给检测器，
         // 否则会拿检测器旧门槛过滤（先把候选星砍掉，再按新门槛挑也挑不回来）。
         syncDetectorParams()
         val baseSeq = FrameHub.latest?.seq ?: 0L
-        val frame = awaitFrame(baseSeq, timeoutMs) ?: return null
-        val stars = initialStars(frame, roi)
+        val frame = awaitFrame(baseSeq, timeoutMs) ?: run {
+            GuideDiagnostics.emit("frame_gap") { "afterSeq=$baseSeq\tstate=${state.name}\ttimeoutMs=$timeoutMs" }
+            return null
+        }
+        val stars = initialStars(frame, roi, selectionId)
         rememberStars(stars, frame.width, frame.height)
         return frame to stars
     }
@@ -2305,17 +2361,19 @@ class GuideEngine(
                 return@launch
             }
             syncDetectorParams()
-            val stars = detector.detect(frame, 12, 0, 0, -1, -1, prefs.detectBin)
+            // 空闲轮询只刷新监测，不能覆盖用户最近一次选星的诊断。
+            val stars = initialStars(frame, null)
             if (!isActive || (state != GuideState.IDLE && state != GuideState.ERROR)) return@launch
             rememberStars(stars, frame.width, frame.height)
-            if (tracker.stars.isEmpty() && stars.isNotEmpty()) {
-                val lock = lockPx ?: doubleArrayOf(frame.width / 2.0, frame.height / 2.0)
-                tracker.register(stars, lock[0], lock[1], frame.width, frame.height)
-            } else if (tracker.stars.isNotEmpty()) {
+            if (tracker.stars.isEmpty()) {
+                chooseStartingStar(frame, stars, activeSelection(), selectionId = null).star?.let {
+                    tracker.register(stars, it.x, it.y, frame.width, frame.height)
+                }
+            } else {
                 tracker.track(stars)
             }
             publishMonitor(stars, frame.seq, null)
-            onStars(stars, tracker.primary?.let { Star(it.x, it.y, it.snr, 0, it.hfd, it.mass) })
+            onStars(stars, tracker.primaryMeasurement)
             onDone?.invoke(monitor)
         }
     }
@@ -2355,16 +2413,16 @@ class GuideEngine(
             ?.takeIf { hypot(it.x - cx, it.y - cy) <= TAP_SNAP_PX }
         val snapD = near?.let { hypot(it.x - cx, it.y - cy) } ?: 0.0
         if (near != null) {
-            rememberSelection(near)
+            GuideDiagnostics.tap(frame.seq, cx, cy, "cached", near)
+            rememberSelection(near, explicit = true)
             tracker.clear()
             onStars(cur, near)
-            onMessage(Msg.selected(near.x, near.y) + " 点中偏差 %.1fpx".format(snapD))
+            onMessage(Msg.selected(near.x, near.y) + " 点中偏差 %.1fpx".format(snapD) + saturationWarning(near))
             return true
         }
 
         // 附近没有检出的星：也接受，锁定点就放在用户点的位置
-        userLockPx = doubleArrayOf(cx, cy)
-        userLockAt = System.currentTimeMillis()
+        selection = Selection(doubleArrayOf(cx, cy), explicit = true)
         lockPx = doubleArrayOf(cx, cy)
         lockIsManual = true
         tracker.clear()
@@ -2372,30 +2430,32 @@ class GuideEngine(
         onMessage("锁定点已放到 (%.1f, %.1f)：这一带没有检出星点，正在实测…".format(cx, cy))
 
         scope.launch(Dispatchers.Default) {
+            detector.saturation = prefs.starSaturation
             val st = detector.measureAt(frame, cx, cy, prefs.detectBin)
             // 实测期间可能已开始导星/校准、又点了别处或相机断开清了星点：这时代次失效，不能回写锁定点
             if (!selectionStillValid(token)) return@launch
             if (st == null) {
+                GuideDiagnostics.tap(frame.seq, cx, cy, "no_signal", null)
                 onMessage("这一带几乎只有背景噪声：锁定点保留，但起导后大概会报丢星，换颗亮一点的星更稳")
                 return@launch
             }
             // SNR 现在是原始 ADU 口径（和 PHD2 一致），2.0 这个门槛太松了；用 star.cpp:368 的 LOW_SNR=3.0
             if (st.snr < 3.0) {
+                GuideDiagnostics.tap(frame.seq, cx, cy, "low_snr", st)
                 onMessage("这一带信号很弱（SNR %.1f，HFD %.1f）：锁定点保留，建议换一颗更亮的星".format(st.snr, st.hfd))
                 return@launch
             }
             if (!selectionStillValid(token)) return@launch
+            GuideDiagnostics.tap(frame.seq, cx, cy, "measured", st)
             // 点歪了几像素：把锁定点挪到实测质心上
             if (hypot(st.x - cx, st.y - cy) <= TAP_SNAP_PX * 1.5) {
-                userLockPx = doubleArrayOf(st.x, st.y)
+                selection = Selection(doubleArrayOf(st.x, st.y), explicit = true)
                 lockPx = doubleArrayOf(st.x, st.y)
             }
             lockIsManual = false
             onStars(lastStars ?: emptyList(), st)
             onMessage(
-                "点选星点：SNR %.1f  HFD %.1f  Mass %.0f%s".format(
-                    st.snr, st.hfd, st.mass, if (st.saturated) "（接近饱和）" else ""
-                )
+                Msg.selected(st.x, st.y) + saturationWarning(st) + "（%s）".format(st.brief())
             )
         }
         return true
@@ -2412,35 +2472,38 @@ class GuideEngine(
         lastStars = null
         // 相机断开/重连时也走这里：旧的显式锁定点一并作废，免得下次导星把星往老位置拽
         lockPx = null
-        userLockPx = null
-        userLockAt = 0L
+        selection = null
         lockIsManual = false
     }
 
-    private fun rememberSelection(star: Star) {
-        userLockPx = doubleArrayOf(star.x, star.y)
-        userLockAt = System.currentTimeMillis()
+    private fun saturationWarning(star: Star) =
+        if (star.saturated) "，星点已饱和，建议缩短曝光或降低增益" else ""
+
+    private fun rememberSelection(star: Star, explicit: Boolean = false) {
+        selection = Selection(doubleArrayOf(star.x, star.y), explicit)
         lockPx = doubleArrayOf(star.x, star.y)
         lockIsManual = false
     }
 
     /** 只在导星协程中执行。失败时保留原主星和参考点，仍可正常回捕。 */
     @Synchronized
-    private fun reselectOnFrame(request: Reselect, frame: FrameHub.Frame, stars: List<Star>): Boolean {
+    private fun reselectOnFrame(request: Reselect, frame: FrameHub.Frame, stars: List<Star>, selectionId: Long?): Boolean {
         if (state != GuideState.STAR_LOST || request !== pendingReselect) return false
         pendingReselect = null
         val choice = when (request) {
-            is Reselect.Auto -> chooseAutoStar(frame, stars)
+            is Reselect.Auto -> chooseAutoStar(frame, stars, selectionId)
             is Reselect.Tap -> {
                 val near = if (frame.width == request.width && frame.height == request.height) {
                     stars.minByOrNull { hypot(it.x - request.x, it.y - request.y) }
                         ?.takeIf { hypot(it.x - request.x, it.y - request.y) <= TAP_SNAP_PX }
                 } else null
+                GuideDiagnostics.tap(frame.seq, request.x, request.y, if (near == null) "miss" else "reselect", near)
+                GuideDiagnostics.selection(selectionId, frame, stars, detector, "tap", near)
                 if (near == null) {
                     onMessage("没点中星点，继续搜索原主星")
                     return false
                 }
-                StarChoice(near, Msg.selected(near.x, near.y))
+                StarChoice(near, Msg.selected(near.x, near.y) + saturationWarning(near))
             }
         }
         val chosen = choice.star
@@ -2450,8 +2513,9 @@ class GuideEngine(
         }
 
         val primary = tracker.register(stars, chosen.x, chosen.y, frame.width, frame.height) ?: return false
+        GuideDiagnostics.emit("guide") { "seq=${frame.seq}\tstatus=reselected\t${GuideDiagnostics.star(primary)}" }
         selectSeq.incrementAndGet()
-        rememberSelection(primary)
+        rememberSelection(primary, explicit = request is Reselect.Tap)
         rememberStars(stars, frame.width, frame.height)
         publishMonitor(stars, frame.seq, null)
         setState(GuideState.GUIDING)
@@ -2460,19 +2524,7 @@ class GuideEngine(
         return true
     }
 
-    /**
-     * PHD2 的「自动选星」（AutoSelect → AutoFind）：检一帧，按三遍筛法挑主星，然后把锁定点设到它身上。
-     *
-     * 判据全照源码：
-     *  - guider_multistar.cpp:445-513 AutoSelect：`newStar.AutoFind(...)` 挑星 → `SetLockPosition(m_primaryStar)`
-     *    → 状态栏 `"Auto-selected star at (%.1f, %.1f)"`（:512）
-     *  - star.cpp:1059-1096 AutoFind 三遍：
-     *      ① 峰值 < 90% 饱和 且 SNR ≥ MinSNR 里最亮的那颗
-     *      ② 不饱和 且 SNR ≥ MinSNR 里最亮
-     *      ③ 干脆取最亮的（饱和/偏暗也认）
-     *  - guider_multistar.cpp:460-466：还没校准时 `edgeAllowance = CalibrationTotDistance`，
-     *    离边缘要留出校准位移的余量，否则一校准星就跑出视场。
-     */
+    /** 参考 PHD2 AutoFind 的前两轮筛选。没有未饱和候选星时保留原锁定，提示调节曝光。 */
     fun autoSelectStar() {
         when (state) {
             GuideState.STAR_LOST -> {
@@ -2488,14 +2540,16 @@ class GuideEngine(
         if (selectJob?.isActive == true) return
         val token = selectSeq.incrementAndGet()
         selectJob = scope.launch(Dispatchers.Default) {
-            val got = grabStars() ?: run {
+            val selectionId = GuideDiagnostics.selectionId()
+            val got = grabStars(selectionId = selectionId) ?: run {
                 if (selectionStillValid(token)) {
                     onMessage("取不到画面，无法自动选星（先确认相机出图）")
                 }
                 return@launch
             }
             val (frame, stars) = got
-            val choice = chooseAutoStar(frame, stars)
+            if (!selectionStillValid(token)) return@launch
+            val choice = chooseAutoStar(frame, stars, selectionId)
             if (!selectionStillValid(token)) return@launch
             choice.star?.let { chosen ->
                 rememberSelection(chosen)
@@ -2508,37 +2562,54 @@ class GuideEngine(
 
     private data class StarChoice(val star: Star?, val message: String)
 
-    /** 空闲选星和丢星后的主动换星使用相同的边距、信噪比和饱和筛选。 */
-    private fun chooseAutoStar(frame: FrameHub.Frame, stars: List<Star>): StarChoice {
-        if (stars.isEmpty()) return StarChoice(null, Msg.AUTOSEL_NO_STAR)
+    /** 保持指定目标的身份。自动选中的星在开始校准/导星前变饱和时，不能用另一颗星追旧锁定点。 */
+    private fun chooseStartingStar(
+        frame: FrameHub.Frame, stars: List<Star>, target: Selection?, selectionId: Long?,
+    ): StarChoice {
+        if (target == null) return chooseAutoStar(frame, stars, selectionId, preferCenter = true)
+        val point = target.position
+        val star = stars.minByOrNull { hypot(it.x - point[0], it.y - point[1]) }
+        val mode = if (target.explicit) "manual_lock" else "auto_lock"
+        if (star == null) {
+            GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, null)
+            return StarChoice(null, Msg.AUTOSEL_NO_STAR)
+        }
+        if (star.saturated && !target.explicit) {
+            GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, null, blocked = star)
+            return StarChoice(null, "自动选星后目标已饱和，请重新选星、缩短曝光或降低增益")
+        }
+        GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, star)
+        return StarChoice(star, "")
+    }
+
+    /** 直接启动时优先靠近画面中心，点击自动选星时优先亮星。两者使用相同的候选筛选。 */
+    private fun chooseAutoStar(
+        frame: FrameHub.Frame, stars: List<Star>, selectionId: Long?, preferCenter: Boolean = false,
+    ): StarChoice {
         val edge = if (calibrated) 15.0 else 40.0
+        val mode = if (preferCenter) "center" else "peak"
+        fun rejected(message: String): StarChoice {
+            GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, null, emptyList(), edge)
+            return StarChoice(null, message)
+        }
+        if (stars.isEmpty()) return rejected(Msg.AUTOSEL_NO_STAR)
         val cands = stars.filter {
             it.x >= edge && it.y >= edge && it.x <= frame.width - edge && it.y <= frame.height - edge
         }
-        if (cands.isEmpty()) return StarChoice(null, Msg.autoselNearEdge(stars.size))
+        if (cands.isEmpty()) return rejected(Msg.autoselNearEdge(stars.size))
         val minSnr = prefs.minStarSnr
         val good = cands.filter { it.snr >= minSnr }
-        if (good.isEmpty()) return StarChoice(null, Msg.autoselLowSnr(cands.size, minSnr))
+        if (good.isEmpty()) return rejected(Msg.autoselLowSnr(cands.size, minSnr))
 
-        val unsaturated = good.filterNot { it.saturated }
-        val preferred = unsaturated.filter { it.peak < NEAR_SAT_PEAK }
-        val (pass, pool) = when {
-            preferred.isNotEmpty() -> 1 to preferred
-            unsaturated.isNotEmpty() -> 2 to unsaturated
-            else -> 3 to good
-        }
-        val chosen = pool.maxBy { it.peak }
-        val badHfd = cands.count {
-            it.hfd < prefs.minStarHfd || (!it.saturated && it.hfd > prefs.maxStarHfd)
-        }
+        val pool = frame.autoGuideCandidates(good, detector.saturation.preferredPercent)
+        if (pool.isEmpty()) return rejected(Msg.AUTOSEL_SATURATED)
+        val chosen = if (preferCenter) pool.minBy { hypot(it.x - frame.width / 2.0, it.y - frame.height / 2.0) }
+            else pool.maxBy { it.peak }
+        GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, chosen, pool, edge, minSnr)
         return StarChoice(
             chosen, Msg.autoSelected(chosen.x, chosen.y) +
-                "（第 %d 遍，%s；门槛 SNR≥%.0f，HFD %s，离边缘 ≥%.0fpx，候选 %d 颗，其中 SNR 不够 %d 颗 / HFD 不合格 %d 颗）"
-                    .format(
-                        pass, chosen.brief(), minSnr,
-                        "%.1f–%.1f".format(prefs.minStarHfd, prefs.maxStarHfd),
-                        edge, cands.size, cands.size - good.size, badHfd
-                    )
+                "（%s，SNR ≥%.0f，离边缘 ≥%.0fpx，候选 %d 颗，排除饱和星 %d 颗）"
+                    .format(chosen.brief(), minSnr, edge, cands.size, good.count { it.saturated })
         )
     }
 
@@ -2582,42 +2653,22 @@ class GuideEngine(
      * （防止副星飘出窗口或锁定点估偏时把「真的还有星」误判成丢星）。
      */
     private fun detectGuide(frame: FrameHub.Frame): List<Star> {
-        val bin = prefs.detectBin
-        val roi = guideRoi(frame.width, frame.height) ?: return detector.detect(frame, 12, 0, 0, -1, -1, bin)
-        val stars = detector.detect(frame, 12, roi[0], roi[1], roi[2], roi[3], bin)
-        if (stars.isNotEmpty()) return stars
-        return detector.detect(frame, 12, 0, 0, -1, -1, prefs.detectBin)
+        val roi = guideRoi(frame.width, frame.height) ?: return initialStars(frame, null)
+        return initialStars(frame, roi).ifEmpty { initialStars(frame, null) }
     }
 
-    /** 取一帧、检星、按锁定位置（没有就按画面中心）挑一颗 */
-    private suspend fun measureStar(near: Star?, roi: IntArray? = null): Star? {
-        FrameHub.consumerActive = true
-        val baseSeq = FrameHub.latest?.seq ?: 0L
-        val frame = awaitFrame(baseSeq, max(3000L, prefs.exposureMs + 1500L)) ?: return null
-        // 这里故意扫全帧：校准时星要横着走 25px、点星时落点也没规律，窗口收益不大，
-        // 而且全帧结果能同时刷新「最近一帧检出星」列表，供后面点击吸附用。
-        val stars = initialStars(frame, roi)
-        rememberStars(stars, frame.width, frame.height)
-        if (stars.isEmpty()) return null
-        onStars(stars, near)
-        if (near != null) {
-            // 必须找「刚才那颗」：半径逐级放宽（120 → 200 → 320），实在找不到就返回 null，
-            // 绝不能退回到 stars.first()——那会去量另一颗星，校准位移直接算错。
-            for (r in doubleArrayOf(120.0, 200.0, 320.0)) {
-                nearest(stars, near, r)?.let { return it }
-            }
-            return null
+    /** 校准中只追踪原星，不能因亮度变化改选另一颗星。 */
+    private suspend fun measureStar(near: Star): Star? {
+        val (frame, stars) = grabStars(max(3000L, prefs.exposureMs + 1500L)) ?: return null
+        val measured = nearest(stars, near, 320.0)
+        GuideDiagnostics.emit("cal_step") {
+            "seq=${frame.seq}\tpreviousSeq=$calibrationSeq\tdetected=${stars.size}" +
+                if (measured == null) "\tstatus=lost" else
+                    "\tstatus=measured\tdx=${measured.x - near.x}\tdy=${measured.y - near.y}\t${GuideDiagnostics.star(measured)}"
         }
-        val lock = lockPx
-        val pick = if (lock != null) {
-            stars.minByOrNull { hypot(it.x - lock[0], it.y - lock[1]) }
-        } else {
-            val cx = frame.width / 2.0
-            val cy = frame.height / 2.0
-            stars.minByOrNull { hypot(it.x - cx, it.y - cy) }
-        }
-        pick?.let { lockPx = doubleArrayOf(it.x, it.y) }
-        return pick
+        if (measured != null) calibrationSeq = frame.seq
+        onStars(stars, measured)
+        return measured
     }
 
     /**

@@ -1,5 +1,13 @@
 package com.beichen.guider.gui
 
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import java.io.File
+import java.util.zip.ZipFile
+
 import android.content.ContentUris
 import android.content.Context
 import android.provider.MediaStore
@@ -26,6 +34,7 @@ import com.beichen.guider.R
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.demo.DemoHarness
 import com.beichen.guider.guide.GuideState
+import com.beichen.guider.guide.StarSaturation
 import com.beichen.guider.ui.Core
 import com.beichen.guider.ui.MainActivity
 import com.beichen.guider.util.Prefs
@@ -352,9 +361,16 @@ class GuiFlowsTest {
         check(prefs.exposureMs == to)
     }
 
-    private fun GuiDriver.displayOptions() {
-        click("@btnSettings")
+    private fun GuiDriver.guideSettings() {
+        click("导星")
+        expect("星点侦测")
+        expect("校准数据")
+        expect("导星助手")
+        click("导星设置")
         expect("导星参数设置")
+    }
+
+    private fun GuiDriver.displayOptions() {
         click("显示")
         expect("导星中锁定当前方向")
         scrollTo("误差散点图")
@@ -371,37 +387,72 @@ class GuiFlowsTest {
     @Test fun saveSettings() = flow { main ->
         changeInterval(300, 400)
         scatter(main, true)
-        click("@btnSettings")
+        guideSettings()
         expect("导星镜焦距")
         click("算法")
         expect("实时步进微调")
         click("丢星")
         expect("丢星保护与质量突变")
-        click("显示")
-        expect("导星中锁定当前方向")
-        scrollTo("误差散点图")
+        click("选星")
+        expect("饱和阈值")
+        click("自动")
+        expect("饱和阈值（2–100%，0 自动）")
+        click("8")
+        click("8")
+        click("确定")
+        expect("选星 · 亮度上限应为 1–99%，且低于饱和阈值")
+        click("恢复默认")
+        expect("自动")
+        scrollTo("星点顶部削平检测")
+        click("星点顶部削平检测")
+        displayOptions()
         click("误差散点图")
         click("取消")
         gone("导星参数设置")
         scatter(main, true)
+        check(prefs.starSaturation == StarSaturation())
+        guideSettings()
+        click("选星")
+        click("自动")
+        click("9")
+        click("5")
+        click("确定")
+        click("90")
+        click("清空")
+        click("8")
+        click("5")
+        click("确定")
+        scrollTo("星点顶部削平检测")
+        click("星点顶部削平检测")
         displayOptions()
         click("误差散点图")
         click("保存并应用")
         gone("导星参数设置")
         scatter(main, false)
+        check(prefs.starSaturation == StarSaturation(95, 85, false))
         check(store("guider_prefs").edit().commit())
         step("取帧间隔 400 ms，取消保留旧值，保存隐藏散点图")
     }
 
     @Test fun reopenSettings() = flow { main ->
         scatter(main, false)
+        check(prefs.starSaturation == StarSaturation(95, 85, false))
         check(prefs.exposureMs == 400)
         changeInterval(400, 300)
+        guideSettings()
+        click("选星")
+        expect("95")
+        expect("85")
+        click("恢复默认")
+        expect("自动")
+        expect("90")
+        snapshot()
         displayOptions()
         click("误差散点图")
         click("保存并应用")
         gone("导星参数设置")
         scatter(main, true)
+        check(prefs.starSaturation == StarSaturation())
         step("冷启动读回设置，重新显示散点图")
     }
 
@@ -414,6 +465,81 @@ class GuiFlowsTest {
             view.draw(Canvas(bitmap))
         }
         return bitmap
+    }
+
+    @Test fun developer() = flow {
+        check(!prefs.developerMode && FrameHub.recorder == null)
+        click("@tvBrandName")
+        expect("检查更新")
+        back()
+        gone("检查更新")
+        repeat(10) { click("@tvBrandName") }
+        waitFor("十连点启用开发者模式") { prefs.developerMode }
+        // 用缓存文件代替系统文件选择器，仍由应用执行结果回调、压缩与写入。
+        val archive = File(context.cacheDir, "ci-diagnostics.zip")
+        archive.delete()
+        val filter = IntentFilter(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addDataType("application/zip")
+            addCategory(Intent.CATEGORY_OPENABLE)
+        }
+        val monitor = inst.addMonitor(filter, Instrumentation.ActivityResult(Activity.RESULT_OK,
+            Intent().setData(Uri.fromFile(archive))), true)
+        try {
+            tool("开发者工具", "现场记录") {
+                check(FrameHub.recorder == null)
+                click("开始记录")
+                expect("标记问题")
+                click("标记问题")
+                click("设备状态")
+                expect("相机与帧率")
+            }
+            check(FrameHub.recorder != null)
+            click("@btnGuide")
+            click("无设备演示")
+            waitFor("演示出帧") { DemoHarness.running && FrameHub.isCameraFresh() }
+            check(FrameHub.recorder?.snapshot()?.isEmpty() == true)
+            tool("开发者工具", "现场记录") {
+                scrollTo("连抓 5 帧")
+                click("连抓 5 帧")
+                waitFor("抓取 5 帧模拟星场") { FrameHub.recorder?.snapshot()?.size == 5 }
+            }
+            click("自动选星")
+            waitFor("选中主星") { Core.engine?.lockPosition() != null }
+            tool("开发者工具", "现场记录") {
+                click("选星分析")
+                expect("导星测量")
+                waitFor("选中星与本次决策对应") { hasTextStartingWith("已选中  ·") }
+                SystemClock.sleep(2100) // 自动选星 Toast 消失后保存报告截图
+                snapshot()
+                click("现场记录")
+                click("停止记录")
+                expect("导出 ZIP")
+                check(FrameHub.recorder == null)
+                click("导出 ZIP")
+                waitFor("导出事件和图像") {
+                    runCatching { ZipFile(archive).use { it.size() == 7 } }.getOrDefault(false)
+                }
+                ZipFile(archive).use { zip ->
+                    val rows = zip.getInputStream(zip.getEntry("timeline.tsv")).bufferedReader().readLines()
+                    for (event in listOf("start", "settings", "health", "marker", "selection", "candidate", "stop")) {
+                        check(rows.any { it.split('\t').getOrNull(3) == event }) { "缺少 $event" }
+                    }
+                    check(rows.any { "reason=selected" in it })
+                    check(zip.entries().asSequence().count { it.name.endsWith(".ogf") } == 5)
+                }
+                step("诊断包包含星点决策与 5 帧图像")
+            }
+            repeat(10) { click("@tvBrandName") }
+            waitFor("关闭并释放记录") { !prefs.developerMode }
+            click("@btnTools")
+            expect("工具中心")
+            check(!has("开发者工具"))
+        } finally {
+            inst.removeMonitor(monitor)
+            prefs.demoMode = false
+            prefs.developerMode = false
+            check(store("guider_prefs").edit().commit())
+        }
     }
 
     @Test fun guide() = flow { main ->
@@ -469,6 +595,14 @@ class GuiFlowsTest {
                 ready
             }
             val live = trace(main)
+            waitFor("主星峰值与满量程百分比") {
+                var shown = false
+                inst.runOnMainSync {
+                    val line = main.findViewById<TextView>(R.id.tvStarLine).text.toString()
+                    shown = "峰值" in line && "%" in line
+                }
+                shown && engine.monitor?.primaryPeak?.percent?.let { it in 0.0..100.0 } == true
+            }
             check(!empty.sameAs(live)) { "有导星采样但曲线没有改变" }
             empty.recycle()
             live.recycle()

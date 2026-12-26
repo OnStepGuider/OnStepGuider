@@ -52,6 +52,8 @@ data class TrackResult(
     val rejectedMass: Double = 0.0,
     /** 判定时的窗口质量中位数（给日志看） */
     val medianMass: Double = 0.0,
+    /** 保留被拒的本帧测量值供诊断，不能把它当作成功回捕或参与修正。 */
+    val rejectedStar: Star? = null,
 )
 
 /**
@@ -104,6 +106,9 @@ class MultiStarTracker {
     private val distStats = MovingStats(30)
 
     val primary: GuideStarRef? get() = stars.firstOrNull()
+    /** 仅保存本帧实际接受的主星，丢星时不能把邻近副星读数显示为主星。 */
+    internal var primaryMeasurement: Star? = null
+        private set
 
     /** 抖动只平移参考坐标，真实质心及副星相对主星的搜索位置不变。 */
     internal fun shiftReferences(move: DitherMove): DoubleArray {
@@ -119,6 +124,7 @@ class MultiStarTracker {
 
     fun clear() {
         stars.clear()
+        primaryMeasurement = null
         starsUsed = 0
         lastStarsUsed = 0
         stabilizing = false
@@ -135,6 +141,7 @@ class MultiStarTracker {
         if (all.isEmpty()) return null
 
         val p = all.minByOrNull { hypot(it.x - lockX, it.y - lockY) } ?: return null
+        primaryMeasurement = p
         stars.add(
             GuideStarRef(
                 primary = true,
@@ -150,7 +157,7 @@ class MultiStarTracker {
         if (multiStar && maxStars > 1) {
             val maxSep = min(frameW, frameH) * 0.45
             val cands = all
-                .filter { it !== p }
+                .filter { it !== p && !it.saturated }
                 .filter {
                     val d = hypot(it.x - p.x, it.y - p.y)
                     d >= 20.0 && d <= maxSep
@@ -179,17 +186,19 @@ class MultiStarTracker {
      * （guided 时不死等：继续循环、发零位移、报警；锁定阶段则回到未选星）。
      */
     fun track(all: List<Star>): TrackResult {
+        primaryMeasurement = null
         val p = stars.firstOrNull() ?: return TrackResult(false, 0.0, 0.0, 0, 0, 0, false)
         p.used = false
 
         val found = nearest(all, p.x, p.y, searchRegion.toDouble())
-        if (found == null) {
+        // 连续跟踪时允许短暂过曝。丢星后须等原星恢复，不能拿饱和星建立新锁定。
+        if (found == null || (p.wasLost && found.saturated)) {
             p.wasLost = true
             p.snr = 0.0
             p.hfd = 0.0
             p.mass = 0.0
             for (s in stars) s.used = false
-            return TrackResult(false, 0.0, 0.0, 0, stars.size, 0, false)
+            return TrackResult(false, 0.0, 0.0, 0, stars.size, 0, false, rejectedStar = found)
         }
 
         // PHD2 MassChecker（guider_multistar.cpp:963-990）：先拿本帧质量跟最近 45s 的中位数/高低水位比。
@@ -213,11 +222,13 @@ class MultiStarTracker {
                     massRejected = true,
                     rejectedMass = found.mass,
                     medianMass = limits[1],
+                    rejectedStar = found,
                 )
             }
             massChecker.append(found.mass, nowMs)
         }
 
+        primaryMeasurement = found
         p.wasLost = false
         p.x = found.x
         p.y = found.y
@@ -261,7 +272,7 @@ class MultiStarTracker {
                     val ey = if (s.wasLost) p.y + s.offsetFromPrimaryY else s.y
                     val f = nearest(all, ex, ey, searchRegion.toDouble())
 
-                    if (f == null) {
+                    if (f == null || (s.wasLost && f.saturated)) {
                         s.wasLost = true
                         s.snr = 0.0
                         s.hfd = 0.0
@@ -368,7 +379,9 @@ class MultiStarTracker {
         val candidates = all.filterNot { candidate ->
             stars.any { !it.primary && hypot(candidate.x - it.x, candidate.y - it.y) < searchRegion }
         }
-        val found = nearest(candidates, p.x, p.y, radiusPx) ?: return null
+        // 先找最近的星，再核对饱和状态，避免跳到更远的另一颗星。
+        val found = nearest(candidates, p.x, p.y, radiusPx)?.takeUnless { it.saturated } ?: return null
+        primaryMeasurement = found
         p.x = found.x
         p.y = found.y
         p.snr = found.snr

@@ -1,6 +1,8 @@
 package com.beichen.guider.camera.astro
 
 import android.content.Context
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.StreamPhase
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.os.SystemClock
@@ -105,7 +107,7 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
         exposureUs: Long,
         gain: Int,
         bin: Int,
-        onFrame: (luma: ByteArray, width: Int, height: Int, lsbScale: Double, wide: ShortArray?, wideBits: Int) -> Unit,
+        onFrame: (AstroFrameConverter.LumaResult) -> Unit,
         onError: (String) -> Unit,
     ): Boolean {
         val h = handle
@@ -186,6 +188,7 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
             return false
         }
 
+        ConnectionDiagnostics.toupStream(photo != null, if (useTrigger) StreamPhase.START_TRIGGER else StreamPhase.START_VIDEO)
         val session = ToupTekStream(SystemClock::elapsedRealtime)
         stream = session
         val worker = Thread({
@@ -227,6 +230,7 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
             fun acceptFrame(): Boolean {
                 val m = frameMean()
                 val skip = darkSkipArmed && lastMean > 8.0 && m < lastMean * 0.3
+                ConnectionDiagnostics.toupStream(photo != null, if (skip) StreamPhase.DARK_REJECTED else StreamPhase.RECOVERED)
                 darkSkipArmed = false
                 return !skip
             }
@@ -247,11 +251,14 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
              */
             fun logBrightness(st: FrameBrightness.Stats) {
                 if (baselineMean < 0.0) {
+                    ConnectionDiagnostics.toupBrightness(frameCount, st, shift = false)
                     baselineMean = st.mean
                     lastStatsLogFrame = frameCount
                     return
                 }
-                if (FrameBrightness.isNoticeableShift(baselineMean, st.mean)) {
+                val shift = FrameBrightness.isNoticeableShift(baselineMean, st.mean)
+                ConnectionDiagnostics.toupBrightness(frameCount, st, shift)
+                if (shift) {
                     val prev = baselineMean
                     val pct = FrameBrightness.changePercent(prev, st.mean)
                     baselineMean = st.mean
@@ -289,13 +296,15 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
                 lastMean = st.mean
                 logFirstFrameStats(st)
                 logBrightness(st)
-                onFrame(frame.luma, frame.width, frame.height, frame.lsbScale, frame.wide, frame.wideBits)
+                onFrame(frame)
             }
 
             fun pullOnce(): Int = sdk.withLock {
                 if (!active()) return@withLock 0
                 if (wide) ToupcamGuideJni.nativeWaitGrey16(h, ToupTekStream.POLL_MS, pixels, dims)
                 else ToupcamGuideJni.nativeWaitGrey8(h, ToupTekStream.POLL_MS, pixels, dims)
+            }.also { code ->
+                if (code < 0) ConnectionDiagnostics.toupStream(photo != null, StreamPhase.PULL_ERROR, code)
             }
 
             /** 重启采集流；fromTrigger=true 时先取消在途触发，wantTrigger 决定重启后是否仍是触发模式 */
@@ -312,6 +321,14 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
                 }
                 ToupcamGuideJni.nativeSetTriggerMode(h, wantTrigger)
                 active() && readFormat() == format && ToupcamGuideJni.nativeStartPull(h)
+            }.also { ok ->
+                val phase = when {
+                    !ok -> StreamPhase.RESTART_FAILED
+                    wantTrigger -> StreamPhase.RESTART_TRIGGER
+                    fromTrigger -> StreamPhase.FALLBACK_VIDEO
+                    else -> StreamPhase.RESTART_VIDEO
+                }
+                ConnectionDiagnostics.toupStream(photo != null, phase)
             }
 
             fun runVideoStream(): String? = try {

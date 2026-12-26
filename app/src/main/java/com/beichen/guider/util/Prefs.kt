@@ -1,8 +1,10 @@
 ﻿package com.beichen.guider.util
 
 import com.beichen.guider.camera.astro.DepthMode
+import com.beichen.guider.guide.StarSaturation
 
 import android.content.Context
+import androidx.core.content.edit
 import com.beichen.guider.camera.UvcConfig
 import com.beichen.guider.camera.UvcDenoise
 
@@ -13,6 +15,10 @@ import com.beichen.guider.camera.UvcDenoise
 class Prefs(context: Context) {
 
     private val sp = context.applicationContext.getSharedPreferences("guider_prefs", Context.MODE_PRIVATE)
+
+    internal var developerMode: Boolean
+        get() = sp.getBoolean("developer_mode", false)
+        set(value) = sp.edit { putBoolean("developer_mode", value) }
 
     internal var uvcDenoise: UvcDenoise
         get() = UvcDenoise(
@@ -487,6 +493,18 @@ class Prefs(context: Context) {
     var minStarSnr: Double
         get() = sp.getFloat("min_snr", 6f).toDouble()
         set(v) = sp.edit().putFloat("min_snr", v.toFloat()).apply()
+
+    internal var starSaturation: StarSaturation
+        get() = StarSaturation.validated(
+            sp.getInt("star_saturation_pct", 0),
+            sp.getInt("star_preferred_pct", 90),
+            sp.getBoolean("star_flat_top", true),
+        ) ?: StarSaturation()
+        set(v) = sp.edit {
+            putInt("star_saturation_pct", v.limitPercent)
+            putInt("star_preferred_pct", v.preferredPercent)
+            putBoolean("star_flat_top", v.detectFlatTop)
+        }
 
     /** 星点 HFD 下限（太小是热像素，PHD2 MinHFD） */
     var minStarHfd: Double

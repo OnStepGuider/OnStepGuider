@@ -20,15 +20,26 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.ArrowDropUp
+import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.ControlCamera
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,6 +71,32 @@ enum class BeichenTab(
 
     companion object {
         fun byIndex(i: Int): BeichenTab? = entries.firstOrNull { it.index == i }
+    }
+}
+
+enum class GuideMenuAction(val title: String, val icon: ImageVector) {
+    SETTINGS("导星设置", Icons.Rounded.Settings),
+    STARS("星点侦测", Icons.Rounded.StarOutline),
+    CALIBRATION("校准数据", Icons.Rounded.GpsFixed),
+    ASSISTANT("导星助手", Icons.Rounded.AutoGraph),
+}
+
+/** 只在当前页已经是导星页时展开，切页和滑动仍然一步完成。 */
+@Composable
+private fun GuideMenu(expanded: Boolean, dismiss: () -> Unit, onAction: (GuideMenuAction) -> Unit) {
+    val c = Beichen.colors
+    DropdownMenu(
+        expanded = expanded, onDismissRequest = dismiss,
+        containerColor = c.surfaceElevated, shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, c.borderSubtle),
+    ) {
+        GuideMenuAction.entries.forEach { item ->
+            DropdownMenuItem(
+                text = { Text(item.title, color = c.textPrimary, fontSize = 14.sp) },
+                leadingIcon = { Icon(item.icon, null, tint = c.accent, modifier = Modifier.size(19.dp)) },
+                onClick = { dismiss(); onAction(item) },
+            )
+        }
     }
 }
 
@@ -124,9 +161,11 @@ fun BeichenLandscapeTabBar(
     modifier: Modifier = Modifier,
     iconsOnly: Boolean = false,
     iconPadding: Int = 8,
+    onGuideAction: ((GuideMenuAction) -> Unit)? = null,
 ) {
     BeichenTheme {
         val c = Beichen.colors
+        var menuOpen by remember(active) { mutableStateOf(false) }
         Surface(
             modifier = modifier.height(34.dp),
             shape = RoundedCornerShape(999.dp),
@@ -140,11 +179,14 @@ fun BeichenLandscapeTabBar(
             ) {
                 BeichenTab.entries.forEach { tab ->
                     val selected = tab == active
+                    val menu = onGuideAction?.takeIf { selected && tab == BeichenTab.GUIDER }
                     Surface(
                         modifier = Modifier
                             .fillMaxHeight()
                             .clip(RoundedCornerShape(999.dp))
-                            .clickable { if (!selected) onSelect(tab) },
+                            .clickable(onClickLabel = if (menu != null) "展开导星菜单" else null) {
+                                if (menu != null) menuOpen = true else if (!selected) onSelect(tab)
+                            },
                         shape = RoundedCornerShape(999.dp),
                         color = if (selected) c.accentSoft else Color.Transparent,
                         border = if (selected) BorderStroke(0.8.dp, c.borderAccent.copy(alpha = 0.45f)) else null,
@@ -170,6 +212,10 @@ fun BeichenLandscapeTabBar(
                                     maxLines = 1,
                                 )
                             }
+                            if (menu != null) {
+                                Icon(Icons.Rounded.ArrowDropDown, null, tint = c.accent, modifier = Modifier.size(12.dp))
+                                GuideMenu(menuOpen, { menuOpen = false }, menu)
+                            }
                         }
                     }
                 }
@@ -189,6 +235,7 @@ fun BeichenPortraitDock(
     onMore: () -> Unit,
     glass: Boolean = false,
     modifier: Modifier = Modifier,
+    onGuideAction: ((GuideMenuAction) -> Unit)? = null,
 ) {
     BeichenTheme {
         val c = Beichen.colors
@@ -239,6 +286,7 @@ fun BeichenPortraitDock(
                         icon = tab.icon,
                         selected = selected,
                         modifier = Modifier.weight(1f),
+                        guideMenu = onGuideAction?.takeIf { selected && tab == BeichenTab.GUIDER },
                         onClick = { if (!selected) onSelect(tab) },
                     )
                 }
@@ -260,14 +308,18 @@ private fun DockNavItem(
     icon: ImageVector,
     selected: Boolean,
     modifier: Modifier = Modifier,
+    guideMenu: ((GuideMenuAction) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val c = Beichen.colors
+    var open by remember(selected) { mutableStateOf(false) }
     Box(
         modifier = modifier
             .fillMaxHeight()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
+            .clickable(onClickLabel = if (guideMenu != null) "展开导星菜单" else null) {
+                if (guideMenu != null) open = true else onClick()
+            },
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -282,14 +334,18 @@ private fun DockNavItem(
                 modifier = Modifier.size(19.dp),
             )
             Spacer(Modifier.height(2.dp))
-            Text(
-                text = label,
-                color = if (selected) c.accent else c.textMuted,
-                fontSize = 10.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = label,
+                    color = if (selected) c.accent else c.textMuted,
+                    fontSize = 10.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                )
+                if (guideMenu != null) Icon(Icons.Rounded.ArrowDropUp, null, tint = c.accent, modifier = Modifier.size(12.dp))
+            }
         }
+        if (guideMenu != null) GuideMenu(open, { open = false }, guideMenu)
         if (selected) {
             Box(
                 modifier = Modifier

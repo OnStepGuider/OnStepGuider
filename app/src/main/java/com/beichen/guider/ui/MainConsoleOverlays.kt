@@ -53,6 +53,7 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
@@ -94,6 +95,8 @@ import com.beichen.guider.guide.AlgoParam
 import com.beichen.guider.guide.AlgoSpecs
 import com.beichen.guider.guide.AssistantReport
 import com.beichen.guider.guide.GuideServer
+import com.beichen.guider.guide.StarPeak
+import com.beichen.guider.guide.StarSaturation
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.util.Prefs
 import com.beichen.guider.ui.components.BeichenButton
@@ -123,6 +126,7 @@ import com.beichen.guider.ui.theme.swatchNameForArgb
  * 主控台 Compose 状态桥：连接 MainActivity 的原生硬件引擎与现代 Compose 抽屉/弹窗层。
  */
 class MainOverlayState {
+    internal var developer: DeveloperTools? = null
     internal var updates: com.beichen.guider.update.AppUpdates? = null
     var introOpen by mutableStateOf(false)
     internal var intro by mutableStateOf(GuideIntro())
@@ -185,6 +189,18 @@ class MainOverlayState {
     var decComp by mutableStateOf(true)
     var massDetect by mutableStateOf(true)
     var massPct by mutableStateOf("50")
+    var starPeak by mutableStateOf<StarPeak?>(null)
+    var saturationLimit by mutableStateOf("0")
+    var preferredPeak by mutableStateOf("90")
+    var detectFlatTop by mutableStateOf(true)
+    internal val starSaturation: StarSaturation?
+        get() = StarSaturation.validated(saturationLimit.toIntOrNull(), preferredPeak.toIntOrNull(), detectFlatTop)
+
+    internal fun loadSaturation(value: StarSaturation) {
+        saturationLimit = value.limitPercent.toString()
+        preferredPeak = value.preferredPercent.toString()
+        detectFlatTop = value.detectFlatTop
+    }
     var guideOutput by mutableStateOf(true)
     var stopOnGoto by mutableStateOf(true)
     var reverseDecAfterFlip by mutableStateOf(true)
@@ -725,7 +741,8 @@ fun MainConsoleOverlayHost(
             ) {
                 MainToolsSheetBody(state, cb)
             }
-            state.updates?.let { AppUpdateSheet(it) }
+            state.updates?.let { AppUpdateSheet(it, state.developer) }
+            state.developer?.let { DeveloperSheet(it) }
 
             // 外观与主题色弹窗（工具中心 → 外观配色）
             if (state.themeDialogOpen) {
@@ -993,14 +1010,20 @@ private fun MainSettingsSheetBody(
     val decModeNames = listOf("双向", "仅北", "仅南", "关闭")
 
     Column(modifier = Modifier.fillMaxSize()) {
-        BeichenSegmentedControl(
-            items = listOf("光学", "算法", "丢星", "显示"),
-            icons = listOf(Icons.Rounded.CameraAlt, Icons.Rounded.Tune, Icons.Rounded.Science, Icons.Rounded.DisplaySettings),
-            selectedIndex = tabIdx,
-            onSelect = { tabIdx = it },
-            height = 36.dp,
-            underlined = true,
-        )
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+            BeichenSegmentedControl(
+                items = listOf("光学", "算法", "选星", "丢星", "显示"),
+                icons = if (maxWidth.value >= 180 + 125 * scale) listOf(
+                    Icons.Rounded.CameraAlt, Icons.Rounded.Tune, Icons.Rounded.StarOutline,
+                    Icons.Rounded.Science, Icons.Rounded.DisplaySettings,
+                ) else null,
+                selectedIndex = tabIdx,
+                onSelect = { tabIdx = it },
+                height = 36.dp,
+                underlined = true,
+            )
+        }
 
         Spacer(Modifier.height(10.dp))
 
@@ -1372,6 +1395,45 @@ private fun MainSettingsSheetBody(
                         }
 
                         2 -> {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(state.starPeak?.detail ?: "主星峰值 —", modifier = Modifier.weight(1f),
+                                    color = c.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                BeichenButton("恢复默认", { state.loadSaturation(StarSaturation()) },
+                                    variant = BeichenButtonVariant.Ghost, height = 34.dp)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                val auto = state.saturationLimit.toIntOrNull() == 0
+                                KeypadValueField(
+                                    label = "饱和阈值",
+                                    value = if (auto) "自动" else state.saturationLimit,
+                                    unit = if (auto) "约 98%" else "%",
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        askNumber("饱和阈值（2–100%，0 自动）", if (auto) "" else state.saturationLimit, false) {
+                                            state.saturationLimit = it
+                                        }
+                                    },
+                                )
+                                KeypadValueField(
+                                    label = "自动选星亮度上限",
+                                    value = state.preferredPeak, unit = "%",
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        askNumber("优先亮度上限（1–99%）", state.preferredPeak, false) { state.preferredPeak = it }
+                                    },
+                                )
+                            }
+                            Text("优先选上限以下的星。需要选更亮的星时，仍排除饱和星。",
+                                color = c.textSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+                            BeichenSwitchRow(
+                                title = "星点顶部削平检测",
+                                subtitle = "星核最亮的三个像素几乎相等时，也判为饱和。关闭后仍检查亮度阈值。",
+                                checked = state.detectFlatTop,
+                                onCheckedChange = { state.detectFlatTop = it },
+                            )
+                        }
+
+                        3 -> {
                             SectionHeader(title = "丢星保护与质量突变")
                             BeichenSwitchRow(
                                 title = "丢星后持续等待",
@@ -1431,8 +1493,8 @@ private fun MainSettingsSheetBody(
                 }
             }
 
-            // 滚动区底部 24dp 渐隐遮罩，消除截断感并提示可滚动
-            Box(
+            // 选星页的开关靠近底部，保持说明与开关的对比度。
+            if (tabIdx != 2) Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
@@ -1447,6 +1509,13 @@ private fun MainSettingsSheetBody(
 
         Spacer(Modifier.height(8.dp))
 
+        if (state.starSaturation == null) {
+            val error = if (state.saturationLimit.toIntOrNull() !in 2..100 && state.saturationLimit.toIntOrNull() != 0)
+                "饱和阈值应为 2–100%，输入 0 恢复自动"
+            else "亮度上限应为 1–99%，且低于饱和阈值"
+            Text("选星 · $error", color = c.danger, fontSize = 12.sp, lineHeight = 16.sp,
+                modifier = Modifier.clickable { tabIdx = 2 }.padding(bottom = 6.dp))
+        }
         // 底部固定保存栏（仅保留取消与保存，消除破坏性按钮误触）
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1460,6 +1529,7 @@ private fun MainSettingsSheetBody(
             BeichenButton(
                 text = "保存并应用",
                 variant = BeichenButtonVariant.Primary,
+                enabled = state.starSaturation != null,
                 onClick = {
                     cb.onSaveSettings(state)
                     state.settingsOpen = false

@@ -56,6 +56,7 @@ import com.beichen.guider.ui.components.BeichenMainHost
 import com.beichen.guider.ui.components.BeichenPortraitDock
 import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.BeichenTabPage
+import com.beichen.guider.ui.components.GuideMenuAction
 import com.beichen.guider.ui.components.EXTRA_OPEN_TOOLS
 import com.beichen.guider.ui.components.EXTRA_TARGET_TAB
 import com.beichen.guider.ui.theme.BeichenColors
@@ -108,6 +109,10 @@ import kotlin.math.max
  * 显示项对应 PHD2 菜单勾选：显示工具栏 / 显示图形 / 显示散点图 / 显示星点图 / 靶心线 / 启用服务器模式。
  */
 class MainActivity : AppCompatActivity(), BeichenMainHost {
+    private val diagnosticsFile = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) {
+        overlayState.developer?.save(it)
+    }
+
     private val polarAlignment = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == PolarAlignActivity.OPEN_DSLR) selectTab(BeichenTab.DSLR, animate = false)
     }
@@ -707,7 +712,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                             updateGuideInfo()
                         } else if (abs(prefs.pixelUm - caps.pixelSizeUm) > 0.25) {
                             appendLog(
-                                "提示：${caps.modelName} 像元为 %.2fµm（当前设置 %.2fµm），可在设置→光学一键同步"
+                                "提示：${caps.modelName} 像元为 %.2fµm（当前设置 %.2fµm），可在导星 → 导星设置 → 光学一键同步"
                                     .format(caps.pixelSizeUm, prefs.pixelUm)
                             )
                         }
@@ -1011,6 +1016,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     @Suppress("DEPRECATION")
     private fun requestUsbPermission(dev: android.hardware.usb.UsbDevice) {
+        overlayState.developer?.usb("request", dev)
         if (UsbScan.hasPermission(this, dev)) {
             afterUsbGranted()
             return
@@ -1368,6 +1374,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun closeMainOverlaysIfOpen(): Boolean {
         val s = overlayState
+        if (s.developer?.visible == true) {
+            s.developer?.close()
+            return true
+        }
         if (s.updates?.visible == true) {
             s.updates?.close()
             return true
@@ -1463,6 +1473,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 setIntent(intent)
                 val dev = intent.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE)
                     as? android.hardware.usb.UsbDevice
+                overlayState.developer?.usb("handoff", dev)
                 val name = dev?.let {
                     "${it.productName ?: "USB 设备"}（VID 0x%04X / PID 0x%04X）".format(it.vendorId, it.productId)
                 } ?: "USB 设备"
@@ -1499,6 +1510,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             } ?: "USB 设备"
             when (action) {
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    overlayState.developer?.usb("attached", dev)
                     if (overlayState.cameraSourceOpen) refreshCameraScan()
                     if (dev != null && isPtpCameraDevice(dev)) {
                         routePtpDeviceToDslrTab(dev)
@@ -1516,6 +1528,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     }
                 }
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    overlayState.developer?.usb("detached", dev)
                     if (overlayState.cameraSourceOpen) refreshCameraScan()
                     if (dev != null) {
                         val id = dev.deviceId
@@ -1687,6 +1700,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         cam = c
         c.onState = { ok, msg ->
             runOnUiThread {
+                overlayState.developer?.camera2(ok)
                 if (msg != null) appendLog("相机：$msg")
                 if (ok) {
                     // 系统相机通道出图了，把 UVC 那层挪开
@@ -2482,6 +2496,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun decideAstro(target: AstroDeviceCandidate, role: AstroRole?) {
         if (!roles.begin(target)) return
+        overlayState.developer?.usb(when (role) {
+            AstroRole.GUIDE -> "guide"
+            AstroRole.MAIN -> "main"
+            null -> "cancel"
+        }, target.device)
         roleDialog = null
         if (role == null) {
             roles.finish()
@@ -2535,6 +2554,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         check(UsbScan.scan(this).any { it.device.deviceId == dev.deviceId }) { "天文相机已拔出" }
         if (UsbScan.hasPermission(this, dev)) return
         deniedDevice = null
+        overlayState.developer?.usb("request", dev)
         appendLog("请允许 ${target.productName} 的 USB 授权")
         repeat(2) { attempt ->
             val sent = if (attempt == 0) UsbScan.requestPermission(this, dev) else
@@ -2551,6 +2571,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     @Suppress("DEPRECATION")
     private fun handleCameraPermission(intent: Intent, granted: Boolean) {
         val dev = intent.getParcelableExtra<android.hardware.usb.UsbDevice>(android.hardware.usb.UsbManager.EXTRA_DEVICE)
+        overlayState.developer?.usb("permission", dev, granted)
         if (dev != null && (roles.known(dev.deviceId) || AstroVendorRegistry.isSupportedAstroCamera(dev))) {
             if (!granted && roles.active?.device?.deviceId == dev.deviceId) deniedDevice = dev.deviceId
             return
@@ -3307,6 +3328,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     override fun onDestroy() {
+        overlayState.developer?.dispose()
         roleJob?.cancel()
         releaseMainAstro()
         BeichenThemeState.removeListener(themeListener)
@@ -3438,7 +3460,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
         }
 
-        b.btnSettings.setOnClickListener { showSettings() }
         b.btnTools.setOnClickListener { showTools() }
         // 四页横向切换条已在 setupModernOverlays 中统一绑定（横屏顶栏 + 竖屏底部常驻 Dock）
         bindMovePad()
@@ -3815,7 +3836,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         tint(b.btnConnect, surface2, surface3, textPri, accent)
         tint(b.btnGuide, accentFill, accentPressed, onAccent, onAccent)
         tint(b.btnTools, surface2, surface3, textSec, accent)
-        tint(b.btnSettings, surface2, surface3, textSec, accent)
 
         // 悬浮十字方向键：按下时文字/符号点亮为 accent；右上 STOP 键保持暗红描边语义色
         val padStates = arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf())
@@ -3880,6 +3900,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     override fun onPause() {
+        overlayState.developer?.cancelTaps()
         // 三点极轴以半透明页盖在本页上时只会走 onPause（不 onStop，UVC 相机保持打开），
         // 这里停掉 :GU# 状态轮询，避免和极轴页自己的赤道仪读数指令抢同一条串口。
         statusPollJob?.cancel()
@@ -4404,6 +4425,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         // 留着会把靶心画到画面外 —— 直接清空，靶心回画面正中（PHD2 没锁定时也是画在中心）
         if (!FrameHub.isCameraFresh()) {
             b.overlay.clearLock()
+            overlayState.starPeak = null
             b.starImage.update(null, null)
             b.starImage.updateInfo("", false)
             b.tvStarLine.text = "没有相机画面"
@@ -4416,16 +4438,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val lock = target ?: engine.lockPosition()?.let { Star(it[0], it[1], 0.0, 0) }
         b.starImage.update(lock, f)
 
-        // 星点侦测读数：主星 SNR / HFD / 质量 + 用星数（PHD2 状态栏那几项）
+        // 取本次实际匹配的星点。点选和校准时尚未登记到跟踪器，不能沿用旧主星读数。
         val m = engine.monitor
+        val peak = target?.sourcePeak
+        overlayState.starPeak = peak
         b.starImage.updateInfo(m?.brief() ?: "", engine.starLost)
         val line = SpannableStringBuilder()
         when {
             engine.starLost -> line.append("正在找回主星　检出 ${m?.detected ?: 0} 颗，可点星或自动选星")
-            m == null -> line.append("星点 —")
+            peak == null -> line.append("主星峰值 —　检出 ${stars.size} 颗")
             else -> {
                 // PHD2：饱和时在 SNR 左边用红字标出来（手册 p6）
-                if (m.primarySaturated) {
+                if (target.saturated) {
                     line.append("饱和")
                     line.setSpan(
                         ForegroundColorSpan(getColor(com.beichen.guider.R.color.danger)),
@@ -4433,21 +4457,21 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     )
                     line.append("　")
                 }
-                line.append("星点 ${m.countText}　主星 SNR ")
+                line.append(peak.label)
+                line.append("   SNR ")
                 val s0 = line.length
-                line.append("%.1f".format(m.primarySnr))
+                line.append("%.1f".format(target.snr))
                 // PHD2：SNR 低于 10 变黄预警（手册 p6）；低于 AutoFind 门槛 6 直接红
                 val snrColor = when {
-                    m.primarySnr < 6.0 -> getColor(com.beichen.guider.R.color.danger)
-                    m.primarySnr < 10.0 -> getColor(com.beichen.guider.R.color.warn)
+                    target.snr < 6.0 -> getColor(com.beichen.guider.R.color.danger)
+                    target.snr < 10.0 -> getColor(com.beichen.guider.R.color.warn)
                     else -> null
                 }
                 if (snrColor != null) {
                     line.setSpan(ForegroundColorSpan(snrColor), s0, line.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
-                line.append(
-                    "  HFD %.1f  Mass %.0f　检出 %d 颗".format(m.primaryHfd, m.primaryMass, m.detected)
-                )
+                line.append("   HFD %.1f".format(target.hfd))
+                if (m != null && m.starsTotal > 0) line.append("   用星 ${m.countText}")
             }
         }
         b.tvStarLine.text = line
@@ -4746,6 +4770,30 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var consoleNumber by mutableStateOf<ConsoleNumber?>(null)
     internal fun showNumberPad(number: ConsoleNumber) { consoleNumber = number }
 
+    private fun diagnosticsSnapshot(sampler: DeveloperSampler): DeveloperSnapshot {
+        val frame = FrameHub.latest
+        val source = when {
+            prefs.demoMode -> "Demo"
+            useAstroCam -> astroCam?.currentCaps?.vendor?.name ?: "Astro"
+            useUvc -> "UVC"
+            cam?.isRunning == true -> "Camera2"
+            else -> "未连接"
+        }
+        val main = mainAstro?.target?.vendor?.name ?: when {
+            Core.frelitActive -> "FReLIT"
+            Core.polarDslr.value != null -> "PTP"
+            else -> "未连接"
+        }
+        val dark = when {
+            darkCapturing -> "采集中"
+            !prefs.darkEnabled -> "关闭"
+            frame != null && DarkFrameManager.current()?.key?.matches(darkKey(frame)) == true -> "匹配"
+            else -> "未匹配"
+        }
+        val uvc = if (useUvc) UvcFormats.formatLabel(uvcFragment()?.currentFormat() ?: UvcFormats.FRAME_UNKNOWN) else null
+        return sampler.read(prefs, engine, source, astroCam.takeIf { useAstroCam }, main, dark, frame, uvc)
+    }
+
     private fun installComposeConsoleOverlays() {
         val updates = com.beichen.guider.update.AppUpdates(this) {
             !::engine.isInitialized || !::server.isInitialized ||
@@ -4755,7 +4803,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 (tabFragment(BeichenTab.SKYCHART) as? StelSkyFragment)?.observationActive == true
         }
         overlayState.updates = updates
-        b.tvBrandName.setOnClickListener { updates.open() }
+        val sampler = DeveloperSampler()
+        val developer = DeveloperTools(this, prefs, "${updates.local.name} (${updates.local.code})",
+            { diagnosticsSnapshot(sampler) }, { diagnosticsFile.launch(it) })
+        overlayState.developer = developer
+        b.tvBrandName.setOnClickListener { developer.tapVersion { updates.open() } }
         b.ivBrandIcon.setOnClickListener { updates.open() }
         b.btnNightCompose.setContent { MainNightModeChip() }
         b.landTabBar.setContent {
@@ -4764,13 +4816,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 contentAlignment = androidx.compose.ui.Alignment.CenterEnd,
             ) {
                 val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
-                val width = maxWidth.value
+                // 当前导星标签的菜单指示占 12dp 图标和 4dp 间距。
+                val width = maxWidth.value - if (activeTab == BeichenTab.GUIDER) 16 else 0
                 BeichenLandscapeTabBar(
                     active = activeTab,
                     glass = activeTab == BeichenTab.GUIDER || activeTab == BeichenTab.DSLR,
                     compact = width < 174 + 105 * scale,
                     iconsOnly = width < 142 + 36 * scale,
                     iconPadding = ((width - 72) / 8).toInt().coerceIn(0, 8),
+                    onGuideAction = ::openGuideAction,
                     onSelect = { tab -> selectTab(tab) },
                 )
             }
@@ -4780,6 +4834,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 active = activeTab,
                 glass = activeTab == BeichenTab.GUIDER || activeTab == BeichenTab.DSLR,
                 onSelect = { tab -> selectTab(tab) },
+                onGuideAction = ::openGuideAction,
                 onMore = { showTools() },
             )
         }
@@ -4789,12 +4844,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             onStarMonitor = { showStarMonitor() },
             onCalibData = { showCalibrationData() },
             onLinkSummary = ::showLinkSummary,
-            onAssistant = {
-                overlayState.intro = currentIntro()
-                refreshAssistant(reload = true)
-                overlayState.assistant.tab = if (engine.state in listOf(GuideState.GUIDING, GuideState.STAR_LOST)) 0 else 1
-                overlayState.assistantOpen = true
-            },
+            onAssistant = { openGuideAction(GuideMenuAction.ASSISTANT) },
             onMeasure = ::runAssistant,
             onFinishSampling = { engine.finishAssistantSampling() },
             onAbortAssistant = {
@@ -5010,8 +5060,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val overlayView = androidx.compose.ui.platform.ComposeView(this).apply {
             setContent {
                 MainConsoleOverlayHost(overlayState, callbacks, prefs = prefs, algoCb = algoCallbacks)
-                androidx.compose.runtime.LaunchedEffect(updates.notice) {
-                    b.tvBrandName.text = "V" + updates.local.name + if (updates.notice) " •" else ""
+                androidx.compose.runtime.LaunchedEffect(updates.notice, developer.recording) {
+                    b.tvBrandName.text = "V" + updates.local.name +
+                        (if (updates.notice) " •" else "") + (if (developer.recording) " ●" else "")
                 }
                 roleDialog?.let { target ->
                     com.beichen.guider.ui.theme.BeichenTheme {
@@ -5402,6 +5453,20 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     /** 星点侦测面板：主星读数 + SNR/HFD 曲线 + 星点表 + 检测参数 */
+    private fun openGuideAction(action: GuideMenuAction) {
+        when (action) {
+            GuideMenuAction.SETTINGS -> showSettings()
+            GuideMenuAction.STARS -> showStarMonitor()
+            GuideMenuAction.CALIBRATION -> showCalibrationData()
+            GuideMenuAction.ASSISTANT -> {
+                overlayState.intro = currentIntro()
+                refreshAssistant(reload = true)
+                overlayState.assistant.tab = if (engine.state in listOf(GuideState.GUIDING, GuideState.STAR_LOST)) 0 else 1
+                overlayState.assistantOpen = true
+            }
+        }
+    }
+
     private fun showStarMonitor() {
         StarMonitorPanel(
             this, prefs, engine,
@@ -5732,6 +5797,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         s.decComp = prefs.decCompensation
         s.massDetect = prefs.massChangeDetect
         s.massPct = fmtValue(prefs.massChangePct)
+        s.loadSaturation(prefs.starSaturation)
+        if (!FrameHub.isCameraFresh()) s.starPeak = null
         s.guideOutput = prefs.guideOutput
         s.stopOnGoto = prefs.stopOnGoto
         s.reverseDecAfterFlip = prefs.reverseDecAfterFlip
@@ -5758,6 +5825,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun saveSettingsFromOverlay(s: MainOverlayState) {
+        val saturation = s.starSaturation ?: return
+        prefs.starSaturation = saturation
         // 演示模式开关已迁到「连接赤道仪」页顶栏，设置页不再改写此值，避免误覆盖
         prefs.showToolbar = s.showToolbar
         prefs.showGraph = s.showGraph
@@ -5771,6 +5840,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         prefs.focalMm = (s.focalMm.toDoubleOrNull() ?: prefs.focalMm).coerceIn(20.0, 5000.0)
         prefs.pixelUm = (s.pixelUm.toDoubleOrNull() ?: prefs.pixelUm).coerceIn(0.5, 30.0)
+        val oldBin = prefs.binning
+        val oldExposure = prefs.exposureMs
+        val oldGain = prefs.astroGain
         prefs.binning = s.binning.coerceIn(1, 4)
         val expoMs = ((s.exposureSec.toDoubleOrNull() ?: (prefs.exposureMs / 1000.0))
             .coerceIn(0.01, 30.0) * 1000).toInt()
@@ -5778,15 +5850,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val astroCaps = if (useAstroCam) astroCam?.currentCaps else null
         val parsedGain = s.astroGain.toIntOrNull() ?: prefs.astroGain
         prefs.astroGain = astroCaps?.clampGain(parsedGain) ?: parsedGain.coerceIn(0, 1000)
-        FrameHub.configureGap(prefs.exposureMs)
-        FrameHub.expectedFrameGapMs = prefs.exposureMs
-        if (useAstroCam) {
+        if (oldExposure != prefs.exposureMs) {
+            FrameHub.configureGap(prefs.exposureMs)
+            FrameHub.expectedFrameGapMs = prefs.exposureMs
+        }
+        if (useAstroCam && (oldExposure != prefs.exposureMs || oldGain != prefs.astroGain || oldBin != prefs.binning)) {
             val targetExp = prefs.exposureMs
             val targetGain = prefs.astroGain
+            val targetBin = prefs.binning
             lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                astroCam?.updateExposureMs(targetExp)
-                astroCam?.updateGain(targetGain)
-                if (astroCaps?.vendor == AstroVendor.QHY) astroCam?.updateBin(prefs.binning)
+                if (oldExposure != targetExp) astroCam?.updateExposureMs(targetExp)
+                if (oldGain != targetGain) astroCam?.updateGain(targetGain)
+                if (astroCaps?.vendor == AstroVendor.QHY && oldBin != targetBin) astroCam?.updateBin(targetBin)
             }
         }
         prefs.settleMs = (s.settleMs.toIntOrNull() ?: prefs.settleMs).coerceIn(100, 5000)

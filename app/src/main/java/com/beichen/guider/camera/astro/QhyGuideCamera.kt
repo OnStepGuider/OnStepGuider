@@ -71,7 +71,7 @@ internal class QhyGuideCamera(private val photo: AstroPhotoSink? = null) : Astro
 
     override fun startCapture(
         exposureUs: Long, gain: Int, bin: Int,
-        onFrame: (ByteArray, Int, Int, Double, ShortArray?, Int) -> Unit,
+        onFrame: (AstroFrameConverter.LumaResult) -> Unit,
         onError: (String) -> Unit,
     ): Boolean {
         val caps = capabilities ?: return false
@@ -98,7 +98,7 @@ internal class QhyGuideCamera(private val photo: AstroPhotoSink? = null) : Astro
         return true
     }
 
-    private fun capture(caps: AstroCameraCapabilities, onFrame: (ByteArray, Int, Int, Double, ShortArray?, Int) -> Unit) {
+    private fun capture(caps: AstroCameraCapabilities, onFrame: (AstroFrameConverter.LumaResult) -> Unit) {
         val w = caps.sensorWidth
         val h = caps.sensorHeight
         val frames = QhyFrames(w * h)
@@ -134,7 +134,7 @@ internal class QhyGuideCamera(private val photo: AstroPhotoSink? = null) : Astro
                             return@accept
                         }
                         val frame = qhyLuma(raw, w, h, caps.isColor, binning)
-                        if (running) onFrame(frame.luma, frame.width, frame.height, frame.lsbScale, frame.wide, frame.wideBits)
+                        if (running) onFrame(frame)
                     }
                 }
             } else {

@@ -601,15 +601,6 @@
                 android:layout_height="34dp"
                 android:contentDescription="@string/tools"
                 app:icon="@drawable/ic_tools" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSettings"
-                style="@style/Btn_IconCircle"
-                android:layout_width="34dp"
-                android:layout_height="34dp"
-                android:layout_marginStart="7dp"
-                android:contentDescription="@string/settings"
-                app:icon="@drawable/ic_settings" />
         </LinearLayout>
 
         <androidx.compose.ui.platform.ComposeView

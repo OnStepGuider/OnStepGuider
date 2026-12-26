@@ -1,6 +1,8 @@
 package com.beichen.guider.camera.astro
 
 import android.content.Context
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
@@ -75,8 +77,11 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
         bin: Int,
     ): Boolean {
         closeInternal(notify = false)
+        ConnectionDiagnostics.astroLink(candidate.vendor, CameraState.OPENING, vid = candidate.vid, pid = candidate.pid)
         val mgr = appCtx.getSystemService(Context.USB_SERVICE) as? UsbManager
         if (mgr == null || !mgr.hasPermission(candidate.device)) {
+            ConnectionDiagnostics.astroLink(candidate.vendor,
+                if (mgr == null) CameraState.USB_FAILED else CameraState.PERMISSION_DENIED)
             onStateChanged?.invoke(false, null, "天文相机 ${candidate.productName} 尚未获得 USB 权限")
             return false
         }
@@ -85,6 +90,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
         // 避免重复 openDevice 导致接口被抢占。
         val conn: UsbDeviceConnection? = if (candidate.vendor == AstroVendor.TOUPTEK || candidate.vendor == AstroVendor.QHY) {
             runCatching { mgr.openDevice(candidate.device) }.getOrNull() ?: run {
+                ConnectionDiagnostics.astroLink(candidate.vendor, CameraState.USB_FAILED)
                 onStateChanged?.invoke(false, null, "无法打开 ${candidate.vendor.shortTag} USB 连接（可能被占用）")
                 return false
             }
@@ -100,6 +106,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
         driver.depth.mode = com.beichen.guider.util.Prefs(appCtx).guideDepthMode
         val openRes = driver.open(appCtx, candidate.device, conn)
         val caps = openRes.getOrElse { err ->
+            ConnectionDiagnostics.astroLink(candidate.vendor, CameraState.OPEN_FAILED, error = err)
             runCatching { conn?.close() }
             val msg = "${candidate.vendor.shortTag} 打开失败：${err.message ?: err.javaClass.simpleName}"
             Log.w(TAG, msg, err)
@@ -122,6 +129,8 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
 
         val expUs = exposureMs.coerceIn(10, 30_000).toLong() * 1000L
         val clampedGain = caps.clampGain(gain)
+        ConnectionDiagnostics.astroLink(driver.vendor, CameraState.CONNECTED)
+        ConnectionDiagnostics.astroSettings(driver.vendor, false, driver.depth.mode, expUs, clampedGain, bin)
         val source = DarkSource.usb(candidate.device, caps.modelName)
         var darkSource: String? = null
         val summary = "已连接 ${caps.vendor.shortTag} ${caps.modelName}（${caps.sensorWidth}×${caps.sensorHeight}, %.2fµm, 曝光 ${exposureMs}ms, 增益 $clampedGain）"
@@ -130,8 +139,9 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
             exposureUs = expUs,
             gain = clampedGain,
             bin = bin,
-            onFrame = frame@{ luma, w, h, lsbScale, wide, wideBits ->
+            onFrame = frame@{ result ->
                 if (activeCamera !== driver) return@frame
+                val (luma, w, h, lsbScale, wide, wideBits) = result
                 val firstQhyFrame = driver.vendor == AstroVendor.QHY && lastFrameW == 0
                 if (w != lastFrameW || h != lastFrameH) {
                     lastFrameW = w
@@ -148,15 +158,18 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
                     id
                 }
                 if (wide == null || wideBits !in 8..16 || wide.size < w * h) {
+                    ConnectionDiagnostics.astroLink(driver.vendor, CameraState.INVALID_FRAME)
                     FrameHub.lastError = "天文相机缺少 16 位导星数据"
                     return@frame
                 }
                 FrameHub.push(luma, w, h, lsbScale, wide, wideBits,
-                    darkSource = key) { activeCamera === driver }
+                    darkSource = key, sourceWide = result.sourceWide) { activeCamera === driver }
+                ConnectionDiagnostics.astroFrame(driver.vendor, false, w, h, format, wideBits)
                 if (firstQhyFrame && activeCamera === driver) onStateChanged?.invoke(true, caps, summary)
             },
             onError = error@{ errMsg ->
                 if (activeCamera !== driver) return@error
+                ConnectionDiagnostics.astroLink(driver.vendor, CameraState.CAPTURE_FAILED)
                 FrameHub.lastError = errMsg
                 if (!driver.isOpen && (driver.vendor == AstroVendor.QHY || driver.vendor == AstroVendor.TOUPTEK)) {
                     // 在采集线程结束后释放 USB 连接，不能在该线程等待自身。
@@ -176,12 +189,14 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
             },
         )
         if (!started) {
+            ConnectionDiagnostics.astroLink(driver.vendor, CameraState.START_FAILED)
             closeInternal(notify = false)
             val reason = if (driver.vendor == AstroVendor.TOUPTEK) FrameHub.lastError else null
             onStateChanged?.invoke(false, null, reason ?: "${caps.modelName} 启动采图失败")
             return false
         }
 
+        ConnectionDiagnostics.astroLink(driver.vendor, CameraState.STARTED)
         if (driver.vendor != AstroVendor.QHY) {
             Log.i(TAG, summary)
             onStateChanged?.invoke(true, caps, summary)
@@ -194,6 +209,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
     override fun stopCapture(): Boolean {
         val cam = activeCamera ?: return false
         val ok = runCatching { cam.stopCaptureHard() }.getOrDefault(false)
+        ConnectionDiagnostics.astroLink(cam.vendor, if (ok) CameraState.PAUSED else CameraState.SOFT_PAUSE)
         Log.i(TAG, "pulse hard-stop ${if (ok) "OK" else "fallback(soft)"} (${activeCaps?.vendor?.shortTag ?: "?"})")
         return ok
     }
@@ -202,6 +218,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
     override fun startCapture(): Boolean {
         val cam = activeCamera ?: return false
         val ok = runCatching { cam.startCaptureAfterPulse() }.getOrDefault(false)
+        ConnectionDiagnostics.astroLink(cam.vendor, if (ok) CameraState.RESUMED else CameraState.RESUME_FAILED)
         Log.i(TAG, "pulse restart-capture ${if (ok) "OK" else "FAILED"} (${activeCaps?.vendor?.shortTag ?: "?"})")
         return ok
     }
@@ -210,23 +227,33 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
     fun updateExposureMs(exposureMs: Int): Boolean {
         val cam = activeCamera ?: return false
         val expUs = exposureMs.coerceIn(10, 30_000).toLong() * 1000L
-        return cam.updateExposureUs(expUs)
+        return cam.updateExposureUs(expUs).also {
+            ConnectionDiagnostics.astroSettings(cam.vendor, false, cam.depth.mode, exposureUs = expUs, accepted = it)
+        }
     }
 
     @Synchronized
     fun updateGain(gain: Int): Boolean {
         val cam = activeCamera ?: return false
-        return cam.updateGain(gain)
+        return cam.updateGain(gain).also {
+            ConnectionDiagnostics.astroSettings(cam.vendor, false, cam.depth.mode, gain = gain, accepted = it)
+        }
     }
 
     @Synchronized
-    fun updateBin(bin: Int): Boolean = activeCamera?.updateBin(bin) == true
+    fun updateBin(bin: Int): Boolean {
+        val cam = activeCamera ?: return false
+        return cam.updateBin(bin).also {
+            ConnectionDiagnostics.astroSettings(cam.vendor, false, cam.depth.mode, bin = bin, accepted = it)
+        }
+    }
 
     /** USB 物理拔出回调：若正是当前在线导星相机，立即停流并释放句柄 */
     @Synchronized
     fun onUsbDetached(device: UsbDevice): Boolean {
         val cur = activeDevice ?: return false
         if (cur.deviceId != device.deviceId) return false
+        activeCamera?.let { ConnectionDiagnostics.astroLink(it.vendor, CameraState.UNPLUGGED) }
         val name = activeCaps?.modelName ?: "天文导星相机"
         val toup = activeCaps?.takeIf { it.vendor == AstroVendor.TOUPTEK }
         closeInternal(notify = false)
@@ -251,6 +278,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
         lastFrameH = 0
         if (cam != null) {
             runCatching { cam.close() }
+            ConnectionDiagnostics.astroLink(cam.vendor, CameraState.CLOSED)
         }
         val conn = activeConnection
         activeConnection = null

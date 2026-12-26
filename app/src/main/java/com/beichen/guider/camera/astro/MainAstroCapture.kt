@@ -1,6 +1,8 @@
 package com.beichen.guider.camera.astro
 
 import android.content.ContentValues
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
 import android.content.Context
 import android.graphics.Bitmap
 import android.hardware.usb.UsbManager
@@ -34,19 +36,28 @@ internal suspend fun captureMain(
 ) {
     val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
     val dev = target.device
+    ConnectionDiagnostics.astroLink(target.vendor, CameraState.OPENING, main = true, vid = target.vid, pid = target.pid)
     check(usb.deviceList[dev.deviceName]?.deviceId == dev.deviceId && usb.hasPermission(dev)) {
+        ConnectionDiagnostics.astroLink(target.vendor, CameraState.USB_FAILED, main = true)
         "主相机已拔出或未授权，请重新连接"
     }
     val inbox = AstroPhotoInbox()
     val driver = astroDriver(target.vendor, inbox)
     driver.depth.mode = settings.depthMode
     val conn = when (target.vendor) {
-        AstroVendor.QHY, AstroVendor.TOUPTEK -> checkNotNull(usb.openDevice(dev)) { "主相机 USB 连接失败" }
+        AstroVendor.QHY, AstroVendor.TOUPTEK -> checkNotNull(usb.openDevice(dev)) {
+            ConnectionDiagnostics.astroLink(target.vendor, CameraState.USB_FAILED, main = true)
+            "主相机 USB 连接失败"
+        }
         else -> null
     }
+    var failureState = CameraState.OPEN_FAILED
     try {
         val caps = driver.open(context, dev, conn).getOrThrow()
+        ConnectionDiagnostics.astroLink(target.vendor, CameraState.CONNECTED, main = true)
+        failureState = CameraState.START_FAILED
         val actual = settings.forCamera(caps)
+        ConnectionDiagnostics.astroSettings(target.vendor, true, actual.depthMode, actual.exposureUs, actual.gain, 1)
         val pixels = caps.sensorWidth.toLong() * caps.sensorHeight
         val runtime = Runtime.getRuntime()
         val available = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
@@ -57,25 +68,37 @@ internal suspend fun captureMain(
         currentCoroutineContext().ensureActive()
         var startFailure: String? = null
         val ok = driver.startCapture(actual.exposureUs, actual.gain, 1,
-            onFrame = { _, _, _, _, _, _ -> inbox.fail("主相机未返回原始帧") },
+            onFrame = { inbox.fail("主相机未返回原始帧") },
             onError = { message ->
                 startFailure = message
                 inbox.fail(message)
             })
         check(ok) { startFailure ?: "主相机启动曝光失败" }
+        ConnectionDiagnostics.astroLink(target.vendor, CameraState.STARTED, main = true)
+        failureState = CameraState.CAPTURE_FAILED
         var index = 0
         while (preview || index < actual.frames) {
             val photo = inbox.next(actual.exposureUs / 500 + 15_000L)
             currentCoroutineContext().ensureActive()
             driver.depth.observe(photo.bytes, photo.width * photo.height)
+            ConnectionDiagnostics.astroFrame(target.vendor, true, photo.width, photo.height, driver.depth.current)
             received(++index, photo.copy(format = driver.depth.current), caps, actual)
             if (!preview && index == actual.frames) break
             if (preview) delay(120)
             inbox.requestNext()
         }
+    } catch (e: Exception) {
+        val state = when (e) {
+            is kotlinx.coroutines.TimeoutCancellationException -> CameraState.TIMEOUT
+            is kotlinx.coroutines.CancellationException -> CameraState.CANCELLED
+            else -> failureState
+        }
+        ConnectionDiagnostics.astroLink(target.vendor, state, main = true, error = e)
+        throw e
     } finally {
         inbox.close()
         try { driver.close() } finally { conn?.close() }
+        ConnectionDiagnostics.astroLink(target.vendor, CameraState.CLOSED, main = true)
     }
 }
 

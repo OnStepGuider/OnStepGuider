@@ -128,7 +128,8 @@ object DarkFrameManager {
     fun subtract(frame: ByteArray, dark: ByteArray): ByteArray {
         val out = frame.copyOf()
         for (i in 0 until min(frame.size, dark.size)) {
-            val v = (frame[i].toInt() and 255) - (dark[i].toInt() and 255)
+            val raw = frame[i].toInt() and 255
+            val v = raw - (dark[i].toInt() and 255)
             out[i] = v.coerceAtLeast(0).toByte()
         }
         return out
@@ -146,9 +147,10 @@ object DarkFrameManager {
         if (!enabled || !d.key.matches(key) || frame.width != key.width || frame.height != key.height ||
             frame.wideBits != key.wideBits || frame.darkSource != key.darkSource ||
             d.data.size != key.planeBytes || frame.data.size < key.width * key.height) return frame
+        // 不改原帧。暗场能去除底噪，但无法恢复已经削平的星核。
         if (key.wideBits == 0) {
             if (frame.wide != null) return frame
-            return frame.copy(data = subtract(frame.data, d.data))
+            return frame.copy(data = subtract(frame.data, d.data), sourceLuma = frame.sourceLuma ?: frame.data)
         }
         val raw = frame.wide ?: return frame
         val pixels = key.width * key.height
@@ -156,11 +158,12 @@ object DarkFrameManager {
         val wide = ShortArray(pixels)
         val preview = ByteArray(pixels)
         for (i in 0 until pixels) {
-            val v = ((raw[i].toInt() and 0xffff) - d.data.unsigned16(2 * i)).coerceAtLeast(0)
+            val value = raw[i].toInt() and 0xffff
+            val v = (value - d.data.unsigned16(2 * i)).coerceAtLeast(0)
             wide[i] = v.toShort()
             preview[i] = (v ushr 8).toByte()
         }
-        return frame.copy(data = preview, wide = wide)
+        return frame.copy(data = preview, wide = wide, sourceWide = frame.sourceWide ?: raw)
     }
 
     private fun fileName(k: Key): String {

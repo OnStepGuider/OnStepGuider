@@ -26,6 +26,13 @@ def write_report(out: Path, data: dict):
         summary.append("| " + " | ".join(map(str, row)) + " |")
 
     info = [data["utc"], data.get("commit", "Git 未知")]
+    for suite, label in (("App JVM", "相机与导星"), ("Simulator JVM", "双镜观测")):
+        matrix = data["tests"].get(suite, {}).get("matrix")
+        if matrix:
+            info.append(f"{label}模拟 · 通过 {matrix['passed']} · 失败 {len(matrix['failed'])} · "
+                        f"跳过 {len(matrix['skipped'])}（已计入 {suite}）")
+            for case in (matrix["failed"] + matrix["skipped"])[:5]:
+                info.append(f"待复现 · {case}")
     if data["mode"] == "jvm":
         info.append(f"{data['variant']} · 仅检查 App 和仿真模块的 JVM 测试")
     if data.get("reused_jvm"):

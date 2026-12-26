@@ -71,7 +71,7 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
     private var activeBin: Int = 1
 
     /** 首次启动/硬停采后重启共用的回调与代次（见 [launchWorker]） */
-    private var frameSink: ((ByteArray, Int, Int, Double, ShortArray?, Int) -> Unit)? = null
+    private var frameSink: ((AstroFrameConverter.LumaResult) -> Unit)? = null
     private var errorSink: ((String) -> Unit)? = null
 
     @Volatile
@@ -176,7 +176,7 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
         exposureUs: Long,
         gain: Int,
         bin: Int,
-        onFrame: (luma: ByteArray, width: Int, height: Int, lsbScale: Double, wide: ShortArray?, wideBits: Int) -> Unit,
+        onFrame: (AstroFrameConverter.LumaResult) -> Unit,
         onError: (String) -> Unit,
     ): Boolean {
         val cam = camera
@@ -288,7 +288,7 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
                         depth.observe(copyBuf, activeRoiW * activeRoiH)
                         val conv = AstroFrameConverter.guideLuma(copyBuf, activeRoiW, activeRoiH, needBayerMerge, depth.current)
                         if (active() && conv.width > 0 && conv.height > 0) {
-                            onFrame(conv.luma, conv.width, conv.height, conv.lsbScale, conv.wide, conv.wideBits)
+                            onFrame(conv)
                         }
                     }
                     ASIConstants.ASI_ERROR_CODE.ASI_ERROR_TIMEOUT -> {

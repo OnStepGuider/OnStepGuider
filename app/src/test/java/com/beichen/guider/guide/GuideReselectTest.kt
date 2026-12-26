@@ -46,19 +46,19 @@ class GuideReselectTest {
         override fun getSharedPreferences(name: String?, mode: Int) = storage
     }
 
-    private fun push(vararg centers: Int): Long {
+    private fun push(vararg centers: Int, saturated: Boolean = false): Long {
         val data = ByteArray(480 * 320) { 15 }
         for (x in centers) for (dy in -10..10) for (dx in -10..10) {
-            val signal = 170 * exp(-(dx * dx + dy * dy) / 5.0)
-            data[(160 + dy) * 480 + x + dx] = (15 + signal.roundToInt()).toByte()
+            val signal = (if (saturated) 450 else 170) * exp(-(dx * dx + dy * dy) / 5.0)
+            data[(160 + dy) * 480 + x + dx] = (15 + signal.roundToInt()).coerceAtMost(255).toByte()
         }
         FrameHub.resetPushThrottleForTest()
         FrameHub.push(data, 480, 320)
         return FrameHub.latest!!.seq
     }
 
-    private suspend fun frame(vararg centers: Int) {
-        val seq = push(*centers)
+    private suspend fun frame(vararg centers: Int, saturated: Boolean = false) {
+        val seq = push(*centers, saturated = saturated)
         while (engine.state != GuideState.IDLE && engine.monitor?.frameSeq != seq) delay(5)
     }
 
@@ -122,6 +122,20 @@ class GuideReselectTest {
         assertLocked(b)
         frame(b)
         assertLocked(b)
+    }
+
+    @Test fun saturatedReselectAndWideRecoveryWaitForUsableOriginal() = guiding() {
+        engine.autoSelectStar()
+        frame(b, saturated = true)
+        assertTrue(engine.starLost)
+        assertNull(engine.monitor!!.primaryPeak)
+        assertFalse(engine.monitor!!.primarySaturated)
+        frame(a, saturated = true) // 第三帧，常规窗口和扩大搜索均不能重新锁定饱和星
+        assertTrue(engine.starLost)
+        assertEquals(a.toDouble(), engine.lockPosition()!![0], 0.1)
+        frame(a)
+        assertLocked(a)
+        assertEquals(StarPeak(185, 255), engine.monitor!!.primaryPeak)
     }
 
     @Test fun missingCandidateDoesNotDestroyOriginalOrDisableRecovery() = guiding() {

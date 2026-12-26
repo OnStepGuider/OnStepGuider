@@ -39,6 +39,10 @@ object FrameHub {
         val wideBits: Int = 0,
         /** 采集来源。无序列号的 USB 相机只在当前连接内复用暗场。 */
         val darkSource: String = "",
+        /** 合并前各格峰值或暗场校正前的宽帧，供检星时按当前阈值判断。 */
+        val sourceWide: ShortArray? = null,
+        /** UVC 取多帧平均后、暗场与空间滤波前的亮度。未处理时直接读 data。 */
+        val sourceLuma: ByteArray? = null,
     )
 
     /** 超过这么久没有新帧，就认为相机没在工作（拔了、供电不足、崩了） */
@@ -85,6 +89,20 @@ object FrameHub {
     var latest: Frame? = null
         private set
 
+    /** Developer mode only. Attaching a recorder does not request any images. */
+    @Volatile internal var recorder: GuideFrameRecorder? = null
+
+    // A stream can change without resetting latest. Never keep a camera handle or UVC buffers here.
+    @Volatile private var captureSource: Any? = null
+
+    internal fun canCapture(target: GuideFrameRecorder): Boolean =
+        recorder === target && captureSource != null && !remoteStopped && isCameraFresh()
+
+    private fun invalidateCaptureSource() {
+        captureSource = null
+        recorder?.cancel()
+    }
+
     @Volatile
     var consumerActive: Boolean = false
 
@@ -123,6 +141,7 @@ object FrameHub {
         if (remoteStopped) return
         val source = synchronized(uvcLock) {
             remoteStopped = true
+            invalidateCaptureSource()
             uvcEpoch = Any()
             latest = null
             lastFrameAt = 0
@@ -175,7 +194,10 @@ object FrameHub {
     /** 相机源启动采集成功后注册硬停采闸门（演示相机 / 天文 SDK 相机） */
     fun setFrameGate(g: FrameGate) {
         synchronized(uvcLock) {
-            if (frameGate !== g) clearRemoteStop()
+            if (frameGate !== g) {
+                invalidateCaptureSource()
+                clearRemoteStop()
+            }
             postPulse = null
             frameGate = g
         }
@@ -185,6 +207,7 @@ object FrameHub {
     fun clearFrameGate(g: FrameGate) {
         synchronized(uvcLock) {
             if (frameGate === g) {
+                invalidateCaptureSource()
                 clearRemoteStop()
                 frameGate = null
                 postPulse = null
@@ -264,6 +287,7 @@ object FrameHub {
 
     /** 单测用：清掉闸门与暂停状态（不触碰相机源） */
     internal fun resetGateStateForTest() {
+        invalidateCaptureSource()
         clearRemoteStop()
         frameGate = null
         postPulse = null
@@ -343,6 +367,7 @@ object FrameHub {
         data: ByteArray, width: Int, height: Int, lsbScale: Double = 256.0,
         wide: ShortArray? = null, wideBits: Int = 0,
         darkSource: String = "",
+        sourceWide: ShortArray? = null,
         active: () -> Boolean = { true },
     ) {
         if (width <= 0 || height <= 0 || !active()) return
@@ -355,19 +380,23 @@ object FrameHub {
         lastPushMs = now
         val arrivedNs = System.nanoTime()
         val raw = Frame(data, width, height, now, 0L, lsbScale, wide = wide, wideBits = wideBits,
-            darkSource = darkSource)
+            darkSource = darkSource, sourceWide = sourceWide)
         val processed = if (collectingDark) raw else framePreprocess?.invoke(raw) ?: raw
         // 相机可能复用亮度缓冲。已扣暗场的亮度平面由预处理独占，无需再次拷贝。
         val pixels = if (processed.data === data) data.copyOf() else processed.data
-        synchronized(uvcLock) {
+        val source = if (processed.sourceLuma === data) data.copyOf(width * height) else processed.sourceLuma
+        val request = recorder?.activeRequest
+        val published = synchronized(uvcLock) {
             if (epoch !== uvcEpoch || gate !== frameGate || !active()) return
             if (publishPaused || postPulse?.ready(arrivedNs, exposure) == false) {
-                if (exposure > 0L) onPreviewOnly?.invoke(processed.copy(data = pixels, seq = seq))
+                if (exposure > 0L) onPreviewOnly?.invoke(processed.copy(data = pixels, sourceLuma = source, seq = seq))
                 return
             }
             postPulse = null
-            publish(processed.copy(data = pixels, seq = ++seq))
+            publish(processed.copy(data = pixels, sourceLuma = source, seq = ++seq))
         }
+        // Copy outside the publication lock but before the producer can reuse its buffers.
+        request?.capture(raw, processed, published.seq)
     }
 
     private val uvcWorker = Executors.newSingleThreadExecutor { task ->
@@ -378,6 +407,12 @@ object FrameHub {
     internal class UvcInput(private val worker: Executor = uvcWorker, private val darkSource: String = "") {
         private val average = UvcAverage()
         private val busy = AtomicBoolean()
+        private val streamId = Any()
+
+        /** A delayed close from the previous device must not cancel the replacement's request. */
+        fun detach() = synchronized(uvcLock) {
+            if (captureSource === streamId) invalidateCaptureSource()
+        }
 
         fun push(data: ByteArray, width: Int, height: Int, active: () -> Boolean) {
             val now = System.currentTimeMillis()
@@ -395,15 +430,16 @@ object FrameHub {
                     if (epoch !== uvcEpoch || !active()) return@execute
                     val frame = Frame(sample.luma, width, height, now, 0L, uvcSamples = sample.frames,
                         darkSource = darkSource)
-                    val pixels = if (raw) sample.luma else {
-                        val dark = framePreprocess?.invoke(frame)?.data ?: sample.luma
-                        UvcSpatialFilter.apply(dark, width, height, options)
-                    }
-                    synchronized(uvcLock) {
+                    val corrected = if (raw) frame else framePreprocess?.invoke(frame) ?: frame
+                    val pixels = if (raw) sample.luma else UvcSpatialFilter.apply(corrected.data, width, height, options)
+                    val request = recorder?.activeRequest
+                    val published = synchronized(uvcLock) {
                         // 脉冲、切流或拍暗场可能发生在滤波过程中，不能把旧图交给下一次测量。
                         if (epoch !== uvcEpoch || publishPaused || !active()) return@execute
-                        publish(frame.copy(data = pixels, seq = ++seq))
+                        publish(corrected.copy(data = pixels, seq = ++seq,
+                            sourceLuma = if (!raw && options.median) sample.luma else corrected.sourceLuma), streamId)
                     }
+                    request?.capture(frame, published, published.seq)
                 } finally {
                     busy.set(false)
                 }
@@ -430,10 +466,13 @@ object FrameHub {
         arriveLastMs = now
     }
 
-    private fun publish(f: Frame) {
+    private fun publish(f: Frame, source: Any = f.darkSource): Frame {
+        if (captureSource != source) invalidateCaptureSource()
         latest = f
         lastFrameAt = f.timestampMs
+        captureSource = source
         onNewFrame?.invoke(f)
+        return f
     }
 
     fun isCameraFresh(): Boolean = System.currentTimeMillis() - lastFrameAt < staleMs()
@@ -448,6 +487,7 @@ object FrameHub {
 
     fun reset() {
         synchronized(uvcLock) {
+            invalidateCaptureSource()
             clearRemoteStop()
             uvcEpoch = Any()
             postPulse = null

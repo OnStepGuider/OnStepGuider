@@ -145,6 +145,11 @@ internal fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallback
 
         val gap = Arrangement.spacedBy(layout.gap)
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), gap) {
+            state.developer?.takeIf { it.enabled }?.let { dev ->
+                ToolShortcut("开发者工具", Icons.Rounded.Terminal,
+                    if (dev.recording) "● 正在记录" else "设备、选星与诊断包",
+                    Modifier.fillMaxWidth().heightIn(min = layout.footerHeight), true) { openTool(dev::open) }
+            }
             if (layout.stacked) Groups(Modifier.fillMaxWidth())
             else Row(Modifier.fillMaxWidth(), gap) { Groups(Modifier.weight(1f)) }
             if (layout.stackShortcuts) Shortcuts(Modifier.fillMaxWidth())

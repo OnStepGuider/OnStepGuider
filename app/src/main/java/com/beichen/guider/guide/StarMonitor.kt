@@ -28,6 +28,7 @@ data class StarMonitor(
     val rows: List<StarRow>,
     /** 主星是否接近饱和（PHD2 状态栏会在 SNR 左边用红字标 Saturated） */
     val primarySaturated: Boolean = false,
+    val primaryPeak: StarPeak? = null,
 ) {
     /** 「3/9」这样的用星数（PHD2 GetStarCount 的格式，guider_multistar.cpp:706-711） */
     val countText: String get() = "$starsUsed/$starsTotal"

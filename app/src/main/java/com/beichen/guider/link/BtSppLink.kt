@@ -1,6 +1,7 @@
 package com.beichen.guider.link
 
 import android.annotation.SuppressLint
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothSocket
 import java.io.InputStream
@@ -36,7 +37,7 @@ class BtSppLink(
     private var running = false
 
     @SuppressLint("MissingPermission")
-    override fun open() {
+    override fun open() = ConnectionDiagnostics.opening(this) {
         val adapter = BluetoothAdapter.getDefaultAdapter()
             ?: throw IllegalIOException("本机没有蓝牙适配器")
         if (!adapter.isEnabled) throw IllegalIOException("蓝牙未开启")

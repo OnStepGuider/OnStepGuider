@@ -108,6 +108,7 @@ object Msg {
     /** _("failed to find a suitable guide star") */
     val AUTOSELECT_FAILED = "自动选星失败：画面里没有满足条件的星（PHD2: failed to find a suitable guide star）"
     val AUTOSEL_NO_STAR = "自动选星失败：这一帧一颗星都没检出，先查曝光/对焦/增益"
+    val AUTOSEL_SATURATED = "自动选星失败，候选星均已饱和，请缩短曝光或降低增益后重试"
     fun autoselNearEdge(n: Int) =
         "自动选星失败：%d 颗星全在边缘（离边小于校准位移余量），把星场挪到画面中间".format(n)
     fun autoselLowSnr(n: Int, min: Double) =

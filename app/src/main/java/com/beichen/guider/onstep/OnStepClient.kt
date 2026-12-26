@@ -1,6 +1,9 @@
 package com.beichen.guider.onstep
 
 import com.beichen.guider.link.OnStepLink
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.IoResult
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.MountState
 import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -103,16 +106,22 @@ class OnStepClient {
     val linkName: String
         get() = if (demoMode) "模拟赤道仪" else (link?.displayName ?: "未连接")
 
+    internal val diagnosticTransport: String
+        get() = if (demoMode) "DEMO" else ConnectionDiagnostics.transport(link)
+
     fun attach(newLink: OnStepLink) {
         detach()
         synchronized(rx) { rx.setLength(0) }
         synchronized(orphan) { orphan.clear() }
         pending = null
         link = newLink
+        val attachedAt = System.nanoTime()
+        ConnectionDiagnostics.mountLink(newLink, MountState.ATTACH)
         newLink.callback = object : OnStepLink.Callback {
             override fun onData(data: ByteArray) = handleBytes(data)
             override fun onState(connected: Boolean, message: String?) {
                 this@OnStepClient.connected = connected
+                ConnectionDiagnostics.mountLink(newLink, if (connected) MountState.CONNECTED else MountState.DISCONNECTED, attachedAt)
                 onConnectionChanged?.invoke(connected, message)
             }
         }
@@ -123,6 +132,7 @@ class OnStepClient {
         val l = link
         link = null
         connected = false
+        if (l != null) ConnectionDiagnostics.mountLink(l, MountState.DETACH)
         try {
             l?.callback = null
             l?.close()
@@ -199,11 +209,16 @@ class OnStepClient {
                 txCount++
                 rxCount++
                 lastRttMs = 0
+                ConnectionDiagnostics.mountIo(this, null, command, IoResult.REPLY, simulated = true)
+                if (command == OnStepCmd.STATUS) ConnectionDiagnostics.mountStatus(true) { OnStepCmd.parseStatus(simulated) }
                 onIo?.invoke("→ $command\n← $simulated    （模拟赤道仪，0ms）")
                 return@withLock simulated
             }
         }
-        val l = link ?: throw IOException("未连接赤道仪")
+        val l = link ?: run {
+            ConnectionDiagnostics.mountIo(this, null, command, IoResult.OFFLINE)
+            throw IOException("未连接赤道仪")
+        }
         // 丢弃上一条命令的迟到回包与半截字符，防止本条命令读到别人的答案
         synchronized(rx) { rx.setLength(0) }
         synchronized(orphan) { orphan.clear() }
@@ -214,6 +229,7 @@ class OnStepClient {
         val t0 = SystemClock.elapsedRealtime()
         txCount++
         onIo?.invoke("→ $command")
+        var timedOut = false
         try {
             // 关键：socket 写入必须离开主线程，否则 Android 会抛 NetworkOnMainThreadException，
             // 表现为「链路已建立但赤道仪没有应答」——命令其实一条都没发出去。
@@ -223,6 +239,7 @@ class OnStepClient {
             val r = withTimeoutOrNull(timeoutMs) { d.await() }
             if (r == null) {
                 timeoutCount++
+                timedOut = true
                 // 超时时把半截回包清空：尤其是裸 "1"，留着会粘到下一条 :GR 前面
                 synchronized(rx) { rx.setLength(0) }
                 onIo?.invoke("✖ $command    ${timeoutMs}ms 内没有回包（已写出，但没有收到赤道仪的应答）")
@@ -232,8 +249,18 @@ class OnStepClient {
             val rtt = SystemClock.elapsedRealtime() - t0
             rxCount++
             lastRttMs = rtt
+            ConnectionDiagnostics.mountIo(this, l, command, IoResult.REPLY, rtt, timeoutMs)
+            if (command == OnStepCmd.STATUS) ConnectionDiagnostics.mountStatus(false) { OnStepCmd.parseStatus(r) }
             onIo?.invoke("← $r    （往返 ${rtt}ms）")
             r
+        } catch (e: Exception) {
+            val result = when {
+                timedOut -> IoResult.TIMEOUT
+                e is kotlinx.coroutines.CancellationException -> IoResult.CANCELLED
+                else -> IoResult.FAILED
+            }
+            ConnectionDiagnostics.mountIo(this, l, command, result, SystemClock.elapsedRealtime() - t0, timeoutMs, e)
+            throw e
         } finally {
             pending = null
         }
@@ -249,11 +276,13 @@ class OnStepClient {
             com.beichen.guider.demo.DemoHarness.handle(command)
             onLog?.invoke("→ $command（模拟）")
             txCount++
+            ConnectionDiagnostics.mountIo(this, null, command, IoResult.WRITTEN, simulated = true)
             onIo?.invoke("→ $command    （模拟赤道仪，这类命令本来就不回应答）")
             return true
         }
         val l = link
         if (l == null) {
+            ConnectionDiagnostics.mountIo(this, null, command, IoResult.OFFLINE)
             onLog?.invoke("! 未连接赤道仪，忽略 $command")
             onIo?.invoke("✖ $command    未连接，没发出去")
             return false
@@ -262,13 +291,17 @@ class OnStepClient {
             onLog?.invoke("→ $command")
             txCount++
             onIo?.invoke("→ $command    （不期待应答，只看有没有写成功）")
+            val t0 = System.nanoTime()
             try {
                 withContext(Dispatchers.IO) {
                     l.write((command + "#").toByteArray(Charsets.US_ASCII))
                 }
                 onIo?.invoke("✔ $command    已写出到链路（这类命令固件不回应答）")
+                ConnectionDiagnostics.mountIo(this, l, command, IoResult.WRITTEN, (System.nanoTime() - t0) / 1_000_000)
                 true
             } catch (e: Exception) {
+                val result = if (e is kotlinx.coroutines.CancellationException) IoResult.CANCELLED else IoResult.FAILED
+                ConnectionDiagnostics.mountIo(this, l, command, result, (System.nanoTime() - t0) / 1_000_000, error = e)
                 onLog?.invoke("! ${e.message}")
                 onIo?.invoke("✖ $command 写失败：${e.message}")
                 false

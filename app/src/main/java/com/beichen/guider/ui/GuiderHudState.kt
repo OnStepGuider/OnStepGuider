@@ -3,13 +3,13 @@ package com.beichen.guider.ui
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** 横屏顶栏扣掉安全边距后的宽度，单位 dp。保留工具、设置、夜视与停止键。 */
+/** 横屏顶栏扣掉安全边距后的宽度，单位 dp。保留工具、夜视与停止键。 */
 internal data class ConsoleBarLayout(val compact: Boolean, val linkWidth: Int, val trackWidth: Int)
 
 internal fun consoleBarLayout(width: Int, scale: Float): ConsoleBarLayout {
     if (width >= 540 + 120 * scale) return ConsoleBarLayout(false, 120, 112)
-    // 126 工具区 + 70 停止 + 29 锁 + 14 间距。四个标签尽量各留 32dp。
-    val statusSpace = width - 239 - 128
+    // 85 工具区 + 70 停止 + 29 锁 + 14 间距 + 16 导星菜单。四个标签尽量各留 32dp。
+    val statusSpace = width - 214 - 128
     val link = (statusSpace / 2).coerceIn(58, 92)
     return ConsoleBarLayout(true, link, (statusSpace - link).coerceIn(55, 92))
 }

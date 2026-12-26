@@ -17,6 +17,11 @@ internal fun Exposure.previewImage() =
     }
 
 private const val USAGE = """OnStepGuider Simulator (Java 17)
+  replay ZIP [--raw] [--bin 1..4] [--snr N] [--min-hfd N] [--max-hfd N]
+             [--saturation 0|2..100] [--preferred 1..99] [--flat-top|--no-flat-top]
+                           offline guide star detection only, processed frames by default
+                           uses captured settings unless explicitly overridden
+                           --raw: pre-dark, pre-filter luminance after UVC averaging, not Bayer
   --gui                    interactive observatory
   --preset M45|M31|M42|M13 set target and UTC
   --config FILE            read scenario.properties
@@ -75,6 +80,7 @@ fun main(args: Array<String>) {
     var folder = File("sim-${System.currentTimeMillis()}")
     var images = "last"
     try {
+        if (args.firstOrNull() == "replay") return replayGuideFrames(args.drop(1), System.out)
         val rest = args.iterator()
         while (rest.hasNext()) {
             val key = rest.next()

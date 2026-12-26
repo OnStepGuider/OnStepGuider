@@ -15,8 +15,10 @@ kotlin {
             "com/beichen/guider/polar/NinaAstro.kt",
             "com/beichen/guider/polar/NinaPolarMath.kt",
             "com/beichen/guider/guide/StarDetector.kt",
+            "com/beichen/guider/guide/StarSaturation.kt",
             "com/beichen/guider/guide/PHD2Algorithms.kt",
             "com/beichen/guider/camera/FrameHub.kt",
+            "com/beichen/guider/camera/GuideFrameRecorder.kt",
             "com/beichen/guider/camera/FrameGate.kt",
             "com/beichen/guider/camera/UvcDenoise.kt",
         )

@@ -1,6 +1,7 @@
 package com.beichen.guider.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -40,7 +41,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun AppUpdateSheet(updates: AppUpdates) {
+internal fun AppUpdateSheet(updates: AppUpdates, developer: DeveloperTools?) {
     val c = Beichen.colors
     BackHandler(updates.visible, updates::close)
     BeichenSideSheet(
@@ -62,7 +63,8 @@ internal fun AppUpdateSheet(updates: AppUpdates) {
             }
             var showInstalled by remember(updates.channel, next?.key) { mutableStateOf(false) }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("当前 V${updates.local.name}  ·  版本代码 ${updates.local.code}", Modifier.weight(1f),
+                Text("当前 V${updates.local.name}  ·  版本代码 ${updates.local.code}",
+                    Modifier.weight(1f).clickable { developer?.tapVersion() },
                     color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 if (next == null && installedNotes.isNotEmpty()) {
                     BeichenButton(if (showInstalled) "收起说明" else "本版更新",

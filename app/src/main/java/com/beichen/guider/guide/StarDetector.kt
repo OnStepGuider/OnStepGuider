@@ -28,6 +28,8 @@ data class Star(
     val sourcePeak: StarPeak? = null,
     /** 仅由平顶判据触发饱和。峰值已越限的星优先归入阈值饱和。 */
     val flatTopSaturation: Boolean = false,
+    /** 原始采样连片达到满量程，与可调的饱和上限无关。 */
+    val clippedCore: Boolean = false,
 ) {
     /** 给界面用的一行字，例如 `SNR 32 HFD 2.3 Mass 380` */
     fun brief(): String = "SNR %.1f  HFD %.1f  Mass %.0f%s".format(
@@ -36,7 +38,7 @@ data class Star(
 }
 
 /**
- * 星点检测 + 亚像素质心 + HFD，**逐步照抄 PHD2 `src/star.cpp` 的 Star::Find**。
+ * 星点检测 + 亚像素质心 + HFD。常规测量参考 PHD2 `src/star.cpp` 的 `Star::Find`。
  *
  * 和之前那版（全局直方图阈值 + 7×7 平方加权质心）的区别，正是这次要修的地方：
  *
@@ -48,9 +50,9 @@ data class Star(
  * | 质心窗口 | 7×7 方窗 | **半径 7 的圆**（:320-357） | 同 PHD2 |
  * | 权重 | (像素-bg)²（平方加权，会被星晕拉偏） | (像素-mean_bg) **一次方**，且只算 ≥ 阈值 的像素（:348-352） | 同 PHD2 |
  * | 质心公式 | Σw·x/Σw 直接出绝对坐标 | 相对峰值算偏移，再加回峰值：`newX = peak_x + Σdx·d / Σd`（:350-351,393-394） | 同 PHD2 |
- * | SNR | 峰值/全局σ | `mass/√(mass/gain + σ²·n·(1+1/n))`，gain=0.5、mass/σ² 先折算回 16 位原始 ADU（:365-366） | 同 PHD2，数值可直接对照 |
+ * | SNR | 峰值/全局σ | `mass/√(mass/gain + σ²·n·(1+1/n))`，gain=0.5（:365-366） | 同公式，App 统一按 16 位计量 |
  * | 假星 | 无 | 平滑峰值 ≤ 阈值却 SNR 达标 → 判假（:372-377） | 同 PHD2 |
- * | 饱和 | 峰值 ≥250 | 8 位「top3 贴平」判据 `(max3[0]-max3[2])*191 < max3[0]`（:435-441） | 同 PHD2 |
+ * | 饱和 | 峰值 ≥250 | 最大 ADU 或顶部三个采样贴平（:412-446） | 上限和可选平顶判定只标记饱和，另处理大面积削顶 |
  *
  * 平方加权的问题：星点有 4 个像素级的亮核时，(v-bg)² 会把最亮的一两个像素放大成几十倍权重，
  * 质心被死死钉在那两个像素上，定位只能到 0.3px 级且随噪声跳；PHD2 的一次方权重 + 圆形光圈
@@ -648,18 +650,13 @@ class StarDetector {
         return peak
     }
 
-    /**
-     * 饱和亮星测量：核心被削平成饱和平台后，
-     *  1. 从峰值像素 4 邻域 BFS 找出整块饱和平台（限 [BLOB_MAX_PX] 像素、[BLOB_MAX_R] 半径），取其几何中心；
-     *  2. 背景环挪到平台外面；环仍被星晕/过曝污染时用整帧背景 [globalBg]/[globalSigma] 兜底；
-     *  3. 光圈放大到盖住平台（半径最大 40px），以平台中心做一次方加权质心 / HFD / SNR；
-     *  4. 结果一律标 saturated = true（峰值即 255 左右的饱和平台）。
-     */
-    private fun findSaturatedStar(
+    private data class Plateau(val x: Int, val y: Int, val radius: Double)
+
+    /** 平台只定位测量窗口。所有星点共用 findStar 的背景、质心、HFD 和 SNR 算法。 */
+    private fun findPlateau(
         frame: FrameHub.Frame, luma: IntArray, w: Int, h: Int, peakX: Int, peakY: Int,
-        lsbScale: Double, binPx: Int, geoScale: Double,
-        globalBg: Double, globalSigma: Double, globalNbg: Double, satLevel: Int,
-    ): Star? {
+        binPx: Int, fullScale: Int,
+    ): Plateau? {
         val total = w * h
         if (peakX < 0 || peakY < 0 || peakX >= w || peakY >= h) return null
         if (blobMark.size < total) blobMark = IntArray(total)
@@ -676,13 +673,11 @@ class StarDetector {
         var sumX = 0L
         var sumY = 0L
         var cnt = 0
-        var sourceMax = 0
         val maxR2 = BLOB_MAX_R * BLOB_MAX_R
         while (head < tail) {
             val idx = queue[head++]
             val x = idx % w
             val y = idx / w
-            sourceMax = maxOf(sourceMax, frame.sourceValue(luma[idx], x, y, binPx))
             sumX += x
             sumY += y
             cnt++
@@ -693,7 +688,7 @@ class StarDetector {
                 if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue
                 val nidx = ny * w + nx
                 if (mark[nidx] == stamp) continue
-                if (frame.sourceValue(luma[nidx], nx, ny, binPx) < satLevel) continue
+                if (frame.sourceValue(luma[nidx], nx, ny, binPx) < fullScale) continue
                 val ddx = nx - peakX
                 val ddy = ny - peakY
                 if (ddx * ddx + ddy * ddy > maxR2) continue
@@ -702,7 +697,8 @@ class StarDetector {
                 else break
             }
         }
-        if (cnt <= 0) return null
+        // 小于 3×3 平滑核面积的削顶仍有可用的峰形，保留常规背景环和质心窗口。
+        if (cnt < 3 * 3) return null
         val bx = sumX.toDouble() / cnt
         val by = sumY.toDouble() / cnt
         var blobR2 = 0.0
@@ -713,82 +709,28 @@ class StarDetector {
             val r2 = dx * dx + dy * dy
             if (r2 > blobR2) blobR2 = r2
         }
-        val blobR = sqrt(blobR2)
+        val radius = sqrt(blobR2)
 
-        // ---- 2) 背景：环取在平台外面；环被污染就用整帧背景兜底 ----
-        val geo = geoScale.coerceAtLeast(1.0)
-        val bgIn = blobR + 1.5 * geo
-        val bgOut = (bgIn + 5.0 * geo).coerceAtMost(120.0)
-        val ring = ringBackground(luma, w, h, bx.toInt(), by.toInt(), bgIn, bgOut)
-        val bgMean: Double
-        val bgSigma: Double
-        val bgNbg: Double
-        val ringLimit = satLevel - (if (frame.widePixels != null) 1000.0 else 5.0)
-        if (ring != null && ring.mean < ringLimit && ring.n > 0) {
-            bgMean = ring.mean
-            bgSigma = ring.sigma.coerceAtLeast(1.0)
-            bgNbg = ring.n.toDouble()
-        } else if (globalBg >= 0.0) {
-            bgMean = globalBg
-            bgSigma = globalSigma.coerceAtLeast(1.0)
-            bgNbg = globalNbg
-        } else {
-            return null
-        }
-        // PHD2 star.cpp:316：thresh = (unsigned short)(mean_bg + 3.0 * sigma_bg + 0.5)
-        val threshold = (bgMean + 3.0 * bgSigma + 0.5).toInt().coerceAtMost(65535)
-
-        // ---- 3) 以平台中心放大光圈，一次方加权求质心 / HFD ----
-        val apR = maxOf(APERTURE * geoScale, blobR + 3.0 * geo).coerceIn(4.0, 40.0)
-        val apR2 = apR * apR
-        val apI = ceil(apR).toInt()
-        val cxI = bx.roundToInt()
-        val cyI = by.roundToInt()
-        val ax0 = max(0, cxI - apI)
-        val ax1 = minOf(w - 1, cxI + apI)
-        val ay0 = max(0, cyI - apI)
-        val ay1 = minOf(h - 1, cyI + apI)
-        var cx = 0.0
-        var cy = 0.0
-        var mass = 0.0
-        var count = 0
-        var mx = 0
-        val radii = ArrayList<R2M>(256)
-        for (y in ay0..ay1) {
-            val row = y * w
-            val dy = y - by
-            val dy2 = dy * dy
-            if (dy2 > apR2) continue
-            for (x in ax0..ax1) {
-                val dx = x - bx
-                if (dx * dx + dy2 > apR2) continue
-                val raw = luma[row + x]
-                if (raw > mx) mx = raw
-                if (raw < threshold) continue
-                val d = raw - bgMean
-                cx += dx * d
-                cy += dy * d
-                mass += d
-                count++
-                radii.add(R2M(x.toDouble(), y.toDouble(), d))
+        // 3×3 平滑核落入平台后会有多个并列峰。比较平台中心相邻两个整数窗口的亮度总和，
+        // 重叠部分抵消，只需比较星翼上两条相对的边。与常规星一样，光圈和背景环共用整数中心。
+        val left = bx.toInt()
+        val top = by.toInt()
+        val r = ceil(radius).toInt() + 1
+        var x = bx.roundToInt()
+        var y = by.roundToInt()
+        if (left >= r && top >= r && left + r + 1 < w && top + r + 1 < h) {
+            var horizontal = 0L
+            var vertical = 0L
+            for (i in -r..r + 1) {
+                val row = (top + i) * w
+                val col = left + i
+                horizontal += luma[row + left + r + 1] - luma[row + left - r]
+                vertical += luma[(top + r + 1) * w + col] - luma[(top - r) * w + col]
             }
+            if (horizontal != 0L) x = if (horizontal > 0) left + 1 else left
+            if (vertical != 0L) y = if (vertical > 0) top + 1 else top
         }
-        if (count <= 0 || mass <= 0.0) return null
-        val px = bx + cx / mass
-        val py = by + cy / mass
-        if (px < 0.0 || py < 0.0 || px > w - 1 || py > h - 1) return null
-
-        val hfd = 2.0 * hfr(radii, px, py, mass) * binPx
-        val gain = 0.5
-        val s = if (lsbScale > 0.0) lsbScale else 1.0
-        val massRaw = mass * s * binPx * binPx
-        val sigma2Raw = bgSigma * bgSigma * s * s
-        // PHD2 star.cpp:365：分母是 sigma2_bg * n * (1 + 1/nbg)，nbg 是背景环像素数（不是 n）
-        val nbg = bgNbg.coerceAtLeast(1.0)
-        val snrDen = massRaw / gain + sigma2Raw * count.toDouble() * (1.0 + 1.0 / nbg)
-        val snr = if (snrDen > 0) massRaw / sqrt(snrDen) else 0.0
-        return Star(px, py, snr, mx, hfd = hfd, mass = massRaw, saturated = true,
-            sourcePeak = frame.starPeak(sourceMax))
+        return Plateau(x, y, radius)
     }
 
     private fun nextBlobStamp(): Int {
@@ -800,41 +742,42 @@ class StarDetector {
         return blobStamp
     }
 
-    /**
-     * 单颗星的完整测量，逐行照 PHD2 `Star::Find`（star.cpp:126-477）：
-     * 峰值已在外面找到，这里做「环形背景 → 局部阈值 → 圆光圈一次方加权质心 → SNR/HFD/饱和」。
-     *
-     * 饱和亮星走 [findSaturatedStar]：它的核心可能被 8 位输出削平成一片 255，
-     * 原来的环形背景会被平台占满（mean=255、σ=0 → mass=0 → 返回 null），
-     * 表现为「画面里明明有很亮的星，自动选星选不到、手动点它提示几乎只有背景噪声」。
-     *
-     * @param globalBg/globalSigma 整帧背景与噪声（detectCore / measureAt 提供），
-     *   只在饱和星的局部背景环不可用时兜底；< 0 表示没有兜底值。
-     */
+    /** 环形背景 → 局部阈值 → 圆光圈一次方加权质心 → SNR/HFD → 饱和标记。 */
     private fun findStar(
-        frame: FrameHub.Frame, luma: IntArray, w: Int, h: Int, peakX: Int, peakY: Int,
+        frame: FrameHub.Frame, luma: IntArray, w: Int, h: Int, seedX: Int, seedY: Int,
         lsbScale: Double = 256.0, binPx: Int = 1, geoScale: Double = 1.0,
         globalBg: Double = -1.0, globalSigma: Double = 1.0,
         globalNbg: Double = 100.0,
     ): Star? {
-        if (peakX < 0 || peakY < 0 || peakX >= w || peakY >= h) return null
+        if (seedX < 0 || seedY < 0 || seedX >= w || seedY >= h) return null
         val wide = frame.widePixels != null
-        val satLevel = saturation.threshold(frame)
-        var sourceMax = frame.sourceValue(luma[peakY * w + peakX], peakX, peakY, binPx)
-        if (sourceMax >= satLevel) {
-            findSaturatedStar(frame, luma, w, h, peakX, peakY, lsbScale, binPx, geoScale,
-                globalBg, globalSigma, globalNbg, satLevel)?.let { return it }
-            // 饱和测量也失败（例如平台贴边/整片过曝）时继续下面的常规路径，尽量给出结果
-        }
+        val fullScale = frame.sourceFullScale
+        var sourceMax = frame.sourceValue(luma[seedY * w + seedX], seedX, seedY, binPx)
+        val plateau = if (sourceMax >= fullScale) {
+            findPlateau(frame, luma, w, h, seedX, seedY, binPx, fullScale)
+        } else null
+        val peakX = plateau?.x ?: seedX
+        val peakY = plateau?.y ?: seedY
 
-        // 光圈半径 A=7、背景环 7–12 都是 PHD2 在它默认采样尺度上的值，按分辨率比例缩放
-        val aperture = (APERTURE * geoScale).coerceIn(4.0, 40.0)
+        // 大平台只向外扩展窗口。缩小背景环会把星翼当成天光，引起 Mass 和质心跳变。
+        var aperture = (APERTURE * geoScale).coerceIn(4.0, 40.0)
+        var bgIn = BG_INNER * geoScale
+        var bgOut = (BG_OUTER * geoScale).coerceIn(bgIn + 2.0, 90.0)
+        if (plateau != null) {
+            val geo = geoScale.coerceAtLeast(1.0)
+            aperture = maxOf(aperture, plateau.radius + 3 * geo).coerceAtMost(40.0)
+            bgIn = maxOf(bgIn, plateau.radius + 1.5 * geo)
+            bgOut = maxOf(bgOut, bgIn + 5 * geo).coerceAtMost(120.0)
+        }
         val aperture2 = aperture * aperture
 
-        // ---- 环形背景：star.cpp:248-297（最多 9 轮，第一轮之后剔除 ±2σ 离群点）----
-        val bgIn = BG_INNER * geoScale
-        val bgOut = (BG_OUTER * geoScale).coerceIn(bgIn + 2.0, 90.0)
-        val ring = ringBackground(luma, w, h, peakX, peakY, bgIn, bgOut) ?: return null
+        // 平台触边或环内也过曝时回退至整帧背景。常规测量仍要求局部背景有效。
+        val local = ringBackground(luma, w, h, peakX, peakY, bgIn, bgOut)
+        val ring = if (plateau != null && (local == null || local.mean >= fullScale - (if (wide) 1000 else 5))) {
+            if (globalBg < 0.0) return null
+            val sigma = globalSigma.coerceAtLeast(1.0)
+            RingBg(globalBg, sigma * sigma, sigma, globalNbg.toInt())
+        } else local ?: return null
         val meanBg = ring.mean
         val sigmaBg = ring.sigma
         val sigma2Bg = ring.sigma2
@@ -883,10 +826,7 @@ class StarDetector {
         if (count <= 0 || mass <= 0.0) return null
 
         // star.cpp:365-366：SNR = mass / sqrt(mass/gain + σ²·n·(1+1/n))，gain = 0.5 e-/原始ADU
-        // PHD2 全程在 16 位原始 ADU 域算，而 UVC 给我们的是 8 位（1 个 LSB = 256 个原始 ADU）。
-        // 直接在 8 位域套 gain=0.5，散粒噪声项 mass/gain 会被放大 256 倍，SNR 只有 PHD2 的约 1/16；
-        // 连 Min SNR=6 这个 PHD2 默认值也会变成另一个意思。所以先把 mass、σ² 折算回原始 ADU 域，
-        // 报出去的 mass 也统一用原始 ADU，和 PHD2 日志里的 Mass 同量纲、可直接对照。
+        // App 统一按 16 位数值域计算。PHD2 驱动若保留 RAW8 原值，Mass 和 SNR 不能直接横比。
         val gain = 0.5
         val s = if (lsbScale > 0.0) lsbScale else 1.0
         // 合并格的平均值代表 bin×bin 个原像素的平均，总光量要乘回 bin² 才是原帧口径
@@ -917,13 +857,16 @@ class StarDetector {
         } else {
             d3 * 65535L < 32L * mx.toLong()
         }
-        val saturated = sourceMax >= satLevel || mx >= satLevel || (saturation.detectFlatTop && flatTop)
-
-        // mass 折算成原始 ADU（×256），和 PHD2 日志里的 Mass 同量纲；minMass=10 也就恢复成
-        // star.cpp:379 的原意（10 个原始 ADU，而不是 10 个 8 位 LSB = 2560 原始 ADU）
+        // 用户上限只决定饱和标记，不改变参与背景估计和质心计算的像素。
+        val satLevel = saturation.threshold(frame)
+        // 补偿背景可能把校正后的亮度抬过上限。保留原始采样时，只用实测峰值判断越限。
+        val hasSource = if (wide) frame.sourceWide != null else frame.sourceLuma != null
+        val overLimit = sourceMax >= satLevel || (!hasSource && mx >= satLevel)
+        val saturated = overLimit || (saturation.detectFlatTop && flatTop)
         return Star(px, py, snr, max3[0], hfd = hfd, mass = massRaw, saturated = saturated,
             sourcePeak = frame.starPeak(sourceMax),
-            flatTopSaturation = saturated && sourceMax < satLevel && mx < satLevel)
+            flatTopSaturation = saturated && !overLimit,
+            clippedCore = plateau != null)
     }
 
     /**

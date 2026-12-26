@@ -2499,7 +2499,8 @@ class PtpCameraLink(private val ctx: Context) {
 
     // PTP 的 association=0 查询所有目录（包括 DCIM），-1 只列根目录。
     // 查询失败与有效的空卡要分开，否则重试成功时会误取卡内旧片。
-    private fun captureHandles(): List<Int>? {
+    @Synchronized
+    internal fun captureHandles(): List<Int>? {
         queryObjectHandles(-1, association = 0)?.let { return it }
         val ids = storageIds()
         if (ids.isEmpty()) return null

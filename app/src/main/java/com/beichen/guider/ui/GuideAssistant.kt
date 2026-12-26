@@ -38,6 +38,7 @@ internal class AssistantUiState {
     var stage by mutableStateOf("")
     var live by mutableStateOf<AssistantReport?>(null)
     var output by mutableStateOf(false)
+    var hasDecCalibration by mutableStateOf(false)
     var raMin by mutableStateOf<Double?>(null)
     var decMin by mutableStateOf<Double?>(null)
     var backlash by mutableIntStateOf(0)
@@ -74,7 +75,7 @@ internal fun GuideAssistantBody(status: GuideIntro, ui: AssistantUiState, cb: Ma
     val ready = status.canMeasure || (guiding && status.camera && status.mount)
     val times = listOf(60, 120, 300, 600)
     var selected by remember { mutableIntStateOf(1) }
-    val allowBacklash = status.calibrated && ui.output && selected > 0
+    val allowBacklash = status.calibrated && ui.hasDecCalibration && ui.output && selected > 0
     var backlash by remember(allowBacklash, ui.profile) { mutableStateOf(false) }
     var index by remember(ui.history) { mutableIntStateOf(0) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -108,7 +109,8 @@ internal fun GuideAssistantBody(status: GuideIntro, ui: AssistantUiState, cb: Ma
                             Hint(if (guiding) "主动测量会暂停导星修正，请避开正式拍摄。只想估算极轴误差可使用极轴监测。"
                                 else "优先使用已选星，未选星时自动选星。测量期间不做导星修正。")
                             if (selected == 0) Hint("1 分钟仅供快速检查，不生成可应用建议。", true)
-                            if (!status.calibrated) Hint("尚未校准，仅测画面 X/Y。先完成导星校准可测赤经、赤纬和空程。", true)
+                            if (!status.calibrated || !ui.hasDecCalibration)
+                                Hint("两轴校准未完成，仅测画面 X/Y。开启赤纬导星并完成校准后可测赤经、赤纬和空程。", true)
                         }
                         BeichenSwitchRow("双轴高精度编码器", ui.setup.encoders, cb.onAssistantEncoders,
                             subtitle = "仅在赤经和赤纬轴均有高精度位置反馈时开启。按设备档案保存，只影响助手建议。")
@@ -263,7 +265,8 @@ private fun Advice(r: AssistantReport, status: GuideIntro, ui: AssistantUiState,
             Metric("原报告 DEC 最小移动", "%.2f px".format(r.decMinMove))
         }
         if (r.usable) {
-            val enabled = !status.demo && status.calibrated && r.fingerprint == ui.fingerprint && r.matches(ui.setup) &&
+            val enabled = !status.demo && status.calibrated && ui.hasDecCalibration &&
+                r.fingerprint == ui.fingerprint && r.matches(ui.setup) &&
                 status.state in listOf(GuideState.IDLE, GuideState.ERROR, GuideState.GUIDING)
             if (status.demo) Hint("演示报告仅供查看，不会修改实际导星参数。")
             else if (!enabled) Hint("当前为只读，请核对设备、校准、多星、编码器设置与任务状态。")

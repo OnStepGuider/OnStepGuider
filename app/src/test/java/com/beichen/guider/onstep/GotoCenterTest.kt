@@ -89,6 +89,108 @@ class GotoCenterTest {
     )
 
     @Test
+    fun nearPoleSolveOutsideTrueFifteenDegreesStopsBeforeCorrection() = runBlocking {
+        // ΔRA·cos(88°) 的平面近似得到 14.9025°，两方向在天球上的实际夹角为 15.5877°。
+        for (sign in listOf(1.0, -1.0)) {
+            val rig = Rig(fixedActual = 50.0 to sign * 73.2)
+            val result = engine(rig).run(
+                targetRaDeg = 0.0, targetDecDeg = sign * 88.0,
+                goto = rig::goto, moving = rig::moving, capture = rig::capture,
+            )
+            assertEquals("异常解算不应触发第二次转动，$result", 1, rig.gotoCount)
+            assertTrue(result is GotoCenter.Result.SolveFailed)
+        }
+    }
+
+    @Test
+    fun offsetAcrossEitherPoleUsesTheShortGreatCircleArc() = runBlocking {
+        // 两点同在距极点 1° 的小圆上，赤经差 180°，最短弧穿过极点，恰好 2°。
+        for (dec in listOf(89.0, -89.0)) {
+            val rig = Rig(fixedActual = 180.0 to dec)
+            val result = engine(rig, maxIterations = 1).run(
+                targetRaDeg = 0.0, targetDecDeg = dec,
+                goto = rig::goto, moving = rig::moving, capture = rig::capture,
+            )
+            assertTrue(result is GotoCenter.Result.OffTarget)
+            assertEquals(7200.0, (result as GotoCenter.Result.OffTarget).errorArcsec, 0.001)
+        }
+    }
+
+    @Test
+    fun invalidSolvedCoordinatesNeverReachAnotherGoto() = runBlocking {
+        for (actual in listOf(10.0 to 90.01, 10.0 to -90.01, Double.NaN to 89.0,
+            Double.POSITIVE_INFINITY to 89.0, 10.0 to Double.NaN, 10.0 to Double.NEGATIVE_INFINITY)) {
+            val rig = Rig(fixedActual = actual)
+            val result = engine(rig).run(
+                targetRaDeg = 10.0, targetDecDeg = if (actual.second < 0.0) -89.0 else 89.0,
+                goto = rig::goto, moving = rig::moving, capture = rig::capture,
+            )
+            assertEquals("非法解算值 $actual 不能参与修正", 1, rig.gotoCount)
+            assertTrue("非法解算值 $actual 应报解算失败", result is GotoCenter.Result.SolveFailed)
+        }
+    }
+
+    @Test
+    fun solveLimitDoesNotCountPrecessionAsPointingError() = runBlocking {
+        // 在同一天球方向首次居中，岁差远大于本次人为收紧的 60″ 误配上限。
+        val jnow = Epoch.precess(0.0, 0.0, Epoch.J2000, 2030.0)
+        val rig = Rig(fixedActual = 0.0 to 0.0)
+        val result = engine(rig, maxSolveOffsetArcsec = 60.0).run(
+            targetRaDeg = 0.0, targetDecDeg = 0.0,
+            initialRaDeg = jnow.first * 15.0, initialDecDeg = jnow.second,
+            goto = rig::goto, moving = rig::moving, capture = rig::capture,
+        )
+        assertTrue("同一天球方向不能被误判为超限，$result", result is GotoCenter.Result.Centered)
+        assertEquals(1, rig.gotoCount)
+        assertEquals(jnow.first * 15.0, rig.cmdRa, 1e-9)
+    }
+
+    @Test
+    fun crossPoleCorrectionIsConvertedBackToMountEpoch() = runBlocking {
+        fun jnow(ra: Double, dec: Double): Pair<Double, Double> {
+            val position = Epoch.precess(ra / 15.0, dec, Epoch.J2000, 2030.0)
+            return position.first * 15.0 to position.second
+        }
+        for (sign in listOf(-1.0, 1.0)) {
+            val rig = Rig()
+            val target = jnow(359.95, sign * 88.0)
+            // 解算中心在极点另一侧 2°。沿同一子午圈反向补偿 4°，所得指令距极点应为 6°。
+            val expected = jnow(359.95, sign * 84.0)
+            val result = engine(rig).run(
+                targetRaDeg = 359.95, targetDecDeg = sign * 88.0,
+                initialRaDeg = target.first, initialDecDeg = target.second,
+                goto = rig::goto, moving = rig::moving,
+                capture = { _, _ ->
+                    GotoCenter.Solved.Ok(if (rig.gotoCount == 1) 179.95 else 359.95, sign * 88.0)
+                },
+                toCommandEpoch = ::jnow,
+            )
+            assertTrue(result is GotoCenter.Result.Centered)
+            assertEquals(2, rig.gotoCount)
+            assertEquals(expected.first, rig.cmdRa, 1e-8)
+            assertEquals(expected.second, rig.cmdDec, 1e-8)
+        }
+    }
+
+    @Test
+    fun invalidTargetOrEpochConversionStopsBeforeIssuingBadCoordinates() = runBlocking {
+        val rig = Rig(fixedActual = 9.0 to 20.0)
+        val rejected = engine(rig).run(
+            targetRaDeg = 10.0, targetDecDeg = 91.0,
+            goto = rig::goto, moving = rig::moving, capture = rig::capture,
+        )
+        assertTrue(rejected is GotoCenter.Result.GotoRejected)
+        assertEquals(0, rig.gotoCount)
+        val result = engine(rig).run(
+            targetRaDeg = 10.0, targetDecDeg = 20.0,
+            goto = rig::goto, moving = rig::moving, capture = rig::capture,
+            toCommandEpoch = { _, _ -> Double.NaN to 20.0 },
+        )
+        assertTrue(result is GotoCenter.Result.SolveFailed)
+        assertEquals(1, rig.gotoCount)
+    }
+
+    @Test
     fun alreadyCenteredStopsAfterFirstCapture() = runBlocking {
         val rig = Rig()
         val result = engine(rig).run(
@@ -106,7 +208,7 @@ class GotoCenterTest {
 
     @Test
     fun mountBiasIsCorrectedUntilCentered() = runBlocking {
-        // 实际指向比指令偏东 0.02°(72")、偏北 -0.01°(-36")，首帧误差 ~80.5" → 应修正一次后居中
+        // 假架台按经纬度相加模拟偏差，首帧球面误差约 76.64″。
         val rig = Rig(biasRaDeg = 0.02, biasDecDeg = -0.01)
         val result = engine(rig).run(
             targetRaDeg = 150.0, targetDecDeg = 20.0,
@@ -114,12 +216,13 @@ class GotoCenterTest {
         )
         val c = result as GotoCenter.Result.Centered
         assertEquals(2, c.iterations)
-        assertTrue(c.errorArcsec <= 0.01)
+        // 球面补偿后，坐标加法模型的二阶残差约为 0.0118″。
+        assertEquals(0.011796, c.errorArcsec, 1e-5)
         assertEquals(2, rig.gotoCount)
         assertEquals(2, rig.captureCount)
-        // 第二次指令 = 目标 − 实测偏差：RA 减 0.02°，Dec 加 0.01°
-        assertEquals(150.0 - 0.02, rig.gotos[1].first, 1e-6)
-        assertEquals(20.0 + 0.01, rig.gotos[1].second, 1e-6)
+        // 首次球面修正的独立参考值：目标单位向量 T，实测 S，反射方向为 2(T·S)T − S。
+        assertEquals(149.9799974591, rig.gotos[1].first, 1e-8)
+        assertEquals(20.0099977560, rig.gotos[1].second, 1e-8)
         // 解析起点始终是当前这一次的指令坐标
         assertEquals(rig.gotos, rig.captureApprox)
         // 首帧误差 = hypot(0.02°·cos20°, 0.01°)·3600 ≈ 76.6″
@@ -138,7 +241,7 @@ class GotoCenterTest {
         assertEquals(2, c.iterations)
         assertTrue(c.errorArcsec <= 0.01)
         assertEquals(359.995 - 0.02, rig.gotos[1].first, 1e-6)
-        assertEquals(10.0, rig.gotos[1].second, 1e-6)
+        assertEquals(9.9999988061, rig.gotos[1].second, 1e-8)
     }
 
     @Test
@@ -274,7 +377,7 @@ class GotoCenterTest {
     fun chartJnowTargetConvergesAgainstJ2000CatalogSolve() = runBlocking {
         // 星图目标给 JNOW，解析中心是 J2000：目标先岁差回 J2000 比较，首次指令仍发 JNOW 原坐标。
         // 模拟一台「完美按 JNOW 转动」的赤道仪：实际 J2000 中心 = 把指令坐标岁差回 J2000。
-        val now = Epoch.nowYear()
+        val now = 2026.5
         val targetJ2000RaHours = 5.5881 // M42 附近
         val targetJ2000Dec = -5.3911
         val targetJnow = Epoch.precess(targetJ2000RaHours, targetJ2000Dec, Epoch.J2000, now)

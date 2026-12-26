@@ -363,9 +363,10 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
         val cam = camera ?: return false
         val c = caps ?: return false
         val clamped = c.clampExposureUs(exposureUs)
-        currentExposureUs = clamped
         val rc = cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_EXPOSURE, clamped, 0)
-        return rc == ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS
+        if (rc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) return false
+        currentExposureUs = clamped
+        return true
     }
 
     override fun updateGain(gain: Int): Boolean {

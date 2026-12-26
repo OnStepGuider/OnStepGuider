@@ -39,6 +39,9 @@ private val FrameHub.Frame.sourceBits: Int
 private val FrameHub.Frame.sourceMax: Int get() = (1 shl sourceBits) - 1
 internal val FrameHub.Frame.sourceStep: Int get() = if (widePixels == null) 1 else 1 shl (16 - sourceBits)
 
+/** 采样满量程在检星域中的值。普通 Y8 为 255，RAW8 为 65280，RAW12 为 65520。 */
+internal val FrameHub.Frame.sourceFullScale: Int get() = sourceMax * sourceStep
+
 internal fun FrameHub.Frame.starPeak(value: Int): StarPeak {
     val max = sourceMax
     return StarPeak((value / sourceStep).coerceIn(0, max), max)

@@ -46,6 +46,12 @@ object DarkFrameManager {
         val profile: String = "",
     ) {
         val key = Key(width, height, exposureMs, gain, bin, wideBits, darkSource, profile)
+        // 暗场像素在安装后只读。只计算实际使用的主暗场，列出暗场库时不扫描整库。
+        internal val background by lazy {
+            median(width * height, wideBits != 0) { i ->
+                if (wideBits == 0) data[i].toInt() and 255 else data.unsigned16(2 * i)
+            }
+        }
         fun matches(w: Int, h: Int, expMs: Int, g: Int, binValue: Int) =
             key.matches(Key(w, h, expMs, g, binValue))
     }
@@ -69,8 +75,40 @@ object DarkFrameManager {
     /** 只在实际相机、位深或参数变化时查盘，不用启动时猜的 640×480 去挑一张暗场。 */
     class Library(private val dir: File, private val sessionCache: File = dir) {
         private var selected: Key? = null
+        private var indexed: Key? = null
+        private var levels: List<Int> = emptyList()
         private fun root(key: Key) = if (DarkSource.temporary(key.darkSource)) sessionCache else dir
-        fun store(master: MasterDark) = save(root(master.key), master)
+
+        fun store(master: MasterDark): Boolean {
+            if (!save(root(master.key), master)) return false
+            synchronized(this) {
+                indexed = null
+                if (selected?.matches(master.key) == true) selected = null
+            }
+            return true
+        }
+
+        /** 对应 PHD2 的按曝光选档。只缓存当前相机的档位列表，查档不分配整张暗场。 */
+        @Synchronized
+        fun exposures(key: Key, refresh: Boolean = false): List<Int> {
+            val group = key.copy(exposureMs = 0)
+            if (refresh || group != indexed) {
+                levels = files(root(key)).mapNotNull { file ->
+                    val k = readKey(file) ?: return@mapNotNull null
+                    k.exposureMs.takeIf { k.copy(exposureMs = 0) == group }
+                }.distinct().sorted()
+                indexed = group
+            }
+            return levels
+        }
+
+        /** 在 IO 线程预热一个档位，保留旧暗场至相机确认新曝光。只允许已有的 ±1ms 误差。 */
+        fun prepare(key: Key): MasterDark? {
+            val dark = load(root(key), key)
+            if (dark == null) synchronized(this) { indexed = null }
+            else dark.background
+            return dark
+        }
 
         @Synchronized
         fun select(key: Key, useDark: Boolean) {
@@ -91,8 +129,9 @@ object DarkFrameManager {
         @Synchronized
         fun remove(master: MasterDark): Boolean {
             if (!delete(root(master.key), master)) return false
-            if (currentDark === master) clearCurrent()
-            selected = null
+            if (currentDark?.key == master.key) clearCurrent()
+            if (selected?.matches(master.key) == true) selected = null
+            indexed = null
             return true
         }
     }
@@ -124,13 +163,51 @@ object DarkFrameManager {
         }
     }
 
+    /**
+     * PHD2 usImage::CalcStats 取排序后第 n/2 个值。小于 3×3 的样本不估计背景。
+     * 亮场中位数若不低于暗场，已经能确定无需补偿。宽帧先按高字节定位，
+     * 再只统计所在桶的低字节，每帧只需 256 个计数器，不量化低位。
+     */
+    private inline fun median(pixels: Int, wide: Boolean, ceiling: Int = 65535, value: (Int) -> Int): Int {
+        if (pixels < 9 || ceiling == 0) return 0
+        val counts = IntArray(256)
+        val shift = if (wide) 8 else 0
+        var rank = pixels / 2
+        var needed = pixels - rank
+        for (i in 0 until pixels) {
+            val v = value(i)
+            if (v >= ceiling && --needed == 0) return ceiling
+            counts[v ushr shift]++
+        }
+        var high = 0
+        while (rank >= counts[high]) rank -= counts[high++]
+        if (!wide) return high
+        counts.fill(0)
+        for (i in 0 until pixels) {
+            val v = value(i)
+            if (v ushr 8 == high) counts[v and 255]++
+        }
+        var low = 0
+        while (rank >= counts[low]) rank -= counts[low++]
+        return (high shl 8) or low
+    }
+
+    /** PHD2 image_math.cpp Subtract，先补足偏低的亮场背景再扣暗场，避免暗星被截断。 */
+    private fun MasterDark.correctLuma(frame: ByteArray): ByteArray {
+        val darkMedian = background
+        val lightMedian = median(width * height, false, darkMedian) { frame[it].toInt() and 255 }
+        return subtract(frame, data, darkMedian - lightMedian)
+    }
+
     /** 8 位亮度饱和减法，不改变 NV21 色度平面。 */
-    fun subtract(frame: ByteArray, dark: ByteArray): ByteArray {
+    fun subtract(frame: ByteArray, dark: ByteArray): ByteArray = subtract(frame, dark, 0)
+
+    private fun subtract(frame: ByteArray, dark: ByteArray, pedestal: Int): ByteArray {
         val out = frame.copyOf()
         for (i in 0 until min(frame.size, dark.size)) {
             val raw = frame[i].toInt() and 255
-            val v = raw - (dark[i].toInt() and 255)
-            out[i] = v.coerceAtLeast(0).toByte()
+            val v = raw + pedestal - (dark[i].toInt() and 255)
+            out[i] = v.coerceIn(0, 255).toByte()
         }
         return out
     }
@@ -139,7 +216,7 @@ object DarkFrameManager {
         val d = currentDark ?: return frame
         if (!enabled || !d.matches(width, height, exposureMs, gain, bin) ||
             frame.size < width * height || d.data.size != width * height) return frame
-        return subtract(frame, d.data)
+        return d.correctLuma(frame)
     }
 
     fun apply(frame: FrameHub.Frame, key: Key): FrameHub.Frame {
@@ -150,16 +227,18 @@ object DarkFrameManager {
         // 不改原帧。暗场能去除底噪，但无法恢复已经削平的星核。
         if (key.wideBits == 0) {
             if (frame.wide != null) return frame
-            return frame.copy(data = subtract(frame.data, d.data), sourceLuma = frame.sourceLuma ?: frame.data)
+            return frame.copy(data = d.correctLuma(frame.data), sourceLuma = frame.sourceLuma ?: frame.data)
         }
         val raw = frame.wide ?: return frame
         val pixels = key.width * key.height
         if (raw.size < pixels) return frame
+        val darkMedian = d.background
+        val pedestal = darkMedian - median(pixels, true, darkMedian) { raw[it].toInt() and 65535 }
         val wide = ShortArray(pixels)
         val preview = ByteArray(pixels)
         for (i in 0 until pixels) {
             val value = raw[i].toInt() and 0xffff
-            val v = (value - d.data.unsigned16(2 * i)).coerceAtLeast(0)
+            val v = (value + pedestal - d.data.unsigned16(2 * i)).coerceIn(0, 65535)
             wide[i] = v.toShort()
             preview[i] = (v ushr 8).toByte()
         }
@@ -179,7 +258,8 @@ object DarkFrameManager {
 
     fun save(dir: File, dark: MasterDark): Boolean = runCatching {
         val key = dark.key
-        require(dark.data.size == key.planeBytes)
+        require(dark.data.size == key.planeBytes && dark.frameCount > 0)
+        require(key.exposureMs > 0 && key.bin > 0 && (key.wideBits == 0 || key.wideBits in 8..16))
         val library = File(dir, DARK_DIR).also { it.mkdirs() }
         val target = File(library, fileName(key))
         val tmp = File.createTempFile("master", ".tmp", library)
@@ -206,7 +286,18 @@ object DarkFrameManager {
                 out.writeInt(dark.data.size)
                 out.write(dark.data)
             }
-            tmp.renameTo(target)
+            // Android 同目录 rename 可原子替换；部分文件系统（包括 Windows JVM）
+            // 不覆盖已存在的目标文件。先保留旧档，第二次重命名失败时回滚。
+            if (tmp.renameTo(target)) return true
+            val backup = File(library, tmp.name + ".bak")
+            if (!target.isFile || !target.renameTo(backup)) return false
+            if (tmp.renameTo(target)) {
+                backup.delete()
+                true
+            } else {
+                backup.renameTo(target)
+                false
+            }
         } finally {
             tmp.delete()
         }
@@ -224,30 +315,45 @@ object DarkFrameManager {
         return null
     }
 
-    fun listLibrary(dir: File): List<MasterDark> =
+    private fun files(dir: File) =
         File(dir, DARK_DIR).listFiles { f -> f.name.startsWith("dark_") && f.name.endsWith(".bin") }
-            .orEmpty().mapNotNull { readFile(it, null) }
+            .orEmpty()
+
+    fun listLibrary(dir: File): List<MasterDark> = files(dir).mapNotNull { readFile(it, null) }
+
+    private data class Header(val key: Key, val count: Int, val created: Long)
+
+    private fun DataInputStream.header(): Header {
+        val format = readInt()
+        val bits = when (format) {
+            MAGIC -> 0
+            WIDE_MAGIC -> readInt().also { require(it in 8..16) }
+            SCOPED_MAGIC -> readInt().also { require(it == 0 || it in 8..16) }
+            else -> error("未知暗场格式")
+        }
+        val source = if (format == MAGIC) "" else readUTF()
+        val profile = if (format == SCOPED_MAGIC) readUTF() else ""
+        val key = Key(readInt(), readInt(), readInt(), readInt(), readInt(), bits, source, profile)
+        val count = readInt()
+        val created = readLong()
+        val size = readInt()
+        require(key.exposureMs > 0 && key.bin > 0 && count > 0 && size == key.planeBytes && available() == size)
+        return Header(key, count, created)
+    }
+
+    private fun readKey(file: File): Key? = runCatching {
+        DataInputStream(file.inputStream().buffered(256)).use { it.header().key }
+            .takeIf { file.name == fileName(it) }
+    }.getOrNull()
 
     private fun readFile(f: File, expected: Key?): MasterDark? = runCatching {
         DataInputStream(f.inputStream().buffered()).use { io ->
-            val format = io.readInt()
-            val bits = when (format) {
-                MAGIC -> 0
-                WIDE_MAGIC -> io.readInt().also { require(it in 8..16) }
-                SCOPED_MAGIC -> io.readInt().also { require(it == 0 || it in 8..16) }
-                else -> return null
-            }
-            val source = if (format == MAGIC) "" else io.readUTF()
-            val profile = if (format == SCOPED_MAGIC) io.readUTF() else ""
-            val key = Key(io.readInt(), io.readInt(), io.readInt(), io.readInt(), io.readInt(), bits, source, profile)
+            val (key, count, created) = io.header()
             if (expected != null && !key.matches(expected)) return null
-            val count = io.readInt()
-            val created = io.readLong()
-            val size = io.readInt()
-            if (count <= 0 || size != key.planeBytes || io.available() != size) return null
-            val data = ByteArray(size)
+            val data = ByteArray(key.planeBytes)
             io.readFully(data)
-            MasterDark(key.width, key.height, key.exposureMs, key.gain, key.bin, count, data, created, bits, source, profile)
+            MasterDark(key.width, key.height, key.exposureMs, key.gain, key.bin, count, data, created,
+                key.wideBits, key.darkSource, key.profile)
         }
     }.getOrNull()
 

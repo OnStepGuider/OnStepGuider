@@ -48,7 +48,8 @@ class GuidePulseTest {
         }
     }
 
-    private fun runGuide(test: suspend () -> Unit) = runBlocking {
+    private var canRestart = true
+    private fun runGuide(expected: GuideState = GuideState.GUIDING, test: suspend () -> Unit) = runBlocking {
         val job = Job()
         var sentNs = 0L
         val client = OnStepClient().apply {
@@ -66,7 +67,7 @@ class GuidePulseTest {
             override fun stopCapture() = true
             override fun startCapture(): Boolean {
                 if (pulses.isNotEmpty()) waits.add(pulses.last() to (System.nanoTime() - sentNs) / 1_000_000L)
-                return true
+                return canRestart
             }
         })
         engine = GuideEngine(client, CoroutineScope(job + Dispatchers.Default), prefs,
@@ -81,7 +82,7 @@ class GuidePulseTest {
                     delay(25)
                 }
                 test()
-                assertEquals(messages.toString(), GuideState.GUIDING, engine.state)
+                assertEquals(messages.toString(), expected, engine.state)
             }
         } finally {
             engine.stop()
@@ -131,6 +132,75 @@ class GuidePulseTest {
         }
         assertTrue(pulses.size >= 12)
         assertTrue(pulses.all { it.substring(4).toInt() <= 90 })
+    }
+
+    @Test fun localDitherWaitsForExposureTransitionBeforeMoving() = runGuide {
+        val plan = engine.capturePlan(DitherOptions(enabled = true, every = 1), 2)
+        plan.beforeNext(0)
+        FrameHub.exposureChanged(FrameHub.frameGate!!, 40)
+        coroutineScope {
+            val waiter = launch(start = CoroutineStart.UNDISPATCHED) { plan.beforeNext(1) }
+            assertTrue(waiter.isActive)
+            assertFalse(engine.settling.active)
+            push(0, 0)
+            delay(60)
+            assertFalse(engine.settling.active)
+            while (!engine.settling.active) { push(0, 0); delay(20) }
+            waiter.cancelAndJoin()
+        }
+        assertFalse(engine.settling.active)
+    }
+
+    @Test fun cameraRestartFailureAbortsSettlingBeforeNextPhoto() = runGuide(GuideState.ERROR) {
+        val plan = engine.capturePlan(DitherOptions(enabled = true, every = 1, amount = 1.0,
+            pixels = 10.0, seconds = 1, timeout = 5), 2)
+        canRestart = false
+        coroutineScope {
+            val waiter = async(start = CoroutineStart.UNDISPATCHED) { runCatching { plan.beforeNext(1) } }
+            while (!waiter.isCompleted) { push(4, 0); delay(25) }
+            assertTrue(waiter.await().isFailure)
+            assertTrue(pulses.isNotEmpty())
+        }
+        assertFalse(engine.settling.active)
+    }
+
+    @Test fun localDitherWaitsForRealGuideMeasurementsAndDoesNotStealTheServerListener() = runGuide {
+        val events = CopyOnWriteArrayList<SettleEvent>()
+        engine.settling.listener = { events.add(it) }
+        val options = DitherOptions(enabled = true, every = 1, raOnly = true, amount = 1.0,
+            pixels = 1.5, seconds = 1, timeout = 6)
+        val plan = engine.capturePlan(options, 2)
+        plan.beforeNext(0)
+        coroutineScope {
+            val waiter = async(start = CoroutineStart.UNDISPATCHED) { plan.beforeNext(1) }
+            assertTrue(engine.settling.active)
+            assertFalse(waiter.isCompleted)
+            assertThrows(IllegalStateException::class.java) { engine.dither(1.0, true, options.settle) }
+            while (!waiter.isCompleted) { push(0, 0); delay(25) }
+            waiter.await()
+        }
+        val moved = events.filterIsInstance<SettleEvent.Moved>().single()
+        assertEquals(0.0, moved.move.dy, 1e-8)
+        val done = events.filterIsInstance<SettleEvent.Done>().single()
+        assertTrue(done.frames >= 2)
+        assertNull(done.error)
+    }
+
+    @Test fun cancelledLocalWaitDoesNotShiftALaterFrameOrCancelARemoteRequest() = runGuide {
+        val options = DitherOptions(enabled = true, every = 1)
+        val plan = engine.capturePlan(options, 3)
+        val old = engine.lockPosition()!!.clone()
+        coroutineScope {
+            val waiter = launch(start = CoroutineStart.UNDISPATCHED) { plan.beforeNext(1) }
+            assertTrue(engine.settling.active)
+            waiter.cancelAndJoin()
+        }
+        assertFalse(engine.settling.active)
+        measure(0, 0, 2)
+        assertArrayEquals(old, engine.lockPosition(), 0.0)
+        engine.dither(2.0, true, options.settle)
+        assertTrue(runCatching { engine.capturePlan(options, 3).beforeNext(1) }.isFailure)
+        assertTrue(engine.settling.active)
     }
 
     @Test fun ditherChangesTheActualLockAndSettlesOnNewFramesOnly() = runGuide {

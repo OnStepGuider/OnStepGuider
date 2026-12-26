@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import release_gate
 import verify
+from checks import STATIONARY_CASES
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -96,11 +97,23 @@ class SplitVerificationTests(unittest.TestCase):
         initial = dict(commit="abc", dirty=False)
         suites = {name: dict(passed=1, failed=[], skipped=[], matrix=dict(passed=1, failed=[], skipped=[]))
                   for name in verify.JVM_SUITES}
+        stationary = dict(passed=len(STATIONARY_CASES), failed=[], skipped=[], cases=STATIONARY_CASES,
+                          missing=[], duplicate=[])
+        app = suites["App JVM"]
+        app.update(passed=1 + len(STATIONARY_CASES), stationary=stationary)
         data = dict(**initial, variant="Debug", tests=suites, ok=True)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
             path.write_text(json.dumps(data))
             self.assertEqual(verify.reuse_jvm(path, initial), suites)
+            for group in [None, dict(stationary, cases=STATIONARY_CASES[:-1] + STATIONARY_CASES[:1]),
+                          dict(stationary, skipped=STATIONARY_CASES[:1])]:
+                bad_app = dict(app, stationary=group)
+                if group is None:
+                    del bad_app["stationary"]  # Report produced before the regression was mandatory.
+                path.write_text(json.dumps(dict(data, tests={**suites, "App JVM": bad_app})))
+                with self.subTest(group=group), self.assertRaisesRegex(ValueError, "固定星"):
+                    verify.reuse_jvm(path, initial)
             for matrix in [{}, dict(passed=1, failed=[], skipped=["missing"]), dict(passed=2, failed=[], skipped=[])]:
                 bad = {name: dict(suite, matrix=matrix) for name, suite in suites.items()}
                 path.write_text(json.dumps(dict(data, tests=bad)))

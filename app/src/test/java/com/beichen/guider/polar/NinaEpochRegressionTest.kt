@@ -7,30 +7,11 @@ import org.junit.Test
 /**
  * 回归测试：修正阶段的历元一致性。
  *
- * 望远镜跟踪参考星时，即使螺丝没动（残余误差 == 初始误差），经过若干分钟后
- * 估计器仍应返回初始误差——因为参考帧与观测帧必须在【同一历元】转到地平系比较。
- *
- * 若 topoForResidual 错误使用 ref.epochMillis（测量历元）而非当前帧历元，
- * 观测（当前历元）与预测（测量历元）会相差地球自转角度（20 分钟 ≈ 5°），
- * 估计结果完全错乱。演示模式历元固定，恰好掩盖此问题，故真实模式必现。
+ * 固定 J2000 星场只适用于几何天极已对准的理想跟踪。存在极轴误差时，
+ * 望远镜围绕偏离天极的实测轴转动，视场中心也会漂移，参见 NinaTrackingAxisTest。
  */
 class NinaEpochRegressionTest {
     private val site = NinaAstro.Site(40.0, 118.7, 0.0)
-    private val refr = NinaAstro.RefractionParams.STANDARD
-
-    private fun buildDetermination(t0: Long, initAzDeg: Double, initAltDeg: Double): NinaPolarMath.Determination {
-        val axisAz = NinaAstro.normDeg(initAzDeg)
-        val axisAlt = kotlin.math.abs(site.latitudeDeg) + initAltDeg
-        val axisVec = NinaPolarMath.VecNWZ.fromTopo(NinaAstro.Topo(axisAlt, axisAz)).unit()
-        val third = NinaPolarMath.VecNWZ.fromTopo(NinaAstro.Topo(55.0, 35.0))
-        val second = NinaPolarMath.VecNWZ.rotate(third, axisVec, 30.0)
-        val first = NinaPolarMath.VecNWZ.rotate(second, axisVec, 30.0)
-        val pts = listOf(first, second, third).map { v ->
-            val eq = NinaAstro.topocentricToJ2000(v.toTopo().altitudeDeg, v.toTopo().azimuthDeg, t0, site, refr)
-            NinaPolarMath.SolvePoint(eq.raDeg, eq.decDeg, t0)
-        }
-        return NinaPolarMath.determine(pts, site, refr, true, pts.last())!!
-    }
 
     /**
      * 真实模式三点测量：每点相隔数分钟，必须用各自观测历元归算。
@@ -38,7 +19,6 @@ class NinaEpochRegressionTest {
      */
     @Test
     fun threePointMeasurementUsesPerFrameEpoch() {
-        val site = NinaAstro.Site(40.0, 118.7, 0.0)
         val geom = NinaAstro.RefractionParams.GEOMETRIC
         val t0 = 1_735_689_600_000L
         val gap = 120_000L
@@ -68,18 +48,16 @@ class NinaEpochRegressionTest {
     @Test
     fun correctionUsesCurrentEpochNotReferenceEpoch() {
         val t0 = 1_735_689_600_000L
-        val t1 = t0 + 20 * 60_000L // 20 分钟后，同一颗星地平方位已转约 5°
-        val initAz = 0.5
-        val initAlt = 0.3
-        val det = buildDetermination(t0, initAz, initAlt)
-
-        // 望远镜跟踪参考星、螺丝没动：20 分钟后 plate solve 仍是同一颗星（J2000 不变）
+        val t1 = t0 + 20 * 60_000L
+        val geom = NinaAstro.RefractionParams.GEOMETRIC
+        val points = NinaPolarMath.simulate(NinaAstro.Topo(site.latitudeDeg, 0.0), NinaAstro.Topo(55.0, 35.0),
+            listOf(60.0, 30.0, 0.0), t0, site, geom)
+        val det = checkNotNull(NinaPolarMath.determine(points, site, geom))
+        // 同一 J2000 视场在 20 分钟后对应不同地平坐标。用非零初值避免直接返回种子也能通过。
         val frame = NinaPolarMath.SolvePoint(det.referenceFrame.raDeg, det.referenceFrame.decDeg, t1)
-
-        val est = NinaContinuousEstimator.estimate(det, frame, initAz, initAlt, site)
-        println("epoch-regression: success=${est.success} az=${est.azimuthErrorDeg} alt=${est.altitudeErrorDeg} residual=${est.residualArcSeconds}\"")
+        val est = NinaContinuousEstimator.estimate(det, frame, 0.5, 0.3, site)
         assertTrue("估计应成功: success=${est.success}", est.success)
-        assertEquals("方位误差应仍为初始值（螺丝没动）", initAz, est.azimuthErrorDeg, 0.02)
-        assertEquals("高度误差应仍为初始值（螺丝没动）", initAlt, est.altitudeErrorDeg, 0.02)
+        assertEquals("理想跟踪方位漂移", 0.0, est.azimuthErrorDeg, 1.0 / 3600.0)
+        assertEquals("理想跟踪高度漂移", 0.0, est.altitudeErrorDeg, 1.0 / 3600.0)
     }
 }

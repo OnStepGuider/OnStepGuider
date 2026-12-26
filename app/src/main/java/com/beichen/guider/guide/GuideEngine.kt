@@ -5,6 +5,8 @@ import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -47,7 +49,7 @@ data class CalibrationInfo(
      * 所以必须记住校准时赤纬，否则在高赤纬做的校准会被重复补偿一次。
      */
     val calDecDeg: Double = 0.0,
-    /** 校准那会儿有没有读到真实赤纬（没读到就只能当 0° 近似，并在日志里说明） */
+    /** 未读到校准赤纬时，calDecDeg 只是存储占位值，不能用于补偿。 */
     val calDecKnown: Boolean = false,
     /** 校准时的像元比例（″/px）：PHD2 SanityCheck「与上次校准比较」要求两次 image scale 差 < 0.1″/px */
     val imageScaleAtCal: Double = 0.0,
@@ -66,7 +68,8 @@ data class CalibrationInfo(
             return d
         }
     val raPxPerMs: Double get() = hypot(wDx, wDy)
-    val decPxPerMs: Double get() = hypot(nDx, nDy)
+    // DEC OFF stores a perpendicular vector for coordinate projection only, without a measured rate.
+    val decPxPerMs: Double get() = if (nSteps > 0) hypot(nDx, nDy) else 0.0
 }
 
 /** 校准过程中 PHD2 风格的提示（失败 / advisory / 完成后的 SanityCheck 提醒），界面用弹窗如实告知 */
@@ -167,7 +170,7 @@ class GuideEngine(
         /** 星点质量下限（star.cpp 的 min mass 门槛，我们取 StarDetector 同一个值） */
         private const val STAR_MIN_MASS = 10.0
 
-        /** 赤纬补偿的上限：超过 60° 不做补偿（scope.cpp:68 DEC_COMP_LIMIT = 60°） */
+        /** PHD2 限制校准赤纬在 ±60° 内。本应用还对当前赤纬沿用相同的保守限制。 */
         private const val DEC_COMP_LIMIT_DEG = 60.0
 
         /** PHD2 scope.h:133-135：清回差要连续 3 次同向有效、最多清 60s、最少走 3px 才算清开 */
@@ -194,8 +197,9 @@ class GuideEngine(
     }
 
     private val detector = StarDetector()
-    private var job: Job? = null
+    @Volatile private var job: Job? = null
     internal val settling = GuideSettling()
+    @Volatile internal var exposureCamera: GuideExposureCamera? = null
 
     internal suspend fun stopAndJoin() {
         val previous = job
@@ -204,7 +208,8 @@ class GuideEngine(
     }
 
     @Synchronized
-    internal fun dither(amount: Double, raOnly: Boolean, request: SettleRequest) {
+    internal fun dither(amount: Double, raOnly: Boolean, request: SettleRequest,
+                        owner: CompletableDeferred<SettleEvent.Done>? = null) {
         check(state == GuideState.GUIDING && prefs.guideOutput && prefs.raAlgo != 0) {
             "Dither requires guiding with RA output enabled"
         }
@@ -212,9 +217,42 @@ class GuideEngine(
             "Dither amount must be positive and within the search region"
         }
         val frame = checkNotNull(FrameHub.latest) { "No camera frame" }
-        val move = DitherMove.choose(amount, raOnly || prefs.decAlgo == 0 || decMode() != DecGuideMode.BOTH,
+        val move = DitherMove.choose(amount, raOnly || !hasDecCalibration || prefs.decAlgo == 0 || decMode() != DecGuideMode.BOTH,
             checkNotNull(wVec), checkNotNull(nVec), checkNotNull(lockPx), frame.width, frame.height)
-        settling.request(request, frame.seq, checkNotNull(move) { "No safe dither position" })
+        settling.request(request, frame.seq, checkNotNull(move) { "没有安全的抖动位置" }, owner = owner)
+    }
+
+    internal fun capturePlan(options: DitherOptions, total: Int,
+                             status: suspend (String) -> Unit = {}): CaptureDither {
+        val session = job
+        fun ready() {
+            check(session != null && job === session && session.isActive && state == GuideState.GUIDING &&
+                client.isReady() && lockPx != null && pendingReselect == null && !FrameHub.remoteStopped &&
+                (FrameHub.isCameraFresh() || FrameHub.changingExposure())) { "请先锁定导星并保持连接，或关闭连拍抖动" }
+            check(prefs.guideOutput && prefs.raAlgo != 0) { "连拍抖动需要启用赤经导星输出" }
+            check(!settling.active) { "已有导星稳定任务，请稍后重试" }
+            check(options.amount <= prefs.searchRegionPx) { "抖动幅度超过导星搜索半径" }
+        }
+        return CaptureDither(options, total, ::ready, { cfg ->
+            val owner = CompletableDeferred<SettleEvent.Done>()
+            try {
+                synchronized(this) {
+                    ready()
+                    dither(cfg.amount, cfg.raOnly, cfg.settle, owner)
+                }
+                val result = withTimeoutOrNull(cfg.timeout * 1000L) { owner.await() }
+                check(result != null && result.error != "Settling timed out") { "等待导星稳定超时" }
+                check(result.error == null) { "导星稳定中断，已停止连拍（${result.error}）" }
+            } finally {
+                settling.cancel(owner, "Capture cancelled or timed out")
+            }
+        }, status, awaitFrame = {
+            // 已开始的一组可继续收片。新组和抖动必须等到相机完成换档，不能用上一档的帧。
+            while (FrameHub.changingExposure()) {
+                ready()
+                delay(40)
+            }
+        })
     }
 
     /** 空闲时的单帧侦测任务（同一时刻只跑一个） */
@@ -317,6 +355,7 @@ class GuideEngine(
     private fun calibrationWarning(): String {
         val ci = calibInfo ?: return "请先校准导星两轴。"
         return when {
+            !hasDecCalibration -> "仅完成赤经校准，请开启赤纬导星并重新校准两轴。"
             !soundAxes(wVec, nVec) || abs(ci.axisAngleDeg - 90) > 12 -> "两轴夹角异常，建议重新校准。"
             ci.rateArcsecPerMs > 0 && abs(prefs.guideArcsecPerMs / ci.rateArcsecPerMs - 1) > 0.1 ->
                 "导星速率已变化，请重新校准。"
@@ -413,7 +452,10 @@ class GuideEngine(
         private set
 
     /** 只有用户点选或服务器明确指定的目标可以覆盖自动选星的饱和限制。 */
-    private data class Selection(val position: DoubleArray, val explicit: Boolean, val at: Long = System.currentTimeMillis())
+    private data class Selection(
+        val position: DoubleArray, val explicit: Boolean, val measured: Star? = null,
+        val at: Long = System.currentTimeMillis(),
+    )
 
     @Volatile
     private var selection: Selection? = null
@@ -438,7 +480,9 @@ class GuideEngine(
         return true
     }
 
-    val calibrated: Boolean get() = wVec != null && nVec != null
+    internal val hasDecCalibration: Boolean get() = (calibInfo?.decPxPerMs ?: 0.0) > 0.0
+    val calibrated: Boolean get() = wVec != null && nVec != null &&
+        (hasDecCalibration || decMode() == DecGuideMode.OFF)
 
     /**
      * 校准结果和当前设置是否还匹配。对应 PHD2 Mount::SanityCheckCalibration
@@ -462,6 +506,7 @@ class GuideEngine(
         get() {
             val w = wVec ?: return "未校准（按物理值换算）"
             val n = nVec ?: return "未校准（按物理值换算）"
+            if (!hasDecCalibration) return "W %+.3f,%+.3f px/ms  DEC 未校准".format(w[0], w[1])
             return String.format("W %+.3f,%+.3f px/ms  N %+.3f,%+.3f px/ms", w[0], w[1], n[0], n[1])
         }
 
@@ -517,7 +562,7 @@ class GuideEngine(
     }
 
     private fun syncOne(alg: GuideAlgorithm, axis: String) {
-        val algo = if (axis == "RA") prefs.raAlgo else prefs.decAlgo
+        val algo = if (axis == "RA") prefs.raAlgo else prefs.decAlgo.let { if (it == 5) 4 else it }
         val mm = AlgoSpecs.minMove(prefs, axis, algo)
         when (alg) {
             is HysteresisAlgorithm -> {
@@ -542,7 +587,8 @@ class GuideEngine(
                 alg.minMove = mm
                 alg.predictionGain = AlgoSpecs.read(prefs, axis, 5, 0) / 100.0
                 alg.controlGain = AlgoSpecs.read(prefs, axis, 5, 1) / 100.0
-                alg.periodSec = if (!prefs.pecComputePeriod) prefs.pecPeriodSec else alg.periodSec
+                alg.computePeriod = prefs.pecComputePeriod
+                if (!alg.computePeriod) alg.periodSec = prefs.pecPeriodSec
                 alg.exposureSec = prefs.exposureMs / 1000.0
             }
             is ZFilterAlgorithm -> {
@@ -618,6 +664,7 @@ class GuideEngine(
                 )
             )
         }
+        val measured = if (res?.clippingRejected == true) res.rejectedStar else tracker.primaryMeasurement
         val m = StarMonitor(
             timeMs = System.currentTimeMillis(),
             frameSeq = seq,
@@ -631,8 +678,8 @@ class GuideEngine(
             lost = res?.primaryFound == false,
             refined = res?.refined ?: false,
             rows = rows,
-            primarySaturated = tracker.primaryMeasurement?.saturated == true,
-            primaryPeak = tracker.primaryMeasurement?.sourcePeak,
+            primarySaturated = measured?.saturated == true,
+            primaryPeak = measured?.sourcePeak,
         )
         monitor = m
         starLost = m.lost
@@ -668,7 +715,9 @@ class GuideEngine(
     )
 
     /** 校准后一像素需要多少毫秒（未校准时按物理值） */
-    fun msPerPxText(): String = "RA %.1f ms/px   DEC %.1f ms/px".format(msPerPxRa(), msPerPxDec())
+    fun msPerPxText(): String = if (calibInfo != null && !hasDecCalibration)
+        "RA %.1f ms/px   DEC 未校准".format(msPerPxRa())
+    else "RA %.1f ms/px   DEC %.1f ms/px".format(msPerPxRa(), msPerPxDec())
 
     @Synchronized
     private fun setState(s: GuideState) {
@@ -715,9 +764,16 @@ class GuideEngine(
             syncDetectorParams()
             calibStatus = "校准：准备，先量一颗星"
             val prevCal = calibInfo
-            val stepMs = calStepMs()
+            val requestedStepMs = calStepMs()
             val distCrit = calibrationDistancePx()
-            val pxPerSec = prefs.guideArcsecPerMs * 1000.0 / max(0.1, prefs.pixelScale)
+            val pxPerSec = prefs.guideArcsecPerMs * 1000.0 / prefs.pixelScale
+            if (!pxPerSec.isFinite() || pxPerSec <= 0.0) {
+                return calibFailAlert("rate", "校准速率无效，请检查导星速率和像元比例")
+            }
+            val stepMs = min(requestedStepMs, calibrationPulseLimitMs(pxPerSec / 1000.0))
+            if (stepMs < requestedStepMs) {
+                onMessage("为避免原星移出搜索范围，本次校准步长由 ${requestedStepMs}ms 缩短至 ${stepMs}ms")
+            }
             GuideDiagnostics.emit("calibration") {
                 "status=start\tstepMs=$stepMs\ttargetPx=$distCrit\tmaxSteps=$CAL_MAX_STEPS\tpxPerSec=$pxPerSec"
             }
@@ -732,7 +788,8 @@ class GuideEngine(
             val (first, stars) = grabStars(max(3000L, prefs.exposureMs + 1500L), roi, selectionId)
                 ?: return calibFailAlert("no_frame", Msg.CAL_CANNOT_START + "，未收到相机画面")
             calibrationSeq = first.seq
-            val choice = chooseStartingStar(first, stars, activeSelection()?.takeIf { roi == null }, selectionId)
+            val target = activeSelection()?.takeIf { roi == null }
+            val choice = chooseStartingStar(first, stars, target, selectionId)
             val p0 = choice.star ?: return calibFailAlert("selection", choice.message)
             lockPx = doubleArrayOf(p0.x, p0.y)
             onStars(stars, p0)
@@ -741,7 +798,7 @@ class GuideEngine(
             val calDec = runCatching { readDecDeg() }.getOrNull()
             onMessage(
                 if (calDec != null) "校准赤纬 %.1f°（速率比校验与赤纬补偿按 cos(校准)/cos(当前) 换算）".format(calDec)
-                else "读不到当前赤纬（:GD 无应答）：赤纬补偿按 0° 近似，SanityCheck 跳过速率比校验"
+                else "读不到校准赤纬，跳过赤纬补偿和两轴速率比校验"
             )
             if (prefs.moveGearSelect >= 3) {
                 onMessage(
@@ -785,13 +842,10 @@ class GuideEngine(
             onMessage("西向完成：%d 步 × %dms，距离 %.2fpx，速率 %.4f px/ms".format(westSteps, stepMs, westDist, xRate))
 
             // ================= GO_EAST（scope.cpp:1341-1390）=================
-            // 按西段总时长原样反向打回；fast recenter 的单针时长 = floor(MaxMovePixels / xRate)，
-            // 夹在 [校准步长, 该轴最大脉冲] 内，分 ceil(总时长/单针时长) 针发完（DIV_ROUND_UP）
+            // 按西段总时长反向打回。实测速率可能比预计快，回位分针不强制使用原步长作下限。
             val eastStart = cur
             var eastRemain = westTotalMs
-            var eastStepMs = kotlin.math.floor(maxMovePixels() / xRate).toInt()
-            if (eastStepMs > prefs.maxRaPulseMs) eastStepMs = prefs.maxRaPulseMs
-            if (eastStepMs < stepMs) eastStepMs = stepMs
+            val eastStepMs = min(calibrationPulseLimitMs(xRate), prefs.maxRaPulseMs)
             var eastStepsLeft = (eastRemain + eastStepMs - 1) / eastStepMs
             while (eastRemain > 0) {
                 val duration = min(eastStepMs, eastRemain)
@@ -836,6 +890,7 @@ class GuideEngine(
                     Msg.CAL_COMPLETE + "（Dec 已跳过）：W 轴 %.1fpx/%dms（%d 步）"
                         .format(westDist, westTotalMs, westSteps)
                 )
+                if (target == null && roi == null) rememberSelection(cur)
                 tracker.clear()
                 return true
             }
@@ -943,13 +998,10 @@ class GuideEngine(
                 .format(northSteps, stepMs, northDist, yRate))
 
             // ================= GO_SOUTH（scope.cpp:1610-1708）=================
-            // 南向回位：fast recenter 单针 = floor(0.8 × MaxMovePixels / yRate)，夹在
-            // [校准步长, 该轴最大脉冲]，按北段总时长分针打回去
+            // 南向回位按实测北向速率限制单针距离，按北段总时长分针打回去。
             val southStart = cur
             var southRemain = northTotalMs
-            var southStepMs = kotlin.math.floor(0.8 * maxMovePixels() / yRate).toInt()
-            if (southStepMs > prefs.maxDecPulseMs) southStepMs = prefs.maxDecPulseMs
-            if (southStepMs < stepMs) southStepMs = stepMs
+            val southStepMs = min(calibrationPulseLimitMs(yRate), prefs.maxDecPulseMs)
             var southStepsLeft = (southRemain + southStepMs - 1) / southStepMs
             while (southRemain > 0) {
                 val duration = min(southStepMs, southRemain)
@@ -1006,7 +1058,7 @@ class GuideEngine(
                     decAmt * totalSouthAmt > 0.0
                 ) {
                     var decToGo = abs(decAmt)
-                    decToGo = min(decToGo, maxMovePixels())
+                    decToGo = min(decToGo, 0.8 * maxMovePixels())
                     var pulseAmt = kotlin.math.floor(decToGo / yRate).toInt()
                     if (pulseAmt > stepMs) pulseAmt = stepMs
                     if (pulseAmt <= 0) break
@@ -1067,7 +1119,8 @@ class GuideEngine(
                     .format(westDist, westTotalMs, westSteps, northDist, northTotalMs, northSteps)
             )
             onMessage("校准已存盘：设备/导星速率不变的话，下次开机直接接着导星，不用再校")
-            // 校准时星点被推走了几十像素，旧的登记（参考点 + 副星）已经失效，清掉让空闲检星重新选一次
+            // 自动起导也要确认校准原星，不能在校准完成后无条件重新选星。保留已有锁定点。
+            if (target == null && roi == null) rememberSelection(cur)
             tracker.clear()
             true
         } catch (e: Exception) {
@@ -1136,6 +1189,10 @@ class GuideEngine(
 
     /** PHD2 GuiderMultiStar::GetMaxMovePixels() = m_searchRegion（搜索区，默认 15px） */
     private fun maxMovePixels(): Double = prefs.searchRegionPx.toDouble().coerceAtLeast(1.0)
+
+    /** 参照 PHD2 南向回位预留 20% 视宁度和速率误差余量，不扩大原星的搜索范围。 */
+    private fun calibrationPulseLimitMs(pxPerMs: Double): Int =
+        (0.8 * maxMovePixels() / pxPerMs).toInt().coerceAtLeast(1)
 
     /**
      * Dec/RA 导星速率比（PHD2 scope.cpp:1408-1412 用瞄准镜 GetGuideRates 返回的 RASpeed/DecSpeed）。
@@ -1424,11 +1481,11 @@ class GuideEngine(
             wVec = doubleArrayOf(d[0], d[1])
             nVec = doubleArrayOf(d[2], d[3])
             val calDec = d.getOrNull(12) ?: 0.0
-            val calDecKnown = (d.getOrNull(13) ?: 0.0) > 0.5
+            val calDecKnown = (d.getOrNull(13) ?: 0.0) > 0.5 && abs(calDec) <= 90.0
             // 第 16 字段（2026-12 起）：校准时像元比例；老记录没有就记 0（SanityCheck 跳过与上次比较）
             val imgScale = d.getOrNull(14) ?: 0.0
             if (!calDecKnown) {
-                onMessage("这份校准是老版本存的，没记校准时赤纬：赤纬补偿按 0° 近似（高赤纬建议重校一次）")
+                onMessage("这份记录缺少校准赤纬，跳过赤纬补偿。建议在天赤道附近重新校准。")
             }
             calibInfo = CalibrationInfo(
                 wDx = d[0], wDy = d[1], nDx = d[2], nDy = d[3],
@@ -1438,7 +1495,7 @@ class GuideEngine(
                 calDecDeg = calDec, calDecKnown = calDecKnown,
                 imageScaleAtCal = imgScale,
             )
-            true
+            calibrated
         }.getOrElse {
             prefs.calibrationRecord = ""
             false
@@ -1458,14 +1515,23 @@ class GuideEngine(
 
     /** `+22*00:00` / `-05*12:34` → 22.0 / -5.209 */
     private fun parseDecDeg(raw: String): Double? {
-        val s = raw.trim().replace('*', ':')
-        if (s.isEmpty()) return null
+        val s = raw.trim().removeSuffix("#").replace('*', ':')
         val sign = if (s.startsWith("-")) -1.0 else 1.0
         val parts = s.removePrefix("+").removePrefix("-").split(':')
-        val d = parts.getOrNull(0)?.toDoubleOrNull() ?: return null
-        val m = parts.getOrNull(1)?.toDoubleOrNull() ?: 0.0
-        val sec = parts.getOrNull(2)?.toDoubleOrNull() ?: 0.0
-        return sign * (d + m / 60.0 + sec / 3600.0)
+        if (parts.size !in 2..3) return null
+        val d = parts[0].toIntOrNull() ?: return null
+        val m = parts[1].toDoubleOrNull() ?: return null
+        val sec = if (parts.size == 3) parts[2].toDoubleOrNull() ?: return null else 0.0
+        if (d !in 0..90 || !(m >= 0 && m < 60) || !(sec >= 0 && sec < 60)) return null
+        return (sign * (d + m / 60.0 + sec / 3600.0)).takeIf { abs(it) <= 90.0 }
+    }
+
+    /** PHD2 mount.cpp 的相对速率换算。只有实测的两次赤纬都有效才改变 RA 脉冲。 */
+    private fun declinationPulseFactor(current: Double?): Double {
+        val cal = calibInfo?.takeIf { it.calDecKnown }?.calDecDeg ?: return 1.0
+        if (!prefs.decCompensation || current == null || abs(current) > DEC_COMP_LIMIT_DEG ||
+            abs(cal) > DEC_COMP_LIMIT_DEG) return 1.0
+        return cos(Math.toRadians(cal)) / cos(Math.toRadians(current))
     }
 
     /** 子午线侧（OnStep `:Gm#`：'T'/'W'），用来发现中天翻转 */
@@ -1477,6 +1543,31 @@ class GuideEngine(
     // ------------------------------------------------------------------ 导星
 
     fun startGuiding() = launchGuiding(null, false)
+
+    /** 复用主页的 :GU 回报。结束会话也要结束远程稳定等待，不能把停轴当成已稳定。 */
+    @Synchronized
+    internal fun observeMountStatus(status: OnStepCmd.Status): Boolean {
+        if (!prefs.stopOnGoto || (state != GuideState.ACQUIRING && state != GuideState.GUIDING &&
+                state != GuideState.STAR_LOST)) return false
+        // 旧固件可能不支持 :GU，空回包或单个确认码没有跟踪状态。
+        if (status.raw.none { it.isLetter() }) return false
+        val reason = when {
+            status.parked -> "已停泊"
+            status.slewing -> "正在 GOTO/回转"
+            !status.tracking -> "已停止跟踪"
+            else -> return false
+        }
+        stop()
+        onMessage("赤道仪$reason，已停止导星")
+        return true
+    }
+
+    private suspend fun mountReportedStop(): Boolean {
+        if (!prefs.stopOnGoto) return false
+        val raw = client.safeCmd(OnStepCmd.STATUS, 1500)
+        currentCoroutineContext().ensureActive()
+        return raw != null && observeMountStatus(OnStepCmd.parseStatus(raw))
+    }
 
     internal fun guideRemote(request: SettleRequest, recalibrate: Boolean, roi: IntArray?) {
         check(!settling.active) { "Already settling" }
@@ -1498,6 +1589,7 @@ class GuideEngine(
             try {
                 FrameHub.consumerActive = true
                 setState(GuideState.ACQUIRING)
+                if (mountReportedStop()) return@launch
 
                 // PHD2 的做法（guider.cpp Guider::StartGuiding → if (!IsCalibrated()) Calibrate()）：
                 // 没校准就先自动校准，校完不停，直接接着导星。界面上不再有单独的校准按钮。
@@ -1549,7 +1641,7 @@ class GuideEngine(
                 // 之前拿画面中心当参考点，导星第一帧就把星点朝画面中心拽，偏几十像素时会被限长夹满，
                 // 表现为「一点开始导星，画面猛跳一下」。
                 if (resumeNear != null) {
-                    val star = assistantMatch(stars0, resumeNear, maxMovePixels())
+                    val star = matchReferenceStar(stars0, resumeNear, maxMovePixels())
                     if (star == null || !client.isReady()) {
                         onMessage("未确认原导星星点或连接，尚未恢复导星，请重新选星")
                         setState(GuideState.ERROR)
@@ -1596,46 +1688,99 @@ class GuideEngine(
                 var camWarnMs = 0L
 
                 // ---- 赤纬补偿 / 中天翻转 / Goto 监视的初值 ----
-                val initialDec = runCatching { readDecDeg() }.getOrNull()
-                var decDeg = initialDec ?: 0.0
-                var decKnown = initialDec != null
+                var decDeg = readDecDeg()
                 val polar = PolarDriftMonitor()
                 var monitorWarning = calibrationWarning()
-                var trackingPaused = false
                 var monitoring = prefs.polarMonitorEnabled
-                var decFactor = 1.0
                 var decInverted = inverted
                 var pierSide = runCatching { readPierSide() }.getOrNull()
                 var slowCheckMs = System.currentTimeMillis()
+                var lastMountCheck = System.nanoTime()
                 var outputWarned = !prefs.guideOutput
+                var warnedMissingDec = false
                 var massWarnMs = 0L
-                if (decDeg != 0.0) {
-                    val calDec0 = calibInfo?.calDecDeg ?: 0.0
-                    val ratio0 = runCatching {
-                        kotlin.math.cos(Math.toRadians(calDec0)) / kotlin.math.cos(Math.toRadians(decDeg))
-                    }.getOrNull() ?: 1.0
-                    onMessage(
-                        "赤纬 %.1f°（校准 %.1f°）：赤纬补偿 %s%s；RA 脉冲系数 ×%.2f；子午线侧 %s"
-                            .format(
-                                decDeg, calDec0,
-                                if (prefs.decCompensation) "开" else "关",
-                                if (abs(decDeg) > DEC_COMP_LIMIT_DEG)
-                                    "（超过 %.0f° 不做补偿，scope.cpp:68）".format(DEC_COMP_LIMIT_DEG)
-                                else "",
-                                if (prefs.decCompensation && abs(decDeg) <= DEC_COMP_LIMIT_DEG) ratio0 else 1.0,
-                                pierSide?.toString() ?: "未知"
-                            )
-                    )
+                var clippingHold = false
+                val exposureControl = GuideExposureController()
+                var exposureFailed = false
+                var discardTransition = false
+                var transitionWaitMs = 0L
+                fun resetForNewLock() {
+                    exposureControl.reset()
+                    lostFrames = 0
+                    algRa.reset()
+                    algDec.reset()
+                    rmsWindow.clear()
+                    lastErrArcsec = 0.0
+                    lastRmsArcsec = 0.0
+                    raLimitCount = 0
+                    decLimitCount = 0
+                    massWarnMs = 0L
+                    clippingHold = false
                 }
+                val calDec = calibInfo?.takeIf { it.calDecKnown }?.calDecDeg
+                val compensation = when {
+                    !prefs.decCompensation -> "关闭"
+                    calDec == null || decDeg == null -> "跳过（赤纬未知）"
+                    abs(calDec) > DEC_COMP_LIMIT_DEG || abs(decDeg) > DEC_COMP_LIMIT_DEG -> "跳过（超过 60°）"
+                    else -> "开启"
+                }
+                onMessage("当前赤纬 %s，校准赤纬 %s，补偿%s，RA 脉冲系数 ×%.2f，子午线侧 %s".format(
+                    decDeg?.let { "%.1f°".format(it) } ?: "未知", calDec?.let { "%.1f°".format(it) } ?: "未知",
+                    compensation, declinationPulseFactor(decDeg), pierSide?.toString() ?: "未知"
+                ))
 
                 setState(GuideState.GUIDING)
                 var lastSeq = frame0.seq
                 // 等帧的超时按曝光时长走：曝光 3～5s 时固定 2.5s 会每帧都误报「相机没有新帧」
                 var pulseFail = 0
 
+                suspend fun adjustExposure(measured: FrameHub.Frame, star: Star, measuredMs: Int, clipped: Boolean = false) {
+                    val seq = measured.seq
+                    val camera = exposureCamera
+                    if (!tracker.autoExposure || camera == null || !camera.ready() || state != GuideState.GUIDING ||
+                        settling.active || !prefs.guideOutput ||
+                        !prefs.guideAutoExposure || prefs.exposureMs != measuredMs) {
+                        exposureControl.reset()
+                        return
+                    }
+                    val levels = if (prefs.darkEnabled) camera.darkLevels(measured) else null
+                    val next = exposureControl.next(prefs.guideExposureOptions, camera.limits,
+                        measuredMs, star.snr, clipped || star.saturated, levels) ?: return
+                    currentCoroutineContext().ensureActive()
+                    val ok = try {
+                        camera.apply(measuredMs, next) ?: return
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    GuideDiagnostics.emit("auto_exposure") {
+                        "seq=$seq\tsnr=${star.snr}\tfromMs=$measuredMs\ttoMs=$next\taccepted=$ok"
+                    }
+                    if (!ok) {
+                        // 驱动已关闭自动模式时，用户在下一帧前重新开启也要生效。
+                        exposureFailed = prefs.guideAutoExposure
+                        onMessage("自动曝光未获相机确认，已暂停调节。请检查相机后重新开启自动曝光")
+                        return
+                    }
+                    // SDK 可能已在曝光。丢弃队列和第一张过渡帧，不让旧曝光进入新通量基准。
+                    lastSeq = FrameHub.latest?.seq ?: seq
+                    discardTransition = !camera.filtersTransition
+                    transitionWaitMs = measuredMs + (if (camera.filtersTransition) 3L else 1L) * next + 1500L
+                    settling.frameGap()
+                    polarEstimate = polar.reset("曝光已改变，重新采集")
+                }
+
                 while (isActive) {
-                    val frame = awaitFrame(lastSeq, max(2500L, prefs.exposureMs.toLong() + 1200L))
+                    val frame = awaitFrame(lastSeq, maxOf(2500L, prefs.exposureMs + 1200L, transitionWaitMs))
+                    transitionWaitMs = 0L
+                    // 后台无主页轮询，丢星、过曝和无帧的提前返回也不能跳过状态检查。
+                    if (System.nanoTime() - lastMountCheck >= 20_000_000_000L) {
+                        lastMountCheck = System.nanoTime()
+                        if (mountReportedStop()) return@launch
+                    }
                     if (frame == null) {
+                        exposureControl.reset()
                         settling.frameGap()
                         polarEstimate = polar.reset("相机帧中断，重新采集")
                         noFrameCount++
@@ -1653,8 +1798,12 @@ class GuideEngine(
                     }
                     lastSeq = frame.seq
                     noFrameCount = 0
+                    if (discardTransition) {
+                        discardTransition = false
+                        continue
+                    }
 
-                    // 主动换星和每第三帧的扩大回捕都要看全图。旧窗口即使有副星，也可能漏掉主星。
+                    // 丢星后即使窄窗内有同亮候选，也要用全图副星核实。每第三帧才扩大主星搜索范围。
                     val request = pendingReselect
                     if (request != null) polarEstimate = polar.reset("重新选星，重新采集")
                     if (request != null && frame.seq <= request.afterSeq) continue
@@ -1663,29 +1812,26 @@ class GuideEngine(
                     detector.saturation = prefs.starSaturation
                     val stars = when {
                         // 由检测器的 MAX_EVAL 限制候选数，避免点选和回捕只能用最亮的 12 颗。
-                        request != null || wideSearch -> detector.detect(frame, maxStars = Int.MAX_VALUE, bin = prefs.detectBin,
+                        request != null || lostFrames > 0 -> detector.detect(frame, maxStars = Int.MAX_VALUE, bin = prefs.detectBin,
                             onRejected = GuideDiagnostics.rejections(frame.seq, reselectId))
                         else -> detectGuide(frame)
                     }
                     if (!isActive) return@launch
                     if (request != null && reselectOnFrame(request, frame, stars, reselectId)) {
                         settling.finish("Guide star changed")
-                        lostFrames = 0
-                        algRa.reset()
-                        algDec.reset()
-                        rmsWindow.clear()
-                        lastErrArcsec = 0.0
-                        lastRmsArcsec = 0.0
-                        raLimitCount = 0
-                        decLimitCount = 0
-                        massWarnMs = 0L
+                        resetForNewLock()
                         // 新星的质心就是新参考点。跳过登记帧，绝不按新旧星之间的距离打脉冲。
                         continue
                     }
                     // 检星期间又点了一次，留给下一帧处理，避免原星自动回捕抢走这次点选。
                     if (pendingReselect != null) continue
-                    // 远程或本机可在线调整曝光。让 MassChecker 为新曝光重建亮度基线。
+                    // 自动曝光按单位时间通量比较。仅允许有真实曝光接口的导星相机参与。
                     val exposureMs = prefs.exposureMs
+                    if (exposureFailed && !prefs.guideAutoExposure) exposureFailed = false
+                    tracker.autoExposure = exposureCamera != null && !exposureFailed &&
+                        prefs.guideAutoExposure && prefs.guideOutput
+                    val settlingFrame = settling.active
+                    if (!tracker.autoExposure || settlingFrame) exposureControl.reset()
                     if (tracker.exposureMs != exposureMs) {
                         tracker.exposureMs = exposureMs
                         settling.frameGap()
@@ -1700,13 +1846,27 @@ class GuideEngine(
                     }
                     val res = tracker.track(stars)
                     GuideDiagnostics.tracking(frame.seq, stars.size, res, tracker, lostFrames, wideSearch)
-                    if (settling.active) {
-                        val distance = if (res.primaryFound && !res.massRejected) hypot(res.offsetX, res.offsetY) else null
-                        settling.measure(frame.seq, distance)
+                    if (settling.active && (!res.primaryFound || res.massRejected || res.clippingRejected))
+                        settling.measure(frame.seq, null)
+
+                    if (res.clippingRejected) {
+                        if (!clippingHold) {
+                            clippingHold = true
+                            algRa.reset()
+                            algDec.reset()
+                            polarEstimate = polar.reset("主星过曝，等待恢复")
+                            onMessage("主星过曝，已保留锁定并暂停修正。请缩短曝光或降低增益")
+                        }
+                        publishMonitor(stars, frame.seq, res)
+                        onStars(stars, res.rejectedStar)
+                        res.rejectedStar?.let { adjustExposure(frame, it, exposureMs, clipped = true) }
+                        delay(max(150, prefs.exposureMs.toLong()))
+                        continue
                     }
 
                     // ---- 丢星处理（PHD2 guider.cpp:1340-1359 的 STATE_GUIDING 丢星分支）----
                     if (!res.primaryFound) {
+                        exposureControl.reset()
                         polarEstimate = polar.reset("等待主星回捕")
                         lostFrames++
                         if (lostFrames == 1) {
@@ -1722,12 +1882,8 @@ class GuideEngine(
                                     "seq=${frame.seq}\tstatus=recovered\twide=true\tsearchPx=120\t${GuideDiagnostics.star(re)}"
                                 }
                                 settling.finish("Lock position changed during recovery")
-                                lockPx = doubleArrayOf(re.x, re.y)
-                                tracker.primary?.let {
-                                    it.refX = re.x
-                                    it.refY = re.y
-                                }
-                                lostFrames = 0
+                                rememberSelection(re, explicit = selection?.explicit == true)
+                                resetForNewLock()
                                 setState(GuideState.GUIDING)
                                 onMessage(Msg.reacquired(re.snr, re.hfd))
                                 publishMonitor(stars, frame.seq, null)
@@ -1753,15 +1909,10 @@ class GuideEngine(
                         continue
                     }
 
-                    if (lostFrames > 0) {
-                        lostFrames = 0
-                        setState(GuideState.GUIDING)
-                        onMessage("已重新锁定主星，继续导星")
-                    }
-
                     // PHD2 MassChecker：云/露水/遮挡导致星点质量突变时，这一帧直接丢弃
                     // （等同 PHD2 的 STAR_MASSCHANGE 丢帧：不动参考点、不出修正，下一帧继续量）
                     if (res.massRejected) {
+                        exposureControl.reset()
                         polarEstimate = polar.reset("星点质量突变，重新采集")
                         val nowMs = System.currentTimeMillis()
                         if (nowMs - massWarnMs > 15_000) {
@@ -1781,6 +1932,15 @@ class GuideEngine(
                     }
 
                     val matched = tracker.primaryMeasurement ?: continue
+                    if (lostFrames > 0) {
+                        lostFrames = 0
+                        setState(GuideState.GUIDING)
+                        onMessage("已重新锁定主星，继续导星")
+                    }
+                    if (clippingHold) {
+                        clippingHold = false
+                        onMessage("主星亮度恢复，继续导星")
+                    }
                     publishMonitor(stars, frame.seq, res)
                     onStars(stars, matched)
 
@@ -1807,12 +1967,20 @@ class GuideEngine(
                     }
                     syncAlgorithmParams(algRa, algDec)
                     // 0 档仅监测。IdentityAlgorithm 透传输入，不能把它当作关闭脉冲的开关。
+                    currentCoroutineContext().ensureActive()
                     val output = prefs.guideOutput
                     val raOut = if (output && builtRa != 0) algRa.result(corr[0], matched.snr) else 0.0
-                    var decOut = if (output && builtDec != 0) algDec.result(corr[1], matched.snr) else 0.0
+                    // 运行中打开 DEC 不能把仅供投影的垂直向量当成实测北向。保留 RA，下次启动再校准。
+                    val requestedMode = decMode()
+                    val mode = if (hasDecCalibration) requestedMode else DecGuideMode.OFF
+                    if (mode != requestedMode && !warnedMissingDec) {
+                        onMessage("赤纬轴尚未校准，继续仅导赤经。请停止后重新开始导星以校准两轴。")
+                    }
+                    warnedMissingDec = mode != requestedMode
+                    var decOut = if (output && builtDec != 0 && mode != DecGuideMode.OFF)
+                        algDec.result(corr[1], matched.snr) else 0.0
 
                     // Dec 导星方向过滤（PHD2 DEC_NORTH / DEC_SOUTH 只允许一个方向）
-                    val mode = decMode()
                     decOut = when (mode) {
                         DecGuideMode.OFF -> 0.0
                         DecGuideMode.NORTH -> if (decOut > 0) decOut else 0.0
@@ -1827,15 +1995,10 @@ class GuideEngine(
                     // （mount.cpp:1398；calreview_dialog.cpp:383 也是按 cos 比校验），
                     // 也就是说校准在高赤纬做的时候不能再把 1/cos 整份乘一遍——老代码就是
                     // 无条件乘 1/cos(当前)，高赤纬校准时会多补一次，RA 越导越冲。
-                    if (prefs.decCompensation && abs(decDeg) <= DEC_COMP_LIMIT_DEG) {
-                        val calDec = calibInfo?.calDecDeg ?: 0.0
-                        val cosNow = kotlin.math.cos(Math.toRadians(decDeg))
-                        val cosCal = kotlin.math.cos(Math.toRadians(calDec))
-                        decFactor = if (cosNow > 0.2 && cosCal > 0.2)
-                            (cosCal / cosNow).coerceIn(0.4, 2.5) else 1.0
-                    } else decFactor = 1.0
+                    val decFactor = declinationPulseFactor(decDeg)
+                    val raMsPerPixel = msPerPxRa() * decFactor
                     val raMs = clampPulse(
-                        raOut * msPerPxRa() * decFactor,
+                        raOut * raMsPerPixel,
                         prefs.maxRaPulseMs.toDouble(), true
                     )
                     var decMs = clampPulse(decOut * msPerPxDec(), prefs.maxDecPulseMs.toDouble(), false)
@@ -1863,7 +2026,8 @@ class GuideEngine(
                         // 稳定后才重启采集，重启前就曝光/缓冲的旧帧在驱动层丢弃；不支持硬停采的相机源退回
                         // 软件闸门（暂停发布），恢复后重新取基准序号，下一帧必须是恢复之后的新帧。
                         var ackOk = true
-                        val settling = prefs.settleMs.coerceIn(0, 1000).toLong()
+                        val settleMs = prefs.settleMs.coerceIn(0, 1000).toLong()
+                        val resumed: Boolean
                         FrameHub.stopCaptureForPulse()
                         notePulseGate()
                         try {
@@ -1874,7 +2038,7 @@ class GuideEngine(
                                 motionEndNs = System.nanoTime() + abs(raMsInt) * 1_000_000L
                                 if (pulseCmd(dir, abs(raMsInt), frame.seq)) pulseRaMs = raMsInt else ackOk = false
                             }
-                            if (decMsInt != 0 && prefs.guideOutput) {
+                            if (decMsInt != 0 && prefs.guideOutput && hasDecCalibration && decMode() == mode) {
                                 val dirNow = if (decMsInt > 0) 1 else -1
                                 val extra = if (lastDirDec != 0 && dirNow != lastDirDec)
                                     prefs.decBacklashMs.coerceAtLeast(0) else 0
@@ -1896,9 +2060,15 @@ class GuideEngine(
                             // 等两轴完整脉冲（含消隙）结束再静置。没有回执也不能假定轴没动。
                             val remainNs = motionEndNs - System.nanoTime()
                             if (remainNs > 0) delay((remainNs + 999_999L) / 1_000_000L)
-                            if (settling > 0) delay(settling)
+                            if (settleMs > 0) delay(settleMs)
                         } finally {
-                            FrameHub.restartCaptureAfterPulse()
+                            resumed = FrameHub.restartCaptureAfterPulse()
+                        }
+                        if (!resumed) {
+                            settling.finish("导星相机恢复采集失败")
+                            onMessage(FrameHub.lastError ?: "导星相机恢复采集失败，已停止导星")
+                            setState(GuideState.ERROR)
+                            return@launch
                         }
                         // 丢弃暂停/停采期间可能过时的帧序号：下一帧必须是重启采集之后的新帧
                         lastSeq = FrameHub.latest?.seq ?: frame.seq
@@ -1919,6 +2089,19 @@ class GuideEngine(
                         }
                     }
 
+                    // 最后一帧的修正、机械静置和恢复采集完成后才能通知主相机开下一次快门。
+                    if (settling.active) {
+                        if (!pulseOk || !prefs.guideOutput) settling.finish("Guide output failed")
+                        else settling.measure(frame.seq, hypot(ex, ey))
+                    }
+
+                    // 反馈实际确认的 RA 脉冲，防止 PEC 把限幅、取整或中途取消当成蜗轮误差。
+                    val pec = algRa as? PredictivePecAlgorithm
+                    if (output && pec != null) {
+                        if (pulseOk && raMsPerPixel > 0.0) pec.appliedControl(pulseRaMs / raMsPerPixel)
+                        else pec.reset()
+                    }
+
                     // Observer only. It never controls exposure, output or timing.
                     val enabled = prefs.polarMonitorEnabled
                     if (monitoring != enabled) {
@@ -1929,15 +2112,14 @@ class GuideEngine(
                         val scale = prefs.pixelScale
                         polarEstimate = when {
                             !pulseOk -> polar.reset("脉冲状态不明，重新采集")
-                            trackingPaused -> polar.reset("赤道仪未正常跟踪，等待恢复")
                             frame.width != frame0.width || frame.height != frame0.height ->
                                 polar.reset("画面尺寸变更，请重新校准")
                             monitorWarning.isNotEmpty() -> polar.reset(monitorWarning)
-                            abs(decDeg) > 80 -> polar.reset("靠近天极，换到较低赤纬复核")
+                            decDeg != null && abs(decDeg) > 80 -> polar.reset("靠近天极，换到较低赤纬复核")
                             else -> polar.observe(frame.timestampMs, -corr[1] * scale,
                                 sentDecMs * scale / msPerPxDec(), confirmed = pulseAckMode != 2,
                                 maxGapMs = max(15000L, prefs.exposureMs * 3L),
-                                jumpArcsec = max(12.0, scale * 5), knownDeclination = decKnown)
+                                jumpArcsec = max(12.0, scale * 5), knownDeclination = decDeg != null)
                         }
                     }
                     lastErrArcsec = errArc
@@ -1959,6 +2141,7 @@ class GuideEngine(
                         )
                     )
 
+                    if (pulseOk && !settlingFrame) adjustExposure(frame, matched, exposureMs) else exposureControl.reset()
                     // PHD2 周期：脉冲（含稳定期）之后才开始下一帧曝光，所以恢复出帧后整整等 exposureMs
                     delay(max(150, prefs.exposureMs.toLong()))
 
@@ -1984,14 +2167,13 @@ class GuideEngine(
                         }
                     }
 
-                    // ---- 每 20s 看一次赤纬、子午线侧和 Goto 状态（PHD2 的翻转反向 + Goto 自动停）----
+                    // ---- 每 20s 看一次赤纬和子午线侧 ----
                     val nowSlow = System.currentTimeMillis()
                     if (nowSlow - slowCheckMs > 20_000) {
                         slowCheckMs = nowSlow
                         monitorWarning = calibrationWarning()
-                        if (prefs.decCompensation) {
-                            runCatching { readDecDeg() }.getOrNull()?.let { decDeg = it; decKnown = true }
-                        }
+                        // 读取失败即失效，避免上次坐标继续用于补偿或极轴可信度判断。
+                        decDeg = if (prefs.decCompensation || monitoring) readDecDeg() else null
                         val side = runCatching { readPierSide() }.getOrNull()
                         if (side != null) {
                             if (pierSide != null && side != pierSide) polarEstimate = polar.reset("中天翻转，重新采集")
@@ -2010,16 +2192,6 @@ class GuideEngine(
                             }
                             pierSide = side
                         }
-                        if (prefs.stopOnGoto && !client.demoMode) {
-                            val status = runCatching { client.safeCmd(OnStepCmd.STATUS) }.getOrNull()
-                            val st = status?.let { OnStepCmd.parseStatus(it) }
-                            if (st != null) trackingPaused = !st.tracking || st.parked
-                            if (st != null && st.slewing) {
-                                onMessage("赤道仪在 Goto/回转（:GU 报 slewing）：按 PHD2 的同名选项自动停止导星")
-                                setState(GuideState.IDLE)
-                                return@launch
-                            }
-                        }
                     }
                 }
             } catch (e: Exception) {
@@ -2036,10 +2208,10 @@ class GuideEngine(
 
     // ------------------------------------------------------------------ 导星助手
 
-    private fun assistantMatch(stars: List<Star>, previous: Star, radius: Double): Star? {
+    /** 校准、助手和起导均需确认原星；邻星光度、星形不符或距离难以区分时，不继续发脉冲。 */
+    private fun matchReferenceStar(stars: List<Star>, previous: Star, radius: Double): Star? {
         val s = nearest(stars, previous, radius) ?: return null
-        if (previous.mass > 0 && s.mass > 0 && s.mass / previous.mass !in 0.35..2.8) return null
-        if (previous.hfd > 0 && s.hfd > 0 && s.hfd / previous.hfd !in 0.4..2.5) return null
+        if (!s.consistentWith(previous)) return null
         // A close double must not silently change the star used for the next pulse.
         if (stars.any { it !== s && starDistance(it, previous) < starDistance(s, previous) + 1.0 }) return null
         return s
@@ -2060,11 +2232,16 @@ class GuideEngine(
         onFinish: (AssistantReport?) -> Unit,
     ) {
         if (state !in listOf(GuideState.GUIDING, GuideState.IDLE, GuideState.ERROR)) return
+        if (backlash && !hasDecCalibration) {
+            onMessage("测量赤纬空程需要先完成两轴校准。")
+            onFinish(null)
+            return
+        }
         val resume = state == GuideState.GUIDING
         val inverted = resume && guideDecInverted
         val old = job
         val prior = if (resume) tracker.primary?.let { Star(it.x, it.y, it.snr, 0, it.hfd, it.mass) }
-            else activeSelection()?.position?.let { Star(it[0], it[1], 0.0, 0) }
+            else activeSelection()?.let { it.measured ?: Star(it.position[0], it.position[1], 0.0, 0) }
         if (resume && prior == null) return
         val seconds = durationSec.coerceIn(if (backlash) 120 else 15, 600)
         stop()
@@ -2087,13 +2264,13 @@ class GuideEngine(
                 val exposure = prefs.exposureMs
                 val wait = max(3000L, exposure + 1500L)
                 val w = wVec?.copyOf()
-                val n = nVec?.copyOf()
+                val n = nVec?.takeIf { hasDecCalibration }?.copyOf()
                 val axes = soundAxes(w, n)
                 val observedDec = if (axes) readDecDeg() else null
                 val warning = when {
                     observedDec != null && abs(observedDec) > 80 -> "过于靠近天极，请在天赤道附近复测。"
                     inverted -> "已翻转赤纬输出，建议重新校准后再测量空程。"
-                    calibrated -> calibrationWarning()
+                    calibInfo != null -> calibrationWarning()
                     else -> ""
                 }
                 val side = if (resume || backlash) readPierSide() else null
@@ -2106,7 +2283,7 @@ class GuideEngine(
                 val selectionId = if (prior == null) GuideDiagnostics.selectionId() else null
                 val (first, stars) = grabStars(wait, selectionId = selectionId) ?: error("等待相机图像超时")
                 val ref = if (prior != null) {
-                    assistantMatch(stars, prior, maxMovePixels()) ?: error("没有找到原星，请重新选星")
+                    matchReferenceStar(stars, prior, maxMovePixels()) ?: error("没有找到原星，请重新选星")
                 } else {
                     val choice = chooseAutoStar(first, stars, selectionId)
                     choice.star ?: error(choice.message)
@@ -2139,7 +2316,7 @@ class GuideEngine(
                         "帧时间不连续，请重试"
                     }
                     val all = detector.detect(f, 24, 0, 0, -1, -1, prefs.detectBin)
-                    val star = assistantMatch(all, current.star, min(maxMovePixels(), 10.0))
+                    val star = matchReferenceStar(all, current.star, min(maxMovePixels(), 10.0))
                     onStars(all, star)
                     if (star == null) {
                         GuideDiagnostics.emit("assistant") { "seq=$seq\tstatus=lost\tdetected=${all.size}" }
@@ -2184,7 +2361,7 @@ class GuideEngine(
                             if (!pulsePaused(dir, ms, seq, "（导星助手）")) return@runAssistantBacklash null
                             val (f, all) = grabStars(wait) ?: return@runAssistantBacklash null
                             seq = f.seq
-                            val star = assistantMatch(all, prev.star, px * 1.5 + 3)
+                            val star = matchReferenceStar(all, prev.star, px * 1.5 + 3)
                             GuideDiagnostics.emit("assistant") {
                                 "seq=$seq\tstatus=backlash\tfound=${star != null}" +
                                     if (star == null) "" else "\t${GuideDiagnostics.star(star)}"
@@ -2269,6 +2446,7 @@ class GuideEngine(
 
     /** Dec 轴：一像素该打多少毫秒（同 [msPerPxRa]，用校准实测值不夹取） */
     private fun msPerPxDec(): Double {
+        if (!hasDecCalibration) return nominalMsPerPx()
         val n = nVec ?: return nominalMsPerPx()
         return 1.0 / max(1e-9, hypot(n[0], n[1]))
     }
@@ -2449,7 +2627,7 @@ class GuideEngine(
             GuideDiagnostics.tap(frame.seq, cx, cy, "measured", st)
             // 点歪了几像素：把锁定点挪到实测质心上
             if (hypot(st.x - cx, st.y - cy) <= TAP_SNAP_PX * 1.5) {
-                selection = Selection(doubleArrayOf(st.x, st.y), explicit = true)
+                selection = Selection(doubleArrayOf(st.x, st.y), explicit = true, measured = st)
                 lockPx = doubleArrayOf(st.x, st.y)
             }
             lockIsManual = false
@@ -2480,7 +2658,7 @@ class GuideEngine(
         if (star.saturated) "，星点已饱和，建议缩短曝光或降低增益" else ""
 
     private fun rememberSelection(star: Star, explicit: Boolean = false) {
-        selection = Selection(doubleArrayOf(star.x, star.y), explicit)
+        selection = Selection(doubleArrayOf(star.x, star.y), explicit, star)
         lockPx = doubleArrayOf(star.x, star.y)
         lockIsManual = false
     }
@@ -2568,11 +2746,12 @@ class GuideEngine(
     ): StarChoice {
         if (target == null) return chooseAutoStar(frame, stars, selectionId, preferCenter = true)
         val point = target.position
-        val star = stars.minByOrNull { hypot(it.x - point[0], it.y - point[1]) }
+        val previous = target.measured ?: Star(point[0], point[1], 0.0, 0)
+        val star = matchReferenceStar(stars, previous, maxMovePixels())
         val mode = if (target.explicit) "manual_lock" else "auto_lock"
         if (star == null) {
             GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, null)
-            return StarChoice(null, Msg.AUTOSEL_NO_STAR)
+            return StarChoice(null, "搜索范围内无法确认原星，请重新选星")
         }
         if (star.saturated && !target.explicit) {
             GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, null, blocked = star)
@@ -2660,7 +2839,8 @@ class GuideEngine(
     /** 校准中只追踪原星，不能因亮度变化改选另一颗星。 */
     private suspend fun measureStar(near: Star): Star? {
         val (frame, stars) = grabStars(max(3000L, prefs.exposureMs + 1500L)) ?: return null
-        val measured = nearest(stars, near, 320.0)
+        val measured = matchReferenceStar(stars, near, maxMovePixels())
+            ?.takeUnless { it.saturated && !near.saturated }
         GuideDiagnostics.emit("cal_step") {
             "seq=${frame.seq}\tpreviousSeq=$calibrationSeq\tdetected=${stars.size}" +
                 if (measured == null) "\tstatus=lost" else
@@ -2684,11 +2864,12 @@ class GuideEngine(
         return null
     }
 
-    private fun nearest(stars: List<Star>, target: Star, radius: Double): Star? {        var best: Star? = null
+    private fun nearest(stars: List<Star>, target: Star, radius: Double): Star? {
+        var best: Star? = null
         var bestD = radius
         for (s in stars) {
             val d = hypot(s.x - target.x, s.y - target.y)
-            if (d < bestD) {
+            if (d <= bestD) {
                 bestD = d
                 best = s
             }

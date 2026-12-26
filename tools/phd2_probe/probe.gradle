@@ -1,0 +1,10 @@
+gradle.beforeProject { p ->
+    if (p.path == ':app') {
+        p.pluginManager.withPlugin('com.android.application') {
+            p.android.sourceSets.test.java.srcDir(p.rootProject.file('tools/phd2_probe'))
+            p.tasks.withType(Test).configureEach {
+                testLogging.showStandardStreams = true
+            }
+        }
+    }
+}

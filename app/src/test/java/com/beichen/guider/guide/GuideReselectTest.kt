@@ -46,10 +46,10 @@ class GuideReselectTest {
         override fun getSharedPreferences(name: String?, mode: Int) = storage
     }
 
-    private fun push(vararg centers: Int, saturated: Boolean = false): Long {
+    private fun push(vararg centers: Int, saturated: Boolean = false, amplitude: Int = 170): Long {
         val data = ByteArray(480 * 320) { 15 }
         for (x in centers) for (dy in -10..10) for (dx in -10..10) {
-            val signal = (if (saturated) 450 else 170) * exp(-(dx * dx + dy * dy) / 5.0)
+            val signal = (if (saturated) 450 else amplitude) * exp(-(dx * dx + dy * dy) / 5.0)
             data[(160 + dy) * 480 + x + dx] = (15 + signal.roundToInt()).coerceAtMost(255).toByte()
         }
         FrameHub.resetPushThrottleForTest()
@@ -57,8 +57,8 @@ class GuideReselectTest {
         return FrameHub.latest!!.seq
     }
 
-    private suspend fun frame(vararg centers: Int, saturated: Boolean = false) {
-        val seq = push(*centers, saturated = saturated)
+    private suspend fun frame(vararg centers: Int, saturated: Boolean = false, amplitude: Int = 170) {
+        val seq = push(*centers, saturated = saturated, amplitude = amplitude)
         while (engine.state != GuideState.IDLE && engine.monitor?.frameSeq != seq) delay(5)
     }
 
@@ -154,6 +154,31 @@ class GuideReselectTest {
         assertTrue(engine.starLost)
         frame(a + 70)
         assertLocked(a + 70)
+    }
+
+    @Test fun wideRecoveryRejectsAnUnrelatedFaintStar() = guiding() {
+        repeat(2) { frame(a + 70, amplitude = 36) }
+        assertTrue("a distant faint star must not replace the guide star", engine.starLost)
+        frame(a)
+        assertLocked(a)
+    }
+
+    @Test fun wideRecoveryDoesNotGuessBetweenEquallyLikelyStars() = guiding() {
+        repeat(2) { frame(a - 70, a + 70) }
+        assertTrue("ambiguous wide match must wait", engine.starLost)
+        repeat(3) { frame(a + 70) }
+        assertLocked(a + 70)
+    }
+
+    @Test fun wideRecoveryRebuildsReferencesWithoutCorrectingTheJump() = guiding() {
+        val before = samples.size
+        repeat(2) { frame(a + 70, a + 120) }
+        assertLocked(a + 70)
+        assertEquals(before, samples.size)
+        assertEquals(2, engine.monitor!!.starsTotal)
+        frame(a + 70, a + 120)
+        while (samples.size == before) delay(5)
+        assertEquals(0.0, samples.last().errArcsec, 0.01)
     }
 
     @Test fun visibleSecondaryCannotStealOrMaskTheReturningPrimary() = guiding(secondary = a + 55) {

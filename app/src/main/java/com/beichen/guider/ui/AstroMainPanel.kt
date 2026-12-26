@@ -61,12 +61,13 @@ internal class MainAstroSession<T>(
     val name: String,
     private val capture: suspend (
         Context, T, MainExposure, Boolean,
-        suspend (AstroCameraCapabilities, MainExposure) -> Unit,
-        suspend (Int, AstroPhoto, AstroCameraCapabilities, MainExposure) -> Unit,
+        AstroStarted, AstroReceived,
     ) -> Unit,
 ) {
     var settings by mutableStateOf(MainExposure(1_000_000, 100, 1))
     var preview by mutableStateOf<Bitmap?>(null)
+    var quality by mutableStateOf<AstroImageQuality?>(null)
+        private set
     var status by mutableStateOf("已就绪，预览时不保存照片")
     var detail by mutableStateOf("Bin 1 · FITS · 仅预览自动拉伸")
     var lastSaved by mutableStateOf("")
@@ -82,31 +83,58 @@ internal class MainAstroSession<T>(
         val params = settings
         failed = false
         busy = true
+        preview = null
+        quality = null
         status = "正在打开主相机…"
         job = scope.launch {
             var saved = 0
             try {
+                val dither = if (previewOnly || params.frames == 1) null else
+                    captureDither(context, params.frames) { status = it }
                 withContext(Dispatchers.IO) {
-                    capture(context, target, params, previewOnly, { caps, actual ->
-                        withContext(Dispatchers.Main) {
-                            capability = caps
-                            settings = actual
-                            detail = "${caps.modelName} · ${caps.sensorWidth} × ${caps.sensorHeight} · Bin 1"
-                            status = if (previewOnly) "实时预览 · 不保存" else "正在曝光 1 / ${actual.frames}"
-                        }
-                    }) { index, frame, caps, actual ->
+                    val analyzer = AstroImageAnalyzer()
+                    captureMainSequence(params, previewOnly, dither,
+                        stream = { segment, started, received ->
+                            capture(context, target, segment, previewOnly, started, received)
+                        },
+                        started = { next, caps, actual ->
+                            withContext(Dispatchers.Main) {
+                                capability = caps
+                                settings = actual
+                                detail = "${caps.modelName} · ${caps.sensorWidth} × ${caps.sensorHeight} · Bin 1"
+                                status = if (previewOnly) "实时预览 · 不保存" else "正在曝光 $next / ${actual.frames}"
+                            }
+                        },
+                    ) { index, frame, caps, actual ->
                         val bitmap = frame.previewBitmap()
                         currentCoroutineContext().ensureActive()
                         val path = if (previewOnly) null else frame.saveFits(context, caps.modelName, actual)
                         if (path != null) saved++
+                        // 不持有额外的原图队列。先完成 FITS，再测量同帧的中央区域。
+                        val colorRaw = frame.bayer != null || (caps.isColor && caps.vendor == AstroVendor.QHY)
+                        val measured = withContext(Dispatchers.Default) {
+                            try {
+                                analyzer.measure(frame, colorRaw)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                android.util.Log.w("AstroMain", "主相机测星失败", e)
+                                null
+                            }
+                        }
                         withContext(Dispatchers.Main) {
                             preview = bitmap
-                            val kind = frame.bayer ?: if (caps.isColor && caps.vendor == AstroVendor.QHY) "RAW" else "灰度"
+                            quality = measured
+                            val kind = frame.bayer ?: if (colorRaw) "RAW" else "灰度"
                             val depth = frame.format?.description ?: if (frame.wide) "16 位容器" else "8 位"
                             detail = "${frame.width} × ${frame.height} · $kind · $depth"
                             if (path != null) {
                                 lastSaved = path
-                                status = if (index < actual.frames) "正在曝光 ${index + 1} / ${actual.frames}" else "已保存 $saved 张"
+                                status = when {
+                                    index == actual.frames -> "已保存 $saved 张"
+                                    dither?.due(index) == true -> "已保存 $saved / ${actual.frames} 张 · 准备抖动"
+                                    else -> "正在曝光 ${index + 1} / ${actual.frames}"
+                                }
                             }
                         }
                     }
@@ -119,7 +147,8 @@ internal class MainAstroSession<T>(
                 throw e
             } catch (e: Throwable) {
                 failed = true
-                status = "主相机失败 · ${e.message ?: e.javaClass.simpleName}"
+                val progress = if (previewOnly) "" else " · 已保存 $saved 张"
+                status = "主相机失败 · ${e.message ?: e.javaClass.simpleName}$progress"
             } finally {
                 busy = false
             }
@@ -158,10 +187,14 @@ internal fun AstroMainPanel(
         },
     )
     @Composable fun image(mod: Modifier) {
-        Box(mod.clip(RoundedCornerShape(14.dp)).background(Color.Black), contentAlignment = Alignment.Center) {
+        Column(mod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val bitmap = camera.preview
-            if (bitmap != null) Image(bitmap.asImageBitmap(), "主相机预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-            else Text(if (camera.busy) "等待第一帧…" else "等待拍摄", color = c.textMuted, fontSize = 14.sp)
+            Box(Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(14.dp)).background(Color.Black),
+                contentAlignment = Alignment.Center) {
+                if (bitmap != null) Image(bitmap.asImageBitmap(), "主相机预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                else Text(if (camera.busy) "等待第一帧…" else "等待拍摄", color = c.textMuted, fontSize = 14.sp)
+            }
+            if (bitmap != null) MainImageReadout(camera.quality)
         }
     }
     @Composable fun controls(mod: Modifier) {
@@ -200,6 +233,7 @@ internal fun AstroMainPanel(
                         icon = Icons.Rounded.PhotoCamera, height = 44.dp)
                 }
             }
+            if (params.frames > 1) CaptureDitherControl(enabled = !camera.busy, modifier = Modifier.fillMaxWidth())
             if (camera.lastSaved.isNotEmpty()) Text(camera.lastSaved, color = c.textSecondary, fontSize = 11.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 BeichenButton("重新选择用途", reassign, Modifier.weight(1f), BeichenButtonVariant.Ghost, enabled = !camera.busy)
@@ -217,5 +251,24 @@ internal fun AstroMainPanel(
             image(Modifier.fillMaxWidth().weight(1f))
             controls(Modifier.fillMaxWidth().heightIn(max = panelHeight))
         }
+    }
+}
+
+@Composable
+private fun MainImageReadout(q: AstroImageQuality?) {
+    val c = Beichen.colors
+    if (q == null) {
+        Text("本帧无法测星", color = c.warn, fontSize = 12.sp)
+        return
+    }
+    val focus = if (q.meanHfrPx == null) "暂无可测星，请检查曝光和焦点" else buildString {
+        append("可用 ${q.stars} 星  ·  平均 HFR %.2f px".format(q.meanHfrPx))
+        q.sigmaHfrPx?.let { append("  ·  σ %.2f".format(it)) }
+    }
+    val sky = if (q.fullScale != null) "中值 %.0f ADU  ·  饱和 ${q.clipped} px".format(q.median)
+        else "原始中值 %.0f  ·  饱和未知".format(q.median)
+    Column {
+        Text(focus, color = if (q.stars > 0) c.accent else c.warn, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text("中央 ${q.width}×${q.height}  ·  $sky", color = c.textSecondary, fontSize = 11.sp)
     }
 }

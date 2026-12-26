@@ -1029,7 +1029,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
      * 真正下发 GOTO。
      * - 未勾选「GOTO 后解析居中」、或单反不可用时：保持原来的单次 GOTO；
      * - 勾选且单反已连接时：GOTO → 等 :D 停稳 → 单反拍照并用星表解析实际中心 →
-     *   偏差超过容差就把指令坐标修正「目标 + (目标 − 实测)」后重发，直到居中。
+     *   偏差超过容差就按球面旋转修正指令坐标，直到居中或达到次数上限。
      *   太阳等危险目标绝不自动居中（只走普通 GOTO）。
      */
     private fun executeGoto(hit: SkyHit) {
@@ -1064,7 +1064,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 )
                 // 星图搜索给的是 JNOW（当前历元）坐标，星表解析出的中心是 J2000：
                 // 目标先岁差回 J2000 再比较；首次 GOTO 仍发星图原坐标（JNOW），与普通 GOTO 一致。
-                val targetJ2000 = Epoch.precess(hit.ra, hit.dec, Epoch.nowYear(), Epoch.J2000)
+                val commandYear = Epoch.nowYear()
+                val targetJ2000 = Epoch.precess(hit.ra, hit.dec, commandYear, Epoch.J2000)
                 val result = engine.run(
                     targetRaDeg = targetJ2000.first * 15.0,
                     targetDecDeg = targetJ2000.second,
@@ -1074,9 +1075,13 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     moving = ::queryMountMoving,
                     capture = { approxRa, approxDec ->
                         // 指令坐标是 JNOW，星表附近解析起点要 J2000
-                        val approx = Epoch.precess(approxRa / 15.0, approxDec, Epoch.nowYear(), Epoch.J2000)
+                        val approx = Epoch.precess(approxRa / 15.0, approxDec, commandYear, Epoch.J2000)
                         captureAndSolveForCenter(ctx, approx.first * 15.0, approx.second,
                             focalMm, pixelUm, bin, builtinOnly)
+                    },
+                    toCommandEpoch = { ra, dec ->
+                        val jnow = Epoch.precess(ra / 15.0, dec, Epoch.J2000, commandYear)
+                        jnow.first * 15.0 to jnow.second
                     },
                     onEvent = { msg -> Log.i(TAG, msg) },
                 )

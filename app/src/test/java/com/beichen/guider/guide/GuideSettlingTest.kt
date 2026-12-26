@@ -10,6 +10,33 @@ class GuideSettlingTest {
     private val monitor = GuideSettling { ns }.apply { listener = { events.add(it) } }
     private val rules = SettleRequest(1.5, 2.0, 8.0)
 
+    @Test fun duplicateOrOlderSamplesCannotCompleteSettling() {
+        monitor.request(rules, 4)
+        monitor.measure(8, 0.8)
+        ns += 2_000_000_000L
+        monitor.measure(8, 0.8)
+        monitor.measure(7, 0.3)
+        assertTrue(monitor.active)
+        monitor.measure(9, 0.7)
+        assertEquals(SettleEvent.Done(2, 0, null), events.last())
+    }
+
+    @Test fun invalidDistancesBreakTheStableIntervalAndCountAsDropped() {
+        monitor.request(rules, 1)
+        monitor.measure(2, 0.3)
+        ns += 2_000_000_000L
+        monitor.measure(3, Double.NaN)
+        monitor.measure(4, Double.POSITIVE_INFINITY)
+        monitor.measure(5, -0.2)
+        assertTrue(monitor.active)
+        assertNull((events.last() as SettleEvent.Progress).distance)
+        monitor.measure(6, 0.2)
+        assertTrue(monitor.active)
+        ns += 2_000_000_000L
+        monitor.measure(7, 0.2)
+        assertEquals(SettleEvent.Done(6, 3, null), events.last())
+    }
+
     @Test fun calibrationAndPreRequestFramesDoNotStartTheSettleTimer() {
         monitor.request(rules, 9L, waitForGuide = true)
         ns = 100_000_000_000L

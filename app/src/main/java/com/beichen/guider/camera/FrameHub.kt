@@ -41,7 +41,7 @@ object FrameHub {
         val darkSource: String = "",
         /** 合并前各格峰值或暗场校正前的宽帧，供检星时按当前阈值判断。 */
         val sourceWide: ShortArray? = null,
-        /** UVC 取多帧平均后、暗场与空间滤波前的亮度。未处理时直接读 data。 */
+        /** UVC 平均后、空间滤波前的峰值。扣暗场保留原峰，已知坏点使用修补值。 */
         val sourceLuma: ByteArray? = null,
     )
 
@@ -67,6 +67,13 @@ object FrameHub {
     // 与硬停采锁分离，不能让原生回调等待正在销毁相机的线程。
     private val uvcLock = Any()
     private var postPulse: PostPulseExposure? = null
+    private class ExposureChange(now: Long, oldMs: Int, ms: Int) {
+        // 长曝光切到短曝光时，队列中可能同时有已读出的旧画面和仍在曝光的画面。
+        val gate = PostPulseExposure(now, oldMs.toLong() + ms)
+        val deadline = now + (oldMs + 3L * ms + 1500L) * 1_000_000L
+    }
+    @Volatile private var exposureChange: ExposureChange? = null
+    internal fun changingExposure() = exposureChange?.let { System.nanoTime() < it.deadline } == true
     @Volatile private var uvcEpoch = Any()
     @Volatile private var denoise = UvcDenoise()
     @Volatile private var collectingDark = false
@@ -74,8 +81,25 @@ object FrameHub {
     internal fun configureUvc(options: UvcDenoise, rawDark: Boolean = false) {
         synchronized(uvcLock) {
             denoise = options
+            if (collectingDark && !rawDark) {
+                latest = null
+                lastFrameAt = 0
+            }
             collectingDark = rawDark
             uvcEpoch = Any()
+        }
+    }
+
+    /** 切换 SDK 曝光后不发布在途帧，也不以新曝光档的暗场处理旧画面。 */
+    internal fun exposureChanged(source: FrameGate, ms: Int, oldMs: Int = 0) {
+        synchronized(uvcLock) {
+            if (source !== frameGate) return
+            exposureChange = ExposureChange(System.nanoTime(), oldMs, ms)
+            postPulse = null
+            expectedFrameGapMs = ms
+            configureGap(ms)
+            latest = null
+            lastFrameAt = 0
         }
     }
 
@@ -197,6 +221,7 @@ object FrameHub {
             if (frameGate !== g) {
                 invalidateCaptureSource()
                 clearRemoteStop()
+                exposureChange = null
             }
             postPulse = null
             frameGate = g
@@ -211,6 +236,7 @@ object FrameHub {
                 clearRemoteStop()
                 frameGate = null
                 postPulse = null
+                exposureChange = null
             }
         }
     }
@@ -291,6 +317,8 @@ object FrameHub {
         clearRemoteStop()
         frameGate = null
         postPulse = null
+        exposureChange = null
+        expectedFrameGapMs = 0
         captureStoppedForPulse = false
         publishPaused = false
         lastPushMs = 0L
@@ -379,6 +407,11 @@ object FrameHub {
         if (remoteStopped || (publishPaused && exposure == 0L) || now - lastPushMs < minIntervalMs) return
         lastPushMs = now
         val arrivedNs = System.nanoTime()
+        // 切换档位的旧帧在扣暗场前就要丢弃，连续采集的预览分支也不能显示它。
+        if (exposureChange != null) synchronized(uvcLock) {
+            if (epoch !== uvcEpoch || gate !== frameGate ||
+                exposureChange?.gate?.ready(arrivedNs, exposure) == false) return
+        }
         val raw = Frame(data, width, height, now, 0L, lsbScale, wide = wide, wideBits = wideBits,
             darkSource = darkSource, sourceWide = sourceWide)
         val processed = if (collectingDark) raw else framePreprocess?.invoke(raw) ?: raw
@@ -393,7 +426,9 @@ object FrameHub {
                 return
             }
             postPulse = null
-            publish(processed.copy(data = pixels, sourceLuma = source, seq = ++seq))
+            publish(processed.copy(data = pixels, sourceLuma = source, seq = ++seq)).also {
+                exposureChange = null
+            }
         }
         // Copy outside the publication lock but before the producer can reuse its buffers.
         request?.capture(raw, processed, published.seq)
@@ -437,7 +472,7 @@ object FrameHub {
                         // 脉冲、切流或拍暗场可能发生在滤波过程中，不能把旧图交给下一次测量。
                         if (epoch !== uvcEpoch || publishPaused || !active()) return@execute
                         publish(corrected.copy(data = pixels, seq = ++seq,
-                            sourceLuma = if (!raw && options.median) sample.luma else corrected.sourceLuma), streamId)
+                            sourceLuma = corrected.sourceLuma ?: sample.luma.takeIf { !raw && options.median }), streamId)
                     }
                     request?.capture(frame, published, published.seq)
                 } finally {
@@ -481,8 +516,9 @@ object FrameHub {
     fun isStreamFresh(): Boolean = System.currentTimeMillis() - arriveLastMs < staleMs()
 
     fun frameWaitMs(defaultMs: Long): Long {
-        val exposure = frameGate?.continuousExposureMs ?: return defaultMs
-        return if (exposure > 0) maxOf(defaultMs, 2 * exposure + 1_500L) else defaultMs
+        val exposure = frameGate?.continuousExposureMs ?: 0L
+        val transition = exposureChange?.let { (it.deadline - System.nanoTime()) / 1_000_000L } ?: 0L
+        return maxOf(defaultMs, transition, if (exposure > 0) 2 * exposure + 1_500L else 0L)
     }
 
     fun reset() {
@@ -491,6 +527,7 @@ object FrameHub {
             clearRemoteStop()
             uvcEpoch = Any()
             postPulse = null
+            exposureChange = null
             latest = null
             lastFrameAt = 0
             lastPushMs = 0

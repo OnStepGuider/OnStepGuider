@@ -1,0 +1,156 @@
+# 导星、校准与拍摄算法的对照和复验
+
+本次按实际执行路径核对。控制器直接运行上游 C++ 和 App 的 Kotlin 对照输出。预测 PEC、三点极轴、居中和拍摄按源码核对关键条件，再用可控时钟、模拟星场或故障输入复验。没有在安卓上运行 N.I.N.A.，也没有测量实体赤道仪的响应。
+
+## 对照版本
+
+- [PHD2 v2.6.14](https://github.com/OpenPHDGuiding/phd2/tree/03374a8385f4f3a26c00858ffddbe94ce43f447f) 用于测星、校准、导星控制和导星助手。
+- [N.I.N.A. 开发分支快照 217bd4c9](https://github.com/isbeorn/nina/tree/217bd4c91c3a87a5ea3bbce76006c3bccbc66912) 用于解算居中、抖动等待和曝光结果处理。
+- [N.I.N.A. 三点极轴插件 56d2778a](https://github.com/isbeorn/nina.plugin.polaralignment/tree/56d2778a7f99ba94db814edd62bc43438a859f16) 单独发布，版本与主程序独立。
+
+## 导星
+
+| 环节 | 核对与选择 | 回归依据 |
+| --- | --- | --- |
+| 检星、饱和和质心 | 参考 [Star::Find](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/star.cpp#L227-L445) 先量位置再标记饱和。继续严格排除自动选星中的饱和星。已锁主星新出现严重平顶时保留锁定、暂停修正 | [固定星与亮度扫描](STAR_COMPARISON.md)，包括同帧改阈值、位深、邻星和脉冲回放 |
+| 起导和校准 | [原星搜索](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/guider_multistar.cpp#L943-L990) 限制位置，再校验积分亮度、半流量直径和近邻歧义。按估算或实测速率限制单针位移至搜索半径的 80%，回程分针 | 原星消失时，旧版能改跟 70 px 外的星并继续发脉冲。现在等待原星，起始目标无法确认时拒绝启动 |
+| 正常导星丢星 | 丢星后全图检星，每三帧一次、半径 120 px 的宽窗回捕。副星充足时，窄窗内的同亮候选也要通过相对位置核验。宽窗回捕后同步重建主副星参考，清空控制器历史并跳过当帧修正 | ±70 px 的单星仍可回捕。新增远处暗星、等距双星、主副星整体重建回归。缺少可比对的副星时，光度和形状相似的陌生星仍有误认风险 |
+| 赤道仪停跟 | 默认开启「GOTO、停泊或停止跟踪时停导星」。起导读取一次 `:GU`，导星中复用界面状态回报，后台在取帧循环中约每 20 秒复查。已知停泊、停跟或回转就结束导星和稳定等待。没有有效回报时无法据此判停 | 模拟 `:Td` 后主星偏移 2 px，原先下发 `:MGe742`，修复后不发脉冲。覆盖丢星中停泊、停跟、回转、关闭保护和单字节应答。检测有延迟，无法撤回已发给赤道仪的指令 |
+| 赤纬未校准 | 参照 [单轴校准](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/scope.cpp#L1391-L1400)。推算的垂直向量仅用于坐标投影。运行中开启赤纬时保留赤经导星，下一次启动补做校准 | 不发赤纬脉冲，抖动限赤经，禁用空程测量及依赖两轴的极轴估计，图表不显示推算的北向速度 |
+| 赤纬补偿 | [相对速率](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/mount.cpp#L1375-L1409) 要求校准和当前赤纬均有效。App 沿用两者均在 ±60° 以内的保守条件 | 未知值不会被当作 0°，已知值使用 cos(校准赤纬) / cos(当前赤纬) |
+| 导星助手 | [最小移动建议](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/guiding_assistant.cpp#L1143-L1262) 的 120 秒统计窗、60 秒重叠、采样比例、多星和编码器系数与 App 一致 | 保留现有实现。主动测量和后台极轴监测使用不同数据，后台估计不参与发脉冲 |
+| 空程 | [PHD2 回程检测](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/backlash_comp.cpp#L791-L856) 以约九成北向步进为依据。App 保留反向检测、实测整步速率和漂移扣除 | 两端阈值及建议范围有差异，尚无同一机械回差的实测对照，暂不放宽补偿 |
+| 抖动后等待 | [PHD2 连续稳定](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/phdcontrol.cpp#L514-L565) 和 [N.I.N.A. 等待导星器](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Equipment/Equipment/MyGuider/PHD2/PHD2Guider.cs#L307-L367) | 只接受移动后的递增帧号。断帧、负值、非有限距离和丢星打断稳定计时，重复帧不能触发完成，超时独立计时 |
+
+### 常规控制器
+
+固定随机种子 2614。每组使用同样的 200 个边界样本、800 个换向与漂移样本、9,000 个带离群点的周期噪声样本。比较逐帧像素输出、是否为零和符号。修改检测阈值、脉冲取整或限幅的效果需另测。
+
+| 控制器 | 最大绝对差 px |
+| --- | ---: |
+| Hysteresis | 0 |
+| ResistSwitch | 0 |
+| Lowpass | 2.69 × 10⁻¹¹ 以下 |
+| Lowpass2 | 2.21 × 10⁻¹⁴ 以下 |
+| ZFilter，2× Bessel | 8.89 × 10⁻¹⁵ 以下 |
+| ZFilter，1.25× Butterworth | 1.43 × 10⁻¹⁴ 以下 |
+
+60,000 次比较全部低于 10⁻⁸ px，零输出和方向均无分歧，保留这五种控制器的实现。探针用本地源码提取数值函数，适配 wx 容器及日志，具体参数见[复验脚本](../tools/phd2_controller_compare.py)和 [App 探针](../tools/ControllerProbe.java)。
+
+### 预测 PEC
+
+对照 [GaussianProcessGuider](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/contributions/MPI_IS_gaussian_process/src/gaussian_process_guider.cpp#L137-L225) 与 [预测核](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/contributions/MPI_IS_gaussian_process/src/covariance_functions.cpp#L56-L82)。本帧齿轮位置按本帧残差加此前累计修正重建。导星引擎以确认后的整数毫秒脉冲反算像素量，回执状态不明则清空模型。回执只能确认命令被接收，不能证明机械位移。
+
+- 独立保存最多 8,192 次测量，选取与预测时刻相关性高的至多 100 点求解高斯过程。时间取相邻读数中点，发生长中断重建。短时核只参与拟合。
+- 自动模式至少观测两个当前设定周期，去掉线性漂移后使用实际采样时间、Hamming 窗和分两轮的频谱扫描。手机端每十帧合并一次学习，未引入 Eigen 或 FFT。
+- 额外按频谱强度限制自动预测。归一化单边峰值超过 0.10 才学习周期，0.24 到 0.33 之间逐渐增加预测权重。它们是 App 对合成数据的保守选择。固定周期模式仍按指定权重和预热时间运行。
+
+| 固定输入 | 修复前或参照 | 当前结果 |
+| --- | ---: | ---: |
+| 一次修正恰好消除 1 px 偏差，真实齿轮静止 | 误预测 0.01119 px | 0 px |
+| 180 秒周期加线性漂移，初始 200 秒，900 帧 | 116.72 秒 | 180.37 秒 |
+| 200 秒固定周期加三次谐波，每帧 2 秒，末 200 帧 RMS | 旧版 0.19566 px，关预测 0.25721 px | 0.07488 px |
+
+另用固定种子 534 生成 1,500 帧，曝光 2 秒，另加随机延迟和随脉冲变化的等待。测量噪声标准差 0.25 px，取后 1,000 帧真实残差。没有周期项时，原先开启无条件预测会从 0.1625 增至 0.1681 px。加入权重后，开关预测均为 0.1625 px。周期振幅为 0.4 px 时两者均为 0.1637 px，为 3 px 时从 0.3481 降至 0.1915 px。这些值只代表对应的模拟输入。
+
+## 极轴、自动居中和曝光
+
+| 环节 | 选择 | 复现与处理 |
+| --- | --- | --- |
+| 三点极轴连续修正 | 采用 [TPPA 跟踪模型](https://github.com/isbeorn/nina.plugin.polaralignment/blob/56d2778a7f99ba94db814edd62bc43438a859f16/PolarAlignment/ContinuousPolarErrorEstimator.cs#L194-L288)，从参考曝光时刻出发，绕三点测得的实际轴按恒星时推进，北半球与南半球旋向相反 | 模拟不动旋钮跟踪 20 分钟，初始方位误差 0.5°，旧版北半球变为 0.55381°、南半球变为 0.55022°。独立旋转生成的两组参考值，现均在 1″ 以内 |
+| 连续解质量 | 沿用 TPPA 的条件数 10⁶、最终残差 10″ 上限。缺失或非有限结果直接失败 | 条件数有限仍可能无法解释观测。拒绝这种解，不更新旋钮提示 |
+| GOTO 后解算居中 | 对照 [CenteringSolver](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Platesolving/CenteringSolver.cs#L91-L145) 和 [Coordinates](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Astrometry/Coordinates.cs#L551-L568)。统一到 J2000 后算大圆角距，按球面最短旋转修正，再把指令转回 JNOW。沿用 App 无同步居中方式 | 目标 (0°, 88°) 与解算 (50°, 73.2°) 旧值 14.9025°，实为 15.5877°，应触发已有 15° 保护并停止二次 GOTO。另测跨极、跨零、无效坐标、停轴无回执 |
+| 单反连拍 | 参考 [TakeExposure](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Sequencer/SequenceItem/Imaging/TakeExposure.cs#L153-L187) 的完成与失败处理，按每张结果计数 | 原逻辑提取后 7 项中 4 项失败。快门失败、非索尼 PTP 手机写入失败或仅拿到无法确认来源的兜底文件时停止并报告成功张数。取消、断连不报完成。索尼快门确认和 FReLIT 成片判断保留原协议，未新增机身 SD 卡回读或 RAW 完整性验证 |
+
+## 第二轮实现与复验
+
+### 导星与成像
+
+| 功能 | 采用的做法 | 验证及边界 |
+| --- | --- | --- |
+| 天文导星相机自动曝光 | 参考 [PHD2 AdjustAutoExposure](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/myframe.cpp#L747-L779)，按目标与实测 SNR 比值的平方求期望曝光，变长用 0.20、变短用 0.15 的调整系数 | [控制器测试](../app/src/test/java/com/beichen/guider/guide/GuideAutoExposureTest.kt) 和 [引擎测试](../app/src/test/java/com/beichen/guider/guide/GuideSaturationTest.kt) 覆盖范围、收敛、过曝、相机拒绝与按暗场选档。仅在导星相机有硬件曝光接口时可用 |
+| 暗场背景补偿 | [PHD2 Subtract](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/image_math.cpp#L650-L714) 使用暗场和当前画面中位数之差的正值，先抬高亮场背景再扣暗场。App 缓存暗场中位数，少于 9 个像素时不估计背景。原始峰值判断与校正后测星分离 | [暗场测试](../app/src/test/java/com/beichen/guider/guide/DarkFramePedestalTest.kt) 复现暗星被截掉、校正图亮于原图和色度污染等情况。另将 Y8 和 RAW8/10/12/14/16 的 36 张模拟图逐像素对照 PHD2 C++，Y8 按 255 截断，共 2,373,138 个值一致 |
+| 多星辅助回捕 | 参考 [PHD2 副星偏移](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/guider_multistar.cpp#L807-L818)。有至少两颗已登记副星时，宽窗中的主星候选必须唯一，且至少两颗、超过半数的副星在 3 px 内支持同一平移。副星不足时沿用单星保护 | [拥挤星场回放](../app/src/test/java/com/beichen/guider/guide/StarRecoveryGeometryTest.kt) 主星位移 48–105 px，故意放入更近的同亮星。500 场中旧版误锁 449 次，改后正确 476 次、等待 24 次。移除真主星再测 500 场，误锁从 449 次降至 0 次。只表示这批检测坐标的表现 |
+| 主镜调焦读数 | 参考 [N.I.N.A. StarDetection](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Image/ImageAnalysis/StarDetection.cs#L392-L421) 的 HFR 均值及样本标准差。使用原始数据和独立检星器，半通量半径按 App 的 HFD 除以二换算为原图像素 | [主镜测试](../app/src/test/java/com/beichen/guider/camera/astro/AstroImageQualityTest.kt) 覆盖焦点、位深与对齐、Bayer 单通道削顶、无星及过曝。中央单色至多 384×384，Bayer 至多 768×768，每帧最多统计 160 颗候选。未知有效位深不猜饱和上限。没有控制调焦电机 |
+| N.I.N.A. 读取导星状态 | 对照 [获取设备档](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Equipment/Equipment/MyGuider/PHD2/PHD2Guider.cs#L1044-L1080) 及 [取景范围](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Equipment/Equipment/MyGuider/PHD2/PHD2Guider.cs#L429-L447) | [JSON-RPC 测试](../app/src/test/java/com/beichen/guider/guide/GuideServerReadOnlyTest.kt) 覆盖 get_profile、get_profiles、get_lock_shift_params、get_camera_frame_size。只返回当前档，相机断开或没有新鲜帧时不返回旧尺寸。不支持远程切档或非恒星时锁点移动 |
+
+### 使用自动曝光
+
+在「导星 ▾ → 导星设置 → 光学」开启。默认范围 1–5 秒，目标 SNR 为 10，高于 App 默认检星门槛 6。调节范围取用户范围和设备能力的交集。普通测量连续两帧同方向才调节，忽略范围内小于 3% 的变化。过曝直接尝试缩短一半，达到下限仍过曝需降低增益。
+
+[固定星光模拟](../app/src/test/java/com/beichen/guider/guide/GuideAutoExposureTest.kt) 使用种子 2614，假设信噪比与曝光时长的平方根成正比。在 10,000 组用户范围、硬件范围和星光强度组合中，目标曝光均在可用范围内。每组输入 160 次测量，未出现调节反向，最终 SNR 相对目标的绝对误差中位数为 6.43%，第 95 百分位为 11.56%。这是为减少频繁切换曝光而留下的调节余量。此模拟不含传感器延迟、云层变化或读出噪声。
+
+只在已锁星、脉冲输出开启且未进行抖动稳定时自动调节。启用暗场库时按下方规则选择有匹配暗场的曝光档。相机接口接受后记住最后曝光、忽略首张过渡帧，积分亮度按曝光时长归一化。用户手动应用曝光或远程设置成功会退出自动。UVC 的取帧间隔不参与调节。相机接口返回成功不能替代传感器读回，特别是 QHY 在采集线程应用设置。
+
+### 多档暗场
+
+参考 [PHD2 批量暗场](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/darks_dialog.cpp#L277-L324) 与[自动换档](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/camera.cpp#L1411-L1425)。PHD2 可以选首个不短于实际曝光的暗场，超出范围时用最长档。这里为保留高位深校正精度，**只扣曝光相差不超过 1 ms 的匹配暗场**。还要核对设备和采集格式、设备档案、有效位深、图像尺寸、增益及 Bin。手动设置 1.5 秒但只有 1、2 秒暗场时会显示「暗场不符」，原帧仍可导星。
+
+1. 停止导星、校准和远程采集，遮好导星镜。在导星画面点「暗场」。支持硬件曝光的天文相机可以勾选批量拍摄，选择预设或添加秒数。一次最多 12 档，每档 3–60 张。UVC 只能采当前档。
+2. 各档独立合成、保存。点进度可停止，只保留已完成档。结束时尝试恢复原曝光，恢复失败时按提示重连。更改相机、增益等参数后查看是否仍有匹配档。
+3. 开启暗场库和自动曝光后，只在用户范围与硬件范围内有兼容暗场的档位间切换。按目标信噪比计算理想曝光，在对数尺度选最近档。正常换档需连续测量确认，过曝可直接降档。没有合适的档位时保持原曝光。自动曝光关闭时只匹配当前档。
+
+过曝后以首个恢复正常的曝光档作为上限，避免逐档尝试相邻的过曝档。按曝光时长归一化后的信号下降超过 20% 时可以再次尝试升档。[分档测试](../app/src/test/java/com/beichen/guider/guide/DarkExposureTest.kt)用固定种子 2614 模拟 5 万组暗场库、硬件范围、曝光上限和恒定星光，每组 40 次测量，检查后 20 次测量不再来回换档。[暗场库测试](../app/src/test/java/com/beichen/guider/guide/DarkLibraryTest.kt)及[采集测试](../app/src/test/java/com/beichen/guider/guide/DarkCaptureBatchTest.kt)覆盖缺档、重复曝光、跨设备隔离、换档、停止、落盘失败和曝光恢复。
+
+### 冷热像素缺陷图
+
+适合导星画面中位置固定、随镜头移动仍留在原地的亮点或暗点。跟随星空移动的星点不应加入图中。缺陷图只修补标记坐标，对整幅随机噪声、漏光或放大器辉光的作用有限。暗场里无法分辨的低响应像素也无法仅靠暗场识别。
+
+1. 停止导星和校准，完全盖住导星镜。在「暗场」拍摄 15–30 张。已有合适的主暗场可以直接使用。更换增益后建图需要相应增益的主暗场。
+2. 打开「暗场 → 冷热像素缺陷图」，选择已拍的曝光档。冷热灵敏度默认都是 10。点「分析暗场」预览，红色标热像素，蓝色标冷像素。若误标过多，降低灵敏度或重新遮光拍摄。分析和取消均不会替换旧图。
+3. 点「保存并启用」。参考 [PHD2 的校正顺序](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/camera.cpp#L1486-L1498)，启用缺陷图会关闭暗场减法，重新勾选暗场库会关闭缺陷图。两份数据各自保留。自动曝光在缺陷图模式下不受暗场档位限制。
+4. 「缺陷图✓」表示匹配。相机来源和格式、设备档案、分辨率、位深、Bin 必须一致。曝光与增益可变，温度或增益大幅变化后建议重新检查。无法稳定识别设备时只在当前连接内复用。缺图、文件损坏或参数不符时跳过修补，不自动套用其他图或暗场。删除缺陷图不影响主暗场。
+
+[建图](../app/src/main/java/com/beichen/guider/guide/DefectMapBuilder.kt)参考 [PHD2 DefectMapBuilder](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/image_math.cpp#L867-L1038)，只比较主暗场与其 31×31 邻域中位数的差值。阈值倍数为 2 的 `3 − 0.06 × 灵敏度` 次方，默认约 5.28 倍整帧标准差。另设两个原始量化单位的最小偏差，最多允许标记像素总数的 1%（下限 8、上限 100,000）。PHD2 的比较器仅按偏差值排序，相同偏差会合并。这里保留各个坐标，采用较保守的默认灵敏度。
+
+[修补](../app/src/main/java/com/beichen/guider/guide/DefectMap.kt)参考 [PHD2 RemoveDefects](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/image_math.cpp#L1116-L1153)，取周围 8 个正常像素的中位数，边角处只用图内像素。相邻坏点互不参与插值，近邻全部损坏时向外找至半径 4。原始暗场采集绕过修补。用于饱和判断的峰值只替换坏点位置，正常格仍保留合并前的峰值。主相机照片不经过导星缺陷图。
+
+### 连拍与导星抖动
+
+参考 [N.I.N.A. 定期抖动](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Sequencer/Trigger/Guider/DitherAfterExposures.cs#L81-L112)。先锁星并开启导星输出，再在单反「定时」或天文主相机多张拍摄里点「导星抖动」。两种主相机共用设置，默认关闭，启动后本次连拍的参数固定。拍摄暗场、平场等校准帧时请关闭。
+
+- 默认每 2 张移动一次，幅度 3 个导星像素。连续 5 秒误差不超过 1 个导星像素才继续，超时 90 秒中止。未校准赤纬、关闭赤纬或单向修正时只动赤经。末张后不移动。
+- [单反](../app/src/test/java/com/beichen/guider/dslr/DslrBurstTest.kt)按拍摄接口的完成信号计数，各型号对快门结束和文件回传的支持不同。[天文主相机](../app/src/test/java/com/beichen/guider/camera/astro/MainAstroSequenceTest.kt)分组停止和重开采集，避免把稳定前已开始曝光的帧保存到下一组。
+- [导星循环测试](../app/src/test/java/com/beichen/guider/guide/GuidePulseTest.kt)使用合成星点和模拟赤道仪。无效帧会打断连续稳定计时。取消、停导或超时不再触发下一组，已保存照片保留。真机复测见 [CI 文档](CI.md#天文相机真机复测)。
+
+### 核对后保留的解算逻辑
+
+- **解算**　[N.I.N.A. ASTAP](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Platesolving/Solvers/ASTAPSolver.cs#L60-L108) 和 [App 的 ASTAP 解析](../app/src/main/java/com/beichen/guider/polar/astap/AstapFormat.kt) 均读取 PLTSOLVD、CRVAL、CRPIX 和 CD 矩阵。保留本地坐标基准转换、退化矩阵拒绝及 [WCS 回归](../app/src/test/java/com/beichen/guider/polar/astap/AstapTest.kt)。此项未比对两端解算引擎识别同一天区的成功率。
+
+## 仍有差距的场景
+
+下表记录源码核对结果及建议的验收条件。最后一列是后续要补的测试，未计入当前通过数。
+
+| 上游功能 | App 已有能力与缺口 | 建议先用仿真验证 |
+| --- | --- | --- |
+| [PHD2 校准天区推荐](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/calibration_assistant.cpp#L488-L522) | 已在当前视场校准和消隙。尚未根据站点、时角推荐靠近天赤道且避免过低的校准区域 | 模拟纬度 ±70°，预期建议赤纬约 ±10°。检查时角跨零、缺站点及低高度情形。推荐步骤不发转轴指令 |
+| [N.I.N.A. 调焦曲线](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.WPF.Base/ViewModel/AutoFocus/AutoFocusVM.cs#L676-L727) | 已有 HFR 读数和手动调焦。还缺位置与同一帧的绑定、两侧取样、拟合质量检查、到位复拍和失败恢复 | 在 900–1100 步模拟最小值为 1000 的曲线。单侧采样、无星、拟合越界和复测变差时拒绝推荐 |
+| [N.I.N.A. 预判中天翻转](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Sequencer/Trigger/MeridianFlip/MeridianFlipTrigger.cs#L179-L269) | 已能设置固件翻转、确认手动翻转，导星中可按架台侧变化反转 DEC。还缺曝光前的时长预算及翻转后对目标、架台侧与导星的复核 | 用虚拟时钟模拟剩 120 秒、下张需 180 秒。应暂缓开拍，架台侧已符合预期时避免重复翻转，未知或已停泊时不发指令 |
+
+## 本机复验
+
+常规验证运行 `.\verify.ps1 quick`。下列 JVM 用例由 CI 自动发现，不依赖外部仓库。需要单独定位时可执行以下命令。
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest --rerun --tests "*GuideSaturationTest" --tests "*GuideReselectTest" --tests "*GuideSettlingTest" --tests "*PHD2MoreAlgorithmsTest" --tests "*NinaTrackingAxisTest" --tests "*NinaEpochRegressionTest" --tests "*GotoCenterTest" --tests "*DslrBurstTest"
+.\gradlew.bat :app:testDebugUnitTest --rerun --tests "*GuideAutoExposureTest" --tests "*DarkFramePedestalTest" --tests "*StarRecoveryGeometryTest" --tests "*AstroImageQualityTest" --tests "*GuideServerReadOnlyTest"
+```
+
+本机可用专用模拟器执行 `.\verify.ps1 gui --scenario astroMain`，检查主镜 8 位预览和 14 位 FITS 单拍。运行 `.\verify.ps1 device` 会在 Android 上直接调用 JSON-RPC 消息处理器，核对新增的四个只读查询。测试没有打开网络端口，尚未接入桌面版 N.I.N.A. 联调。
+
+直接比对 C++ 为可选步骤，需要 Python 3.10 以上、JDK 17、g++、已编译的 Debug 类，以及固定版本的 PHD2 源码。暗场和测星比对还需 NumPy。已有检出时可跳过第一条，给脚本传入本地路径即可。脚本会先检查上游文件的 Git blob，未通过时拒绝编译。
+
+```powershell
+git clone --branch v2.6.14 --depth 1 https://github.com/OpenPHDGuiding/phd2.git build/algorithm-review/phd2
+.\gradlew.bat :app:compileDebugKotlin
+python -B tools/phd2_controller_compare.py build/algorithm-review/phd2
+python -B tools/phd2_dark_compare.py build/algorithm-review/phd2
+python -B tools/phd2_defect_compare.py build/algorithm-review/phd2
+python -B tools/phd2_star_compare.py build/algorithm-review/phd2 --out build/algorithm-review/star.csv
+```
+
+暗场脚本的种子为 2614，针对两种尺寸、三组背景和六种输入运行 36 帧全幅扣除。它只比较像素，不验证子帧、缺陷图或星库解算。测星输出的解释见[固定星点对照](STAR_COMPARISON.md)。
+
+缺陷图脚本用 Y8 和 RAW8/10/12/14/16、两种尺寸、三组冷热灵敏度和五个星位对照 PHD2 C++。孤立点样本共 180 帧、1,980 次坐标判断和 1,537,290 个修补后像素。另用六组同偏差样本单独检查保留所有坐标的差异。脚本需要本机 NumPy 和上游源码，常规 CI 运行 Kotlin 回归用例。
+
+本轮没有验证真实相机、不同赤道仪的机械回差、长时间跟踪或真实夜空下的视宁度。自动对焦曲线拟合、完整 N.I.N.A. 序列器、PHD2 全部远程接口和自动中天翻转均未在此次核对中实现或做端到端复验。

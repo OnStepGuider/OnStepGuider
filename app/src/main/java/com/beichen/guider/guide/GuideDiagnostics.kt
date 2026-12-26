@@ -95,6 +95,7 @@ internal object GuideDiagnostics {
         emit("guide") {
             val status = when {
                 !result.primaryFound -> "lost"
+                result.clippingRejected -> "clipped"
                 result.massRejected -> "mass_rejected"
                 lostFrames > 0 -> "recovered"
                 else -> "tracked"
@@ -102,9 +103,11 @@ internal object GuideDiagnostics {
             val primary = tracker.primary
             val measurement = tracker.primaryMeasurement ?: result.rejectedStar
             val reason = when {
+                result.clippingRejected -> "reason=clipped_core"
                 result.massRejected -> "medianMass=${result.medianMass}\tmassThreshold=${tracker.massThreshold}"
                 result.primaryFound -> "dx=${result.offsetX}\tdy=${result.offsetY}"
-                result.rejectedStar != null -> "reason=saturated"
+                result.rejectedStar != null -> if (result.rejectedStar.saturated || result.rejectedStar.clippedCore)
+                    "reason=saturated" else "reason=field_mismatch"
                 detected == 0 -> "reason=no_stars"
                 else -> "reason=outside_window"
             }

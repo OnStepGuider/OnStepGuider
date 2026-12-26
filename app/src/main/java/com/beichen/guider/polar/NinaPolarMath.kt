@@ -21,6 +21,7 @@ import kotlin.math.sqrt
  * 这里单独封装，互不干扰）。
  */
 object NinaPolarMath {
+    private const val SIDEREAL_DAY_SECONDS = 86164.09053083288
 
     /** 局部水平向量：x=北, y=西, z=天顶 */
     data class VecNWZ(val x: Double, val y: Double, val z: Double) {
@@ -132,10 +133,9 @@ object NinaPolarMath {
 
         /** 由残余误差反推一个同结构的 AlignmentResult */
         fun resultForResidual(azErrDeg: Double, altErrDeg: Double): AlignmentResult {
-            val axisAlt = if (northern) poleAltitudeDeg + altErrDeg else poleAltitudeDeg - altErrDeg
-            val axisAz = if (northern) azErrDeg else azErrDeg - 180.0
+            val direction = axisDirection(northern, poleAltitudeDeg, azErrDeg, altErrDeg)
             return AlignmentResult(
-                NinaAstro.normDeg(axisAz), axisAlt, altErrDeg, azErrDeg, hypot(altErrDeg, azErrDeg),
+                direction.azimuthDeg, direction.altitudeDeg, altErrDeg, azErrDeg, hypot(altErrDeg, azErrDeg),
             )
         }
 
@@ -206,6 +206,28 @@ object NinaPolarMath {
         }
     }
 
+    internal fun axisDirection(northern: Boolean, poleAlt: Double, azErr: Double, altErr: Double) =
+        NinaAstro.Topo(
+            if (northern) poleAlt + altErr else poleAlt - altErr,
+            NinaAstro.normDeg(if (northern) azErr else 180.0 + azErr),
+        )
+
+    /**
+     * TPPA ContinuousPolarErrorEstimator (56d2778a)。参考视场先归算到拍摄时刻的地平系，
+     * 再绕实际极轴按恒星时推转。直接在当前时刻重算同一个 J2000 中心会隐含极轴已对准。
+     */
+    internal fun trackedField(
+        ref: SolvePoint, epoch: Long, site: NinaAstro.Site,
+        refraction: NinaAstro.RefractionParams?, axis: VecNWZ,
+    ): VecNWZ {
+        val topo = NinaAstro.j2000ToTopocentric(ref.raDeg, ref.decDeg, ref.epochMillis, site, refraction)
+        val field = VecNWZ.fromTopo(topo)
+        if (epoch == ref.epochMillis) return field
+        val seconds = (epoch.toDouble() - ref.epochMillis) / 1000.0
+        val sign = if (site.latitudeDeg >= 0.0) -1.0 else 1.0
+        return VecNWZ.rotate(field, axis, sign * 360.0 * seconds / SIDEREAL_DAY_SECONDS)
+    }
+
     /** 旋钮运动学：给定初始误差与残余误差，把参考向量按「绕天顶转方位 + 绕西轴转高度」变换。 */
     fun rotateForResidual(
         vector: VecNWZ,
@@ -230,10 +252,7 @@ object NinaPolarMath {
         epochMillis: Long,
         site: NinaAstro.Site,
     ): NinaAstro.Topo {
-        val refTopo = NinaAstro.j2000ToTopocentric(
-            d.referenceFrame.raDeg, d.referenceFrame.decDeg, epochMillis, site, null,
-        )
-        val refVec = VecNWZ.fromTopo(refTopo)
+        val refVec = trackedField(d.referenceFrame, epochMillis, site, d.refraction, d.axis)
         val rotated = rotateForResidual(
             refVec,
             d.initial.azimuthErrorDeg, d.initial.altitudeErrorDeg,

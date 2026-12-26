@@ -3,6 +3,7 @@ package com.beichen.guider.guide
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.random.Random
+import kotlinx.coroutines.CompletableDeferred
 
 internal data class SettleRequest(val pixels: Double, val time: Double, val timeout: Double) {
     init {
@@ -41,10 +42,11 @@ internal sealed interface SettleEvent {
     data class Done(val frames: Int, val dropped: Int, val error: String?) : SettleEvent
 }
 
-/** 同一时刻一个远程请求。只用请求之后的测量帧，超时独立于相机出帧。 */
+/** 连拍和远程控制共用一个稳定窗口。连拍的完成信号独立于服务器事件订阅。 */
 internal class GuideSettling(private val now: () -> Long = { System.nanoTime() }) {
     @Volatile var listener: ((SettleEvent) -> Unit)? = null
-    private class Run(val request: SettleRequest, val after: Long, var move: DitherMove?) {
+    private class Run(val request: SettleRequest, var lastSeq: Long, var move: DitherMove?,
+                      val owner: CompletableDeferred<SettleEvent.Done>?) {
         var started: Long? = null
         var inRange: Long? = null
         var frames = 0
@@ -54,9 +56,9 @@ internal class GuideSettling(private val now: () -> Long = { System.nanoTime() }
     val active get() = run != null
 
     @Synchronized fun request(req: SettleRequest, after: Long, move: DitherMove? = null,
-                              waitForGuide: Boolean = false) {
+                              waitForGuide: Boolean = false, owner: CompletableDeferred<SettleEvent.Done>? = null) {
         check(run == null) { "Already settling" }
-        run = Run(req, after, move)
+        run = Run(req, after, move, owner)
         if (!waitForGuide) begin()
     }
 
@@ -72,8 +74,10 @@ internal class GuideSettling(private val now: () -> Long = { System.nanoTime() }
     @Synchronized fun applyMove(seq: Long, shift: (DitherMove) -> DoubleArray): Boolean {
         val current = run ?: return false
         val move = current.move ?: return false
-        if (seq <= current.after || expire()) return false
+        if (expire() || seq <= current.lastSeq) return false
         val lock = shift(move)
+        // 当前帧将基于新锁定点测量，之前的帧即使迟到也不能参加稳定判断。
+        current.lastSeq = seq - 1
         current.move = null
         listener?.invoke(SettleEvent.Moved(move, lock[0], lock[1]))
         return true
@@ -81,14 +85,16 @@ internal class GuideSettling(private val now: () -> Long = { System.nanoTime() }
 
     @Synchronized fun measure(seq: Long, distance: Double?) {
         val current = run ?: return
-        if (current.started == null || seq <= current.after || current.move != null || expire()) return
+        if (current.started == null || expire() || current.move != null || seq <= current.lastSeq) return
+        current.lastSeq = seq
+        val valid = distance?.takeIf { it.isFinite() && it >= 0.0 }
         val t = now()
         current.frames++
-        if (distance == null) current.dropped++
-        if (distance == null || distance > current.request.pixels) current.inRange = null
+        if (valid == null) current.dropped++
+        if (valid == null || valid > current.request.pixels) current.inRange = null
         else if (current.inRange == null) current.inRange = t
         val elapsed = current.inRange?.let { (t - it) / 1e9 } ?: 0.0
-        listener?.invoke(SettleEvent.Progress(distance, elapsed, current.request.time))
+        listener?.invoke(SettleEvent.Progress(valid, elapsed, current.request.time))
         if (current.inRange != null && elapsed >= current.request.time) finish(null)
     }
 
@@ -108,6 +114,12 @@ internal class GuideSettling(private val now: () -> Long = { System.nanoTime() }
     @Synchronized fun finish(error: String?) {
         val current = run ?: return
         run = null
-        listener?.invoke(SettleEvent.Done(current.frames, current.dropped, error))
+        val result = SettleEvent.Done(current.frames, current.dropped, error)
+        current.owner?.complete(result)
+        listener?.invoke(result)
+    }
+
+    @Synchronized fun cancel(owner: CompletableDeferred<SettleEvent.Done>?, error: String) {
+        if (run?.owner === owner) finish(error)
     }
 }

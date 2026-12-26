@@ -13,7 +13,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
-from checks import check_native, instrumentation, junit
+from checks import check_native, instrumentation, junit, stationary_passed
 from gui import GUI_PACKAGE, FLOWS, run_gui
 from report import write_report
 
@@ -80,6 +80,8 @@ def reuse_jvm(path, initial):
                 or not 0 < matrix["passed"] <= suite["passed"]
                 or matrix.get("failed") != [] or matrix.get("skipped") != []):
             raise ValueError("不能复用未完整通过模拟场景的单测报告")
+    if not stationary_passed(suites["App JVM"]):
+        raise ValueError("不能复用未完整通过固定星回归的单测报告")
     return suites
 
 
@@ -209,7 +211,8 @@ def verify(args, out, report):
         directories = (APP / f"test-results/test{args.variant}UnitTest", ROOT / "simulator/build/test-results/test")
         for name, directory in zip(JVM_SUITES, directories):
             try:
-                report["tests"][name] = junit(directory, started_ns, JVM_SUITES[name])
+                report["tests"][name] = junit(directory, started_ns, JVM_SUITES[name],
+                                              stationary=name == "App JVM")
             except (ValueError, ET.ParseError) as exc:
                 errors.append(f"{name} · {exc}")
     if args.mode != "jvm":
@@ -221,6 +224,8 @@ def verify(args, out, report):
             matrix = tests.get("matrix", {})
             if not matrix.get("passed") or matrix.get("skipped"):
                 errors.append(f"{suite} 模拟场景缺失或有跳过项")
+        if suite == "App JVM" and not stationary_passed(tests):
+            errors.append("固定星回归未全部通过，请检查缺失、重复、失败或跳过的用例")
     if (args.clean or args.reuse_jvm) and source_info() != initial:
         errors.append("验证期间工作区或提交发生变化")
 

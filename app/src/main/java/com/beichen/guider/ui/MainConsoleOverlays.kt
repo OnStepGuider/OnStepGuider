@@ -97,6 +97,7 @@ import com.beichen.guider.guide.AssistantReport
 import com.beichen.guider.guide.GuideServer
 import com.beichen.guider.guide.StarPeak
 import com.beichen.guider.guide.StarSaturation
+import com.beichen.guider.guide.GuideExposureOptions
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.util.Prefs
 import com.beichen.guider.ui.components.BeichenButton
@@ -167,6 +168,18 @@ class MainOverlayState {
     var pixelUm by mutableStateOf("3.75")
     var binning by mutableIntStateOf(1)
     var exposureSec by mutableStateOf("2.0")
+    var autoExposure by mutableStateOf(false)
+    var autoMinSec by mutableStateOf("1")
+    var autoMaxSec by mutableStateOf("5")
+    var autoTargetSnr by mutableStateOf("10")
+    var exposureDarkEnabled by mutableStateOf(false)
+    internal val exposureOptions get() = GuideExposureOptions.parse(autoMinSec, autoMaxSec, autoTargetSnr)
+    internal val invalidExposure: Boolean get() {
+        if (!autoExposure || !activeCameraProfile.supportsRealExposure) return false
+        val options = exposureOptions ?: return true
+        return options.minMs / 1000.0 > activeCameraProfile.maxExpSec ||
+            options.maxMs / 1000.0 < activeCameraProfile.minExpSec
+    }
     var astroGain by mutableStateOf("150")
     var settleMs by mutableStateOf("700")
 
@@ -1198,7 +1211,7 @@ private fun MainSettingsSheetBody(
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     KeypadValueField(
-                                        label = "硬件曝光",
+                                        label = if (state.autoExposure) "起始曝光" else "硬件曝光",
                                         value = state.exposureSec,
                                         unit = "s",
                                         modifier = Modifier.weight(1f),
@@ -1238,6 +1251,26 @@ private fun MainSettingsSheetBody(
                                     modifier = Modifier.fillMaxWidth(),
                                     onClick = { askNumber("脉冲后静置（ms）", state.settleMs, allowDec = false) { state.settleMs = it } },
                                 )
+                            }
+
+                            if (profile.supportsRealExposure) {
+                                BeichenSwitchRow(
+                                    title = "导星自动曝光",
+                                    subtitle = if (state.exposureDarkEnabled) "仅在范围内已拍暗场的曝光档之间切换。没有匹配档时保持当前曝光。"
+                                        else "锁定主星后按信噪比调节。丢星或抖动时暂停。",
+                                    checked = state.autoExposure,
+                                    onCheckedChange = { state.autoExposure = it },
+                                )
+                                if (state.autoExposure) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        KeypadValueField("最短曝光", state.autoMinSec, unit = "s", modifier = Modifier.weight(1f),
+                                            onClick = { askNumber("最短曝光（0.01–30 秒）", state.autoMinSec) { state.autoMinSec = it } })
+                                        KeypadValueField("最长曝光", state.autoMaxSec, unit = "s", modifier = Modifier.weight(1f),
+                                            onClick = { askNumber("最长曝光（0.01–30 秒）", state.autoMaxSec) { state.autoMaxSec = it } })
+                                        KeypadValueField("目标 SNR", state.autoTargetSnr, unit = "", modifier = Modifier.weight(1f),
+                                            onClick = { askNumber("目标信噪比（建议高于检星门槛）", state.autoTargetSnr) { state.autoTargetSnr = it } })
+                                    }
+                                }
                             }
 
                             // 仅在使用 UVC 免驱相机时才展示 UVC 专属画面设置（避免接入 ZWO/玩家一号/图谱时误导）
@@ -1375,7 +1408,7 @@ private fun MainSettingsSheetBody(
                             BeichenSwitchRow("自动复用上次校准", state.autoLoadCalib, { state.autoLoadCalib = it })
                             BeichenSwitchRow("赤纬补偿 (1/cos δ)", state.decComp, { state.decComp = it })
                             BeichenSwitchRow("启用脉冲输出", state.guideOutput, { state.guideOutput = it })
-                            BeichenSwitchRow("Goto 时自动停导星", state.stopOnGoto, { state.stopOnGoto = it })
+                            BeichenSwitchRow("GOTO、停泊或停止跟踪时停导星", state.stopOnGoto, { state.stopOnGoto = it })
                             BeichenSwitchRow("中天翻转后反向赤纬", state.reverseDecAfterFlip, { state.reverseDecAfterFlip = it })
 
                             // 破坏性操作收进算法页底部并带二次确认，避免与保存并排误触
@@ -1509,6 +1542,11 @@ private fun MainSettingsSheetBody(
 
         Spacer(Modifier.height(8.dp))
 
+        if (state.invalidExposure) {
+            Text("光学 · 曝光范围需在 0.01–30 秒内、从短到长且与相机范围重叠，目标 SNR 为 1–500",
+                color = c.danger, fontSize = 12.sp, lineHeight = 16.sp,
+                modifier = Modifier.clickable { tabIdx = 0 }.padding(bottom = 6.dp))
+        }
         if (state.starSaturation == null) {
             val error = if (state.saturationLimit.toIntOrNull() !in 2..100 && state.saturationLimit.toIntOrNull() != 0)
                 "饱和阈值应为 2–100%，输入 0 恢复自动"
@@ -1529,7 +1567,7 @@ private fun MainSettingsSheetBody(
             BeichenButton(
                 text = "保存并应用",
                 variant = BeichenButtonVariant.Primary,
-                enabled = state.starSaturation != null,
+                enabled = state.starSaturation != null && !state.invalidExposure,
                 onClick = {
                     cb.onSaveSettings(state)
                     state.settingsOpen = false

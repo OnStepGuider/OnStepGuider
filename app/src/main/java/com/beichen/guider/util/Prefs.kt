@@ -2,6 +2,8 @@
 
 import com.beichen.guider.camera.astro.DepthMode
 import com.beichen.guider.guide.StarSaturation
+import com.beichen.guider.guide.GuideExposureOptions
+import com.beichen.guider.guide.DitherOptions
 
 import android.content.Context
 import androidx.core.content.edit
@@ -205,6 +207,40 @@ class Prefs(context: Context) {
     var exposureMs: Int
         get() = sp.getInt("expo_ms", 2000)
         set(v) = sp.edit().putInt("expo_ms", v).apply()
+
+    var guideAutoExposure: Boolean
+        get() = sp.getBoolean("guide_auto_exposure", false)
+        set(value) = sp.edit { putBoolean("guide_auto_exposure", value) }
+
+    internal var ditherOptions: DitherOptions
+        get() = runCatching {
+            DitherOptions(sp.getBoolean("burst_dither", false), sp.getInt("burst_dither_every", 2),
+                sp.getString("burst_dither_amount", "3")!!.toDouble(), sp.getBoolean("burst_dither_ra", false),
+                sp.getString("burst_dither_pixels", "1")!!.toDouble(), sp.getInt("burst_dither_seconds", 5),
+                sp.getInt("burst_dither_timeout", 90))
+        }.getOrElse { DitherOptions() }
+        set(value) = sp.edit {
+            putBoolean("burst_dither", value.enabled)
+            putInt("burst_dither_every", value.every)
+            putString("burst_dither_amount", value.amount.toString())
+            putBoolean("burst_dither_ra", value.raOnly)
+            putString("burst_dither_pixels", value.pixels.toString())
+            putInt("burst_dither_seconds", value.seconds)
+            putInt("burst_dither_timeout", value.timeout)
+        }
+
+    internal var guideExposureOptions: GuideExposureOptions
+        get() {
+            val min = sp.getInt("guide_auto_min_ms", 1000).coerceIn(10, 30000)
+            val max = sp.getInt("guide_auto_max_ms", 5000).coerceIn(min, 30000)
+            val snr = sp.getFloat("guide_auto_snr", 10f).toDouble().takeIf { it in 1.0..500.0 } ?: 10.0
+            return GuideExposureOptions(min, max, snr)
+        }
+        set(value) = sp.edit {
+            putInt("guide_auto_min_ms", value.minMs)
+            putInt("guide_auto_max_ms", value.maxMs)
+            putFloat("guide_auto_snr", value.target.toFloat())
+        }
 
     /** 天文导星相机（ZWO / Player One / ToupTek）硬件增益，打开时自动限幅到相机合法区间 */
     var astroGain: Int
@@ -540,7 +576,18 @@ class Prefs(context: Context) {
     /** 暗场减法是否启用（PHD2 Dark Library）：导星帧减去中值合成的 master dark */
     var darkEnabled: Boolean
         get() = sp.getBoolean("dark_enabled", false)
-        set(v) = sp.edit().putBoolean("dark_enabled", v).apply()
+        set(v) = sp.edit {
+            putBoolean("dark_enabled", v)
+            if (v) putBoolean("defect_map_enabled", false)
+        }
+
+    /** 与 PHD2 相同，每帧只使用一种传感器校正。切换时保留另一库的数据。 */
+    var defectMapEnabled: Boolean
+        get() = sp.getBoolean("defect_map_enabled", false)
+        set(v) = sp.edit {
+            putBoolean("defect_map_enabled", v)
+            if (v) putBoolean("dark_enabled", false)
+        }
 
     // ---- 显示开关（对应 PHD2「查看」「导星」菜单里的勾选项）----
 

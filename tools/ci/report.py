@@ -33,6 +33,13 @@ def write_report(out: Path, data: dict):
                         f"跳过 {len(matrix['skipped'])}（已计入 {suite}）")
             for case in (matrix["failed"] + matrix["skipped"])[:5]:
                 info.append(f"待复现 · {case}")
+    stationary = data["tests"].get("App JVM", {}).get("stationary")
+    if stationary:
+        info.append(f"固定星回归 · 通过 {stationary['passed']} · 失败 {len(stationary['failed'])} · "
+                    f"跳过 {len(stationary['skipped'])} · 缺失 {len(stationary['missing'])} · "
+                    f"重复 {len(stationary['duplicate'])}（已计入 App JVM）")
+        for key, label in (("failed", "失败"), ("skipped", "跳过"), ("missing", "缺失"), ("duplicate", "重复")):
+            info.extend(f"{label} · {case}" for case in stationary[key])
     if data["mode"] == "jvm":
         info.append(f"{data['variant']} · 仅检查 App 和仿真模块的 JVM 测试")
     if data.get("reused_jvm"):

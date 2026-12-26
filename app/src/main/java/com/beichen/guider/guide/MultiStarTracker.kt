@@ -5,6 +5,13 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
+/** 亮度和星像大小只用来排除明显不一致的候选。缺少测量时仍须依赖位置。 */
+internal fun Star.consistentWith(previous: Star): Boolean {
+    if (previous.mass > 0 && mass > 0 && mass / previous.mass !in 0.35..2.8) return false
+    if (previous.hfd > 0 && hfd > 0 && hfd / previous.hfd !in 0.4..2.5) return false
+    return true
+}
+
 /**
  * 被跟踪的一颗星（主星 + 副星）。
  * 字段对应 PHD2 guider_multistar.h 里的 `Star m_primaryStar` / `std::vector<GuideStar> m_guideStars`：
@@ -54,6 +61,8 @@ data class TrackResult(
     val medianMass: Double = 0.0,
     /** 保留被拒的本帧测量值供诊断，不能把它当作成功回捕或参与修正。 */
     val rejectedStar: Star? = null,
+    /** 仍能看到原星，但新出现的满量程平台使质心不可用于修正。 */
+    val clippingRejected: Boolean = false,
 )
 
 /**
@@ -91,8 +100,14 @@ class MultiStarTracker {
     var massCheckEnabled = true
     var massThreshold = 0.5
     var exposureMs = 2000
+    var autoExposure = false
 
     private val massChecker = MassChecker()
+    private var registeredClipped = false
+    private var lastAccepted: Star? = null
+    private var lastAcceptedExposureMs = 0
+    private var registeredWidth = 0
+    private var registeredHeight = 0
 
     val stars = ArrayList<GuideStarRef>()
 
@@ -124,7 +139,9 @@ class MultiStarTracker {
 
     fun clear() {
         stars.clear()
+        registeredClipped = false
         primaryMeasurement = null
+        lastAccepted = null
         starsUsed = 0
         lastStarsUsed = 0
         stabilizing = false
@@ -142,6 +159,12 @@ class MultiStarTracker {
 
         val p = all.minByOrNull { hypot(it.x - lockX, it.y - lockY) } ?: return null
         primaryMeasurement = p
+        lastAccepted = p
+        lastAcceptedExposureMs = exposureMs
+        registeredWidth = frameW
+        registeredHeight = frameH
+        // 保留用户手动指定过曝星并以它建锁的行为。首次恢复正常后也启用保护。
+        registeredClipped = p.clippedCore
         stars.add(
             GuideStarRef(
                 primary = true,
@@ -191,8 +214,12 @@ class MultiStarTracker {
         p.used = false
 
         val found = nearest(all, p.x, p.y, searchRegion.toDouble())
-        // 连续跟踪时允许短暂过曝。丢星后须等原星恢复，不能拿饱和星建立新锁定。
-        if (found == null || (p.wasLost && found.saturated)) {
+        // 丢星后即使窄窗命中也要验证星群，防止整场平移把副星送到旧主星附近。
+        // 只在恢复时检查，连续跟踪中的轻微过曝和正常帧处理保持原行为。
+        val rejectRecovery = p.wasLost && found != null && (
+            found.saturated || found.clippedCore || (multiStar && stars.size >= 3 && !matchesField(found, all))
+        )
+        if (found == null || rejectRecovery) {
             p.wasLost = true
             p.snr = 0.0
             p.hfd = 0.0
@@ -201,11 +228,20 @@ class MultiStarTracker {
             return TrackResult(false, 0.0, 0.0, 0, stars.size, 0, false, rejectedStar = found)
         }
 
+        // 新出现的削顶会改变双星的相对权重。保留最近可靠位置，不让异常值进入亮度历史。
+        if (found.clippedCore && !registeredClipped) {
+            for (s in stars) s.used = false
+            starsUsed = 0
+            return TrackResult(true, 0.0, 0.0, 0, stars.size, 0, false,
+                rejectedStar = found, clippingRejected = true)
+        }
+        if (!found.clippedCore) registeredClipped = false
+
         // PHD2 MassChecker（guider_multistar.cpp:963-990）：先拿本帧质量跟最近 45s 的中位数/高低水位比。
         // 云、露水、遮挡造成质量突变时，PHD2 把这一帧当丢帧（STAR_MASSCHANGE）丢弃：
         // 不更新参考点、不出修正，只把这次质量记进窗口等中位数恢复。
         if (massCheckEnabled) {
-            massChecker.setExposure(exposureMs, false)
+            massChecker.setExposure(exposureMs, autoExposure)
             val nowMs = System.currentTimeMillis()
             val limits = DoubleArray(4)
             if (massChecker.checkMass(found.mass, massThreshold, limits, nowMs)) {
@@ -229,6 +265,8 @@ class MultiStarTracker {
         }
 
         primaryMeasurement = found
+        lastAccepted = found
+        lastAcceptedExposureMs = exposureMs
         p.wasLost = false
         p.x = found.x
         p.y = found.y
@@ -380,21 +418,49 @@ class MultiStarTracker {
             stars.any { !it.primary && hypot(candidate.x - it.x, candidate.y - it.y) < searchRegion }
         }
         // 先找最近的星，再核对饱和状态，避免跳到更远的另一颗星。
-        val found = nearest(candidates, p.x, p.y, radiusPx)?.takeUnless { it.saturated } ?: return null
-        primaryMeasurement = found
-        p.x = found.x
-        p.y = found.y
-        p.snr = found.snr
-        p.hfd = found.hfd
-        p.mass = found.mass
-        p.wasLost = false
-        // 重新捕获后质量基准重新建立，免得云散后旧中位数一直把新帧判成突变
-        massChecker.reset()
-        for (i in 1 until stars.size) {
-            val s = stars[i]
-            s.wasLost = true
+        val closest = nearest(candidates, p.x, p.y, radiusPx) ?: return null
+        if (closest.saturated || closest.clippedCore) return null
+        // 丢星期间自动延长曝光时，按相同曝光量比较积分亮度。
+        val last = lastAccepted ?: return null
+        val previous = if (autoExposure && lastAcceptedExposureMs > 0 && exposureMs > 0 &&
+            exposureMs != lastAcceptedExposureMs) last.copy(mass = last.mass * exposureMs / lastAcceptedExposureMs)
+        else last
+        val found = if (multiStar && stars.size >= 3) {
+            // 无法唯一解释原星群时，继续等，保留旧锁定点。
+            candidates.singleOrNull { candidate ->
+                !candidate.saturated && !candidate.clippedCore && candidate.consistentWith(previous) &&
+                    hypot(candidate.x - p.x, candidate.y - p.y) < radiusPx &&
+                    matchesField(candidate, all)
+            } ?: return null
+        } else {
+            if (!closest.consistentWith(previous)) return null
+            val distance = hypot(closest.x - p.x, closest.y - p.y)
+            if (candidates.any { it !== closest && !it.saturated && it.consistentWith(previous) &&
+                    hypot(it.x - p.x, it.y - p.y) < min(radiusPx, distance + 1.0) }) return null
+            closest
         }
-        return found
+
+        // 这里会改变锁定点，主副星、亮度基准和稳定统计必须来自同一帧。
+        return register(all, found.x, found.y, registeredWidth, registeredHeight)
+    }
+
+    /** 用 PHD2 的副星相对偏移反验主星候选。至少两颗、且超过半数的副星应符合相同平移。 */
+    private fun matchesField(candidate: Star, all: List<Star>): Boolean {
+        val matched = HashSet<Star>()
+        for (i in 1 until stars.size) {
+            val ref = stars[i]
+            val x = candidate.x + ref.offsetFromPrimaryX
+            val y = candidate.y + ref.offsetFromPrimaryY
+            // 允许 3 px 的星心抖动。窗口内出现双星或相邻窗口复用同一颗星时，不能重复计票。
+            val star = all.singleOrNull {
+                val dx = it.x - x
+                val dy = it.y - y
+                dx * dx + dy * dy <= 9.0 && !it.saturated && !it.clippedCore
+            } ?: continue
+            matched.add(star)
+            if (matched.size * 2 > stars.size - 1) return true
+        }
+        return false
     }
 
     /** 只清副星（PHD2 ClearSecondaryStars） */
@@ -484,7 +550,12 @@ private class MassChecker {
         limits[2] = highMass * (1.0 + threshold)
         limits[3] = median * (1.0 + 2.0 * threshold)
         val v = adjusted(mass)
-        return v < limits[0] || v > limits[2] || v > limits[3]
+        val rejected = v < limits[0] || v > limits[2] || v > limits[3]
+        // PHD2 MassChecker::CheckMass 对外报告的限值与本次测得的亮度保持同一单位。
+        if (rejected && autoExposure && exposure > 0) {
+            for (i in 0..3) limits[i] = limits[i] * exposure
+        }
+        return rejected
     }
 
     private companion object {

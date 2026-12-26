@@ -33,9 +33,14 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.beichen.guider.R
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.demo.DemoHarness
+import com.beichen.guider.guide.DarkFrameManager
+import com.beichen.guider.guide.DefectMapLibrary
+import com.beichen.guider.guide.DitherOptions
 import com.beichen.guider.guide.GuideState
 import com.beichen.guider.guide.StarSaturation
 import com.beichen.guider.ui.Core
+import com.beichen.guider.ui.DarkExposurePicker
+import com.beichen.guider.ui.DefectMapDialog
 import com.beichen.guider.ui.MainActivity
 import com.beichen.guider.util.Prefs
 import org.junit.Assume.assumeTrue
@@ -163,16 +168,25 @@ class GuiFlowsTest {
         val choosing = mutableStateOf(true)
         val caps = AstroCameraCapabilities(AstroVendor.TOUPTEK, "Test CMOS", 64, 48, 3.75, false,
             1000, 30_000_000, 0, 300, sensorBitDepth = 14, supportsWide = true)
+        val opens = AtomicInteger()
         val camera = MainAstroSession(1, caps.modelName) { _, _, params, preview, started, received ->
+            opens.incrementAndGet()
+            check(preview || params.frames == 1) { "未导星时不应启动抖动连拍" }
             started(caps, params)
             val wide = params.depthMode.requestWide(true, caps.supportsWide, 64L * 48, params.exposureUs)
             val format = toupFormat(wide, true, intArrayOf(3, 14, 0), 1)
             val pixels = ByteArray(64 * 48 * (if (wide) 2 else 1))
-            for (i in 42 until 64 * 48 step 239) {
-                if (wide) {
+            if (wide) {
+                for (i in 42 until 64 * 48 step 239) {
                     pixels[i * 2] = -1
                     pixels[i * 2 + 1] = 63
-                } else pixels[i] = 127
+                }
+            } else {
+                for (i in pixels.indices) {
+                    val x = i % 64 - 32
+                    val y = i / 64 - 24
+                    pixels[i] = (160 * kotlin.math.exp(-(x * x + y * y) / 5.0)).toInt().toByte()
+                }
             }
             received(1, AstroPhoto(pixels, 64, 48, wide, null, System.currentTimeMillis(), format), caps, params)
             if (preview) awaitCancellation()
@@ -198,10 +212,32 @@ class GuiFlowsTest {
         expect("作为导星相机")
         click("作为主相机")
         expect("高位深")
+        val original = prefs.ditherOptions
+        val single = camera.settings
+        try {
+            // 模拟在单反页保存过抖动配置，天文主相机也必须按同一份配置预检。
+            prefs.ditherOptions = original.copy(enabled = true, every = 2)
+            inst.runOnMainSync { camera.settings = single.copy(frames = 5) }
+            scrollTo("导星抖动 · 每 2 张")
+            scrollTo("连拍 5 张")
+            click("连拍 5 张")
+            waitFor("缺少导星时拒绝连拍，主相机未打开") {
+                camera.failed && !camera.busy && camera.status.contains("导星")
+            }
+            check(opens.get() == 0 && camera.lastSaved.isEmpty())
+            step("无导星时未打开主相机，未写入 FITS")
+        } finally {
+            prefs.ditherOptions = original
+            inst.runOnMainSync { camera.settings = single }
+        }
+        scrollTo("8 位")
         click("8 位")
         waitFor("切换到 8 位采集") { camera.settings.depthMode == DepthMode.LOW }
         click("实时预览")
         expect("主相机预览")
+        waitFor("8 位原始帧出现 HFR") { hasTextStartingWith("可用 1 星") }
+        check(camera.quality?.fullScale == 255 && camera.quality?.clipped == 0)
+        check(checkNotNull(camera.quality?.meanHfrPx) in 1.6..2.1)
         check(camera.lastSaved.isEmpty())
         click("停止")
         expect("预览已停止")
@@ -222,6 +258,9 @@ class GuiFlowsTest {
             ContentUris.withAppendedId(downloads, it.getLong(0))
         }
         try {
+            expect("暂无可测星，请检查曝光和焦点")
+            check(camera.quality?.fullScale == 16383 && camera.quality?.clipped == 13)
+            check(camera.quality?.meanHfrPx == null)
             val fits = resolver.openInputStream(uri)!!.use { it.readBytes() }
             val index = 2880 + 2 * 42
             check(fits.size == 11520 && fits[index] == 0xbf.toByte() && fits[index + 1] == 0xff.toByte())
@@ -241,6 +280,32 @@ class GuiFlowsTest {
         page(main, R.id.pageDslrHost)
         click("定时")
         expect("定时触发拍摄")
+        val original = prefs.ditherOptions
+        check(!original.enabled && original.every == 2)
+        try {
+            scrollTo("导星抖动 · 关闭")
+            click("导星抖动 · 关闭")
+            expect("连拍时抖动")
+            check(!has("每组张数"))
+            click("连拍时抖动")
+            expect("每组张数")
+            scrollTo("保存抖动设置")
+            click("保存抖动设置")
+            gone("连拍时抖动")
+            expect("导星抖动 · 每 2 张")
+            check(prefs.ditherOptions == original.copy(enabled = true))
+            click("导星抖动 · 每 2 张")
+            expect("每组张数")
+            click("连拍时抖动")
+            gone("每组张数")
+            click("保存抖动设置")
+            gone("连拍时抖动")
+            expect("导星抖动 · 关闭")
+            check(prefs.ditherOptions == original)
+            step("连拍抖动默认关闭，开启后重新打开已保留，现已关闭")
+        } finally {
+            prefs.ditherOptions = original
+        }
         click("设备")
         expect("相机设备信息")
         back()
@@ -289,7 +354,10 @@ class GuiFlowsTest {
     }
 
     @Test fun guidingTools() = flow {
-        tool("星点侦测", "星点侦测")
+        tool("星点侦测", "重新选星") {
+            expect("主星峰值 —")
+            check(hasTextStartingWith("星点表空着"))
+        }
         tool("校准数据", "知道了")
         tool("导星助手", "主动测量") {
             expect("暂时无法测量")
@@ -333,12 +401,38 @@ class GuiFlowsTest {
         tool("外观配色", "外观与主题色")
     }
 
-    @Test fun cameraPanels() = flow {
+    @Test fun cameraPanels() = flow { main ->
         click("暗场")
         expect("暗场设置（PHD2 Dark Library）")
         expect("开始拍摄")
+        check(!has("批量拍摄多档曝光"))
+        click(context.getString(R.string.defect_menu))
+        expect("冷热像素缺陷图")
+        expect(context.getString(R.string.defect_wait))
+        check(!has("分析暗场"))
         back()
-        gone("暗场设置（PHD2 Dark Library）")
+        gone("冷热像素缺陷图")
+        defectMapFlow(main)
+        // 模拟支持 0.5–2 秒的 SDK 曝光范围，复用生产控件，不申请 USB 权限。
+        lateinit var picker: DarkExposurePicker
+        inst.runOnMainSync {
+            picker = DarkExposurePicker(main, 1500, 500..2000)
+            check(picker.plan() == listOf(1500))
+            androidx.appcompat.app.AlertDialog.Builder(main)
+                .setView(android.widget.ScrollView(main).apply { addView(picker.view) })
+                .setNegativeButton("关闭", null).show()
+        }
+        click("批量拍摄多档曝光")
+        expect("1.5 秒")
+        expect("2 秒")
+        check(!has("3 秒"))
+        click("1 秒")
+        inst.runOnMainSync { check(picker.plan() == listOf(500, 1500, 2000)) }
+        click("批量拍摄多档曝光")
+        inst.runOnMainSync { check(picker.plan() == listOf(1500)) }
+        back()
+        gone("批量拍摄多档曝光")
+        step("模拟硬件范围内多选暗场，取消批量后恢复单档")
         click("降噪")
         expect("UVC 降噪与预览")
         expect("多帧平均")
@@ -346,6 +440,50 @@ class GuiFlowsTest {
         gone("UVC 降噪与预览")
         expect("@btnGuide")
         step("暗场与降噪设置可打开并退出")
+    }
+
+    private fun GuiDriver.defectMapFlow(main: MainActivity) {
+        val dir = File(context.cacheDir, "gui-defect-${System.nanoTime()}")
+        val previousDark = prefs.darkEnabled
+        val previousMap = prefs.defectMapEnabled
+        val darks = DarkFrameManager.Library(dir)
+        val data = ByteArray(96 * 64) { 48 }
+        data[123] = 255.toByte()
+        data[3000] = 0
+        val master = DarkFrameManager.MasterDark(96, 64, 2000, 10, 1, 20, data, 1L,
+            darkSource = "gui-sensor", profile = "gui")
+        fun open() = inst.runOnMainSync {
+            DefectMapDialog(main, prefs, darks, DefectMapLibrary(dir),
+                current = { master.key }, idle = { true }, refresh = {}).show()
+        }
+        try {
+            check(darks.store(master))
+            prefs.darkEnabled = true
+            open()
+            click("分析暗场")
+            expect("保存并启用")
+            waitFor("预览同时包含冷热像素") { hasTextStartingWith("预览 · 热像素 1（红） · 冷像素 1（蓝）") }
+            check(DefectMapLibrary(dir).select(master.key) == null && prefs.darkEnabled)
+            snapshot()
+            click("保存并启用")
+            gone("冷热像素缺陷图")
+            check(prefs.defectMapEnabled && !prefs.darkEnabled)
+            val stored = checkNotNull(DefectMapLibrary(dir).select(master.key.copy(exposureMs = 500)))
+            check(stored.hot.single() == 123 && stored.cold.single() == 3000)
+            open()
+            waitFor("重新打开已保存的缺陷图") { hasTextStartingWith("已保存 · 热像素 1 · 冷像素 1") }
+            click("删除缺陷图")
+            expect(context.getString(R.string.defect_confirm_delete))
+            click("删除缺陷图")
+            gone("冷热像素缺陷图")
+            waitFor("只删除当前缺陷图") { !prefs.defectMapEnabled && DefectMapLibrary(dir).select(master.key) == null }
+            check(darks.prepare(master.key) != null)
+            step("冷热像素预览、保存、跨曝光加载与独立删除均已验证")
+        } finally {
+            prefs.defectMapEnabled = previousMap
+            prefs.darkEnabled = previousDark
+            dir.deleteRecursively()
+        }
     }
 
     private fun GuiDriver.changeInterval(from: Int, to: Int) {
@@ -618,6 +756,14 @@ class GuiFlowsTest {
                 check(engine.state == GuideState.GUIDING)
                 step("导星时阻止更新，切换渠道不影响导星")
             }
+            check(Core.client.demoMode && DemoHarness.running && !Core.client.connected)
+            val beforeDither = checkNotNull(engine.lockPosition()).clone()
+            val plan = engine.capturePlan(DitherOptions(enabled = true, every = 1, amount = 1.5,
+                pixels = 2.5, seconds = 1, timeout = 30), total = 2)
+            kotlinx.coroutines.runBlocking { plan.beforeNext(1) }
+            check(engine.state == GuideState.GUIDING && !engine.settling.active)
+            check(!beforeDither.contentEquals(engine.lockPosition()))
+            step("模拟导星锁点已移动，连续稳定后放行下一张")
             click("@btnGuide")
             waitFor("停止导星") { engine.state == GuideState.IDLE }
             expect("开始导星")

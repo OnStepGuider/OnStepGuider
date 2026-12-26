@@ -319,9 +319,8 @@ private class ZFilterDesign(type: Type, order: Int, corner: Double) {
  *   - 短周期 SE 核（小尺度形变）
  * 下一曝光周期的齿轮误差增量预测出来，按 predictionGain 混进控制量。
  *
- * 默认值全部照 guide_algorithm_gaussian_process.cpp:53-74。
- * 说明：手机端把 PHD2 的 Eigen/FFT 部分换成「最近 100 点 GG 推断 + DFT 找周期」，
- * 结构与判据一致，数值不会与桌面端逐位相同。
+ * 对照 PHD2 GaussianProcessGuider。手机端用原采样时刻做加窗频谱扫描，
+ * 周期学习与 GP 矩阵各有独立预算，不把矩阵点数当作学习时长。
  */
 class PredictivePecAlgorithm(
     var minMove: Double = 0.2,
@@ -337,145 +336,169 @@ class PredictivePecAlgorithm(
     private var pkVar: Double = 20.0,
     private var se1Len: Double = 25.0,
     private var se1Var: Double = 10.0,
+    private val clockNs: () -> Long = System::nanoTime,
 ) : GuideAlgorithm() {
 
     companion object {
         private const val MAX_POINTS = 100     // DefaultNumPointsForApproximation
+        private const val HISTORY = 8192
+        private const val LEARN_EVERY = 10
         private const val MIN_PERIODS_INFER = 2.0
         private const val HYSTERESIS = 0.1
     }
 
     override val name = "预测PEC"
 
-    private class Pt(var t: Double, var measurement: Double, var variance: Double, var control: Double)
+    private class Pt(val t: Double, val gear: Double, val variance: Double) {
+        var similarity = 0.0
+    }
 
-    private val pts = ArrayList<Pt>()
-    private var t0 = -1.0
+    private val pts = ArrayDeque<Pt>()
+    private var startNs = 0L
+    private var previousEnd = 0.0
+    private var accumulated = 0.0
     private var lastControl = 0.0
     private var lastError = 0.0
     private var lastPrediction = 0.0
-    private var lastStopNs = 0L
+    private var sinceLearn = 0
+    private var spectralWeight = 0.0
 
     override fun reset() {
         pts.clear()
-        t0 = -1.0
+        previousEnd = 0.0
+        accumulated = 0.0
         lastControl = 0.0
         lastError = 0.0
         lastPrediction = 0.0
-        lastStopNs = 0L
+        sinceLearn = 0
+        spectralWeight = 0.0
     }
 
     override fun result(input: Double): Double = result(input, 30.0)
 
-    /** snr 用来估测量噪声（源码 CalculateVariance），没有 SNR 时按 30 处理 */
+    /** 以实际确认的等效像素替换本帧请求量，限幅、毫秒取整或取消都可能改变它。 */
+    internal fun appliedControl(actual: Double) {
+        if (!actual.isFinite()) return reset()
+        accumulated += actual - lastControl
+        lastControl = actual
+    }
+
     override fun result(input: Double, snr: Double): Double {
-        val nowNs = System.nanoTime()
-        if (t0 < 0.0) t0 = nowNs / 1e9
-        val t = nowNs / 1e9 - t0
-
-        pts.add(Pt(t, input, varianceOf(snr), 0.0))
-        if (pts.size > MAX_POINTS) pts.removeAt(0)
-
-        // 混合模式：数据不足两个周期时退化成滞后算法（源码 :306-345）
-        var hyst = ((1.0 - HYSTERESIS) * input + HYSTERESIS * lastControl) * controlGain
-
-        var control = controlGain * input
-        if (abs(input) < minMove) {
-            // 源码 :316-320：小于最小移动时连滞后分量一起清零，只留预测
-            control = 0.0
-            hyst = 0.0
+        if (!input.isFinite() || !periodSec.isFinite() || periodSec <= 0.0) {
+            reset()
+            return 0.0
         }
+        val now = clockNs()
+        val elapsed = (now - startNs) / 1e9
+        if (elapsed < previousEnd || elapsed - previousEnd > 0.4 * periodSec) reset()
+        if (pts.isEmpty()) startNs = now
+        val end = (now - startNs) / 1e9
+        val midpoint = (previousEnd + end) * 0.5
+        previousEnd = end
 
+        // 本帧测到的是上一帧动作后的残差，本帧还未发出的脉冲不能算在内。
+        if (pts.size == HISTORY) pts.removeFirst()
+        pts.addLast(Pt(midpoint, input + accumulated, varianceOf(snr)))
+        val moving = abs(input) >= minMove
+        var control = if (moving) controlGain * input else 0.0
         if (pts.size > 10) {
-            val pred = inferPrediction(t + exposureSec)   // 下一曝光周期的齿轮误差增量
-            lastPrediction = pred
-            control += predictionGain * pred
-
-            val collected = t / (MIN_PERIODS_INFER * periodSec)
-            if (collected < 1.0) {
-                val k = collected.coerceIn(0.0, 1.0)
-                control = k * control + (1.0 - k) * hyst
+            val span = midpoint - pts.first().t
+            if (computePeriod && span >= MIN_PERIODS_INFER * periodSec && ++sinceLearn >= LEARN_EVERY) {
+                // 合并十次 1% 的学习步长，减少移动端频谱扫描开销。
+                periodSec += (estimatePeriod() - periodSec) * (1.0 - Math.pow(0.99, sinceLearn.toDouble()))
+                sinceLearn = 0
             }
-            if (computePeriod && t > MIN_PERIODS_INFER * periodSec) {
-                val est = estimatePeriod()
-                if (est.isFinite() && est > 10.0 && est < 1500.0) {
-                    periodSec = 0.99 * periodSec + 0.01 * est   // 学习率 0.01
-                }
-            }
+            // 自动周期从两圈实测数据确认可重复信号。人工指定周期时保留原预测权重。
+            val weight = if (computePeriod) spectralWeight else 1.0
+            lastPrediction = if (weight == 0.0) 0.0 else
+                (weight * inferPrediction(end + exposureSec)).takeIf { it.isFinite() } ?: 0.0
+            val hyst = if (moving) ((1.0 - HYSTERESIS) * input + HYSTERESIS * lastControl) * controlGain else 0.0
+            val mix = (span / (MIN_PERIODS_INFER * periodSec)).coerceIn(0.0, 1.0)
+            control = mix * (control + predictionGain * lastPrediction) + (1.0 - mix) * hyst
         }
-
-        pts[pts.size - 1].control = control
-        lastControl = control
         lastError = input
-        lastStopNs = nowNs
+        // 独立调用默认执行请求量。设备端在收到回执后用 appliedControl 更正。
+        lastControl = control
+        accumulated += control
         return control
     }
 
     private fun varianceOf(snr: Double): Double {
-        val s = max(snr, 3.4)
-        val sd = 2.1752 * 1.0 / (s - 3.3) + 0.5
+        val s = if (snr.isFinite()) max(snr, 3.4) else 3.4
+        val sd = 2.1752 / (s - 3.3) + 0.5
         return sd * sd
     }
 
-    /** 三核之和（covariance_functions 的 PeriodicSquareExponential2） */
-    private fun kernel(dt: Double): Double {
-        val se0 = se0Var * exp(-(dt * dt) / (2.0 * se0Len * se0Len))
-        val pk = pkVar * exp(-2.0 * sin(PI * dt / periodSec).let { it * it } / (pkLen * pkLen))
-        val se1 = se1Var * exp(-(dt * dt) / (2.0 * se1Len * se1Len))
-        return se0 + pk + se1
+    /** 时间、位置均相对均值计算，防止长时间导星后线性拟合损失精度。 */
+    private class Trend(val t: Double, val y: Double, val slope: Double) {
+        fun residual(p: Pt) = (p.gear - y) - slope * (p.t - t)
     }
 
-    /**
-     * 用最近的点做一次 GP 后验，预测 t 处（相对首点）的齿轮误差。
-     * 做法与 PHD2 一致：齿轮误差 = 累计控制量 + 测量残差；先扣线性漂移，再解 K α = y。
-     */
-    private fun inferPrediction(tFuture: Double): Double {
-        // 源码 :773-793 只取 N-1 个点（丢掉刚进来的这一帧，它的控制量还是占位的 0）
-        val n = pts.size - 1
-        if (n < 4) return 0.0
+    private fun trend(from: Int, end: Int): Trend {
+        var t = 0.0
+        var y = 0.0
+        for (i in from until end) {
+            t += pts[i].t
+            y += pts[i].gear
+        }
+        t /= end - from
+        y /= end - from
+        var tt = 0.0
+        var ty = 0.0
+        for (i in from until end) {
+            val dt = pts[i].t - t
+            tt += dt * dt
+            ty += dt * (pts[i].gear - y)
+        }
+        return Trend(t, y, if (tt > 1e-9) ty / tt else 0.0)
+    }
 
-        val ts = DoubleArray(n)
-        val ys = DoubleArray(n)
-        var acc = 0.0
-        for (i in 0 until n) {
-            acc += pts[i].control
-            ts[i] = pts[i].t
-            ys[i] = acc + pts[i].measurement
+    private fun inferPrediction(future: Double): Double {
+        // PHD2 的周期核长度参数以秒输入。短时噪声只参加拟合，不投射到下一帧。
+        val scale = 4 * sin(PI * min(pkLen / periodSec, 0.5))
+        fun kernel(dt: Double, training: Boolean): Double {
+            val phase = sin(PI * dt / periodSec) / scale
+            val long = se0Var * se0Var * exp(-dt * dt / (2 * se0Len * se0Len))
+            val periodic = pkVar * pkVar * exp(-2 * phase * phase)
+            val short = if (training) se1Var * se1Var * exp(-dt * dt / (2 * se1Len * se1Len)) else 0.0
+            return long + periodic + short
         }
 
-        // 线性回归去趋势
-        var sx = 0.0; var sy = 0.0; var sxy = 0.0; var sxx = 0.0
-        for (i in 0 until n) { sx += ts[i]; sy += ys[i]; sxy += ts[i] * ys[i]; sxx += ts[i] * ts[i] }
-        val den = n * sxx - sx * sx
-        val b = if (abs(den) < 1e-9) 0.0 else (n * sxy - sx * sy) / den
-        val a = (sy - b * sx) / n
-        val res = DoubleArray(n) { ys[it] - (a + b * ts[it]) }
-
-        // K = C + diag(方差) + 抖动
+        // 用 N-1 个已完成的样本拟合。按与预测区间的协方差选择至多 100 点。
+        val end = pts.lastIndex
+        val fit = trend(0, end)
+        val best = java.util.PriorityQueue<Pt>(MAX_POINTS) { a, b -> a.similarity.compareTo(b.similarity) }
+        val target = future - 0.5 * exposureSec
+        for (i in end - 1 downTo 0) {
+            val p = pts[i]
+            p.similarity = kernel(target - p.t, true)
+            if (best.size == MAX_POINTS) {
+                if (p.similarity <= best.peek().similarity) continue
+                best.remove()
+            }
+            best.add(p)
+        }
+        val selected = best.toTypedArray()
+        val n = selected.size
         val k = Array(n) { i ->
-            DoubleArray(n) { j -> kernel(ts[i] - ts[j]) }
+            // Cholesky 只读下三角。
+            DoubleArray(i + 1) { j -> kernel(selected[i].t - selected[j].t, true) }
         }
-        for (i in 0 until n) k[i][i] += pts[i].variance + 1e-6
-
-        val alpha = choleskySolve(k, res) ?: return 0.0
-
-        fun meanAt(tq: Double): Double {
-            var s = 0.0
-            for (i in 0 until n) s += kernel(tq - ts[i]) * alpha[i]
-            return a + b * tq + s
+        for (i in 0 until n) k[i][i] += selected[i].variance + 1e-6
+        val alpha = choleskySolve(k, DoubleArray(n) { fit.residual(selected[it]) }) ?: return 0.0
+        val now = pts.last().t
+        var delta = fit.slope * (future - now)
+        for (i in 0 until n) {
+            val t = selected[i].t
+            delta += (kernel(future - t, false) - kernel(now - t, false)) * alpha[i]
         }
-
-        // 拟合用 N-1 个点，但预测起点仍是「现在」（源码 HandleGuiding 把 last_prediction_end 设成最新一帧的时间）
-        val tNow = pts[pts.size - 1].t
-        val p0 = meanAt(tNow)
-        val p1 = meanAt(if (tFuture > tNow) tFuture else tNow + exposureSec)
-        return p1 - p0
+        return delta
     }
 
     /** Cholesky 分解解对称正定方程组；失败返回 null */
     private fun choleskySolve(a: Array<DoubleArray>, b: DoubleArray): DoubleArray? {
         val n = b.size
-        val l = Array(n) { DoubleArray(n) }
+        val l = a // 下三角就地求解，无需每帧再分配一个 100×100 矩阵。
         for (i in 0 until n) {
             for (j in 0..i) {
                 var sum = a[i][j]
@@ -503,58 +526,55 @@ class PredictivePecAlgorithm(
         return x
     }
 
-    /**
-     * 用 DFT 找主周期（对应源码 EstimatePeriodLength：Hamming 窗 + 峰值 + 抛物线插值）。
-     * 只扫 10–1500 s，40 个候选频率做粗扫再细化一次，避免手机上算 4096 点 FFT。
-     */
+    /** 按真实采样时间去趋势并加 Hamming 窗。限制扫描跨度以分辨窄峰，避免把纯漂移当周期。 */
     private fun estimatePeriod(): Double {
-        val n = pts.size
-        if (n < 20) return periodSec
-        val tSpan = pts[n - 1].t - pts[0].t
-        if (tSpan <= 0.0) return periodSec
-
-        val ys = DoubleArray(n)
-        var acc = 0.0
-        var mean = 0.0
-        for (i in 0 until n) {
-            acc += pts[i].control
-            ys[i] = acc + pts[i].measurement
-            mean += ys[i]
+        spectralWeight = 0.0
+        val end = pts.lastIndex
+        val last = pts[end - 1].t
+        var start = 0
+        while (start < end - 1 && last - pts[start].t > 8 * periodSec) start++
+        val n = end - start
+        val span = last - pts[start].t
+        if (n < 20 || span < MIN_PERIODS_INFER * periodSec) return periodSec
+        val lo = max(10.0, 2 * span / (n - 1))
+        val hi = min(2000.0, span / MIN_PERIODS_INFER)
+        if (lo >= hi) return periodSec
+        val fit = trend(start, end)
+        var energy = 0.0
+        val ys = DoubleArray(n) { i ->
+            val p = pts[start + i]
+            val y = fit.residual(p) * (0.54 - 0.46 * cos(2 * PI * (p.t - pts[start].t) / span))
+            energy += y * y
+            y
         }
-        mean /= n
-        for (i in 0 until n) {
-            val w = 0.54 - 0.46 * cos(2.0 * PI * i / (n - 1.0))   // Hamming
-            ys[i] = (ys[i] - mean) * w
-        }
-
-        fun amplitude(period: Double): Double {
-            val w = 2.0 * PI / period
+        if (energy < 1e-12 * n) return periodSec
+        var best = periodSec
+        var peak = 0.0
+        fun scan(period: Double) {
+            val omega = 2 * PI / period
             var re = 0.0
             var im = 0.0
             for (i in 0 until n) {
-                re += ys[i] * cos(w * pts[i].t)
-                im += ys[i] * sin(w * pts[i].t)
+                val phase = omega * pts[start + i].t
+                re += ys[i] * cos(phase)
+                im += ys[i] * sin(phase)
             }
-            return sqrt(re * re + im * im)
+            val power = re * re + im * im
+            if (power > peak) {
+                peak = power
+                best = period
+            }
         }
-
-        var best = periodSec
-        var bestAmp = -1.0
-        // 粗扫：周期 10..1500 s
-        for (i in 0 until 40) {
-            val p = 10.0 * Math.pow(150.0, i / 39.0)    // 10 → 1500
-            val amp = amplitude(p)
-            if (amp > bestAmp) { bestAmp = amp; best = p }
-        }
-        // 细化：在最优点附近再扫 20 个
-        val lo = best * 0.9
-        val hi = best * 1.1
-        for (i in 0 until 20) {
-            val p = lo + (hi - lo) * i / 19.0
-            val amp = amplitude(p)
-            if (amp > bestAmp) { bestAmp = amp; best = p }
-        }
-        return best
+        val step = Math.pow(hi / lo, 1.0 / 64)
+        for (i in 0..64) scan(lo * Math.pow(step, i.toDouble()))
+        val left = max(lo, best / step)
+        val right = min(hi, best * step)
+        for (i in 0..20) scan(left + (right - left) * i / 20)
+        // Hamming 窗下纯正弦的归一化单边峰值约 0.37。主频占比约 2/3 才开始
+        // 混入预测，约 90% 时用完整权重。弱峰仍可缓慢更新周期，避免追逐噪声。
+        val strength = peak / (n * energy)
+        spectralWeight = ((strength - 0.24) / 0.09).coerceIn(0.0, 1.0)
+        return if (strength > 0.1) best else periodSec
     }
 
     override fun summary(): String =

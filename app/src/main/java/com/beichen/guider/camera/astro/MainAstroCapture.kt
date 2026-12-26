@@ -27,13 +27,13 @@ internal data class MainExposure(val exposureUs: Long, val gain: Int, val frames
     )
 }
 
-/** Caller runs on IO. A separate driver instance owns the entire series, including preview.
+/** Caller runs on IO. Each uninterrupted stream owns a driver and a private inbox.
  * Never use FrameHub here: guiding can change its exposure, bin, dark and pulse gate at any time. */
 internal suspend fun captureMain(
     context: Context, target: AstroDeviceCandidate, settings: MainExposure, preview: Boolean,
-    started: suspend (AstroCameraCapabilities, MainExposure) -> Unit,
-    received: suspend (Int, AstroPhoto, AstroCameraCapabilities, MainExposure) -> Unit,
+    started: AstroStarted, received: AstroReceived,
 ) {
+    currentCoroutineContext().ensureActive()
     val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
     val dev = target.device
     ConnectionDiagnostics.astroLink(target.vendor, CameraState.OPENING, main = true, vid = target.vid, pid = target.pid)

@@ -5,6 +5,7 @@ import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.*
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,6 +20,7 @@ class GuideServerDeviceTest {
         override val versionName = "test"
         override fun isConnected() = true
         override fun hasCamera() = camera
+        override fun profileName() = "测试导星镜"
         override fun darkCapturing() = busy
         override fun pixelScale() = 1.0
         override fun lastErrors(): DoubleArray? = null
@@ -53,6 +55,24 @@ class GuideServerDeviceTest {
         assertEquals(17, msg.getInt("id"))
         assertEquals(msg.toString(), error, msg.has("error"))
         return if (error) msg.getJSONObject("error").getInt("code") else msg.get("result")
+    }
+
+    @Test fun ninaReadsCurrentProfileShiftAndRealFrameSize() = withServer { server, settings ->
+        FrameHub.resetGateStateForTest()
+        val profile = server.call("get_profile") as JSONObject
+        val available = server.call("get_profiles") as JSONArray
+        assertEquals("测试导星镜", profile.getString("name"))
+        assertEquals(1, available.length())
+        assertEquals(profile.getInt("id"), available.getJSONObject(0).getInt("id"))
+        assertTrue(available.getJSONObject(0).getBoolean("selected"))
+        assertFalse((server.call("get_lock_shift_params") as JSONObject).getBoolean("enabled"))
+        assertEquals(1, server.call("get_camera_frame_size", error = true))
+        FrameHub.push(ByteArray(320 * 240), 320, 240)
+        val size = server.call("get_camera_frame_size") as JSONArray
+        assertEquals(320, size.getInt(0))
+        assertEquals(240, size.getInt(1))
+        settings.camera = false
+        assertEquals(1, server.call("get_camera_frame_size", error = true))
     }
 
     @Test fun millisecondsAndGuideOutputAreRoundTrippedWithoutSilentCoercion() = withServer { server, settings ->

@@ -1,7 +1,7 @@
 package com.beichen.guider.onstep
 
-import kotlin.math.cos
-import kotlin.math.hypot
+import com.beichen.guider.polar.NinaAstro.Vec3
+import kotlin.math.atan2
 
 /**
  * 「GOTO 后自动解析居中」状态机（纯 Kotlin，无 Android 依赖，便于单测）。
@@ -10,13 +10,13 @@ import kotlin.math.hypot
  *  1. 按当前指令坐标下发 GOTO（:Sr/:Sd/:MS）；
  *  2. 轮询赤道仪是否停稳（:D）：看到移动后再连续两次静止即到位；短位移/原地不动时等宽限期后直接认为到位；
  *  3. 停稳后等待 [settleMs]，由调用方拍照并解析出实际视场中心；
- *  4. 若实际中心与目标的偏差（天球切平面，东西/南北）超过 [toleranceArcsec]，
- *     把指令坐标朝偏差的反方向修正「指令 += 目标 − 实测」后重新 GOTO；
+ *  4. 若实测与目标的大圆角距超过 [toleranceArcsec]，把实测方向转向本次指令方向的
+ *     最短旋转作用于目标，按修正后的坐标重新 GOTO，不改动赤道仪的同步模型；
  *  5. 偏差进入容差即居中成功；最多尝试 [maxIterations] 次（含首次）。
  *
  * 注意：以「解析出的实际中心」闭环，所以赤道仪侧的指向模型偏差（极轴误差、对齐模型等
  * 系统性偏移）会在后续迭代中被自动抵消。解析结果与目标的坐标系必须一致（星表为 J2000）；
- * 赤道仪指令坐标若是 JNOW，可用 [run] 的 initialRaDeg/initialDecDeg 单独传入首次指令。
+ * 赤道仪指令坐标若是 JNOW，首次传入原星图坐标，后续通过 [run] 的 toCommandEpoch 做岁差转换。
  */
 class GotoCenter(
     private val toleranceArcsec: Double = 30.0,
@@ -80,13 +80,13 @@ class GotoCenter(
     /**
      * @param targetRaDeg 目标视场中心赤经（度，0–360，须与 [capture] 解析结果同一坐标系，通常是 J2000）
      * @param targetDecDeg 目标视场中心赤纬（度，-90–90，同上）
-     * @param initialRaDeg 首次下发给赤道仪的赤经（度）；默认同目标。
-     *   星图给的是 JNOW、解析星表是 J2000 时，首次指令可传 JNOW 坐标，闭环比较仍用 J2000 目标，
-     *   修正量直接叠加到指令坐标上（偏差很小时两坐标系的方向差可忽略）。
+     * @param initialRaDeg 同一目标在指令历元的赤经（度），默认与解算历元相同。
      * @param initialDecDeg 首次下发给赤道仪的赤纬（度）；默认同目标
      * @param goto 下发一次 GOTO（含 :Sr/:Sd/:MS），返回是否已开始转动
      * @param moving 查询赤道仪是否在物理转动：true=移动中、false=静止、null=查询无应答
      * @param capture 用当前指令坐标作为附近解析起点，拍一帧并返回解析出的实际中心（与目标同坐标系）
+     * @param toCommandEpoch 把修正后的星表坐标转换到指令历元，输入输出均为度。
+     *   仅知道目标与首次指令的对应关系时，默认沿用二者之间的最短旋转。
      * @param onEvent 过程日志（每一步 GOTO/到位/解析偏差），调用方可写入 App 日志
      */
     suspend fun run(
@@ -97,12 +97,18 @@ class GotoCenter(
         goto: suspend (raDeg: Double, decDeg: Double) -> StartResult,
         moving: suspend () -> Boolean?,
         capture: suspend (approxRaDeg: Double, approxDecDeg: Double) -> Solved,
+        toCommandEpoch: ((raDeg: Double, decDeg: Double) -> Pair<Double, Double>)? = null,
         onEvent: (String) -> Unit = {},
     ): Result {
-        val targetRa = normRa(targetRaDeg)
-        val targetDec = targetDecDeg.coerceIn(-89.9, 89.9)
+        if (!valid(targetRaDeg, targetDecDeg) || !valid(initialRaDeg, initialDecDeg)) {
+            return Result.GotoRejected(1, "目标或指令坐标无效，未发送 GOTO")
+        }
+        val target = direction(targetRaDeg, targetDecDeg)
+        val initial = direction(initialRaDeg, initialDecDeg)
+        // 两次角距判断和修正都在星表历元进行，只有发送给架台的坐标需要转换。
+        var commandInCatalog = target
         var cmdRa = normRa(initialRaDeg)
-        var cmdDec = initialDecDeg.coerceIn(-89.9, 89.9)
+        var cmdDec = initialDecDeg
         var iteration = 0
         while (true) {
             iteration++
@@ -130,19 +136,19 @@ class GotoCenter(
                 is Solved.Fail -> return Result.SolveFailed(iteration, s.reason)
                 is Solved.Ok -> s
             }
-            val dEast = wrapDeg(targetRa - normRa(solved.raDeg)) * cos(Math.toRadians(targetDec))
-            val dNorth = targetDec - solved.decDeg
-            val errArcsec = hypot(dEast, dNorth) * 3600.0
+            if (!valid(solved.raDeg, solved.decDeg)) {
+                return Result.SolveFailed(iteration, "解析中心坐标无效，未发送修正 GOTO")
+            }
+            val measured = direction(solved.raDeg, solved.decDeg)
+            val errArcsec = target.separationArcsec(measured)
             onEvent(
-                "居中第 $iteration 次解析：实测 RA %.4f° Dec %.4f°，偏差 %.1f″（东 %.1f″ / 北 %.1f″）".format(
-                    solved.raDeg, solved.decDeg, errArcsec, dEast * 3600.0, dNorth * 3600.0
+                "居中第 $iteration 次解析：实测 RA %.4f° Dec %.4f°，偏差 %.1f″".format(
+                    solved.raDeg, solved.decDeg, errArcsec
                 )
             )
             // 解析结果与本次指令指向相差太远：星表误配或赤道仪没指向该天区，
             // 此时按偏差反推的修正量可能是几十度，绝不能据此继续转动赤道仪。
-            val offFromCmdEast = wrapDeg(normRa(solved.raDeg) - cmdRa) * cos(Math.toRadians(cmdDec))
-            val offFromCmdNorth = solved.decDeg - cmdDec
-            val offFromCmdArcsec = hypot(offFromCmdEast, offFromCmdNorth) * 3600.0
+            val offFromCmdArcsec = commandInCatalog.separationArcsec(measured)
             if (offFromCmdArcsec > maxSolveOffsetArcsec) {
                 onEvent("居中第 $iteration 次解析结果与指令指向相差 %.1f°，超过上限 %.0f°，判定异常，不发送修正 GOTO".format(
                     offFromCmdArcsec / 3600.0, maxSolveOffsetArcsec / 3600.0))
@@ -158,10 +164,20 @@ class GotoCenter(
             if (iteration >= maxIterations) {
                 return Result.OffTarget(errArcsec, iteration)
             }
-            // 实测相对目标向东偏 dEast、向北偏 dNorth：把指令目标同方向再挪这么多，实际指向就回到目标
-            val cosDec = cos(Math.toRadians(cmdDec)).coerceAtLeast(0.01)
-            cmdRa = normRa(cmdRa + dEast / cosDec)
-            cmdDec = (cmdDec + dNorth).coerceIn(-89.9, 89.9)
+            commandInCatalog = target.rotatedFromTo(measured, commandInCatalog)
+                ?: return Result.SolveFailed(iteration, "指令与实测方向相反，无法确定修正方向")
+            val command = if (toCommandEpoch != null) {
+                val (ra, dec) = commandInCatalog.degrees()
+                toCommandEpoch(ra, dec)
+            } else {
+                commandInCatalog.rotatedFromTo(target, initial)?.degrees()
+                    ?: return Result.SolveFailed(iteration, "无法确定星表坐标与指令坐标的转换")
+            }
+            if (!valid(command.first, command.second)) {
+                return Result.SolveFailed(iteration, "修正坐标无效，未发送修正 GOTO")
+            }
+            cmdRa = normRa(command.first)
+            cmdDec = command.second
         }
     }
 
@@ -212,6 +228,26 @@ class GotoCenter(
         awaitSlewDoneOutcome(moving) == AwaitOutcome.STOPPED
 
     companion object {
+        private fun valid(ra: Double, dec: Double) = ra.isFinite() && dec in -90.0..90.0
+        private fun direction(ra: Double, dec: Double) =
+            Vec3.spherical(Math.toRadians(normRa(ra)), Math.toRadians(dec))
+        private fun Vec3.degrees() = Math.toDegrees(longitudeRad()) to Math.toDegrees(latitudeRad())
+        private fun Vec3.dot(v: Vec3) = x * v.x + y * v.y + z * v.z
+        private fun Vec3.cross(v: Vec3) = Vec3(y * v.z - z * v.y, z * v.x - x * v.z, x * v.y - y * v.x)
+
+        // atan2 在几乎重合和接近对跖点时都能保持角距精度。
+        private fun Vec3.separationArcsec(v: Vec3) =
+            Math.toDegrees(atan2(cross(v).length(), dot(v))) * 3600.0
+
+        /** 单位向量间的最短旋转，Rodrigues 公式用叉积直接计算，避免小角度下归一化转轴。 */
+        private fun Vec3.rotatedFromTo(from: Vec3, to: Vec3): Vec3? {
+            val denominator = 1.0 + from.dot(to)
+            if (denominator < 1e-12) return null
+            val axis = from.cross(to)
+            val first = axis.cross(this)
+            return (this + first + axis.cross(first) * (1.0 / denominator)).unit()
+        }
+
         fun normRa(deg: Double): Double = ((deg % 360.0) + 360.0) % 360.0
 
         /** 归一化到 (-180, 180]，用于跨 0°/360° 的赤经求差 */

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import zipfile
 
-from checks import ARM64, check_native, instrumentation, junit
+from checks import ARM64, STATIONARY_CASES, check_native, instrumentation, junit, stationary_passed
 from report import write_report
 
 
@@ -57,6 +57,40 @@ class ChecksTest(unittest.TestCase):
             self.assertIn("相机与导星模拟 · 通过 2 · 失败 1", text)
             self.assertIn(case, text)
         self.assertIn("| App JVM | 6 | 1 | 0 |", (self.root / "summary.md").read_text(encoding="utf-8"))
+
+    def test_stationary_cases_must_each_pass_once_and_do_not_change_matrix_counts(self):
+        from unittest.mock import patch
+
+        def read(names, status=None):
+            cases = ['<testcase classname="Matrix" name="one"/>']
+            for name in names:
+                cls, method = name.rsplit(".", 1)
+                detail = (status or {}).get(name, "")
+                cases.append(f'<testcase classname="{cls}" name="{method}">{detail}</testcase>')
+            xml = f'<testsuite tests="{len(cases)}">' + "".join(cases) + "</testsuite>"
+            (self.root / "TEST-example.xml").write_text(xml)
+            return junit(self.root, 0, "Matrix", stationary=True)
+
+        good = read(reversed(STATIONARY_CASES))
+        self.assertTrue(stationary_passed(good))
+        n = len(STATIONARY_CASES)
+        self.assertEqual((good["passed"], good["matrix"]["passed"], good["stationary"]["passed"]), (n + 1, 1, n))
+        self.assertFalse(stationary_passed(read([])))
+        a, b, c, *_, e = STATIONARY_CASES
+        for suite in [read(STATIONARY_CASES[:-1]), read([a, *STATIONARY_CASES]), read(STATIONARY_CASES, {a: "<skipped/>"}),
+                      read(STATIONARY_CASES, {b: "<error/>"})]:
+            self.assertFalse(stationary_passed(suite))
+
+        bad = read([a, *STATIONARY_CASES[:-1]], {b: "<failure/>", c: "<skipped/>"})
+        data = dict(errors=["regression"], tests={"App JVM": bad}, utc="0", mode="jvm", variant="Debug", seconds=1)
+        with patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": str(self.root / "summary.md")}), \
+                patch("builtins.print"):
+            write_report(self.root, data)
+        for filename in ("summary.md", "index.html"):
+            text = (self.root / filename).read_text(encoding="utf-8")
+            self.assertIn(f"固定星回归 · 通过 {n - 2} · 失败 1 · 跳过 1 · 缺失 1 · 重复 1", text)
+            for label, case in (("失败", b), ("跳过", c), ("缺失", e), ("重复", a)):
+                self.assertIn(f"{label} · {case}", text)
 
     @staticmethod
     def android_log(*codes):

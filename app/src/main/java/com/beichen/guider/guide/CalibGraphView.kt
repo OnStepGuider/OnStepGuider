@@ -105,7 +105,7 @@ class CalibGraphView @JvmOverloads constructor(
         )
 
         drawVector(canvas, cx, cy, d.wDx, d.wDy, wLen, scale, d.wSteps, raPaint, "西 RA")
-        drawVector(canvas, cx, cy, d.nDx, d.nDy, nLen, scale, d.nSteps, decPaint, "北 DEC")
+        if (d.decPxPerMs > 0.0) drawVector(canvas, cx, cy, d.nDx, d.nDy, nLen, scale, d.nSteps, decPaint, "北 DEC")
 
         // 原点
         canvas.drawCircle(cx, cy, 5f, stepPaint)
@@ -113,7 +113,7 @@ class CalibGraphView @JvmOverloads constructor(
         // 夹角标注（PHD2 也是把两轴夹角直接印在图上）
         hintPaint.textAlign = Paint.Align.CENTER
         canvas.drawText(
-            "两轴夹角 %.1f°（正常≈90°）".format(d.axisAngleDeg),
+            if (d.decPxPerMs > 0.0) "两轴夹角 %.1f°（正常≈90°）".format(d.axisAngleDeg) else "仅校准了赤经轴",
             cx, h - 10f, hintPaint
         )
     }

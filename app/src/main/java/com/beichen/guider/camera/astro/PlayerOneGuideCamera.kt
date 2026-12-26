@@ -335,9 +335,9 @@ class PlayerOneGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGui
         val cam = camera ?: return false
         val c = caps ?: return false
         val clamped = c.clampExposureUs(exposureUs)
-        currentExposureUs = clamped
         return runCatching {
             cam.setConfig(PoaConfig.EXPOSURE_MICROSECONDS, ConfigValue.ofInteger(clamped), false)
+            currentExposureUs = clamped
             true
         }.getOrDefault(false)
     }

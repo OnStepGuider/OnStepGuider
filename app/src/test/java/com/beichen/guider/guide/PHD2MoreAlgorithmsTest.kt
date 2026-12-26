@@ -88,12 +88,14 @@ class PHD2MoreAlgorithmsTest {
     @Test
     fun pecRunsStableOnPeriodicError() {
         // 200 秒周期的正弦误差，跑 300 帧（每帧 2 秒），不应该发散或出 NaN
+        var ns = 0L
         val a = PredictivePecAlgorithm(
             minMove = 0.2, controlGain = 0.6, predictionGain = 0.5,
-            periodSec = 200.0, computePeriod = false, exposureSec = 2.0
+            periodSec = 200.0, computePeriod = false, exposureSec = 2.0, clockNs = { ns }
         )
         var maxAbs = 0.0
         for (i in 0 until 300) {
+            ns = i * 2_000_000_000L
             val t = i * 2.0
             val input = 3.0 * kotlin.math.sin(2.0 * kotlin.math.PI * t / 200.0)
             val out = a.result(input, 40.0)
@@ -109,5 +111,110 @@ class PHD2MoreAlgorithmsTest {
         repeat(20) { a.result(1.0, 40.0) }
         a.reset()
         assertClose(0.6 * 1.0, a.result(1.0, 40.0))
+    }
+
+    @Test fun pecDoesNotLearnItsOwnCorrectionAsGearDrift() {
+        var ns = 0L
+        val a = PredictivePecAlgorithm(minMove = 0.0, controlGain = 1.0, predictionGain = 0.0,
+            computePeriod = false, clockNs = { ns })
+        assertClose(1.0, a.result(1.0))
+        // A single correction exactly cancels the original offset. Gear position is constant.
+        repeat(20) {
+            ns += 2_000_000_000L
+            assertClose(0.0, a.result(0.0))
+            assertClose(0.0, a.lastPredictedGearError())
+        }
+    }
+
+    @Test fun pecUsesAcknowledgedPulseAfterClampingAndCancellation() {
+        var ns = 0L
+        val a = PredictivePecAlgorithm(minMove = 0.0, controlGain = 1.0,
+            computePeriod = false, clockNs = { ns })
+        assertClose(1.0, a.result(1.0))
+        a.appliedControl(0.4)
+        repeat(30) {
+            ns += 2_000_000_000L
+            a.result(0.6)
+            a.appliedControl(0.0)
+            assertClose(0.0, a.lastPredictedGearError())
+        }
+    }
+
+    @Test fun pecDoesNotInventAPeriodInLinearDriftOrAcrossDisconnection() {
+        var ns = 0L
+        val a = PredictivePecAlgorithm(controlGain = 0.0, predictionGain = 0.0,
+            periodSec = 160.0, clockNs = { ns })
+        repeat(400) { i ->
+            ns = i * 2_000_000_000L
+            a.result(0.01 * i, 40.0)
+        }
+        assertClose(160.0, a.periodSec)
+        ns += 120_000_000_000L
+        a.result(0.5)
+        assertClose(0.0, a.lastPredictedGearError())
+    }
+
+    @Test fun pecLearnsOnlyFromCyclesCoveredByActualSamples() {
+        var ns = 0L
+        val a = PredictivePecAlgorithm(controlGain = 0.0, predictionGain = 0.0,
+            periodSec = 200.0, computePeriod = true, exposureSec = 1.0, clockNs = { ns })
+        // A 100-point GP budget must not truncate the raw 180-second waveform.
+        repeat(900) { t ->
+            ns = t * 1_000_000_000L
+            a.result(3 * kotlin.math.sin(2 * Math.PI * t / 180) + 0.02 * t, 40.0)
+            if (t < 400) assertClose(200.0, a.periodSec)
+        }
+        println("PEC learned period=" + a.periodSec)
+        assertEquals("period after 5 cycles", 180.0, a.periodSec, 4.0)
+    }
+
+    @Test fun pecAutoDoesNotChaseNoiseOnAnIrregularCadence() {
+        fun rms(gain: Double, amplitude: Double): Double {
+            val rng = java.util.Random(534L)
+            var t = 0.0
+            val pec = PredictivePecAlgorithm(periodSec = 200.0, minMove = 0.12, controlGain = 0.6,
+                predictionGain = gain, exposureSec = 2.0, clockNs = { (t * 1e9).toLong() })
+            var applied = 0.0
+            var sum = 0.0
+            repeat(1500) { i ->
+                val angle = 2 * Math.PI * t / 180.0
+                val residual = amplitude * (kotlin.math.sin(angle) + 0.2 * kotlin.math.cos(3 * angle)) +
+                    0.001 * t - applied
+                if (i >= 500) sum += residual * residual
+                val u = pec.result(residual + 0.25 * rng.nextGaussian(), 18.0)
+                applied += u
+                t += 2.0 + 0.35 * rng.nextDouble() + kotlin.math.abs(u) * 0.25
+            }
+            return kotlin.math.sqrt(sum / 1000)
+        }
+        for (amplitude in listOf(0.0, 0.4, 3.0)) {
+            val reactive = rms(0.0, amplitude)
+            val predictive = rms(0.5, amplitude)
+            println("PEC jitter amplitude=$amplitude reactive=$reactive predictive=$predictive")
+            val bound = if (amplitude >= 3.0) 0.85 else 1.01
+            assertTrue("amplitude=$amplitude RMS $predictive vs $reactive", predictive <= reactive * bound)
+        }
+    }
+
+    @Test fun pecClosedLoopBeatsProportionalOnlyOnRepeatableError() {
+        fun rms(prediction: Double): Double {
+            var ns = 0L
+            val a = PredictivePecAlgorithm(minMove = 0.0, controlGain = 0.6, predictionGain = prediction,
+                periodSec = 200.0, computePeriod = false, exposureSec = 2.0, clockNs = { ns })
+            var applied = 0.0
+            var sum = 0.0
+            repeat(500) { i ->
+                ns = i * 2_000_000_000L
+                val angle = 2 * Math.PI * i / 100
+                val residual = 3 * kotlin.math.sin(angle) + 0.6 * kotlin.math.cos(3 * angle) - applied
+                applied += a.result(residual, 40.0)
+                if (i >= 300) sum += residual * residual
+            }
+            return kotlin.math.sqrt(sum / 200)
+        }
+        val baseline = rms(0.0)
+        val predictive = rms(0.5)
+        println("PEC RMS reactive=$baseline predictive=$predictive")
+        assertTrue("RMS $predictive vs $baseline", predictive < 0.85 * baseline)
     }
 }

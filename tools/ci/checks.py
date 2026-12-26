@@ -9,6 +9,10 @@ ARM64 = (
     "libusb-1.0.so", "libPlayerOneCamera.so", "libusb-1.0-po.so", "libUVCCamera.so",
     "libuvc.so", "libfrelit_d5100.so", "libastap_cli.so",
 )
+STATIONARY_CASES = sorted(f"com.beichen.guider.guide.StationaryStarTest.{method}" for method in (
+    "raw8NoFalsePulse", "raw8CentroidAcrossThreshold", "effectiveBitDepthsStayContinuous",
+    "thresholdOnlyChangesClassification", "realMotionStillTracked", "clippedBlendHoldsLockUntilRecovery",
+))
 
 
 def check_native(apk: Path):
@@ -23,15 +27,15 @@ def check_native(apk: Path):
     return list(ARM64)
 
 
-def counts(cases):
-    if not cases:
+def counts(cases, *, allow_empty=False):
+    if not cases and not allow_empty:
         raise ValueError("没有测试结果")
     return {"passed": sum(status == "passed" for _, status in cases),
             "failed": [name for name, status in cases if status == "failed"],
             "skipped": [name for name, status in cases if status == "skipped"]}
 
 
-def junit(directory: Path, started_ns: int, matrix_class=None):
+def junit(directory: Path, started_ns: int, matrix_class=None, *, stationary=False):
     cases = []
     matrix = []
     for path in sorted(directory.glob("TEST-*.xml")):
@@ -58,7 +62,21 @@ def junit(directory: Path, started_ns: int, matrix_class=None):
         if len({name for name, _ in matrix}) != len(matrix):
             raise ValueError(f"模拟场景名称重复 {matrix_class}")
         result["matrix"] = counts(matrix)
+    if stationary:
+        # Keep the names so reused reports can prove which cases actually ran.
+        selected = [(name, status) for name, status in cases if name in STATIONARY_CASES]
+        names = sorted(name for name, _ in selected)
+        result["stationary"] = dict(counts(selected, allow_empty=True), cases=names,
+                                    missing=sorted(set(STATIONARY_CASES) - set(names)),
+                                    duplicate=sorted({name for name in names if names.count(name) > 1}))
     return result
+
+
+def stationary_passed(suite):
+    group = suite.get("stationary")
+    return (group == dict(passed=len(STATIONARY_CASES), failed=[], skipped=[], cases=STATIONARY_CASES,
+                          missing=[], duplicate=[])
+            and suite["passed"] >= suite["matrix"]["passed"] + len(STATIONARY_CASES))
 
 
 def instrumentation(log: str):

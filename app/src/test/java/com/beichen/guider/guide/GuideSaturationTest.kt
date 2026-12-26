@@ -7,6 +7,7 @@ import com.beichen.guider.camera.astro.AstroFrameConverter
 import com.beichen.guider.camera.astro.WordAlignment
 import com.beichen.guider.camera.astro.qhyLuma
 import com.beichen.guider.onstep.OnStepClient
+import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.*
 import org.junit.Assert.*
@@ -52,10 +53,11 @@ class GuideSaturationTest {
     private val messages = CopyOnWriteArrayList<String>()
     private val commands = CopyOnWriteArrayList<String>()
     private lateinit var engine: GuideEngine
+    private lateinit var client: OnStepClient
     private lateinit var prefs: Prefs
 
     private fun exercise(calibrated: Boolean = false, test: suspend () -> Unit) = runBlocking {
-        val client = OnStepClient().apply { demoMode = true; onIo = { commands.add(it) } }
+        client = OnStepClient().apply { demoMode = true; onIo = { commands.add(it) } }
         prefs = Prefs(GuideTestSettings())
         val job = Job()
         engine = GuideEngine(client, CoroutineScope(job + Dispatchers.Default), prefs, onSample = {},
@@ -161,6 +163,292 @@ class GuideSaturationTest {
         assertTrue(step.contains("previousSeq=$start\t") && step.contains("status=measured"))
         assertNotEquals(start, step.split('\t')[1].substringAfter('='))
         assertFalse(events.any { it.contains(":MG") })
+    }
+
+    @Test fun missingSelectionCannotStartCalibrationOnADistantStar() = trace { events ->
+        prefs.calDurationMs = 100
+        select(scene(raw8, normal))
+        assertEquals(250.0, engine.lockPosition()!![0], 0.1)
+        engine.startCalibration()
+        // An equally bright star remains 70 px away, well outside the 15 px search window.
+        feedUntil(scene(raw8, 320 to 0.70)) {
+            engine.state == GuideState.ERROR || events.any { it.startsWith("pulse\t") }
+        }
+        assertFalse(commands.toString(), commands.any { ":MG" in it })
+        assertEquals(GuideState.ERROR, engine.state)
+    }
+
+    @Test fun calibrationWaitsForOriginalStarAfterFirstWestPulse() = trace { events ->
+        prefs.calDurationMs = 100
+        engine.startCalibration()
+        fun pulses() = events.filter { it.startsWith("pulse\t") }
+        feedUntil(scene(raw8, normal)) { pulses().isNotEmpty() }
+        assertTrue("\tdir=w\t" in pulses().single())
+        feedUntil(scene(raw8, 320 to 0.70)) {
+            pulses().size > 1 || events.count { it.startsWith("cal_step\t") } >= 2
+        }
+        assertEquals("lost star must not trigger recentering: " + pulses(), 1, pulses().size)
+        val misses = events.filter { it.startsWith("cal_step\t") }
+        assertTrue(misses.toString(), misses.size >= 2 && misses.all { "status=lost" in it })
+        // A small real movement after the west pulse must allow calibration to continue.
+        feedUntil(scene(raw8, 252 to 0.70, 320 to 0.70)) { pulses().size >= 2 }
+        assertTrue(pulses().toString(), "\tdir=w\t" in pulses()[1])
+        assertTrue(events.any { it.startsWith("cal_step\t") && "status=measured" in it })
+    }
+
+    @Test fun calibrationHonorsARegisteredManualTargetNextToABrighterStar() = trace { events ->
+        val field = scene(raw8, normal, near)
+        select(field)
+        assertTrue(engine.selectStarAt(250.0, 120.0))
+        prefs.calDurationMs = 100
+        engine.startCalibration()
+        feedUntil(field) { events.any { it.startsWith("pulse\t") } }
+        assertEquals(250.0, engine.lockPosition()!![0], 0.1)
+    }
+
+    @Test fun oversizedCalibrationStepKeepsTheTargetInsideTheSearchRadius() = trace { events ->
+        prefs.calDurationMs = 4000
+        prefs.focalMm = 1000.0
+        prefs.searchRegionPx = 7
+        engine.startCalibration()
+        feedUntil(scene(raw8, normal)) { events.any { it.startsWith("pulse\t") } }
+        val first = events.first { it.startsWith("pulse\t") }
+        val ms = first.substringAfter("\tms=").substringBefore('\t').toInt()
+        assertTrue(first, ms > 0 && ms * prefs.guideArcsecPerMs / prefs.pixelScale < prefs.searchRegionPx)
+        assertEquals(4000, prefs.calDurationMs)
+    }
+
+    private fun saveRaOnlyCalibration() {
+        // West moves along +Y. The dummy perpendicular vector points +X, with no measured north steps.
+        prefs.calibrationRecord = listOf(
+            prefs.calibrationFingerprint(), 0.0, 0.002, 0.002, 0.0, 750, 25.5, 0.0, 25.5,
+            System.currentTimeMillis(), 17, 0, prefs.guideArcsecPerMs, 0.0, 1, prefs.pixelScale
+        ).joinToString(",")
+    }
+
+    @Test fun raOnlyCalibrationCannotSupplyADecRateOrStartBacklashMeasurement() = exercise {
+        prefs.guideOutput = true
+        prefs.decGuideMode = 0
+        saveRaOnlyCalibration()
+        assertFalse(engine.restoreCalibration())
+        assertFalse(engine.calibrated)
+        assertEquals(0.0, engine.axisRates()[1], 0.0)
+        prefs.decGuideMode = 3
+        assertTrue(engine.calibrated)
+        var refused = false
+        engine.startAssistant(120, backlash = true) { refused = it == null }
+        assertTrue(refused)
+        assertEquals(GuideState.IDLE, engine.state)
+        assertTrue(commands.isEmpty())
+    }
+
+    @Test fun enablingDecDuringRaOnlyGuidingCannotPulseOnTheSyntheticAxis() = trace { events ->
+        prefs.guideOutput = true
+        prefs.decCompensation = false
+        prefs.decGuideMode = 3 // OFF
+        prefs.decAlgo = 1 // Hysteresis responds immediately to a one-pixel displacement.
+        saveRaOnlyCalibration()
+        assertTrue(engine.restoreCalibration())
+        engine.startGuiding()
+        feedUntil(scene(raw8, normal)) { events.any { it.startsWith("correction\t") } }
+        assertEquals(GuideState.GUIDING, engine.state)
+        val baseline = events.count { it.startsWith("correction\t") }
+        prefs.decGuideMode = 0 // BOTH
+        feedUntil(scene(raw8, 251 to 0.70)) {
+            engine.state != GuideState.GUIDING ||
+                events.count { it.startsWith("correction\t") } >= baseline + 3 ||
+                commands.any { ":MGn" in it || ":MGs" in it }
+        }
+        assertFalse(commands.toString(), commands.any { ":MGn" in it || ":MGs" in it })
+        assertEquals(GuideState.GUIDING, engine.state)
+        assertTrue(events.filter { it.startsWith("correction\t") }.drop(baseline).all { "\tdecMode=OFF\t" in it })
+        assertEquals(0, engine.polarEstimate.samples)
+        assertTrue(engine.polarEstimate.detail.contains("仅完成赤经校准"))
+
+        // The same unmeasured +X axis must not shift the lock point during two-axis dither.
+        val lock = engine.lockPosition()!!.copyOf()
+        engine.dither(2.0, raOnly = false, request = SettleRequest(1.0, 1.0, 10.0))
+        feedUntil(scene(raw8, 251 to 0.70)) { engine.lockPosition()!![1] != lock[1] }
+        assertEquals(lock[0], engine.lockPosition()!![0], 1e-9)
+    }
+
+    private fun checkDeclinationFactor(calibration: Double?, connected: Boolean, expected: Double) = trace { events ->
+        prefs.decCompensation = true
+        client.demoMode = connected
+        // A saved zero placeholder with calDecKnown=false is not an equatorial calibration.
+        // The demo mount returns a current declination of -32 degrees.
+        prefs.calibrationRecord = prefs.calibrationFingerprint() +
+            ",0.002,0,0,0.002,750,25,25,25,0,10,10,0,${calibration ?: 0.0},${if (calibration != null) 1 else 0}"
+        assertTrue(engine.restoreCalibration())
+        engine.startGuiding()
+        feedUntil(scene(raw8, normal)) { events.any { it.startsWith("correction\t") } }
+        val correction = events.first { it.startsWith("correction\t") }
+        val factor = correction.split('\t').first { it.startsWith("decFactor=") }.substringAfter('=').toDouble()
+        assertEquals(correction, expected, factor, 1e-9)
+    }
+
+    @Test fun unknownCalibrationDeclinationDoesNotScaleRaPulses() =
+        checkDeclinationFactor(null, true, 1.0)
+
+    @Test fun unknownCurrentDeclinationDoesNotScaleRaPulses() =
+        checkDeclinationFactor(45.0, false, 1.0)
+
+    @Test fun highCalibrationDeclinationDoesNotScaleRaPulses() =
+        checkDeclinationFactor(75.0, true, 1.0)
+
+    @Test fun knownDeclinationsUseRelativeNotAbsoluteCompensation() =
+        checkDeclinationFactor(45.0, true, kotlin.math.cos(Math.toRadians(45.0)) / kotlin.math.cos(Math.toRadians(-32.0)))
+
+    @Test fun stoppedTrackingMustBlockGuidingBeforeTheFirstPulse() = trace(true) { events ->
+        prefs.guideOutput = true
+        prefs.stopOnGoto = true
+        client.cmd(":Td")
+        try {
+            engine.startGuiding()
+            feedUntil(scene(raw8, normal)) {
+                events.any { it.contains("from=ACQUIRING\tto=IDLE") } || engine.state == GuideState.GUIDING
+            }
+            if (engine.state == GuideState.GUIDING) {
+                feedUntil(scene(raw8, 252 to 0.70)) {
+                    engine.state != GuideState.GUIDING || commands.any { ":MG" in it }
+                }
+            }
+            assertFalse(commands.toString(), commands.any { ":MG" in it })
+            assertEquals(GuideState.IDLE, engine.state)
+            assertTrue(messages.any { it.contains("停止跟踪") })
+        } finally {
+            client.cmd(":Te")
+        }
+    }
+
+    @Test fun mountStopAlsoEndsPendingSettleWhileGuidingOrLost() = trace(true) { _ ->
+        prefs.guideOutput = true
+        for (raw in listOf("nN000", "NP000", "ET000")) {
+            engine.startGuiding()
+            feedUntil(scene(raw8, normal)) { engine.state == GuideState.GUIDING }
+            assertFalse(engine.observeMountStatus(OnStepCmd.parseStatus("N000")))
+            assertFalse(engine.observeMountStatus(OnStepCmd.parseStatus("0")))
+            if (raw == "NP000") {
+                feedUntil(scene(raw8)) { engine.state == GuideState.STAR_LOST }
+            }
+            engine.guideRemote(SettleRequest(1.0, 10.0, 15.0), false, null)
+            assertTrue(engine.settling.active)
+            prefs.stopOnGoto = false
+            assertFalse(engine.observeMountStatus(OnStepCmd.parseStatus(raw)))
+            prefs.stopOnGoto = true
+            assertTrue(engine.observeMountStatus(OnStepCmd.parseStatus(raw)))
+            assertEquals(GuideState.IDLE, engine.state)
+            assertFalse(engine.settling.active)
+        }
+        assertFalse(commands.toString(), commands.any { ":MG" in it })
+    }
+
+    @Test fun guideAutoExposureWaitsForTwoMeasurementsAndUsesHardwareLimits() = trace(true) { events ->
+        assertFalse(prefs.guideAutoExposure)
+        prefs.guideAutoExposure = true
+        prefs.guideExposureOptions = GuideExposureOptions(50, 1200, 10.0)
+        val changes = CopyOnWriteArrayList<Int>()
+        engine.exposureCamera = GuideExposureCamera(140..500) { old, ms ->
+            assertEquals(150, old)
+            prefs.exposureMs = ms
+            changes.add(ms)
+            true
+        }
+        prefs.guideOutput = true
+        engine.startGuiding()
+        feedUntil(scene(raw8, normal)) { events.count { it.startsWith("correction\t") } >= 4 }
+        assertEquals(listOf(140), changes.toList())
+        assertEquals(140, prefs.exposureMs)
+    }
+
+    @Test fun exposureFailureKeepsTheLastValueAndDoesNotRetryEveryFrame() = trace(true) { events ->
+        prefs.guideAutoExposure = true
+        prefs.guideOutput = true
+        val changes = CopyOnWriteArrayList<Int>()
+        engine.exposureCamera = GuideExposureCamera(10..5000) { _, ms -> changes.add(ms); false }
+        engine.startGuiding()
+        feedUntil(scene(raw8, normal)) { events.count { it.startsWith("correction\t") } >= 5 }
+        assertEquals(listOf(1000), changes.toList())
+        assertEquals(150, prefs.exposureMs)
+        assertEquals(GuideState.GUIDING, engine.state)
+    }
+
+    @Test fun immediatelyReenablingAfterSdkFailureResumesExposureControl() = trace(true) { _ ->
+        prefs.guideAutoExposure = true
+        prefs.guideOutput = true
+        val attempts = CopyOnWriteArrayList<Int>()
+        engine.exposureCamera = GuideExposureCamera(10..5000) { _, ms ->
+            if (attempts.isEmpty()) prefs.guideAutoExposure = false
+            attempts.add(ms)
+            attempts.size > 1
+        }
+        engine.startGuiding()
+        feedUntil(scene(raw8, normal)) { messages.any { it.contains("已暂停调节") } }
+        prefs.guideAutoExposure = true
+        feedUntil(scene(raw8, normal)) { attempts.size >= 2 }
+        assertEquals(listOf(1000, 1000), attempts.toList())
+    }
+
+    @Test fun autoExposureWithDarksOnlyCommandsAnAvailableExposure() = trace(true) { events ->
+        prefs.guideAutoExposure = true
+        prefs.darkEnabled = true
+        prefs.guideOutput = true
+        val changes = CopyOnWriteArrayList<Int>()
+        engine.exposureCamera = GuideExposureCamera(10..5000, darkLevels = { listOf(500, 1250, 3000) }) { _, ms ->
+            changes.add(ms)
+            prefs.exposureMs = ms
+            true
+        }
+        engine.startGuiding()
+        feedUntil(scene(raw8, normal)) { changes.isNotEmpty() || events.count { it.startsWith("correction\t") } >= 4 }
+        assertEquals(listOf(1250), changes.toList())
+    }
+
+    @Test fun autoExposureWithoutCompatibleDarksKeepsTheCurrentExposure() = trace(true) { events ->
+        prefs.guideAutoExposure = true
+        prefs.darkEnabled = true
+        prefs.guideOutput = true
+        val changes = CopyOnWriteArrayList<Int>()
+        engine.exposureCamera = GuideExposureCamera(10..5000) { _, ms -> changes.add(ms); true }
+        engine.startGuiding()
+        feedUntil(scene(raw8, normal)) { events.count { it.startsWith("correction\t") } >= 4 }
+        assertTrue(changes.isEmpty())
+    }
+
+    @Test fun clippedCoreReducesExposureWithoutSendingAMountCorrection() = trace(true) { events ->
+        prefs.guideExposureOptions = GuideExposureOptions(50, 1000, 10.0)
+        prefs.guideAutoExposure = true
+        prefs.guideOutput = true
+        val changes = CopyOnWriteArrayList<Int>()
+        engine.exposureCamera = GuideExposureCamera(50..1000) { _, ms ->
+            prefs.exposureMs = ms
+            changes.add(ms)
+            true
+        }
+        engine.startGuiding()
+        feedUntil(scene(raw8, near)) { events.any { it.startsWith("correction\t") } }
+        feedUntil(scene(raw8, 320 to 3.0)) { changes.isNotEmpty() }
+        assertEquals(listOf(75), changes.toList())
+        assertTrue(events.any { it.startsWith("guide\t") && it.contains("status=clipped") })
+        assertFalse(events.any { it.startsWith("pulse\t") })
+    }
+
+    @Test fun busyCameraDefersAnAdjustmentWithoutDisablingTheNextOne() = trace(true) { events ->
+        prefs.guideExposureOptions = GuideExposureOptions(120, 500, 10.0)
+        prefs.guideAutoExposure = true
+        prefs.guideOutput = true
+        val changes = CopyOnWriteArrayList<Int>()
+        engine.exposureCamera = GuideExposureCamera(140..500) { _, ms ->
+            changes.add(ms)
+            if (changes.size == 1) null else {
+                prefs.exposureMs = ms
+                true
+            }
+        }
+        engine.startGuiding()
+        feedUntil(scene(raw8, normal)) { events.any { it.startsWith("auto_exposure\t") } }
+        assertEquals(listOf(140, 140), changes.toList())
+        assertEquals(140, prefs.exposureMs)
     }
 
     @Test fun traceConnectsCorrectionToTheMeasuredFrameAndShowsLossAndRecovery() = trace(true) { events ->

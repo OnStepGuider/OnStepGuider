@@ -126,7 +126,9 @@ class DemoPlateSolver(
             Mode.MEASURE -> {
                 // 第 i 点：起始视场绕倾斜极轴旋转 (该点 RA − 起始 RA)
                 val rotation = approxRaDeg - startRaDeg
-                val axis = axisFromError(altErrorArcmin / 60.0, azErrorArcmin / 60.0)
+                val axis = NinaPolarMath.VecNWZ.fromTopo(NinaPolarMath.axisDirection(
+                    latitudeDeg >= 0.0, kotlin.math.abs(latitudeDeg), azErrorArcmin / 60.0, altErrorArcmin / 60.0,
+                )).unit()
                 val field = NinaAstro.j2000ToTopocentric(startRaDeg, startDecDeg, epoch, site, refr)
                 NinaPolarMath.VecNWZ.rotate(NinaPolarMath.VecNWZ.fromTopo(field), axis, rotation).toTopo()
             }
@@ -170,14 +172,6 @@ class DemoPlateSolver(
         )
     }
 
-    /** 由当前注入误差构造倾斜极轴向量（N/W/Z） */
-    private fun axisFromError(altErrDeg: Double, azErrDeg: Double): NinaPolarMath.VecNWZ {
-        val northern = latitudeDeg >= 0.0
-        val poleAlt = kotlin.math.abs(latitudeDeg)
-        val axisAz = if (northern) NinaAstro.normDeg(azErrDeg) else NinaAstro.normDeg(azErrDeg - 180.0)
-        val axisAlt = if (northern) poleAlt + altErrDeg else poleAlt - altErrDeg
-        return NinaPolarMath.VecNWZ.fromTopo(NinaAstro.Topo(axisAlt, axisAz)).unit()
-    }
 }
 
 // 真实解析器 CatalogPlateSolver 见 CatalogPlateSolver.kt：

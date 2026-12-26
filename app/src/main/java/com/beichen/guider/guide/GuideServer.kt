@@ -25,6 +25,7 @@ class GuideServer(
     interface Hooks {
         fun isConnected(): Boolean
         fun hasCamera(): Boolean
+        fun profileName(): String = ""
         fun darkCapturing(): Boolean
         fun pixelScale(): Double
         fun lastErrors(): DoubleArray?
@@ -126,7 +127,7 @@ class GuideServer(
     }
 
     fun stop() {
-        engine.settling.finish("Server stopped")
+        engine.settling.cancel(null, "Server stopped")
         engine.settling.listener = null
         watchdog?.cancel()
         endLoop()
@@ -231,7 +232,7 @@ class GuideServer(
         }
     }
 
-    internal suspend fun handle(line: String): String {
+    internal suspend fun handle(line: String, dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate): String {
         val response = JSONObject().put("jsonrpc", "2.0").put("id", JSONObject.NULL)
         fun failure(code: Int, reason: String?) = response.put("error", JSONObject()
             .put("code", code).put("message", reason ?: "Request failed")).toString()
@@ -242,7 +243,7 @@ class GuideServer(
         return try {
             val args = RemoteArgs(req.opt("params"))
             val result = commands.withLock {
-                withContext(Dispatchers.Main.immediate) { dispatch(method, args) }
+                withContext(dispatcher) { dispatch(method, args) }
             }
             response.put("result", result ?: JSONObject.NULL).toString()
         } catch (e: CancellationException) {
@@ -259,10 +260,30 @@ class GuideServer(
         }
     }
 
+    /** N.I.N.A. 连接时会读取当前档和档案列表。仅公布当前档，不能借查询切换设备。 */
+    private fun activeProfile(): JSONObject {
+        val name = hooks.profileName()
+        // JSON-RPC 使用有符号 int。保留 1 作为未命名档，名称不变时重启也能匹配。
+        val id = if (name.isBlank()) 1 else (name.hashCode() and Int.MAX_VALUE).coerceAtLeast(2)
+        return JSONObject().put("id", id).put("name", name.ifBlank { "OnStepGuider" })
+    }
+
     private suspend fun dispatch(method: String, args: RemoteArgs): Any? {
         when (method) {
             "get_version" -> return JSONObject().put("PHD2 Version", hooks.versionName)
                 .put("API Version", "2.6.14-beichen")
+            "get_profile" -> return activeProfile()
+            "get_profiles" -> return JSONArray().put(activeProfile().put("selected", true))
+            // 未实现非恒星时锁点移动。PHD2 在无有效速率时只返回 enabled。
+            "get_lock_shift_params" -> return JSONObject().put("enabled", false)
+            "get_camera_frame_size" -> {
+                check(hooks.hasCamera()) { "Guide camera not connected" }
+                val frame = FrameHub.latest
+                check(frame != null && FrameHub.isCameraFresh() && frame.width > 0 && frame.height > 0) {
+                    "No recent guide camera frame"
+                }
+                return JSONArray().put(frame.width).put(frame.height)
+            }
             "get_app_state" -> return appState()
             "get_connected" -> return hooks.isConnected() && hooks.hasCamera()
             "get_calibrated" -> return engine.calibrated

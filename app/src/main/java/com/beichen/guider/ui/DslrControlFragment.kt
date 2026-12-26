@@ -119,8 +119,11 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.dslr.DslrBurst
+import com.beichen.guider.dslr.DslrShot
 import com.beichen.guider.dslr.FrelitD5100Camera
 import com.beichen.guider.dslr.FrelitRaw
+import com.beichen.guider.guide.CaptureDither
 import com.beichen.guider.link.PtpCameraLink
 import com.beichen.guider.link.SonyRemote
 import com.beichen.guider.ui.components.BeichenButton
@@ -150,10 +153,13 @@ import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -307,8 +313,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var burstGapInput by mutableStateOf("2")
     /** 连拍目标张数输入（0 或空 = 不限张数，一直拍到手动停止）。 */
     private var burstTargetInput by mutableStateOf("0")
-    /** 本次连拍已完成张数（仅在连拍进行中有效，用于显示「剩 N 张」）。 */
-    private var burstTaken by mutableIntStateOf(0)
 
     private var liveRunning by mutableStateOf(false)
     private var timerRunning by mutableStateOf(false)
@@ -2293,6 +2297,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     }
                 },
             )
+            CaptureDitherControl(enabled = !focusBusy && !timerRunning, modifier = Modifier.fillMaxWidth())
         }
     }
 
@@ -3345,6 +3350,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             timerJob = null
             timerRunning = false
             timerButtonLabel = "开始定时"
+            if (focusBusy || !connected || !linkAlive) {
+                timerHintText = "$hhmm 未触发，相机正忙或已断开"
+                log(timerHintText)
+                return@launch
+            }
             timerHintText = "$hhmm 已触发拍摄"
             log("到达设定时刻 $hhmm，触发拍摄")
             if (burstEnabled) startBurst() else captureOnce()
@@ -3726,7 +3736,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         if (burstRunning) {
             captureCancelRequested = true
             frelitShotCancel?.set(true)
-            startBurst()
+            burstJob?.cancel()
+            log("已请求停止连拍")
             return
         }
         if (singleCaptureJob?.isActive == true) {
@@ -3749,13 +3760,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun startBurst() {
-        if (burstJob != null) {
-            burstJob?.cancel(); burstJob = null
-            burstRunning = false
-            bulbExposing = false
-            bulbProgressText = ""
-            if (connected) statusText = "已连接"
-            log("连拍已停止"); return
+        if (focusBusy || burstJob != null || ptp.isCaptureActive) {
+            toast("相机正忙，请等待当前拍摄完成")
+            return
         }
         val raw = burstGapInput.trim().toDoubleOrNull() ?: 2.0
         val gap = maxOf(MIN_BURST_GAP_SEC.toDouble(), raw)
@@ -3764,42 +3771,59 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val target = burstTargetInput.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
         savePrefs()
         burstRunning = true
-        burstTaken = 0
         log(
             if (target > 0) "连拍开始：共 $target 张，间隔 $gap 秒（拍满自动停止；也可点下方按钮提前停止）"
             else "连拍开始：不限张数，间隔 $gap 秒拍下一张（再点下方按钮停止）"
         )
-        burstJob = lifecycleScope.launch {
+        // 首张前若导星未就绪可能同步返回，先登记任务再启动，避免残留已结束的 Job。
+        burstJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            val burst = DslrBurst(target)
+            var failure: String? = null
             try {
-                var n = 1
-                while (isActive && (ptp.isConnected || frelit != null)) {
-                    val remain = if (target > 0) (target - n + 1) else 0
-                    statusText = if (target > 0) "连拍第 $n/$target 张 · 剩 $remain 张" else "连拍第 $n 张…"
-                    val ok = doCapture(loadPreview = false)
-                    if ((!ptp.isConnected && frelit == null) || !isActive) break
-                    if (sonyConnected && !ok) break
-                    log(if (sonyConnected) "第 $n 张快门已释放" else if (ok) "第 $n 张曝光与写卡完成" else "第 $n 张触发失败")
-                    burstTaken = n
-                    n++
-                    // 达到目标张数：拍满自动停止
-                    if (target > 0 && burstTaken >= target) {
+                val dither = captureDither(appCtx, target) { statusText = it }
+                val result = burst.run(
+                    connected = { connected && linkAlive },
+                    beforeNext = dither::beforeNext,
+                    shoot = { n ->
+                        statusText = if (target > 0) "连拍第 $n/$target 张 · 剩 ${target - n + 1} 张" else "连拍第 $n 张…"
+                        doCapture(loadPreview = false, dither = dither, confirmClosed = dither.due(n))
+                    },
+                    interval = { completed ->
+                        log(if (sonyConnected) "第 $completed 张快门已释放" else "连拍第 $completed 张成功")
+                        statusText = if (target > 0) "剩 ${target - completed} 张 · 间隔 ${gap}s…" else "连拍间隔 ${gap}s…"
+                        delay((gap * 1000).toLong())
+                    },
+                )
+                when (result) {
+                    DslrShot.SUCCESS -> {
                         log("已完成全部 $target 张，连拍自动停止")
                         toast("连拍完成：共 $target 张")
-                        break
                     }
-                    val remainNext = if (target > 0) (target - n + 1) else 0
-                    statusText = if (target > 0) "剩 $remainNext 张 · 间隔 ${gap}s…" else "连拍间隔 ${gap}s…"
-                    delay((gap * 1000).toLong())
+                    DslrShot.PHONE_UNCONFIRMED -> failure = "未能确认本张已保存到手机"
+                    DslrShot.SHUTTER_UNCONFIRMED -> failure = "无法确认机身已完成曝光，未抖动。请改用手机回传或关闭抖动"
+                    DslrShot.FAILED -> failure = "第 ${burst.taken + 1} 张拍摄失败"
+                    null -> failure = if (isActive) "相机已断开" else null
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure = e.message ?: e.javaClass.simpleName
             } finally {
-                burstJob = null
-                burstRunning = false
-                burstTaken = 0
-                bulbExposing = false
-                bulbProgressText = ""
-                if (connected) statusText = "已连接"
+                if (burstJob === coroutineContext[Job]) {
+                    burstJob = null
+                    burstRunning = false
+                    bulbExposing = false
+                    bulbProgressText = ""
+                    val message = failure?.let { "连拍停止，已成功 ${burst.taken} 张。$it" }
+                    if (message != null) {
+                        log(message)
+                        toast(message)
+                    }
+                    if (connected) statusText = message ?: "已连接"
+                }
             }
         }
+        burstJob?.start()
     }
 
     private fun captureOnce() {
@@ -3810,8 +3834,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         singleCapturing = true
         singleCaptureJob = lifecycleScope.launch {
             try {
-                val ok = doCapture(loadPreview = true)
-                if (ok && !sonyConnected) log("拍摄完成")
+                val shot = doCapture(loadPreview = true)
+                if (shot != DslrShot.FAILED && !sonyConnected) log("拍摄完成")
             } finally {
                 singleCaptureJob = null
                 singleCapturing = false
@@ -3820,7 +3844,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     /** FReLIT D5100 拍摄：全幅 14 位 RAW14 曝光 → 取消支持 → 保存 JPEG + FITS。 */
-    private suspend fun doFrelitCapture(loadPreview: Boolean): Boolean {
+    private suspend fun doFrelitCapture(loadPreview: Boolean, dither: CaptureDither?): Boolean {
         closeFocus()
         val cam = frelit ?: return false
         captureCancelRequested = false
@@ -3838,6 +3862,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             .coerceIn(FrelitD5100Camera.MIN_GAIN, FrelitD5100Camera.MAX_GAIN)
         val reqUs = FrelitD5100Camera.clampExposureUs(expSec)
         val outDir = File(appCtx.getExternalFilesDir(Environment.DIRECTORY_DCIM), "单反照片")
+        currentCoroutineContext().ensureActive()
+        if (!connected || frelit !== cam) return false
+        dither?.checkReady()
         val cancel = AtomicBoolean(false)
         frelitShotCancel = cancel
         captureInFlight = true
@@ -3901,7 +3928,6 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 } else {
                     log("FITS 写入失败：${photo.fitsError ?: "未知原因"}")
                 }
-                if (burstEnabled || timerRunning) log("连拍/定时第 ${burstTaken + 1} 张完成")
                 if (!burstRunning) statusText = "已连接"
                 true
             }
@@ -3928,8 +3954,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    private suspend fun doCapture(loadPreview: Boolean): Boolean {
-        if (frelit != null) return doFrelitCapture(loadPreview)
+    private suspend fun doCapture(
+        loadPreview: Boolean, dither: CaptureDither? = null, confirmClosed: Boolean = false,
+    ): DslrShot {
+        if (frelit != null) return DslrShot.from(doFrelitCapture(loadPreview, dither))
         closeFocus()
         val sonyShot = sonyConnected
         captureCancelRequested = false
@@ -3940,7 +3968,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             stopLiveViewInternal()
             delay(300)
             // 用户可能在取景切换到拍摄的准备期点了停止。
-            if (captureCancelRequested) return false
+            if (captureCancelRequested) return DslrShot.FAILED
         }
         val phone = phoneTarget
         val target = if (phone) PtpCameraLink.StorageTarget.PHONE else PtpCameraLink.StorageTarget.CAMERA_SD
@@ -3950,6 +3978,16 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val baseline = if (phone && !sonyShot) withContext(Dispatchers.IO) {
             runCatching { ptp.captureBaseline() }.getOrNull()
         } else null
+        // 索尼按机身读回的快门时间等待并确认释放。普通 PTP 存卡只有触发应答，
+        // 仅在即将抖动时读取对象基线，避免给不抖动的连拍增加遍历整卡的开销。
+        val verifyCard = confirmClosed && !phone && !sonyShot
+        val previousHandles = if (verifyCard && !ptp.isNikonCamera) {
+            withContext(Dispatchers.IO) { ptp.captureHandles()?.toHashSet() }
+                ?: return DslrShot.SHUTTER_UNCONFIRMED
+        } else null
+        currentCoroutineContext().ensureActive()
+        if (captureCancelRequested || !connected || !ptp.isConnected) return DslrShot.FAILED
+        dither?.checkReady()
         var shotStarted = System.currentTimeMillis()
         captureInFlight = true
         val curJob = kotlin.coroutines.coroutineContext[Job]
@@ -3982,6 +4020,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             }
             shotStarted = System.currentTimeMillis()
             withContext(NonCancellable + Dispatchers.IO) {
+                // NonCancellable 仅用于已触发快门的收尾，不能让排队期间取消的连拍重新开门。
+                curJob?.ensureActive()
                 ptp.captureTo(
                     target = target,
                     exposureSec = expSec,
@@ -4029,19 +4069,20 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             }
             log(message)
             if (!r.ok || (phoneTarget && !burstRunning)) toast(message)
-            return r.ok
+            return DslrShot.from(r.ok)
         }
         if (r.ok) {
+            if (verifyCard && !confirmCardExposure(previousHandles)) return DslrShot.SHUTTER_UNCONFIRMED
             log("快门完成（目标：${if (phone) "手机" else "相机 SD 卡"}）")
-            if (phone) downloadToPhone(baseline, shotStarted, expSec)
+            val shot = if (phone) downloadToPhone(baseline, shotStarted, expSec) else DslrShot.SUCCESS
             if (loadPreview) loadLatestPreview()
-            return true
+            return shot
         } else if (r.code == PtpCameraLink.RC_TRANSACTION_CANCELLED) {
             log("B 门曝光已提前终止并关闭快门（已曝光画面由机身保存）")
             toast("已提前结束曝光，快门已关闭")
             if (phone) downloadToPhone(baseline, shotStarted, expSec)
             if (loadPreview) loadLatestPreview()
-            return false
+            return DslrShot.FAILED
         } else {
             when (r.code) {
                 PtpCameraLink.RC_ACCESS_DENIED -> toast("无法进入 B 门：请将相机物理模式转盘旋至 M 档")
@@ -4056,7 +4097,27 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 else -> toast("拍照失败 0x%04X".format(r.code))
             }
             log("拍照返回 0x%04X${if (ptp.lastError().isNotBlank()) "（${ptp.lastError()}）" else ""}".format(r.code))
-            return false
+            return DslrShot.FAILED
+        }
+    }
+
+    /** 抖动会移动星场。未确认机身就绪或本次拍摄产生图像时，宁可停止也不移动。 */
+    private suspend fun confirmCardExposure(before: Set<Int>?): Boolean {
+        statusText = "抖动前确认机身拍摄完成…"
+        return withContext(Dispatchers.IO) {
+            if (before == null) return@withContext ptp.isNikonCamera && ptp.getDeviceReady().ok
+            val deadline = System.nanoTime() + 10_000_000_000L
+            while (ptp.isConnected && System.nanoTime() < deadline) {
+                currentCoroutineContext().ensureActive()
+                val found = DslrBurst.hasNewImage(before, ptp.captureHandles()) { handle ->
+                    coroutineContext.ensureActive()
+                    ptp.transaction(PtpCameraLink.OC_GET_OBJECT_INFO, intArrayOf(handle),
+                        expectDataIn = true, timeoutMs = 1500).takeIf { it.ok }?.data
+                }
+                if (found) return@withContext true
+                delay(400)
+            }
+            false
         }
     }
 
@@ -4064,7 +4125,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         baseline: PtpCameraLink.CaptureBaseline?,
         startedAt: Long,
         exposureSec: Double,
-    ) {
+    ): DslrShot {
         val dir = File(appCtx.getExternalFilesDir(Environment.DIRECTORY_DCIM), "单反照片")
         val jpeg = if (baseline != null) {
             val expMs = (exposureSec * 1000.0).toLong()
@@ -4092,6 +4153,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             lastPhotoPath = saved.last()
             log("已保存到手机：${saved.last()}")
         }
+        return DslrShot.phone(currentFrame = jpeg != null, saved = saved.isNotEmpty())
     }
 
     private fun openFocus() {

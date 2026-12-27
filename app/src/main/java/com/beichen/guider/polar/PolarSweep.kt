@@ -88,9 +88,13 @@ internal class PolarSweep(
 
     /** 以启动前的架台读数为准。减速距离和赤经跨零都要计入最终行程。 */
     data class Move(val from: Double, val direction: SweepDirection, val target: Double) {
+        companion object {
+            fun withinTarget(travelled: Double, target: Double) = travelled in target - 1.0..target + 3.0
+        }
+
         fun verify(raDeg: Double): Double {
             val travelled = direction.distance(from, raDeg)
-            check(travelled in target - 1.0..target + 3.0) {
+            check(withinTarget(travelled, target)) {
                 "停稳后赤经位移 %.2f°，目标 %.1f°，请核对方向和限位".format(travelled, target)
             }
             return travelled
@@ -117,11 +121,26 @@ internal class PolarSweep(
             issued = true
             check(send(OnStepCmd.moveGuide(axis))) { "转轴指令写入失败，请检查连接" }
             var last = 0.0
-            val began = now()
-            var changed = began
+            var changed = now()
+            val motionDeadline = changed + 300_000L
+            var first = true
             while (true) {
-                pause(180)
-                val moved = direction.distance(start, ra())
+                // 两条慢回包不能叠加突破 5 秒无进展或 5 分钟总时限。
+                val deadline = minOf(changed + 5_000L, motionDeadline)
+                val current = withTimeoutOrNull(deadline - now()) {
+                    if (!first) status()
+                    pause(180)
+                    ra()
+                }
+                check(current != null && now() < deadline) {
+                    when {
+                        deadline == motionDeadline -> "转轴超时，请检查架台"
+                        last == 0.0 -> "赤经轴未启动，请检查限位"
+                        else -> "转轴中断，请检查限位"
+                    }
+                }
+                first = false
+                val moved = direction.distance(start, current)
                 check(moved >= -0.25 && moved >= last - 0.25) { "赤经移动方向异常，请检查安装及方向设置" }
                 check(moved <= degrees + 3.0) { "赤经移动超过目标范围，请检查架台" }
                 progress(moved)
@@ -130,9 +149,6 @@ internal class PolarSweep(
                     last = moved
                     changed = now()
                 }
-                check(now() - changed < 5000) { if (last == 0.0) "赤经轴未启动，请检查限位" else "转轴中断，请检查限位" }
-                check(now() - began < 300000) { "转轴超时，请检查架台" }
-                status()
             }
         } finally {
             withContext(NonCancellable) {

@@ -9,6 +9,7 @@ import android.graphics.Rect
 import android.util.AttributeSet
 import android.view.View
 import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.camera.FrameRender
 import com.beichen.guider.ui.theme.BeichenColors
 import com.beichen.guider.ui.theme.toAndroidInt
 import kotlin.math.max
@@ -16,7 +17,7 @@ import kotlin.math.min
 
 /**
  * 星点图：PHD2 右侧那个 100×100 的星点放大窗。
- * 从最新一帧 NV21 里裁出锁定星点周围 100×100 像素，拉满整块视图，
+ * 从最新一帧里裁出锁定星点周围 100×100 像素，拉满整块视图，
  * 中间画十字和锁定圈，看星点形状（对焦、拖线）一眼就知道。
  */
 class StarImageView @JvmOverloads constructor(
@@ -142,7 +143,7 @@ class StarImageView @JvmOverloads constructor(
 
     private val srcRect = Rect()
 
-    /** 把 NV21 的 Y 平面在 [s] 周围裁成 100×100 的 ARGB 位图；同一帧同一位置只做一次 */
+    /** 在 [s] 周围裁成 100×100 的 ARGB 位图，同一帧同一位置只做一次。 */
     private fun ensureBitmap(f: FrameHub.Frame, s: Star): Bitmap? {
         val half = CROP / 2
         val cx = s.x.toInt().coerceIn(half, max(half, f.width - half))
@@ -151,10 +152,19 @@ class StarImageView @JvmOverloads constructor(
         if (cacheKey == key) return bitmap
         cacheKey = key
 
-        val pixels = IntArray(CROP * CROP)
-        val hist = IntArray(256)
         val x0 = cx - half
         val y0 = cy - half
+        val pixels = FrameRender.astroPixels(f, x0, y0, CROP, CROP) ?: lumaCrop(f, x0, y0)
+        val old = bitmap
+        val nb = Bitmap.createBitmap(pixels, CROP, CROP, Bitmap.Config.ARGB_8888)
+        bitmap = nb
+        old?.recycle()
+        return nb
+    }
+
+    private fun lumaCrop(f: FrameHub.Frame, x0: Int, y0: Int): IntArray {
+        val pixels = IntArray(CROP * CROP)
+        val hist = IntArray(256)
         for (row in 0 until CROP) {
             val sy = y0 + row
             if (sy < 0 || sy >= f.height) continue
@@ -182,10 +192,6 @@ class StarImageView @JvmOverloads constructor(
             pixels[i] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
         }
 
-        val old = bitmap
-        val nb = Bitmap.createBitmap(pixels, CROP, CROP, Bitmap.Config.ARGB_8888)
-        bitmap = nb
-        old?.recycle()
-        return nb
+        return pixels
     }
 }

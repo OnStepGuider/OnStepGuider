@@ -155,11 +155,20 @@ class MultiStarTracker {
         massChecker.reset()
     }
 
-    /**
-     * 登记主星和副星（对应 PHD2 AutoSelect + AutoFind 的列表挑选）。
-     * 主星取离锁定位置最近的一颗；副星取分离 ≥20px、SNR 从高到低，最多 [maxStars] 颗。
-     */
-    fun register(all: List<Star>, lockX: Double, lockY: Double, frameW: Int, frameH: Int): Star? {
+    /** 手动锁定和原星回捕沿用按位置登记的流程。 */
+    fun register(all: List<Star>, lockX: Double, lockY: Double, frameW: Int, frameH: Int): Star? =
+        register(all, lockX, lockY, frameW, frameH, psfRanked = false)
+
+    /** 仅接收 AutoFind 筛过的星群，防止再次按 SNR 重排或把混淆星重新引入。 */
+    internal fun registerAuto(group: List<Star>, frameW: Int, frameH: Int): Star? {
+        val p = group.firstOrNull() ?: return null
+        if (p.saturated || p.clippedCore) return null
+        return register(group, p.x, p.y, frameW, frameH, psfRanked = true)
+    }
+
+    private fun register(
+        all: List<Star>, lockX: Double, lockY: Double, frameW: Int, frameH: Int, psfRanked: Boolean,
+    ): Star? {
         clear()
         if (all.isEmpty()) return null
 
@@ -185,8 +194,8 @@ class MultiStarTracker {
 
         if (multiStar && maxStars > 1) {
             val maxSep = min(frameW, frameH) * 0.45
-            val cands = all
-                .filter { it !== p && !it.saturated }
+            val available = all.filter { it !== p && !it.saturated && !it.clippedCore }
+            val cands = if (psfRanked) available else available
                 .filter {
                     val d = hypot(it.x - p.x, it.y - p.y)
                     d >= 20.0 && d <= maxSep

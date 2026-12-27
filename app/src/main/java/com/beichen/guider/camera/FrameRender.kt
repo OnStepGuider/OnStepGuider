@@ -54,11 +54,79 @@ object FrameRender {
         return 60
     }
 
-    /** 显示用亮度拉伸：把 bg..white 拉到 0..255，免得暗星场一片黑或者在显示器上糊成一坨 */
+    internal data class PreviewRange(val black: Int, val white: Int) {
+        fun grey(value: Int): Int = ((value - black) * 255 / (white - black)).coerceIn(0, 255)
+    }
+
+    /**
+     * 天文相机先在无符号 16 位域内找背景和噪声范围，最后一步才量化到屏幕灰度。
+     * 取中间 68% 的样本估计底噪，极亮星和热像素不会决定显示增益。
+     * 只读取处理后的宽帧，不会把拉伸后的值送回检星、暗场、饱和判定或解算。
+     */
+    internal fun astroRange(words: ShortArray, count: Int, bits: Int): PreviewRange {
+        val n = minOf(count, words.size)
+        val hist = IntArray(1 shl 16)
+        var usable = 0
+        for (i in 0 until n) {
+            val value = words[i].toInt() and 0xffff
+            if (value < (SAT_LEVEL shl 8)) {
+                hist[value]++
+                usable++
+            }
+        }
+        if (usable == 0 || usable < n / 5) return PreviewRange(0, 65535)
+        val lowRank = (usable * 0.16).toInt()
+        val midRank = usable / 2
+        val highRank = (usable * 0.84).toInt()
+        var low = -1
+        var mid = -1
+        var high = 0
+        var cumulative = 0
+        for (v in hist.indices) {
+            cumulative += hist[v]
+            if (low == -1 && cumulative > lowRank) low = v
+            if (mid == -1 && cumulative > midRank) mid = v
+            if (cumulative > highRank) {
+                high = v
+                break
+            }
+        }
+        val step = 1 shl (16 - (bits.takeIf { it in 8..16 } ?: 16))
+        val noise = maxOf(mid - low, high - mid, step)
+        return PreviewRange((mid - 2 * noise).coerceAtLeast(0), (mid + 10 * noise).coerceAtMost(65535))
+    }
+
+    /** 主画面与锁星放大窗共用宽帧显示，裁块只复制窗口覆盖的像素。 */
+    internal fun astroPixels(
+        f: FrameHub.Frame, x: Int = 0, y: Int = 0, width: Int = f.width, height: Int = f.height,
+    ): IntArray? {
+        val source = f.wide ?: return null
+        if (f.uvcSamples != 0 || source.size < f.width * f.height) return null
+        val count = width * height
+        val words = if (x == 0 && y == 0 && width == f.width && height == f.height) source else {
+            val crop = ShortArray(count)
+            val columns = minOf(width, f.width - x)
+            for (row in 0 until minOf(height, f.height - y)) {
+                val start = (row + y) * f.width + x
+                source.copyInto(crop, row * width, start, start + columns)
+            }
+            crop
+        }
+        val range = astroRange(words, count, f.wideBits)
+        return IntArray(count) { i ->
+            val g = range.grey(words[i].toInt() and 0xffff)
+            0xff000000.toInt() or (g * 0x010101)
+        }
+    }
+
+    /** UVC 和手动白点沿用原来的亮度映射。 */
     fun toBitmap(f: FrameHub.Frame, whitePoint: Int = 0): Bitmap {
         val w = f.width
         val h = f.height
         val total = w * h
+        if (whitePoint <= 0) astroPixels(f)?.let {
+            return Bitmap.createBitmap(it, w, h, Bitmap.Config.ARGB_8888)
+        }
         val px = IntArray(total)
         val n = minOf(total, f.data.size)
 

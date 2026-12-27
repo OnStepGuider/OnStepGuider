@@ -101,7 +101,8 @@ class ObservatoryMatrixTest(private val scene: Case) {
         if (crop) {
             // Same optics, seed and 12-degree rotation as GUIDED. This crop of M31 has no detectable guide star.
             assertTrue(StarDetector().detect(readings.first().exposure!!.frame).isEmpty())
-            assertTrue(readings.all { it.state == LockState.LOST && it.pulse == Pulse() })
+            assertTrue("Unexpected lock in $scene at ${readings.firstOrNull { it.star != null }?.star}",
+                readings.all { it.state == LockState.LOST && it.pulse == Pulse() })
             assertNull(photos.last().rms)
             return
         }

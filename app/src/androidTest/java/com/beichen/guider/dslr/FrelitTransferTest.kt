@@ -1,0 +1,185 @@
+package com.beichen.guider.dslr
+
+import android.graphics.BitmapFactory
+import android.os.SystemClock
+import androidx.test.platform.app.InstrumentationRegistry
+import com.beichen.guider.polar.PolarCaptureFailure
+import com.beichen.guider.ui.Core
+import com.beichen.guider.ui.FrelitPolarSession
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** 只替换相机 SDK 的输出，仍使用实际全幅、USB 串行队列、Android 编码器和极轴会话。 */
+class FrelitTransferTest {
+    private val app = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private class Sensor : FrelitSensor {
+        val requests = mutableListOf<Pair<Long, Int>>()
+        var buffer: ByteArray? = null
+        var expose: (AtomicBoolean, ByteArray) -> Boolean = { _, dst ->
+            dst.fill(0)
+            // 右下角的 Bayer 单元，每一帧都不同。
+            dst[dst.lastIndex - 1] = requests.size.toByte()
+            dst[dst.lastIndex] = 0x20
+            true
+        }
+
+        override fun heartbeat() {}
+        override fun effectiveUs(requestedUs: Long) = requestedUs.toFloat()
+        override fun close() { buffer = null }
+        override fun capture(us: Long, gain: Int, cancel: AtomicBoolean, dst: ByteArray): Boolean {
+            assertEquals(4928 * 3264 * 2, dst.size)
+            if (buffer == null) buffer = dst else assertSame(buffer, dst)
+            requests += us to gain
+            return expose(cancel, dst)
+        }
+    }
+
+    @Test fun previewThenSaveNewExposureWithoutCameraJpeg() {
+        val sensor = Sensor()
+        val dir = File(app.cacheDir, "raw-test-${System.nanoTime()}")
+        try {
+            FrelitD5100Camera(1, sensor).use { cam ->
+                cam.previewFrame(100000, 20, AtomicBoolean())!!.recycle()
+                var previewed = false
+                val photo = cam.capturePhoto(2000000, 115, dir, AtomicBoolean()) { bitmap ->
+                    assertEquals(1232, bitmap.width)
+                    assertEquals(816, bitmap.height)
+                    assertFalse(dir.exists())
+                    bitmap.recycle()
+                    previewed = true
+                }!!
+                assertTrue(previewed)
+                assertEquals(listOf(100000L to 20, 2000000L to 115), sensor.requests)
+                val jpeg = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(photo.jpegFile.path, jpeg)
+                assertEquals(4928, jpeg.outWidth)
+                assertEquals(3264, jpeg.outHeight)
+                RandomAccessFile(photo.fitsFile!!, "r").use { fits ->
+                    assertEquals(0L, fits.length() % FrelitFits.BLOCK)
+                    // FITS 自底向上存放，核对新曝光的最后一个像素和 BZERO。
+                    fits.seek(FrelitFits.BLOCK + (4928 - 1) * 2L)
+                    assertEquals(0x2002, fits.readShort().toInt() + 32768)
+                }
+                assertEquals(2, dir.listFiles()!!.size)
+                sensor.expose = { _, _ -> false }
+                assertNull(cam.capturePhoto(100000, 20, dir, AtomicBoolean()) { fail("复用了旧图") })
+                assertEquals(2, dir.listFiles()!!.size)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun diskFailureKeepsSessionButUsbFailureInvalidatesIt() {
+        val sensor = Sensor()
+        val invalidDir = File.createTempFile("raw-test", ".tmp", app.cacheDir)
+        try {
+            FrelitD5100Camera(2, sensor).use { cam ->
+                var lost = false
+                cam.onLinkLost = { lost = true }
+                val err = runCatching {
+                    cam.capturePhoto(100000, 30, invalidDir, AtomicBoolean()) { it.recycle() }
+                }.exceptionOrNull()
+                assertTrue(err is IOException && err.message.orEmpty().contains("已收到 RAW14"))
+                assertFalse(lost)
+                assertNotNull(cam.captureForSolve(500, 50, AtomicBoolean()))
+                sensor.expose = { _, _ -> throw IOException("USB disconnected") }
+                assertTrue(runCatching { cam.captureForSolve(500, 50, AtomicBoolean()) }.exceptionOrNull() is IOException)
+                assertTrue(lost)
+                assertFalse(cam.usable)
+                assertTrue(runCatching { cam.captureForSolve(500, 50, AtomicBoolean()) }.isFailure)
+                assertEquals(3, sensor.requests.size)
+            }
+        } finally {
+            invalidDir.delete()
+        }
+    }
+
+    @Test fun rawSessionStopsPreviewAndNeverReusesAnOldFrame() = runBlocking<Unit> {
+        val sensor = Sensor()
+        FrelitD5100Camera(3, sensor).use { cam ->
+            var preview = true
+            var busy = true
+            val session = FrelitPolarSession(cam, { busy }, { preview }) { preview = false; 123 }
+            check(Core.polarDslr.compareAndSet(null, session))
+            try {
+                suspend fun get(width: Int? = null) = session.sample(app.contentResolver, 2000, width) {}
+                assertFalse(session.ready(false))
+                assertTrue(runCatching { get() }.exceptionOrNull() is PolarCaptureFailure)
+                busy = false
+                assertTrue(session.ready(false))
+                assertFalse(session.ready(true))
+                assertTrue(runCatching { get(4928) }.exceptionOrNull() is PolarCaptureFailure)
+                assertTrue(sensor.requests.isEmpty())
+                val frame = get()
+                assertFalse(preview)
+                assertEquals(1232, frame.width)
+                assertEquals(816, frame.height)
+                assertEquals(4.0, frame.pixelScaleFactor, 0.0)
+                assertEquals(255, frame.data.last().toInt() and 255)
+                assertEquals(2000000L to 123, sensor.requests.single())
+                sensor.expose = { _, dst -> dst.fill(0); false }
+                assertTrue(runCatching { get() }.exceptionOrNull() is PolarCaptureFailure)
+                assertEquals(255, frame.data.last().toInt() and 255)
+                Core.polarDslr.compareAndSet(session, null)
+                assertTrue(runCatching { get() }.exceptionOrNull() is PolarCaptureFailure)
+                assertEquals(2, sensor.requests.size)
+            } finally {
+                Core.polarDslr.compareAndSet(session, null)
+                session.release()
+            }
+        }
+    }
+
+    @Test fun stopAndDisconnectCancelRealReadFlagAndPreventOverlappingExposures() = runBlocking<Unit> {
+        val sensor = Sensor()
+        FrelitD5100Camera(4, sensor).use { cam ->
+            val session = FrelitPolarSession(cam, { false }, { false }) { 100 }
+            check(Core.polarDslr.compareAndSet(null, session))
+            try {
+                suspend fun read() = session.sample(app.contentResolver, 30000, null) {}
+                for (disconnect in listOf(false, true)) {
+                    val entered = CompletableDeferred<AtomicBoolean>()
+                    sensor.expose = { cancel, _ ->
+                        entered.complete(cancel)
+                        val end = SystemClock.elapsedRealtime() + 5000
+                        while (!cancel.get() && SystemClock.elapsedRealtime() < end) Thread.sleep(10)
+                        false
+                    }
+                    val job = launch {
+                        try {
+                            read()
+                            fail("取消的曝光不能回传")
+                        } catch (_: PolarCaptureFailure) {
+                            assertTrue(disconnect)
+                        }
+                    }
+                    val flag = withTimeout(3000) { entered.await() }
+                    assertTrue(session.occupied)
+                    assertTrue(runCatching { read() }.exceptionOrNull() is PolarCaptureFailure)
+                    if (disconnect) {
+                        Core.polarDslr.compareAndSet(session, null)
+                        session.release()
+                        job.join()
+                    } else job.cancelAndJoin()
+                    assertTrue(flag.get())
+                    assertFalse(session.reading)
+                }
+                assertEquals(2, sensor.requests.size)
+            } finally {
+                Core.polarDslr.compareAndSet(session, null)
+                session.release()
+            }
+        }
+    }
+}

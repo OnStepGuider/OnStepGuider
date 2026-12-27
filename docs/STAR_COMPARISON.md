@@ -27,7 +27,7 @@ RAW8 单星，底值 10，中心 (48.25, 48)，标准差 3.25 px。按 `round(10
 1. **采集和标记。** [PHD2 手册](https://openphdguiding.org/man/Advanced_settings.htm)区分最大 ADU 和平顶判定。[ZWO 驱动](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/cam_zwo.cpp#L949-L986)的 RAW8 保留原数值。App 将 RAW8 左移 8 位，250 对应 64000，仍能识别原始峰值。两端 Mass 和 SNR 的数值不能直接横比。
 2. **测星。** [PHD2 Star::Find](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/star.cpp#L227-L445)先求质心和 HFD，再标记饱和。全部 10,502 帧切换满量程、与 App 相同的门槛、平顶判定，找到状态、X、Y 和 Mass 均保持一致，饱和标志可以变化。
 3. **旧版测量分支。** 原版 StarDetector 在达到阈值时先按亮区测量。复现帧中只有一个像素到达阈值，亮区半径为 0，背景环从常规的 7–12 px 变为 1.5–6.5 px，落入星翼。背景、积分亮度和质心一起变化。
-4. **自动选星。** [App](../app/src/main/java/com/beichen/guider/guide/StarSaturation.kt#L46)排除所有已标饱和的候选，手动锁定允许并提示。[PHD2 AutoFind](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/star.cpp#L1058-L1099)最后一轮可放宽到饱和星。建议保留 App 的严格筛选。
+4. **自动选星。** [App](../app/src/main/java/com/beichen/guider/guide/Phd2AutoFind.kt)移植了 [PHD2 AutoFind](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/star.cpp#L718-L1154) 的候选搜索和前两轮筛选。保留[原始采样饱和保护](../app/src/main/java/com/beichen/guider/guide/StarSaturation.kt)，自动选择的主星和副星都必须未饱和。手动点选饱和星仍有提示。
 5. **已锁定目标。** [MultiStarTracker](../app/src/main/java/com/beichen/guider/guide/MultiStarTracker.kt#L194)在丢星后拒绝用饱和星重新锁定，连续跟踪时没有饱和持续时限。被拒的 Mass 也进入历史窗口。PHD2 的 [WasFound](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/star.cpp#L48-L51)也允许饱和测量，再经过[跟踪检查](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/guider_multistar.cpp#L943-L1050)。
 
 ## 批量对照
@@ -55,6 +55,7 @@ RAW8 单星，底值 10，中心 (48.25, 48)，标准差 3.25 px。按 `round(10
 .\gradlew.bat :app:compileDebugKotlin
 python -B tools/phd2_star_compare.py C:\src\phd2
 python -B tools/phd2_star_compare.py C:\src\phd2 --sweep
+python -B tools/phd2_autofind_compare.py C:\src\phd2
 .\gradlew.bat -I tools/phd2_probe/probe.gradle :app:testDebugUnitTest --tests "*StationaryGuideProbe*" --rerun --console=plain
 ```
 
@@ -62,6 +63,25 @@ python -B tools/phd2_star_compare.py C:\src\phd2 --sweep
 - `a_step`、`p_step` 是相对组首帧的二维位移，`a_err`、`p_err` 是相对真值的距离。扫描表首帧为 240，画图时使用各组 X 减去各自峰值 249 的 X。高于 8 位的输入在两端均按有效位数左对齐到 16 位。对照针对单色数据，未覆盖 Bayer、暗场、硬件驱动或复杂星场中的目标匹配。
 - 批量脚本直接调用 App 检星器与 PHD2 的 Star::Find。App 取中心 15 px 内最近候选。两端 HFD 范围 1.5–10，App 最低 SNR 为 6，PHD2 使用函数自身的检查。`gate`、`accepted_at` 和 `ra_px` 是 App 单星跟踪器对每次独立亮度切换的首帧结果、首次接受序号和 X 轴滞后算法的模拟输出。没有测试自动选星成功率。
 - 最后一条命令单独加载引擎回放，不影响常规测试或 APK。查看 `stationary limit`、`guide` 和 `pulse` 输出。任务成功表示回放完成和对照组正常。默认组记录现状，不把错误脉冲写成必须通过的断言。
+
+## 自动选星同帧对照
+
+点击「自动选星」、没有指定星时启动校准或导星、导星助手首次选星、丢星后点击自动重选，以及观测仿真首次锁定，都使用同一套找峰算法。已指定的主星先核对身份。跟踪和原星回捕沿用位置、亮度与星群校验，避免逐帧换星。
+
+1. [找峰](../app/src/main/java/com/beichen/guider/guide/PsfSearch.kt)先做 3×3 中值滤波。用户指定 2–4 倍检星合并时采用该倍率，否则在采样比例不超过 0.6 角秒/像素时自动以 2 倍找峰。后者不修改跟踪倍率。9×9 点扩散函数（PSF）卷积后，按局部背景和全局标准差计算响应，保留最高 100 个峰。
+2. 小于 5 像素的重复峰合并。两个方向的间距都不超过搜索半径加 5 像素，且强弱响应比小于 5 时，两颗都排除。同分峰保留位置，避免等亮双星被当作一颗。边缘留出搜索框和背景环中较大的距离，校准时再加上实际计划移动距离。
+3. 在原分辨率的校正图上重测质心、SNR、HFD 和通量，结合校正前的采样检查饱和。排除质心跑出搜索框、落在指定区域外或达不到跟踪检出门槛的目标。优先选原始峰值低于首选上限（默认 90% 满量程）的星。第二轮只放宽首选亮度，始终拒绝饱和和低 SNR。副星按 PSF 排名登记，星群中任意两星相距至少 25 像素。
+
+[对照脚本](../tools/phd2_autofind_compare.py)校验上游源码版本，编译原版 Median3、Star::Find 和 GuideStar::AutoFind，再把相同的单色像素送入 C++ 和 App 调试类。14 组场景 × 4 个噪声种子 × 5 种位深（8/10/12/14/16）× 2 种找峰倍率，共 560 帧。PHD2 按最大 ADU 判饱和，App 使用默认保护。两端主星质心相差小于 0.1 像素或同时未选中算主星结果一致。星群还要求数量、顺序及各星质心一致。CSV 默认写入 `build/phd-star/autofind.csv`。
+
+| 结果 | 帧数 | 核对依据 |
+| --- | ---: | --- |
+| 主星和星群都一致 | 507 | 含无星画面 |
+| 主星一致，App 排除额外的近双星副星 | 8 | 已知双星位置，只有远处的孤立星可用 |
+| 同一颗近饱和星，质心有差异 | 5 | PHD2 的起始峰与质心超出搜索半径，App 质心距合成位置小于 0.1 像素 |
+| 只有饱和星，App 拒绝自动锁定 | 40 | 按生成的满量程核心判定，其中 3 帧 PHD2 从星翼找回，未标饱和 |
+
+这些数字描述指定合成场景，不能推算实拍成功率。常规 CI 独立运行[卷积数值校验](../app/src/test/java/com/beichen/guider/guide/PsfSearchTest.kt)、[选星用例](../app/src/test/java/com/beichen/guider/guide/Phd2AutoFindTest.kt)和[相机组合测试](../app/src/test/java/com/beichen/guider/guide/GuideSensorMatrixTest.kt)，不需要下载 PHD2。
 
 ## 修复后的同帧复测
 

@@ -72,14 +72,9 @@ internal class ToolsLayout(width: Dp, height: Dp, fontScale: Float) {
     val showIcons = stacked || columnWidth >= 44.dp + 52.dp * scale
     val headingHeight = (if (compact) 26.dp else 32.dp).coerceAtLeast(18.dp * scale + 4.dp)
     val footerHeight = if (compact) 48.dp else 54.dp
-    val contributorHeight = 48.dp
-    // 头像、内边距和箭头约 70dp，最长昵称 8 个汉字。窄屏先释放标题占用的列宽。
-    private val cardWidth = 70.dp + 96.dp * scale
-    val alignContributorColumns = columnWidth >= cardWidth
-    val inlineContributorTitle = width >= cardWidth * 2 + gap * 2 + 36.dp * scale
     // 给两条分隔线及像素取整留余量。更矮的窗口允许滚动，不压缩触控区。
     val rowHeight = if (stacked) 64.dp else
-        ((height - headingHeight - gap * 2 - footerHeight - contributorHeight - 4.dp) / 3).coerceIn(48.dp, 84.dp)
+        ((height - headingHeight - gap - footerHeight - 4.dp) / 3).coerceIn(48.dp, 84.dp)
     val showHints = stacked || (rowHeight >= 33.dp * scale + 8.dp &&
         columnWidth >= (if (compact) 44.dp else 70.dp) + 66.dp * scale)
     val showDetails = !compact && columnWidth >= 84.dp + 108.dp * scale
@@ -202,7 +197,6 @@ private fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallbacks
             else Row(Modifier.fillMaxWidth(), gap) { Groups(Modifier.weight(1f)) }
             if (layout.stackShortcuts) Shortcuts(Modifier.fillMaxWidth())
             else Row(Modifier.fillMaxWidth(), gap) { Shortcuts(Modifier.weight(1f)) }
-            AppContributors(layout)
         }
     }
 }

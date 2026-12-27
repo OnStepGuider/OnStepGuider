@@ -5,7 +5,9 @@ internal data class UvcLifecycle(
     val selected: Boolean = false,
     val started: Boolean = false,
     val backgroundGuiding: Boolean = false,
+    val deviceId: Int? = null,
 ) {
+    fun owns(id: Int) = selected && deviceId == id
     val canOpen get() = selected && started
     val keepStream get() = selected && (started || backgroundGuiding)
 }
@@ -16,8 +18,8 @@ internal data class UvcConfig(val width: Int, val height: Int, val mode: Int) {
         val AUTO = UvcConfig(0, 0, UvcFormats.AUTO)
 
         // libuvc 3.2.3 的 copyToSurface 在处理完余行后仍按原始高度每轮复制 8 行。
-        // 高度不对齐时可能越界；YUV420 还要求偶数宽度。限制与 Prefs 支持范围一致。
-        fun safeSize(w: Int, h: Int) = w in 2..4096 && h in 8..4096 && w % 2 == 0 && h % 8 == 0
+        // 高度不对齐时可能越界。yuyv2iyuv420SP 每次读写 4 个像素，没有处理尾部余数。
+        fun safeSize(w: Int, h: Int) = w in 4..4096 && h in 8..4096 && w % 4 == 0 && h % 8 == 0
     }
 
     fun startup(interrupted: Boolean, legacySelection: Boolean): UvcConfig {
@@ -70,9 +72,17 @@ internal class UvcAttempt(
     private val previous: UvcStream? = null,
     private val recovering: Boolean = false,
     val interrupted: Set<String> = emptySet(),
+    private val mainCamera: Boolean = false,
 ) {
     fun candidates(mjpeg: List<Pair<Int, Int>>, yuyv: List<Pair<Int, Int>>): List<UvcStream> {
         if (recovering && previous != null) return listOf(previous)
+        // 主相机首次连接优先在 1080p 范围内选细节较多的档位，保留导星的小画幅默认值。
+        if (mainCamera && request == UvcConfig.AUTO && interrupted.isEmpty()) {
+            val size = (mjpeg + yuyv).filter { (w, h) ->
+                UvcConfig.safeSize(w, h) && w <= 1920 && h <= 1080
+            }.maxByOrNull { (w, h) -> w * h }
+            if (size != null) return UvcConfig(size.first, size.second, UvcFormats.AUTO).candidates(mjpeg, yuyv)
+        }
         if (interrupted.isEmpty()) return request.candidates(mjpeg, yuyv)
 
         // 自动档也可能选中上次导致进程退出的组合。先剔除，再按剩余描述符挑档。
@@ -88,14 +98,15 @@ internal class UvcAttempt(
     fun fallback(): UvcAttempt? = when {
         recovering -> null
         previous != null -> UvcAttempt(previous.config, previous, recovering = true)
-        request != UvcConfig.AUTO -> UvcAttempt(UvcConfig.AUTO, recovering = true, interrupted = interrupted)
+        request != UvcConfig.AUTO || mainCamera && interrupted.isEmpty() ->
+            UvcAttempt(UvcConfig.AUTO, recovering = true, interrupted = interrupted)
         else -> null
     }
 }
 
 /** 每次启动都创建独立的回调和计数器。只有本次流连续交付完整帧才确认配置。 */
 internal class UvcTrial(val stream: UvcStream, val source: String = "") {
-    val input = FrameHub.UvcInput(darkSource = source)
+    val input by lazy { FrameHub.UvcInput(darkSource = source) }
     // 原生回调串行复用，仅取亮度，平均器在本次回调内完成读取。
     val luma by lazy(LazyThreadSafetyMode.NONE) { ByteArray(stream.width * stream.height) }
     // 仅 worker 访问；未验证时连续点选只执行最后一档。

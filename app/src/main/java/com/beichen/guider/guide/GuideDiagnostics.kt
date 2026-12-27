@@ -32,8 +32,8 @@ internal object GuideDiagnostics {
     private val nextId = AtomicLong()
     fun selectionId(): Long? = if (sink == null) null else nextId.incrementAndGet()
 
-    private fun candidate(seq: Long, id: Long, s: Star, reason: String) {
-        emit("candidate") { "seq=$seq\tid=$id\treason=$reason\t${star(s)}" }
+    private fun candidate(seq: Long, id: Long, s: Star, reason: String, score: Double? = null) {
+        emit("candidate") { "seq=$seq\tid=$id\treason=$reason\t${star(s)}" + (score?.let { "\tpsf=$it" } ?: "") }
     }
 
     /** 每次选择单独计数。即使没有一颗星通过检星，也能查到为什么。 */
@@ -50,6 +50,7 @@ internal object GuideDiagnostics {
         id: Long?, frame: FrameHub.Frame, stars: List<Star>, detector: StarDetector,
         mode: String, selected: Star?, pool: List<Star>? = null, edge: Double = 0.0,
         minSnr: Double = detector.minSnr, blocked: Star? = null,
+        auto: Phd2AutoFind.Result? = null, blockedReason: String = "saturated",
     ) {
         if (id == null || sink == null) return
         val sat = detector.saturation
@@ -57,16 +58,27 @@ internal object GuideDiagnostics {
             val eligible = pool?.size ?: if (selected == null) 0 else 1
             val threshold = sat.threshold(frame)
             val rawThreshold = (threshold + frame.sourceStep - 1) / frame.sourceStep
+            val detail = if (auto == null) "" else {
+                val pass = when {
+                    selected == null -> 0
+                    frame.preferredPeak(selected, sat.preferredPercent) -> 1
+                    else -> 2
+                }
+                "\tbin=${auto.bin}\tpeaks=${auto.peakCount}\tmerged=${auto.merged}\tcrowded=${auto.crowded}" +
+                    "\tnearEdge=${auto.nearEdge}\tlowSnr=${auto.lowSnr}\tbadHfd=${auto.badHfd}" +
+                    "\tlowContrast=${auto.lowContrast}\tsaturated=${auto.saturated}\tpass=$pass"
+            }
             "seq=${frame.seq}\tid=$id\tmode=$mode\tdetected=${stars.size}\teligible=$eligible\tselected=${selected != null}" +
                 "\tminSnr=$minSnr\tminHfd=${detector.minHfd}\tmaxHfd=${detector.maxHfd}\tedge=$edge" +
                 "\thfdScale=${detector.hfdRefOf(frame.width, frame.height)}" +
                 "\tminHfdPx=${detector.minHfdFor(frame)}" +
                 "\tlimitPercent=${sat.limitPercent}\tthreshold=$threshold\trawThreshold=$rawThreshold" +
-                "\tpreferredPercent=${sat.preferredPercent}\tflatTop=${sat.detectFlatTop}"
+                "\tpreferredPercent=${sat.preferredPercent}\tflatTop=${sat.detectFlatTop}$detail"
         }
         // 即使自动选中的是第 160 颗暗星，也在首条明细保留它。
         val priority = selected ?: blocked
-        if (priority != null) candidate(frame.seq, id, priority, if (selected != null) "selected" else "saturated")
+        if (priority != null) candidate(frame.seq, id, priority, if (selected != null) "selected" else blockedReason,
+            auto?.scores?.get(priority))
         var remaining = if (priority == null) 16 else 15
         for (s in stars) {
             if (s === priority) continue
@@ -79,7 +91,7 @@ internal object GuideDiagnostics {
                 pool.any { it === s } -> "eligible"
                 else -> "bright"
             }
-            candidate(frame.seq, id, s, reason)
+            candidate(frame.seq, id, s, reason, auto?.scores?.get(s))
         }
     }
 

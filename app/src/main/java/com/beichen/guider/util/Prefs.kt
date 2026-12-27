@@ -354,6 +354,14 @@ class Prefs(context: Context) {
         .putInt("uvc_format", config.mode)
         .putBoolean("uvc_verified", true).remove("uvc_pending_$device").commit()
 
+    internal fun mainUvcConfig(device: String, interrupted: Boolean) = UvcConfig(
+        sp.getInt("uvc_w_$device", 0), sp.getInt("uvc_h_$device", 0), 0
+    ).startup(interrupted, legacySelection = false)
+
+    internal fun confirmMainUvc(device: String, config: UvcConfig): Boolean = sp.edit()
+        .putInt("uvc_w_$device", config.width).putInt("uvc_h_$device", config.height)
+        .remove("uvc_pending_$device").commit()
+
     internal fun cancelUvcPending(device: String, interrupted: Set<String>) {
         sp.edit().putStringSet("uvc_pending_$device", interrupted.ifEmpty { null }).apply()
     }

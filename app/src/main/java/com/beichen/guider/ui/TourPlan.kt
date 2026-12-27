@@ -17,7 +17,7 @@ internal data class TourChapter(
     val page: TourPage = TourPage.GUIDE,
 )
 
-internal class TourPlan(astro: Boolean) {
+internal class TourPlan(astro: Boolean, uvc: Boolean = false) {
     val chapters = listOf(
         TourChapter("认识工作台", listOf(
             TourStop("navigation", "欢迎使用地平线上",
@@ -103,7 +103,11 @@ internal class TourPlan(astro: Boolean) {
             TourStop("nav.camera", "切到主相机",
                 "导星稳定后切到「主相机」，导星会继续。先试拍一张，放大检查星点和构图。"),
         )),
-        TourChapter("主相机拍摄", if (astro) astroCameraTour else cameraTour, TourPage.CAMERA),
+        TourChapter("主相机拍摄", when {
+            uvc -> uvcCameraTour
+            astro -> astroCameraTour
+            else -> cameraTour
+        }, TourPage.CAMERA),
         TourChapter("排查与收尾", listOf(
             TourStop("tool.链路总览", "检查设备连接",
                 "「链路总览」汇总设备连接和校准状态。也可从导星页的日志打开。"),

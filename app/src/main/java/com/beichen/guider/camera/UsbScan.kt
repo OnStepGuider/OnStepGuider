@@ -53,9 +53,7 @@ object UsbScan {
     ) {
         /** 接口里有视频类接口 → 大概率是 UVC 相机 */
         val uvcLike: Boolean get() = ifaces.any { it.cls == CLASS_VIDEO }
-
-        /** 设备类 14 或 239，理论上是相机/复合设备 */
-        val videoClassDevice: Boolean get() = devClass == CLASS_VIDEO || devClass == CLASS_MISC
+        val uvcCamera: Boolean get() = astroVendor == null && (uvcLike || devClass == CLASS_VIDEO)
 
         /** 是否命中已适配的天文相机驱动 */
         val astroVendor: AstroVendor?
@@ -227,7 +225,9 @@ object UsbScan {
                 else -> "描述符里没看到视频类接口"
             }
         )
-        if (ausbcVisible(ctx, info)) {
+        if (info.uvcCamera) {
+            sb.append("点击「选择用途」可导星或在主相机页拍照、录像")
+        } else if (ausbcVisible(ctx, info)) {
             val why = when {
                 info.devClass == CLASS_VIDEO -> "设备类 14"
                 info.devClass == CLASS_MISC -> "设备类 239 + 视频接口"

@@ -7,11 +7,13 @@ class TourPlanTest {
     @Test fun stableProgressEvenWhenCameraChanges() {
         val normal = TourPlan(false)
         val astro = TourPlan(true)
+        val uvc = TourPlan(false, uvc = true)
         val ids = normal.stops.map { it.target }
         assertEquals(ids.distinct(), ids)
         assertEquals(ids, astro.stops.map { it.target })
+        assertEquals(ids, uvc.stops.map { it.target })
         assertNotEquals(cameraTour, astroCameraTour)
-        for (plan in listOf(normal, astro)) {
+        for (plan in listOf(normal, astro, uvc)) {
             for ((i, step) in plan.stops.withIndex()) {
                 assertEquals(i, plan.resume(step.target))
                 assertTrue(step.title.isNotBlank() && step.body.isNotBlank())

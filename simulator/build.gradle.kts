@@ -15,6 +15,8 @@ kotlin {
             "com/beichen/guider/polar/NinaAstro.kt",
             "com/beichen/guider/polar/NinaPolarMath.kt",
             "com/beichen/guider/guide/StarDetector.kt",
+            "com/beichen/guider/guide/PsfSearch.kt",
+            "com/beichen/guider/guide/Phd2AutoFind.kt",
             "com/beichen/guider/guide/StarSaturation.kt",
             "com/beichen/guider/guide/PHD2Algorithms.kt",
             "com/beichen/guider/camera/FrameHub.kt",
@@ -28,7 +30,8 @@ sourceSets.main {
     resources {
         srcDir("../app/src/main/assets")
         include("catalog/stars_compact.csv", "stellarium/skydata/stars/**", "stellarium/skydata/dso/**",
-            "stellarium/THIRD_PARTY_STELLARIUM_WEB_ENGINE.txt", "stellarium/LICENSE-AGPL-3.0.txt")
+            "stellarium/THIRD_PARTY_STELLARIUM_WEB_ENGINE.txt", "stellarium/LICENSE-AGPL-3.0.txt",
+            "licenses/THIRD_PARTY_PHD2_AUTOFIND.txt")
     }
 }
 application {

@@ -11,7 +11,7 @@ import kotlin.math.abs
  * 5 个采样槽：0~2 为三点测量，4 为实时预览/修正帧。采样状态与界面解耦，
  * 跳转页面或重组时仍保留每个点的解析结果与失败原因，供缩略图与失败诊断使用。
  */
-enum class PolarSamplePhase { EMPTY, CAPTURING, SOLVING, COMPLETE, FAILED, CANCELLED }
+enum class PolarSamplePhase { EMPTY, REPOSITION, CAPTURING, SOLVING, COMPLETE, FAILED, CANCELLED }
 
 data class PolarSample(
     val phase: PolarSamplePhase = PolarSamplePhase.EMPTY,
@@ -37,12 +37,12 @@ internal class PolarMeasurement(
     val start: PolarAlignSolver.SkyPoint,
     val blindFirst: Boolean,
     val site: NinaAstro.Site,
-    val mountName: String,
+    /** 本轮有架台读数时固定使用同一连接，中途掉线不能改用照片推算行程。 */
+    val mountName: String?,
 ) {
     private var positionedPoint = -1
     private var confirmed = false
-    private var position: PolarAlignSolver.SkyPoint? = null
-    private val declinations = arrayOfNulls<Double>(3)
+    private val positions = arrayOfNulls<PolarAlignSolver.SkyPoint>(3)
     private var decResolution = 1.0
     var useSolvedHint = blindFirst
 
@@ -50,24 +50,38 @@ internal class PolarMeasurement(
 
     fun confirm(index: Int, mount: PolarAlignSolver.SkyPoint?, resolution: Double = 1.0) {
         positionedPoint = index
-        position = mount
+        positions[index] = mount
         confirmed = true
-        declinations[index] = mount?.decDeg
         decResolution = maxOf(decResolution, resolution)
+    }
+
+    /** 重拍同一点仍从上一个已完成点算起，不能拿本次失败的读数当起点。 */
+    fun travelTo(index: Int, current: PolarAlignSolver.SkyPoint, direction: SweepDirection): Double {
+        val previous = checkNotNull(positions[index - 1]) { "缺少上一点的架台读数，请重新测量" }
+        return direction.distance(previous.raDeg, current.raDeg)
+    }
+
+    /** 三点齐全后再检查有无超出机械行程的星场跳变。 */
+    fun inconsistentPoint(fields: List<NinaPolarMath.SolvePoint>): Int? {
+        if (mountName == null) return null
+        return (1..2).firstOrNull { i ->
+            val travel = NinaAstro.normSignedDeg(checkNotNull(positions[i]).raDeg - checkNotNull(positions[i - 1]).raDeg)
+            NinaPolarMath.exceedsTravel(fields[i - 1], fields[i], travel)
+        }
     }
 
     fun resumePlan(samples: List<PolarSample>): PolarResumePlan? =
         polarResumePlan(samples, positionedPoint, confirmed).takeIf { !it.reset && it.startIndex in 1..2 }
 
     fun verifyPosition(current: PolarAlignSolver.SkyPoint) {
-        val saved = checkNotNull(position) { "缺少上次停稳坐标，请重新测量" }
+        val saved = checkNotNull(positions.getOrNull(positionedPoint)) { "缺少上次停稳坐标，请重新测量" }
         check(abs(NinaAstro.normSignedDeg(current.raDeg - saved.raDeg)) <= 0.05 &&
             abs(current.decDeg - saved.decDeg) <= 0.05) { "架台指向与暂停时不符，请重新测量" }
     }
 
     fun declinationWarning(): String? {
         // 只比较架台回读的赤纬。存在极轴误差时，星图解出的赤纬本来就可能随转轴而变。
-        val readings = declinations.filterNotNull()
+        val readings = positions.mapNotNull { it?.decDeg }
         if (readings.size != 3) return null
         val spread = NinaPolarMath.declinationSpreadArcsec(readings)
         if (spread <= maxOf(2.0, decResolution) + 1e-6) return null
@@ -96,6 +110,8 @@ class PolarSampleSession {
     fun clear() = synchronized(lock) {
         _samples.value = List(SLOT_COUNT) { PolarSample() }
     }
+
+    fun awaitPosition(index: Int) = update(index, PolarSample(phase = PolarSamplePhase.REPOSITION))
 
     fun beginCapturing(index: Int) = update(index, PolarSample(phase = PolarSamplePhase.CAPTURING))
 

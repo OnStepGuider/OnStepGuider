@@ -80,13 +80,26 @@ class UvcConfigTest {
     }
 
     @Test fun invalidDimensionsNeverReachLibuvcEvenIfAdvertised() {
-        val invalid = listOf(960 to 540, 641 to 480, 0 to 0, 5120 to 2880)
+        val invalid = listOf(960 to 540, 641 to 480, 642 to 480, 0 to 0, 5120 to 2880)
         assertTrue(hd.candidates(invalid, emptyList()).isEmpty())
         val request = UvcConfig(960, 540, UvcFormats.MJPEG)
         val result = request.candidates(invalid + (640 to 480), emptyList()).single()
         assertEquals(640, result.width)
         assertEquals(0, result.config.width)
         assertEquals(UvcConfig.AUTO, request.startup(false, false))
+    }
+
+    @Test fun photoDefaultsToFullHdButGuideAndRecoveryPreferSmallFrames() {
+        val sizes = listOf(640 to 480, 1280 to 720, 1920 to 1080, 3840 to 2160)
+        val main = UvcAttempt(UvcConfig.AUTO, mainCamera = true)
+        assertEquals(1920, main.candidates(sizes, emptyList()).first().width)
+        assertEquals(1280, main.candidates(sizes.take(2), emptyList()).first().width)
+        assertEquals(640, UvcAttempt(UvcConfig.AUTO).candidates(sizes, emptyList()).first().width)
+        val fallback = checkNotNull(main.fallback())
+        assertEquals(640, fallback.candidates(sizes, emptyList()).first().width)
+        assertNull(fallback.fallback())
+        val explicit = UvcAttempt(UvcConfig(3840, 2160, UvcFormats.AUTO), mainCamera = true)
+        assertEquals(3840, explicit.candidates(sizes, emptyList()).first().width)
     }
 
     @Test fun absentFormatIsNotProbedAndUnsupportedResolutionUsesAuto() {

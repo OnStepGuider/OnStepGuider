@@ -5,12 +5,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.dslr.FrelitD5100Camera
 import com.beichen.guider.link.PtpCameraLink
 import com.beichen.guider.link.SonyRemote
 import com.beichen.guider.polar.PolarCaptureFailure
 import com.beichen.guider.polar.PolarExposure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +23,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** 在主相机页发起 USB 读取前打时间戳，避免转轴期间的图像参与下一点解算。 */
 internal class PolarLiveImage(val jpeg: ByteArray, val preview: Bitmap, val requestedAt: Long) {
@@ -31,25 +36,100 @@ internal suspend fun StateFlow<PolarLiveImage?>.nextPolarImage(after: Long): Pol
         first { it == null || (it.requestedAt > after && it.fresh()) }
     }
 
-/** USB 由主相机页独占。取景模式订阅同一条 JPEG 流，拍照模式先结束取景。 */
-internal class PolarDslrSession(
-    private val ptp: PtpCameraLink,
-    private val busy: () -> Boolean,
-    val viewing: () -> Boolean,
-    val toggleView: () -> Unit,
-    private val beforeShot: suspend () -> Unit,
-) {
+/** 三点极轴与星图居中共用主相机连接，绝不另开一条 USB 会话。 */
+internal sealed class PolarDslrSession {
     val live = MutableStateFlow<PolarLiveImage?>(null)
-    val model get() = ptp.info?.model?.takeIf { it.isNotBlank() } ?: "PTP"
-    val sony get() = ptp.isSonyCamera
-    val connected get() = Core.polarDslr.value === this && ptp.isConnected
-    val occupied get() = busy() || ptp.isCaptureActive
-    private var lastDigest: ByteArray? = null
+    abstract val model: String
+    open val sony get() = false
+    open val directRaw get() = false
+    open val connected get() = Core.polarDslr.value === this
+    open val reading get() = false
+    abstract val occupied: Boolean
+    abstract val viewing: () -> Boolean
+    open val toggleView: () -> Unit = {}
 
     fun ready(liveView: Boolean) = connected && !occupied &&
-        (!liveView || (viewing() && live.value?.fresh() == true))
+        (!liveView || (!directRaw && viewing() && live.value?.fresh() == true))
 
-    suspend fun sample(
+    open fun release() { live.value = null }
+    abstract suspend fun sample(
+        resolver: ContentResolver, exposureMs: Int, liveWidth: Int?, log: (String) -> Unit,
+    ): FrameHub.Frame
+}
+
+internal class FrelitPolarSession(
+    private val camera: FrelitD5100Camera,
+    private val busy: () -> Boolean,
+    override val viewing: () -> Boolean,
+    private val prepareGain: suspend () -> Int,
+) : PolarDslrSession() {
+    private val active = AtomicReference<AtomicBoolean?>(null)
+    override val model = "Nikon D5100 · FReLIT RAW14"
+    override val directRaw = true
+    override val reading get() = active.get() != null
+    override val occupied get() = reading || busy()
+    override val connected get() = super.connected && camera.usable
+
+    override fun release() {
+        active.get()?.set(true)
+        super.release()
+    }
+
+    override suspend fun sample(
+        resolver: ContentResolver, exposureMs: Int, liveWidth: Int?, log: (String) -> Unit,
+    ): FrameHub.Frame {
+        if (liveWidth != null) throw PolarCaptureFailure("FReLIT 请使用 RAW14 拍摄，无法订阅 PTP 取景。")
+        val cancel = AtomicBoolean()
+        if (!active.compareAndSet(null, cancel)) throw PolarCaptureFailure("D5100 正在读取上一帧。")
+        try {
+            val gain = withContext(Dispatchers.Main) {
+                if (!connected || busy()) throw PolarCaptureFailure("D5100 已断开或正在拍摄。")
+                val gain = prepareGain()
+                if (!connected || busy() || viewing() || cancel.get()) throw PolarCaptureFailure("D5100 未就绪，请检查取景与连接。")
+                gain
+            }
+            log("D5100 · 直读 RAW14（${exposureMs / 1000.0}s，增益 $gain）")
+            val frame = coroutineScope {
+                // SDK 是阻塞调用。取消 await 时先通知相机，再等待它退出，才允许下一次曝光。
+                val shot = async(Dispatchers.IO) { camera.captureForSolve(exposureMs, gain, cancel) }
+                try {
+                    shot.await()
+                } finally {
+                    if (!shot.isCompleted) cancel.set(true)
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            if (!connected || cancel.get()) throw PolarCaptureFailure("D5100 连接已变更，已丢弃本次曝光。")
+            if (frame == null) throw PolarCaptureFailure("未收到 D5100 的 RAW14 帧，请检查 USB 连接。")
+            log("已收到 RAW14，解析尺寸 ${frame.width} × ${frame.height}")
+            return frame
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PolarCaptureFailure) {
+            throw e
+        } catch (e: Exception) {
+            throw PolarCaptureFailure("D5100 读取失败：${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            active.compareAndSet(cancel, null)
+        }
+    }
+}
+
+/** 取景模式订阅同一条 JPEG 流，拍照模式先结束取景。 */
+internal class PtpPolarSession(
+    private val ptp: PtpCameraLink,
+    private val busy: () -> Boolean,
+    override val viewing: () -> Boolean,
+    override val toggleView: () -> Unit,
+    private val beforeShot: suspend () -> Unit,
+) : PolarDslrSession() {
+    override val model get() = ptp.info?.model?.takeIf { it.isNotBlank() } ?: "PTP"
+    override val sony get() = ptp.isSonyCamera
+    override val connected get() = super.connected && ptp.isConnected
+    override val occupied get() = busy() || ptp.isCaptureActive
+    private var lastDigest: ByteArray? = null
+
+    override suspend fun sample(
         resolver: ContentResolver, exposureMs: Int, liveWidth: Int?, log: (String) -> Unit,
     ): FrameHub.Frame = withContext(Dispatchers.IO) {
         if (!connected) throw PolarCaptureFailure("机身已断开，请停止测量后重新连接。")

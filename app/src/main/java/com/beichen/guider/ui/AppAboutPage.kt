@@ -81,9 +81,9 @@ private fun AppIdentity(version: String?, channel: Channel, modifier: Modifier) 
                 Text(label.joinToString("  ·  "), color = c.textSecondary, fontSize = 12.sp)
             }
         }
-        Text("贡献者", Modifier.padding(top = 6.dp).semantics { heading() },
+        Text("核心开发者", Modifier.padding(top = 6.dp).semantics { heading() },
             color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-        AboutContributors()
+        CoreDeveloperCards()
     }
 }
 
@@ -110,12 +110,16 @@ private fun ProjectLinks(channel: Channel, modifier: Modifier) {
                 Toast.makeText(context, "未找到可以分享链接的应用", Toast.LENGTH_SHORT).show()
             }
         }
-        AboutRow(Icons.Rounded.Favorite, "致谢", "DIY谐波赤道仪的交流群群友")
+        AboutRow(
+            Icons.Rounded.Favorite, "致谢",
+            "DIY谐波赤道仪的交流群群友",
+            "特别感谢 0426 反复实测并提供日志和录屏",
+        )
     }
 }
 
 @Composable
-private fun AboutRow(icon: ImageVector, title: String, detail: String, external: Boolean = false, onClick: (() -> Unit)? = null) {
+private fun AboutRow(icon: ImageVector, title: String, vararg details: String, external: Boolean = false, onClick: (() -> Unit)? = null) {
     val c = Beichen.colors
     val action = if (onClick == null) Modifier else Modifier.clickable(role = Role.Button, onClick = onClick)
     Row(
@@ -127,7 +131,9 @@ private fun AboutRow(icon: ImageVector, title: String, detail: String, external:
         Icon(icon, null, tint = c.accent, modifier = Modifier.size(20.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(title, color = c.textPrimary, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-            Text(detail, color = c.textSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+            details.forEach { detail ->
+                Text(detail, color = c.textSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+            }
         }
         if (external) {
             Icon(Icons.Rounded.NorthEast, null, tint = c.textSecondary, modifier = Modifier.size(15.dp))

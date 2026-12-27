@@ -82,6 +82,7 @@ import com.beichen.guider.polar.PolarAlignController
 import com.beichen.guider.polar.PolarAlignSolver
 import com.beichen.guider.polar.SweepDirection
 import com.beichen.guider.polar.PolarExposure
+import com.beichen.guider.polar.polarCommand
 import com.beichen.guider.polar.polarDirections
 import com.beichen.guider.guide.GuideState
 import com.beichen.guider.polar.PolarAngleFormat
@@ -152,7 +153,7 @@ class PolarAlignActivity : AppCompatActivity() {
         }
 
         // 双坐标系「当前指向」后台轮询：读赤道仪自己的 :GR/:GD/:GA/:GZ，
-        // 全部走 safeCmd，断链/超时只记日志不抛异常，避免把本页带崩。
+        // 开始测量或修正后让出串口，不再继续本轮剩余的坐标查询。
         lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
                 val phase = stateFlow.value.phase
@@ -163,10 +164,13 @@ class PolarAlignActivity : AppCompatActivity() {
                     continue
                 }
                 try {
-                    val gr = Core.client.safeCmd(MountCmd.GET_RA, 1500)
-                    val gd = Core.client.safeCmd(MountCmd.GET_DEC, 1500)
-                    val ga = Core.client.safeCmd(":GA", 1500)
-                    val gz = Core.client.safeCmd(":GZ", 1500)
+                    val gr = Core.client.polarCommand(MountCmd.GET_RA)
+                    if (phase != stateFlow.value.phase) continue
+                    val gd = Core.client.polarCommand(MountCmd.GET_DEC)
+                    if (phase != stateFlow.value.phase) continue
+                    val ga = Core.client.polarCommand(":GA")
+                    if (phase != stateFlow.value.phase) continue
+                    val gz = Core.client.polarCommand(":GZ")
                     val raH = gr?.let { MountCmd.parseRa(it) }
                     val dec = gd?.let { MountCmd.parseDec(it) }
                     val alt = ga?.let { MountCmd.parseDec(it) }   // :GA 也是 ±DD*MM:SS
@@ -250,7 +254,8 @@ private fun PolarAlignScreen(
     val dslr = session?.takeIf { !isDemo && it.connected }
     var mainCamera by remember { mutableStateOf(!isDemo && settings.getBoolean("use_dslr", dslr != null)) }
     var preferLive by remember { mutableStateOf(settings.getBoolean("dslr_live", false)) }
-    val liveView = mainCamera && preferLive
+    val directRaw = mainCamera && dslr?.directRaw == true
+    val liveView = mainCamera && preferLive && !directRaw
     val refreshKey = if (mainCamera && !liveView) "auto_refresh_dslr" else "auto_refresh"
     var automaticRefresh by remember(refreshKey) {
         mutableStateOf(settings.getBoolean(refreshKey, !mainCamera || liveView))
@@ -262,6 +267,7 @@ private fun PolarAlignScreen(
         else controller.frameProvider == null
     val sourceName = when {
         isDemo -> "演示模式"
+        directRaw -> "D5100 · RAW14 直读"
         liveView -> "单反 · 实时取景"
         mainCamera -> "单反 · 拍照回传"
         else -> "导星相机"
@@ -469,14 +475,14 @@ private fun PolarAlignScreen(
         }
         val focalMm = focal.toDoubleOrNull()
         val pixelUm = pixel.toDoubleOrNull()
-        val bin = if (liveView) 1 else binText.toIntOrNull()
+        val bin = if (liveView || directRaw) 1 else binText.toIntOrNull()
         val pressure = pressureText.toDoubleOrNull()
         val temp = tempText.toDoubleOrNull()
         if (focalMm == null || focalMm !in 1.0..30000.0 || pixelUm == null || pixelUm !in 0.1..100.0 ||
             bin == null || bin !in listOf(1, 2, 4) || pressure == null || pressure !in 0.0..1200.0 ||
             temp == null || temp !in -60.0..60.0) {
             showParams = !mainCamera
-            warn(if (liveView) "请填写主镜焦距和单反像元尺寸" else "请检查焦距、像元、合并倍率（1、2、4）")
+            warn(if (liveView || directRaw) "请填写主镜焦距和单反像元尺寸" else "请检查焦距、像元、合并倍率（1、2、4）")
             return
         }
         controller.manual = manual
@@ -561,7 +567,7 @@ private fun PolarAlignScreen(
         fun previewPane() {
             CameraPreviewCard(
                 bitmap = previewBitmap, seq = cameraSeq, fresh = cameraFresh, isDemo = isDemo, mainCamera = mainCamera,
-                liveView = liveView, dslrConnected = dslr != null, frelitActive = Core.frelitActive,
+                liveView = liveView, dslrConnected = dslr != null, directRaw = directRaw,
                 onJpegHelp = { showJpegHelp = true },
                 geometry = state.geometry.takeIf { isDemo || (sameCamera && state.frameSeq == cameraSeq) },
             )
@@ -636,7 +642,7 @@ private fun PolarAlignScreen(
                         settings.edit().putBoolean("use_dslr", it).apply()
                     }
                     if (mainCamera) {
-                        choice("拍照回传", "实时取景", liveView) {
+                        if (!directRaw) choice("拍照回传", "实时取景", liveView) {
                             preferLive = it
                             settings.edit().putBoolean("dslr_live", it).apply()
                         }
@@ -660,7 +666,7 @@ private fun PolarAlignScreen(
                                 if (liveView) {
                                     KeypadInput("原图宽度 px", liveWidth, Modifier.weight(1f), allowSign = false,
                                         allowDecimal = false) { liveWidth = it }
-                                } else {
+                                } else if (!directRaw) {
                                     KeypadInput("合并 Bin", binText, Modifier.weight(1f)) { binText = it }
                                 }
                             }
@@ -690,8 +696,8 @@ private fun PolarAlignScreen(
                     direction = if (it) SweepDirection.WEST else SweepDirection.EAST
                 }
                 if (manual) {
-                    Text(if (blindStart) "首点无需输入指向。请保持恒星跟踪、锁定赤纬。"
-                        else "请保持恒星跟踪并锁定赤纬。起点坐标可留空（自动全天盲解），也可填近似值。转轴后点确认。",
+                    Text("请保持恒星跟踪并锁定赤纬。转轴后点确认。已连接时读取架台行程，未连接时用照片估算。" +
+                        if (blindStart) "首点无需输入指向。" else "起点可留空或填近似值。",
                         color = c.textSecondary, fontSize = 12.sp)
                     if (!blindStart) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         KeypadInput("起点赤经（°）", hintRa, Modifier.weight(1f)) { hintRa = it }
@@ -865,7 +871,7 @@ private fun PolarAlignScreen(
         }
     }
 
-    if (showJpegHelp) {
+    if (showJpegHelp && !directRaw) {
         AlertDialog(
             onDismissRequest = { showJpegHelp = false },
             containerColor = c.surface,
@@ -874,7 +880,8 @@ private fun PolarAlignScreen(
                 val instructions = when {
                     dslr?.sony == true -> "在机身选择全尺寸 JPEG。将电脑遥控的保存目的地设为「电脑+拍摄装置」或「仅电脑」，确保传输格式包含 JPEG。"
                     dslr == null || dslr.model.contains("D5100", ignoreCase = true) ->
-                        "尼康 D5100\n按 MENU → 拍摄菜单（相机图标）\n① 图像品质 → JPEG 精细\n② 图像尺寸 → 大（L，4928 × 3264）" +
+                        "尼康 D5100 · 普通 PTP\n按 MENU → 拍摄菜单（相机图标）\n① 图像品质 → JPEG 精细\n② 图像尺寸 → 大（L，4928 × 3264）" +
+                            "\n\n也可在「主相机 → 设备」选择 FReLIT RAW14 并重连。直读模式无需设置 JPEG。" +
                             if (dslr == null) "\n\n其他机型请选择全尺寸 JPEG。索尼电脑遥控的保存目的地需包含电脑。" else ""
                     else -> "在机身拍摄菜单中选择「图像品质」或「画质」，选 JPEG 精细，图像尺寸选大（L）。"
                 }
@@ -926,6 +933,8 @@ private fun PolarAlignScreen(
                     else if (manual) "请自行保持恒星跟踪。每次只转赤经轴，按提示确认停稳。应用不会发出移动指令。"
                     else "将开启恒星跟踪，从当前视场拍第 1 点，再沿赤经轴${direction.label}移动两次，每次 ${spacingText}°。请确认全程避开中天翻转、限位和碰撞，随时准备在架台上停机。") +
                         (when {
+                            directRaw -> "\n\n每次采样会触发 D5100 快门，直接读取 RAW14，不保存照片。" +
+                                if (automaticRefresh) "调整时将连续拍摄，直到达标或手动停止。" else "三点测完后按需刷新。"
                             liveView -> "\n\n使用单反实时取景，曝光由机身控制，不触发拍照。"
                             mainCamera && automaticRefresh -> "\n\n请先在机身选择全尺寸 JPEG。单反会连续拍照，直到达标或手动停止。"
                             mainCamera -> "\n\n请先在机身选择全尺寸 JPEG。三点测完后暂停拍摄，按需刷新。"
@@ -998,7 +1007,7 @@ private fun PolarAlignScreen(
         AstapLibraryDialog(root, available, database,
             if (liveView) previewBitmap?.let { ((liveWidth.toIntOrNull() ?: 0) * it.height.toDouble() / it.width).toInt() } ?: 0
             else frame?.let { (it.height * it.pixelScaleFactor).toInt() } ?: 0,
-            focal.toDoubleOrNull() ?: 0.0, pixel.toDoubleOrNull() ?: 0.0, if (liveView) 1 else binText.toIntOrNull() ?: 0,
+            focal.toDoubleOrNull() ?: 0.0, pixel.toDoubleOrNull() ?: 0.0, if (liveView || directRaw) 1 else binText.toIntOrNull() ?: 0,
             solverStatus = solverStatus, solverReady = solverReady, hasCustom = catalogState.installed,
             onUseCsv = { useBuiltin ->
                 database = null
@@ -1286,7 +1295,7 @@ private fun CameraPreviewCard(
     mainCamera: Boolean,
     liveView: Boolean,
     dslrConnected: Boolean,
-    frelitActive: Boolean = false,
+    directRaw: Boolean,
     onJpegHelp: () -> Unit,
     geometry: PolarCorrectionGeometry? = null,
 ) {
@@ -1300,7 +1309,7 @@ private fun CameraPreviewCard(
             Spacer(Modifier.width(8.dp))
             val (dotColor, statusText) = when {
                 isDemo -> c.accent to "演示模式"
-                mainCamera && !dslrConnected -> c.warn to (if (frelitActive) "FReLIT 占用中" else "单反未连接")
+                mainCamera && !dslrConnected -> c.warn to "单反未连接"
                 liveView && bitmap == null -> c.accent to "等待取景画面"
                 liveView -> c.ok to "单反取景"
                 mainCamera && bitmap == null -> c.accent to "等待首次拍摄"
@@ -1338,7 +1347,7 @@ private fun CameraPreviewCard(
                     Icon(Icons.Rounded.Info, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(28.dp))
                     Spacer(Modifier.height(6.dp))
                     Text("暂无画面", fontSize = 13.sp, color = c.textMuted)
-                    if (mainCamera && !liveView && !isDemo) {
+                    if (mainCamera && !liveView && !isDemo && !directRaw) {
                         TextButton(onClick = onJpegHelp) { Text("JPEG 怎么设置？", color = c.accent) }
                     }
                 }
@@ -1357,8 +1366,7 @@ private fun CameraPreviewCard(
         Spacer(Modifier.height(8.dp))
         Text(
             if (isDemo) "合成星场演示，三点测量后显示校正路径。"
-            else if (mainCamera && !dslrConnected && frelitActive)
-                "D5100 当前以 FReLIT RAW14 独占连接。三点极轴拍照回传需普通 PTP：到「单反」页 → 设备 → 尼康 D5100 连接方式 选「普通 PTP」，断开重连后再重新进入本页。"
+            else if (directRaw) "每次采样从 D5100 内存直读 RAW14。使用主相机增益，按原始像元尺寸填写，缩放由应用处理。"
             else if (mainCamera && !dslrConnected) "用 USB 连接单反，在「相机」页连接后，从工具中心重新打开三点极轴。"
             else if (liveView) "使用机身实时取景，不触发快门。暗星不足时可切换到拍照回传。"
             else if (mainCamera) "在机身选择全尺寸 JPEG。测量时，应用会自动读取每次曝光的新照片。"
@@ -1480,6 +1488,7 @@ private fun SampleSlot(title: String, sample: PolarSample?, modifier: Modifier =
     val c = Beichen.colors
     val (statusText, statusColor) = when (sample?.phase) {
         PolarSamplePhase.COMPLETE -> "✓ 已解析" to c.ok
+        PolarSamplePhase.REPOSITION -> "待核对位置" to c.warn
         PolarSamplePhase.CAPTURING -> "拍摄中…" to c.accent
         PolarSamplePhase.SOLVING -> "解析中…" to c.accent
         PolarSamplePhase.FAILED -> "✗ 失败" to c.danger

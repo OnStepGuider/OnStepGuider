@@ -12,12 +12,13 @@ FLOWS = {
     "tour": "首次导览、章节、跳过续看、逐步高亮与完成",
     "mount": "连接帮助、赤道仪与高级设置",
     "astroMain": "天文相机用途、预览与 FITS 拍摄",
+    "uvcMain": "UVC 主相机用途、预览、拍照与录像",
     "dslr": "主相机、定时与设备",
     "sky": "星图、搜索与显示设置",
     "preparationTools": "三点极轴、相机来源、设备档案",
     "guidingTools": "星点侦测、校准数据、导星助手",
     "diagnostics": "链路总览、相机诊断、指令监视",
-    "shortcuts": "工具中心名片、关于与分享、应用更新、使用引导、观测仿真、外观配色",
+    "shortcuts": "工具中心、关于与核心开发者、分享、应用更新、使用引导、观测仿真、外观配色",
     "cameraPanels": "暗场、冷热像素缺陷图和 UVC 降噪面板",
     "saveSettings": "导星菜单、选星阈值与五页设置",
     "reopenSettings": "重启后读回与恢复设置",
@@ -88,7 +89,7 @@ def run_gui(adb, package, out: Path, report, scenario=None):
             start = time.monotonic()
             try:
                 run_case(adb, package, out, name)
-                if name in ("guide", "astroMain", "shortcuts", "cameraPanels", "reopenSettings", "developer"):
+                if name in ("guide", "astroMain", "uvcMain", "shortcuts", "cameraPanels", "reopenSettings", "developer"):
                     capture(adb, package, out, name, failed=False)
                 suite["passed"] += 1
                 case["status"] = "通过"

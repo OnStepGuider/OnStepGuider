@@ -115,6 +115,23 @@ internal object ConnectionDiagnostics {
         }
     }
 
+    enum class PolarStage {
+        SETTLED, REPOSITION, CAPTURE_FAILED, SOLVE_FAILED, VERIFY_BLIND, ACCEPTED, GEOMETRY_REJECTED, COMPLETE,
+    }
+
+    // 只存本轮的相对角度。不要透传极轴页的日志，其中有站点和绝对指向。
+    fun polarPoint(
+        point: Int, stage: PolarStage, manual: Boolean, targetDeg: Double,
+        mountDeg: Double? = null, solvedRaDeg: Double? = null, separationDeg: Double? = null,
+    ) = emit("polar_point") {
+        buildString {
+            append("point=$point\tstage=$stage\tmanual=$manual\ttarget_deg=$targetDeg")
+            mountDeg?.let { append("\tmount_delta_deg=$it") }
+            solvedRaDeg?.let { append("\tsolved_ra_delta_deg=$it") }
+            separationDeg?.let { append("\tsky_sep_deg=$it") }
+        }
+    }
+
     enum class CameraState {
         OPENING, PERMISSION_DENIED, USB_FAILED, INTERFACE_FAILED, SESSION_FAILED, OPEN_FAILED,
         CONNECTED, STARTED, START_FAILED, CAPTURE_FAILED, INVALID_FRAME, TIMEOUT, IO_ERROR,
@@ -189,10 +206,11 @@ internal object ConnectionDiagnostics {
         }
     }
 
-    fun toupBrightness(index: Int, stats: FrameBrightness.Stats, shift: Boolean) {
+    fun toupBrightness(index: Int, stats: FrameBrightness.Stats, shift: Boolean, range: IntRange? = null) {
         if (sink == null) return
         emit("toup_brightness", if (shift) "toup:shift" else "toup:sample") {
-            "frame=$index\tshift=$shift\tmean=${stats.mean}\tmedian=${stats.median}\tp99=${stats.p99}\tmax=${stats.max}"
+            "frame=$index\tshift=$shift\tmean=${stats.mean}\tmedian=${stats.median}\tp99=${stats.p99}\tmax=${stats.max}" +
+                (range?.let { "\tmin16=${it.first}\tmax16=${it.last}" } ?: "")
         }
     }
 

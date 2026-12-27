@@ -24,6 +24,23 @@ object FrameBrightness {
     /** 默认抽样步长：小帧逐像素，大帧每 4 像素取 1 个，保证统计开销可忽略 */
     fun defaultStep(count: Int): Int = if (count > 65_536) 4 else 1
 
+    /** 两帧都必须来自导星亮度转换，显示拉伸不得参与恢复判断。 */
+    internal fun isDarkRestart(previousMean: Double, next: AstroFrameConverter.LumaResult): Boolean =
+        previousMean > 8.0 && measure(next.luma).mean < previousMean * 0.3
+
+    /** 仅首帧全量扫描，避免 8 位抽样漏掉微弱信号。 */
+    internal fun wideRange(words: ShortArray): IntRange? {
+        if (words.isEmpty()) return null
+        var low = 65535
+        var high = 0
+        for (word in words) {
+            val v = word.toInt() and 65535
+            low = minOf(low, v)
+            high = maxOf(high, v)
+        }
+        return low..high
+    }
+
     fun measure(
         data: ByteArray,
         from: Int = 0,

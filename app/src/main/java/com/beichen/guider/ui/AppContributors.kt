@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -43,7 +42,7 @@ import androidx.core.net.toUri
 import com.beichen.guider.R
 import com.beichen.guider.ui.theme.Beichen
 
-private data class Contributor(
+private data class CoreDeveloper(
     val name: String,
     @DrawableRes val avatar: Int,
     val platform: String,
@@ -51,11 +50,11 @@ private data class Contributor(
     val contribution: String,
 )
 
-// 与 README 的署名顺序一致。头像随 APK 分发，查看贡献者无需联网。
-private val contributors = listOf(
-    Contributor("泡面不放辣就好了", R.drawable.contributor_paomian,
+// 与 README 的署名顺序一致。头像随 APK 分发，查看开发者名片无需联网。
+private val coreDevelopers = listOf(
+    CoreDeveloper("泡面不放辣就好了", R.drawable.contributor_paomian,
         "哔哩哔哩", "https://space.bilibili.com/277748832", "项目发起人\n导星算法与星图"),
-    Contributor("tifisht", R.drawable.contributor_tifisht,
+    CoreDeveloper("tifisht", R.drawable.contributor_tifisht,
         "GitHub", "https://github.com/tifisht", "项目维护者\n界面与设备适配"),
 )
 
@@ -70,56 +69,24 @@ internal fun Context.openAboutLink(url: String) {
 }
 
 @Composable
-internal fun AppContributors(layout: ToolsLayout) {
-    val c = Beichen.colors
-    @Composable
-    fun Title(modifier: Modifier = Modifier) {
-        Text("贡献者", modifier, color = c.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (!layout.inlineContributorTitle) Title()
-        Row(
-            modifier = Modifier.fillMaxWidth().heightIn(min = layout.contributorHeight),
-            horizontalArrangement = Arrangement.spacedBy(layout.gap),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (layout.inlineContributorTitle) {
-                Title(if (layout.alignContributorColumns) Modifier.weight(1f) else Modifier)
-            }
-            contributors.forEach { ContributorCard(it, Modifier.weight(1f)) }
-        }
-    }
-}
-
-@Composable
-internal fun AboutContributors() {
+internal fun CoreDeveloperCards() {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         if (maxWidth >= 32.dp + 208.dp * LocalDensity.current.fontScale) {
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                contributors.forEach { ContributorCard(it, Modifier.weight(1f).fillMaxHeight(), detailed = true) }
+                coreDevelopers.forEach { DeveloperCard(it, Modifier.weight(1f).fillMaxHeight()) }
             }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                contributors.forEach { ContributorCard(it, Modifier.fillMaxWidth(), detailed = true) }
+                coreDevelopers.forEach { DeveloperCard(it, Modifier.fillMaxWidth()) }
             }
         }
     }
 }
 
 @Composable
-private fun ContributorCard(person: Contributor, modifier: Modifier, detailed: Boolean = false) {
+private fun DeveloperCard(person: CoreDeveloper, modifier: Modifier) {
     val c = Beichen.colors
     val context = LocalContext.current
-    @Composable
-    fun Avatar(modifier: Modifier) {
-        Image(
-            painter = painterResource(person.avatar),
-            contentDescription = null,
-            modifier = modifier.clip(CircleShape),
-            contentScale = ContentScale.Crop,
-            colorFilter = if (c.isRedMode) ColorFilter.tint(c.accent, BlendMode.Modulate) else null,
-        )
-    }
     Surface(
         onClick = { context.openAboutLink(person.profile) },
         modifier = modifier,
@@ -127,33 +94,26 @@ private fun ContributorCard(person: Contributor, modifier: Modifier, detailed: B
         color = c.surfaceElevated,
         border = BorderStroke(0.8.dp, c.borderSubtle),
     ) {
-        if (detailed) {
-            Column(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 14.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                Avatar(Modifier.size(44.dp))
-                Text(person.name, color = c.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center)
-                Text(person.contribution, color = c.textSecondary, fontSize = 12.sp, lineHeight = 17.sp,
-                    textAlign = TextAlign.Center)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(person.platform, color = c.accent, fontSize = 11.sp)
-                    Icon(Icons.Rounded.NorthEast, "打开主页", tint = c.accent, modifier = Modifier.size(13.dp))
-                }
-            }
-        } else Row(
-            modifier = Modifier.heightIn(min = 42.dp).padding(horizontal = 8.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Avatar(Modifier.size(28.dp))
-            Column(Modifier.weight(1f)) {
-                Text(person.name, color = c.textPrimary, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium)
-                Text(person.platform, color = c.textSecondary, fontSize = 10.sp, lineHeight = 13.sp)
+            Image(
+                painter = painterResource(person.avatar),
+                contentDescription = null,
+                modifier = Modifier.size(44.dp).clip(CircleShape),
+                contentScale = ContentScale.Crop,
+                colorFilter = if (c.isRedMode) ColorFilter.tint(c.accent, BlendMode.Modulate) else null,
+            )
+            Text(person.name, color = c.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center)
+            Text(person.contribution, color = c.textSecondary, fontSize = 12.sp, lineHeight = 17.sp,
+                textAlign = TextAlign.Center)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(person.platform, color = c.accent, fontSize = 11.sp)
+                Icon(Icons.Rounded.NorthEast, "打开主页", tint = c.accent, modifier = Modifier.size(13.dp))
             }
-            Icon(Icons.Rounded.NorthEast, contentDescription = "打开主页", tint = c.accent, modifier = Modifier.size(13.dp))
         }
     }
 }

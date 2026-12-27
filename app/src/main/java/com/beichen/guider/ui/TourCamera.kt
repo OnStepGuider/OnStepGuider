@@ -1,6 +1,27 @@
 package com.beichen.guider.ui
 
-// 两种主相机共用步骤标识，重连换机后仍可从相应的操作继续。
+// 各类主相机共用步骤标识，重连换机后仍可从相应的操作继续。
+internal val uvcCameraTour = listOf(
+    TourStop("camera.connect", "确认 UVC 主相机",
+        "接入时选择「作为主相机」。用集线器连接多台相机时，请核对相机名称和 USB 编号。"),
+    TourStop("camera.preview", "检查实时画面",
+        "相机出帧后自动预览，预览不保存文件。没有画面时检查 USB 授权、OTG 供电，再点「重新连接」。"),
+    TourStop("camera.focus", "调整焦点",
+        "对准亮星，慢慢转动调焦旋钮，直到星点最小。拍照后可在相册中放大确认。"),
+    TourStop("camera.exposure", "检查传输格式",
+        "这里显示相机实际协商的传输格式。导星页的取帧间隔不会改变主相机的曝光。"),
+    TourStop("camera.format", "选择分辨率",
+        "拍照和录像使用这里显示的分辨率。画面卡顿或手机无法编码时，先试较小的尺寸。"),
+    TourStop("camera.capture", "拍一张照片",
+        "点「拍照」保存下一帧完整画面，文件格式为 JPEG。需要拍视频时，等照片保存完成。"),
+    TourStop("camera.mode", "录制视频",
+        "点「录像」开始录制无声 MP4，画面左上显示时长。点「停止录像」保存。离开页面或切到后台也会停止并保存。"),
+    TourStop("camera.sequence", "找到保存的文件",
+        "最近保存的路径显示在这里。Android 10 及以上可在相册的 OnStepGuider 目录查看。"),
+    TourStop("camera.device", "切换用途或断开",
+        "等保存完成后，可重新选作导星相机，也可以断开这台主相机。另一台相机的导星不受影响。"),
+)
+
 internal val cameraTour = listOf(
     TourStop("camera.connect", "连接主相机",
         "单反或微单用 USB 连接并授权，索尼先选电脑遥控或遥控拍摄。天文相机接入时选「作为主相机」。"),
@@ -19,7 +40,7 @@ internal val cameraTour = listOf(
     TourStop("camera.sequence", "定时与导星抖动",
         "用 24 小时制，点「开始定时」后保持前台。导星稳定后可开「导星抖动」，每隔几张微移，稳定再拍。"),
     TourStop("camera.device", "查看设备与日志",
-        "在「设备」核对机型和日志，可刷新参数或点虫形图标诊断。D5100 做三点极轴回传，选「普通 PTP」后重连。"),
+        "在「设备」核对机型和日志，可刷新参数或点虫形图标诊断。D5100 选择 FReLIT RAW14 后重连，可直读内存拍照或做三点极轴。"),
 )
 
 internal val astroCameraTour = listOf(

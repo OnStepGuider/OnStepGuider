@@ -203,24 +203,10 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
             val dims = IntArray(2)
             fun active() = captureThread === Thread.currentThread() && handle == h
 
-            // 抽样均值：只用来识别“重启后明显发黑的残帧”，不需要逐像素精确
-            fun frameMean(): Double {
-                val n = minOf(dims[0] * dims[1], pixels.size / (if (wide) 2 else 1))
-                if (n <= 0) return 0.0
-                if (!wide) return FrameBrightness.measure(pixels, 0, n).mean
-                // Grey16 小端：抽样高字节（≈ 8 位亮度）求均值
-                val step = if (n > 65_536) 4 else 1
-                var sum = 0L
-                var cnt = 0
-                var i = 0
-                while (i < n) {
-                    sum += pixels[i * 2 + 1].toInt() and 0xFF
-                    cnt++
-                    i += step
-                }
-                return if (cnt > 0) sum.toDouble() / cnt else 0.0
-            }
-
+            fun convertGuideFrame() = AstroFrameConverter.guideLuma(
+                pixels, dims[0], dims[1], photoBayer != null, depth.current,
+            )
+            var recoveredFrame: AstroFrameConverter.LumaResult? = null
             var lastMean = -1.0
             var darkSkipArmed = false
             var firstFrameStatsLogged = false
@@ -228,20 +214,26 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
             var baselineMean = -1.0
             var lastStatsLogFrame = 0
             fun acceptFrame(): Boolean {
-                val m = frameMean()
-                val skip = darkSkipArmed && lastMean > 8.0 && m < lastMean * 0.3
+                // 与上一个导星帧按相同位深、排列和合并方式比较，不能拿右对齐 RAW12 的
+                // 高字节直接和归一化后的均值比较。通过的帧交给 publishFrame，避免重复转换。
+                val candidate = if (photo == null && darkSkipArmed && lastMean > 8.0) convertGuideFrame() else null
+                val skip = candidate != null && FrameBrightness.isDarkRestart(lastMean, candidate)
+                recoveredFrame = candidate?.takeUnless { skip }
                 ConnectionDiagnostics.toupStream(photo != null, if (skip) StreamPhase.DARK_REJECTED else StreamPhase.RECOVERED)
                 darkSkipArmed = false
                 return !skip
             }
 
             /** 连接后的第一帧记录亮度分布（0–255），方便现场判断「没星」是画面太暗还是检星门槛问题 */
-            fun logFirstFrameStats(st: FrameBrightness.Stats) {
+            fun logFirstFrameStats(st: FrameBrightness.Stats, frame: AstroFrameConverter.LumaResult) {
                 if (firstFrameStatsLogged) return
                 firstFrameStatsLogged = true
+                val range = frame.wide?.let { FrameBrightness.wideRange(it) }
+                val detail = if (range == null) "" else " · 导星值 ${range.first}–${range.last}（0–65535）"
                 onNotice(
-                    "ToupTek 首帧亮度：中位 %d · 99%% %d · 最大 %d（0–255）".format(st.median, st.p99, st.max)
+                    "ToupTek 首帧亮度：中位 %d · 99%% %d · 最大 %d（0–255）".format(st.median, st.p99, st.max) + detail
                 )
+                ConnectionDiagnostics.toupBrightness(1, st, shift = false, range = range)
             }
 
             /**
@@ -251,7 +243,6 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
              */
             fun logBrightness(st: FrameBrightness.Stats) {
                 if (baselineMean < 0.0) {
-                    ConnectionDiagnostics.toupBrightness(frameCount, st, shift = false)
                     baselineMean = st.mean
                     lastStatsLogFrame = frameCount
                     return
@@ -289,12 +280,13 @@ class ToupTekGuideCamera(private val photo: AstroPhotoSink? = null, private val 
                     return
                 }
                 depth.observe(pixels, dims[0] * dims[1])
-                val frame = AstroFrameConverter.guideLuma(pixels, dims[0], dims[1], photoBayer != null, depth.current)
+                val frame = recoveredFrame ?: convertGuideFrame()
+                recoveredFrame = null
                 if (!active()) return
                 frameCount++
                 val st = FrameBrightness.measure(frame.luma, 0, frame.width * frame.height)
                 lastMean = st.mean
-                logFirstFrameStats(st)
+                logFirstFrameStats(st, frame)
                 logBrightness(st)
                 onFrame(frame)
             }

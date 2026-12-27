@@ -22,6 +22,9 @@ import kotlin.math.sqrt
  */
 object NinaPolarMath {
     private const val SIDEREAL_DAY_SECONDS = 86164.09053083288
+    // TPPA PolarErrorDetermination 的单位球弦长下限（约 0.21″）和共线判据。
+    private const val MIN_CHORD = 1e-6
+    private const val MIN_ANGLE_SIN = 1e-6
 
     /** 局部水平向量：x=北, y=西, z=天顶 */
     data class VecNWZ(val x: Double, val y: Double, val z: Double) {
@@ -73,6 +76,18 @@ object NinaPolarMath {
 
     /** 一次带观测时刻的 J2000 解析点 */
     data class SolvePoint(val raDeg: Double, val decDeg: Double, val epochMillis: Long)
+
+    /** 在 J2000 中也要排重。重复照片若带上新的曝光时间，地球自转会让地平向量看起来不同。 */
+    internal fun sameField(p: SolvePoint, raDeg: Double, decDeg: Double): Boolean =
+        PlateSolveMath.separationDeg(p.raDeg, p.decDeg, raDeg, decDeg) < Math.toDegrees(MIN_CHORD)
+
+    /** 球面角距至多为轴转角。跟踪和地球自转各留一份余量，另容许 1° 的行程回读误差。
+     * 没有下限，靠近机械轴时即便旋转很大视场中心也可能只挪动一点。 */
+    internal fun exceedsTravel(a: SolvePoint, b: SolvePoint, travelDeg: Double): Boolean {
+        val separation = PlateSolveMath.separationDeg(a.raDeg, a.decDeg, b.raDeg, b.decDeg)
+        val elapsedSeconds = abs(b.epochMillis - a.epochMillis) / 1000.0
+        return separation > abs(travelDeg) + 2 * 360.0 * elapsedSeconds / SIDEREAL_DAY_SECONDS + 1.0
+    }
 
     /** 极轴对准误差结果（度 + 角分便捷属性） */
     data class AlignmentResult(
@@ -169,13 +184,21 @@ object NinaPolarMath {
     ): Determination? {
         if (points.size != 3 || points.any { !it.raDeg.isFinite() || it.decDeg !in -90.0..90.0 } ||
             site.latitudeDeg !in -90.0..90.0 || !site.longitudeDeg.isFinite()) return null
+        for (i in 1..2) for (j in 0 until i) {
+            if (sameField(points[j], points[i].raDeg, points[i].decDeg)) return null
+        }
         val vectors = points.map { p ->
             val topo = NinaAstro.j2000ToTopocentric(p.raDeg, p.decDeg, p.epochMillis, site, refraction)
             VecNWZ.fromTopo(topo)
         }
         val northern = site.latitudeDeg >= 0.0
-        val normal = VecNWZ.cross(vectors[1] - vectors[0], vectors[2] - vectors[0])
-        if (!normal.length.isFinite() || normal.length < 1e-7) return null
+        val ab = vectors[1] - vectors[0]
+        val bc = vectors[2] - vectors[1]
+        val ac = vectors[2] - vectors[0]
+        if (minOf(ab.length, bc.length, ac.length) < MIN_CHORD) return null
+        val normal = VecNWZ.cross(ab, bc)
+        if (!normal.length.isFinite() || normal.length < 1e-7 ||
+            normal.length / (ab.length * bc.length) < MIN_ANGLE_SIN) return null
         var axis = normal.unit()
         if ((northern && axis.x < 0.0) || (!northern && axis.x > 0.0)) axis = -axis
         val axisTopo = axis.toTopo()

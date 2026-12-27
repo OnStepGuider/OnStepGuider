@@ -307,6 +307,7 @@ class GuiFlowsTest {
         scrollTo("8 位")
         click("8 位")
         waitFor("切换到 8 位采集") { camera.settings.depthMode == DepthMode.LOW }
+        check(camera.settings.frames == 1) { "切换位深不能恢复旧的连拍张数" }
         click("实时预览")
         expect("主相机预览")
         waitFor("8 位原始帧出现 HFR") { hasTextStartingWith("可用 1 星") }
@@ -451,7 +452,9 @@ class GuiFlowsTest {
     @Test fun shortcuts() = flow {
         click("@btnTools")
         expect("工具中心")
-        checkContributors()
+        scrollTo("外观配色", atEnd = true)
+        checkNoProfiles()
+        snapshot()
         checkAboutPage()
         back()
         gone("工具中心")
@@ -622,19 +625,8 @@ class GuiFlowsTest {
         })
     }
 
-    private fun GuiDriver.checkProfiles() {
-        expect("贡献者")
-        checkLink("泡面不放辣就好了", "space.bilibili.com", "/277748832")
-        checkLink("tifisht", "github.com", "/tifisht")
-    }
-
-    private fun GuiDriver.checkContributors() {
-        scrollTo("tifisht", atEnd = true)
-        expect("哔哩哔哩")
-        expect("GitHub")
-        checkProfiles()
-        expect("工具中心")
-        snapshot()
+    private fun GuiDriver.checkNoProfiles() {
+        check(!has("贡献者") && !has("核心开发者") && !has("tifisht") && !has("泡面不放辣就好了"))
     }
 
     private fun GuiDriver.checkAboutPage() {
@@ -653,15 +645,20 @@ class GuiFlowsTest {
         expectPage(true)
         expect(context.getString(R.string.app_name))
         expect("■ STOP")
-        checkProfiles()
+        expect("核心开发者")
+        checkLink("泡面不放辣就好了", "space.bilibili.com", "/277748832")
+        expect("哔哩哔哩")
+        checkLink("tifisht", "github.com", "/tifisht")
+        expect("GitHub")
         checkLink("项目主页", "github.com", "/OnStepGuider/OnStepGuider")
         checkLink("问题反馈", "github.com", "/OnStepGuider/OnStepGuider/issues")
         checkLaunch("分享应用", IntentFilter(Intent.ACTION_CHOOSER))
         scrollTo("DIY谐波赤道仪的交流群群友")
         expect("致谢")
+        scrollTo("特别感谢 0426 反复实测并提供日志和录屏")
         click("返回")
         expectPage(false)
-        expect("tifisht")
+        checkNoProfiles()
         click("关于")
         expectPage(true)
         back()
@@ -692,7 +689,7 @@ class GuiFlowsTest {
         displayOptions()
         click("误差散点图")
         scrollTo("PHD2 兼容服务器", atEnd = true)
-        check(!has("贡献者") && !has("tifisht") && !has("泡面不放辣就好了"))
+        checkNoProfiles()
         click("取消")
         gone("导星参数设置")
         scatter(main, true)
@@ -834,6 +831,8 @@ class GuiFlowsTest {
     }
 
     @Test fun uvcSampling() = syntheticUvc(soak = false) { main -> verifyUvcSampling(main) }
+
+    @Test fun uvcMain() = syntheticUvc(soak = false) { main -> verifyUvcMain(main) }
 
     private fun syntheticUvc(soak: Boolean, verify: GuiDriver.(MainActivity) -> Unit) {
         check(session.getBoolean("backedUp", false))

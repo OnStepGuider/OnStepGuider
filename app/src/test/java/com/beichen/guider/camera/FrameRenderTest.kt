@@ -1,9 +1,47 @@
 package com.beichen.guider.camera
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FrameRenderTest {
+    @Test fun astroPreviewResolvesFaintStarsAtEverySupportedDepth() {
+        for (bits in listOf(8, 10, 11, 12, 14, 16)) {
+            val step = 1 shl (16 - bits)
+            val sky = 32768
+            val data = ShortArray(1000) { (sky + (it % 3 - 1) * step).toShort() }
+            data[0] = (sky + 9 * step).toShort()
+            val range = FrameRender.astroRange(data, data.size, bits)
+            assertTrue(range.grey(sky) in 1..60)
+            assertTrue(range.grey(sky + 9 * step) - range.grey(sky) >= 100)
+            assertEquals(0, range.grey(0))
+            assertEquals(255, range.grey(65535))
+        }
+    }
+
+    @Test fun astroHotPixelsDoNotPumpPreviewGain() {
+        val words = ShortArray(10000) { 3200 }
+        val base = FrameRender.astroRange(words, words.size, 12)
+        for (i in 0..100) words[i] = if (i % 2 == 0) 65520.toShort() else 30000
+        assertEquals(base, FrameRender.astroRange(words, words.size, 12))
+    }
+
+    @Test fun blankAndClippedFramesStayBlackAndWhite() {
+        assertEquals(0, FrameRender.astroRange(ShortArray(100), 100, 12).grey(0))
+        assertEquals(255, FrameRender.astroRange(ShortArray(100) { -1 }, 100, 16).grey(65535))
+    }
+
+    @Test fun lockedStarCropCanSeeSignalsSmallerThanOnePreviewLevel() {
+        val normalized = ShortArray(160 * 120) { 1536 }
+        normalized[60 * 160 + 80] = 1760
+        val frame = FrameHub.Frame(ByteArray(normalized.size) { 6 }, 160, 120, 0, 1,
+            wide = normalized, wideBits = 12)
+        val crop = FrameRender.astroPixels(frame, 30, 10, 100, 100)!!
+        val full = FrameRender.astroPixels(frame)!!
+        assertEquals(full[60 * 160 + 80], crop[50 * 100 + 50])
+        assertTrue((crop[5050] and 255) - (crop[0] and 255) > 80)
+        assertEquals(null, FrameRender.astroPixels(frame.copy(wide = null)))
+    }
 
     @Test
     fun hotPixelSpikeDoesNotJumpWhitePoint() {

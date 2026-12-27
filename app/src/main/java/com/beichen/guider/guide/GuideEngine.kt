@@ -842,14 +842,15 @@ class GuideEngine(
             )
 
             val selectionId = GuideDiagnostics.selectionId()
-            val (first, stars) = grabStars(max(3000L, prefs.exposureMs + 1500L), roi, selectionId)
+            val first = grabFrame(max(3000L, prefs.exposureMs + 1500L))
                 ?: return calibFailAlert("no_frame", Msg.CAL_CANNOT_START + "，未收到相机画面")
             calibrationSeq = first.seq
             val target = activeSelection()?.takeIf { roi == null }
-            val choice = chooseStartingStar(first, stars, target, selectionId)
+            val choice = chooseStartingStar(first, target, selectionId, roi, calibrating = true)
             val p0 = choice.star ?: return calibFailAlert("selection", choice.message)
             lockPx = doubleArrayOf(p0.x, p0.y)
-            onStars(stars, p0)
+            rememberStars(choice.stars, first.width, first.height)
+            onStars(choice.stars, p0)
 
             // 校准时的赤纬：SanityCheckCalibration 的速率比校验（xRate/yRate≈cos(dec)）与赤纬补偿都要用
             val calDec = runCatching { readDecDeg() }.getOrNull()
@@ -1688,34 +1689,23 @@ class GuideEngine(
                 )
 
                 val selectionId = GuideDiagnostics.selectionId()
-                val (frame0, stars0) = grabStars(max(3000L, prefs.exposureMs + 1500L), roi, selectionId) ?: run {
+                val frame0 = grabFrame(max(3000L, prefs.exposureMs + 1500L)) ?: run {
                     onMessage(Msg.GUIDE_CANNOT_START)
                     setState(GuideState.ERROR); return@launch
                 }
-                if (stars0.isEmpty()) {
-                    GuideDiagnostics.selection(selectionId, frame0, stars0, detector, "start", null)
-                    onMessage(
-                        Msg.CAL_CANNOT_START + "（本帧一颗星都没检出：门槛 SNR≥%.0f、HFD %.1f–%.1f，先调焦/加曝光）"
-                            .format(prefs.minStarSnr, prefs.minStarHfd, prefs.maxStarHfd)
-                    )
-                    setState(GuideState.ERROR); return@launch
-                }
-
                 // 选主星 + 登记副星（PHD2 AutoSelect / AutoFind）
                 // 参考点（refX/refY）必须是「星点自己的位置」：PHD2 选星后锁定点就落在星上。
                 // 之前拿画面中心当参考点，导星第一帧就把星点朝画面中心拽，偏几十像素时会被限长夹满，
                 // 表现为「一点开始导星，画面猛跳一下」。
-                if (resumeNear != null) {
-                    val star = matchReferenceStar(stars0, resumeNear, maxMovePixels())
-                    if (star == null || !client.isReady()) {
-                        onMessage("未确认原导星星点或连接，尚未恢复导星，请重新选星")
-                        setState(GuideState.ERROR)
-                        return@launch
-                    }
-                    rememberSelection(star)
+                val target = if (resumeNear != null) {
+                    Selection(doubleArrayOf(resumeNear.x, resumeNear.y), explicit = false, measured = resumeNear)
+                } else activeSelection()?.takeIf { roi == null }
+                val choice = chooseStartingStar(frame0, target, selectionId, roi)
+                if (resumeNear != null && (choice.star == null || !client.isReady())) {
+                    onMessage("未确认原导星星点或连接，尚未恢复导星，请重新选星")
+                    setState(GuideState.ERROR)
+                    return@launch
                 }
-                val target = activeSelection()?.takeIf { roi == null }
-                val choice = chooseStartingStar(frame0, stars0, target, selectionId)
                 val picked = choice.star ?: run {
                     onMessage(choice.message)
                     setState(GuideState.ERROR); return@launch
@@ -1724,11 +1714,15 @@ class GuideEngine(
                 val measured = if (uvcSampling.current?.accepts(frame0) == true) uvcSampling.scale() else null
                 val guideScale = measured?.arcsecPerPixel ?: prefs.pixelScale
                 if (measured != null) tracker.verifiedSearchRegion = verifiedSearchLimit()
-                tracker.register(stars0, picked.x, picked.y, frame0.width, frame0.height)
-                target?.position?.let { point ->
+                val stars0 = choice.stars
+                rememberStars(stars0, frame0.width, frame0.height)
+                if (resumeNear != null) rememberSelection(picked)
+                registerChoice(frame0, choice)
+                val reference = if (resumeNear == null) target?.position else null
+                reference?.let { point ->
                     tracker.stars.first().apply { refX = point[0]; refY = point[1] }
                 }
-                lockPx = target?.position ?: doubleArrayOf(picked.x, picked.y)
+                lockPx = reference ?: doubleArrayOf(picked.x, picked.y)
                 calibInfo?.let { GuideDiagnostics.calibration(frame0.seq, "active", it) }
                 GuideDiagnostics.emit("guide") {
                     "seq=${frame0.seq}\tstatus=locked\tdetected=${stars0.size}\ttotal=${tracker.stars.size}" +
@@ -1909,7 +1903,11 @@ class GuideEngine(
                     val reselectId = if (request != null) GuideDiagnostics.selectionId() else null
                     detector.saturation = prefs.starSaturation
                     val detection = if (GuideDiagnostics.sink == null) null else GuideDiagnostics.Detection(frame, tracker.primary)
+                    // 计算量大的全图找峰在锁外执行。失败时同帧仍允许正常回捕原星。
+                    val auto = if (request is Reselect.Auto) chooseAutoStar(frame, reselectId) else null
                     val stars = when {
+                        auto?.star != null -> auto.stars
+                        auto != null -> initialStars(frame, null, detection = detection)
                         // 由检测器的 MAX_EVAL 限制候选数，避免点选和回捕只能用最亮的 12 颗。
                         request != null -> initialStars(frame, null, reselectId)
                         recoveringUvc || lostFrames > 0 -> initialStars(frame, null, detection = detection)
@@ -1918,7 +1916,7 @@ class GuideEngine(
                     detection?.finish(stars)
                     if (!isActive) return@launch
                     if (streamChanged()) continue
-                    if (request != null && reselectOnFrame(request, frame, stars, reselectId)) {
+                    if (request != null && reselectOnFrame(request, frame, stars, reselectId, auto)) {
                         settling.finish("Guide star changed")
                         recoveringUvc = false
                         resetForNewLock()
@@ -2418,13 +2416,15 @@ class GuideEngine(
                     delay(tail + max(150L, prefs.settleMs.toLong()))
                 }
                 val selectionId = if (prior == null) GuideDiagnostics.selectionId() else null
-                val (first, stars) = grabStars(wait, selectionId = selectionId) ?: error("等待相机图像超时")
+                val first = grabFrame(wait) ?: error("等待相机图像超时")
+                val auto = if (prior == null) chooseAutoStar(first, selectionId) else null
+                val stars = auto?.stars ?: initialStars(first, null)
                 val ref = if (prior != null) {
                     matchReferenceStar(stars, prior, maxMovePixels()) ?: error("没有找到原星，请重新选星")
                 } else {
-                    val choice = chooseAutoStar(first, stars, selectionId)
-                    choice.star ?: error(choice.message)
+                    checkNotNull(auto).star ?: error(auto.message)
                 }
+                rememberStars(stars, first.width, first.height)
                 onStars(stars, ref)
                 var current = StarFrame(ref, first.timestampMs, first.width, first.height)
                 var seq = first.seq
@@ -2640,20 +2640,22 @@ class GuideEngine(
             .filter { it.x >= x && it.x < right && it.y >= y && it.y < bottom }
     }
 
-    /** 取一帧 + 检出星点列表（自动选星、登记副星要用完整列表） */
-    private suspend fun grabStars(
-        timeoutMs: Long = 3000, roi: IntArray? = null, selectionId: Long? = null,
-    ): Pair<FrameHub.Frame, List<Star>>? {
+    private suspend fun grabFrame(timeoutMs: Long = 3000): FrameHub.Frame? {
         FrameHub.consumerActive = true
         // 自动选星等路径不经过导星启动，必须先把参数页里的 SNR / HFD 门槛同步给检测器，
         // 否则会拿检测器旧门槛过滤（先把候选星砍掉，再按新门槛挑也挑不回来）。
         syncDetectorParams()
         val baseSeq = FrameHub.latest?.seq ?: 0L
-        val frame = awaitFrame(baseSeq, timeoutMs) ?: run {
+        return awaitFrame(baseSeq, timeoutMs) ?: run {
             GuideDiagnostics.emit("frame_gap") { "afterSeq=$baseSeq\tstate=${state.name}\ttimeoutMs=$timeoutMs" }
-            return null
+            null
         }
-        val stars = initialStars(frame, roi, selectionId)
+    }
+
+    /** 已有目标的连续测量不重跑全图 AutoFind。 */
+    private suspend fun grabStars(timeoutMs: Long): Pair<FrameHub.Frame, List<Star>>? {
+        val frame = grabFrame(timeoutMs) ?: return null
+        val stars = initialStars(frame, null)
         rememberStars(stars, frame.width, frame.height)
         return frame to stars
     }
@@ -2671,7 +2673,7 @@ class GuideEngine(
      */
     fun detectOnce(onDone: ((StarMonitor?) -> Unit)? = null) {
         if (state != GuideState.IDLE && state != GuideState.ERROR) return
-        if (detectJob?.isActive == true) return
+        if (detectJob?.isActive == true || (onDone == null && selectJob?.isActive == true)) return
         detectJob = scope.launch(Dispatchers.Default) {
             val frame = FrameHub.latest
             if (frame == null) {
@@ -2679,15 +2681,19 @@ class GuideEngine(
                 return@launch
             }
             syncDetectorParams()
-            // 空闲轮询只刷新监测，不能覆盖用户最近一次选星的诊断。
+            // 星点表保留全部检出，便于手动点选。空场/全饱和时无需每秒重跑全图 PSF。
+            val token = selectSeq.get()
             val stars = initialStars(frame, null)
+            val target = activeSelection()
+            val first = if (tracker.stars.isEmpty() && (target != null || stars.any { !it.saturated })) {
+                chooseStartingStar(frame, target, null, detected = stars)
+            } else null
             if (!isActive || (state != GuideState.IDLE && state != GuideState.ERROR)) return@launch
+            if (token != selectSeq.get()) return@launch
             rememberStars(stars, frame.width, frame.height)
-            if (tracker.stars.isEmpty()) {
-                chooseStartingStar(frame, stars, activeSelection(), selectionId = null).star?.let {
-                    tracker.register(stars, it.x, it.y, frame.width, frame.height)
-                }
-            } else {
+            if (first != null) {
+                registerChoice(frame, first)
+            } else if (tracker.stars.isNotEmpty()) {
                 tracker.track(stars)
             }
             publishMonitor(stars, frame.seq, null)
@@ -2805,11 +2811,13 @@ class GuideEngine(
 
     /** 只在导星协程中执行。失败时保留原主星和参考点，仍可正常回捕。 */
     @Synchronized
-    private fun reselectOnFrame(request: Reselect, frame: FrameHub.Frame, stars: List<Star>, selectionId: Long?): Boolean {
+    private fun reselectOnFrame(
+        request: Reselect, frame: FrameHub.Frame, stars: List<Star>, selectionId: Long?, auto: StarChoice?,
+    ): Boolean {
         if (state != GuideState.STAR_LOST || request !== pendingReselect) return false
         pendingReselect = null
         val choice = when (request) {
-            is Reselect.Auto -> chooseAutoStar(frame, stars, selectionId)
+            is Reselect.Auto -> checkNotNull(auto)
             is Reselect.Tap -> {
                 val near = if (frame.width == request.width && frame.height == request.height) {
                     stars.minByOrNull { hypot(it.x - request.x, it.y - request.y) }
@@ -2821,7 +2829,7 @@ class GuideEngine(
                     onMessage("没点中星点，继续搜索原主星")
                     return false
                 }
-                StarChoice(near, Msg.selected(near.x, near.y) + saturationWarning(near))
+                StarChoice(near, Msg.selected(near.x, near.y) + saturationWarning(near), stars)
             }
         }
         val chosen = choice.star
@@ -2830,7 +2838,7 @@ class GuideEngine(
             return false
         }
 
-        val primary = tracker.register(stars, chosen.x, chosen.y, frame.width, frame.height) ?: return false
+        val primary = registerChoice(frame, choice) ?: return false
         GuideDiagnostics.emit("guide") { "seq=${frame.seq}\tstatus=reselected\t${GuideDiagnostics.star(primary)}" }
         selectSeq.incrementAndGet()
         rememberSelection(primary, explicit = request is Reselect.Tap)
@@ -2842,7 +2850,7 @@ class GuideEngine(
         return true
     }
 
-    /** 参考 PHD2 AutoFind 的前两轮筛选。没有未饱和候选星时保留原锁定，提示调节曝光。 */
+    /** 重新取一帧做 AutoFind。没有未饱和候选星时保留原锁定。 */
     fun autoSelectStar() {
         when (state) {
             GuideState.STAR_LOST -> {
@@ -2859,77 +2867,110 @@ class GuideEngine(
         val token = selectSeq.incrementAndGet()
         selectJob = scope.launch(Dispatchers.Default) {
             val selectionId = GuideDiagnostics.selectionId()
-            val got = grabStars(selectionId = selectionId) ?: run {
+            val frame = grabFrame() ?: run {
                 if (selectionStillValid(token)) {
                     onMessage("取不到画面，无法自动选星（先确认相机出图）")
                 }
                 return@launch
             }
-            val (frame, stars) = got
             if (!selectionStillValid(token)) return@launch
-            val choice = chooseAutoStar(frame, stars, selectionId)
+            val choice = chooseAutoStar(frame, selectionId)
             if (!selectionStillValid(token)) return@launch
+            rememberStars(choice.stars, frame.width, frame.height)
             choice.star?.let { chosen ->
                 rememberSelection(chosen)
                 tracker.clear()
-                onStars(stars, chosen)
+                onStars(choice.stars, chosen)
             }
             onMessage(choice.message)
         }
     }
 
-    private data class StarChoice(val star: Star?, val message: String)
+    private data class StarChoice(
+        val star: Star?, val message: String, val stars: List<Star>, val auto: Phd2AutoFind.Result? = null,
+    )
+
+    private fun registerChoice(frame: FrameHub.Frame, choice: StarChoice): Star? {
+        val star = choice.star ?: return null
+        val auto = choice.auto ?: return tracker.register(choice.stars, star.x, star.y, frame.width, frame.height)
+        return tracker.registerAuto(auto.groupFor(star, tracker.maxStars), frame.width, frame.height)
+    }
 
     /** 保持指定目标的身份。自动选中的星在开始校准/导星前变饱和时，不能用另一颗星追旧锁定点。 */
-    private fun chooseStartingStar(
-        frame: FrameHub.Frame, stars: List<Star>, target: Selection?, selectionId: Long?,
+    private suspend fun chooseStartingStar(
+        frame: FrameHub.Frame, target: Selection?, selectionId: Long?, roi: IntArray? = null,
+        calibrating: Boolean = false, detected: List<Star>? = null,
     ): StarChoice {
-        if (target == null) return chooseAutoStar(frame, stars, selectionId, preferCenter = true)
+        if (target == null) return chooseAutoStar(frame, selectionId, roi, calibrating)
+        val stars = detected ?: initialStars(frame, roi, selectionId)
         val point = target.position
         val previous = target.measured ?: Star(point[0], point[1], 0.0, 0)
         val star = matchReferenceStar(stars, previous, maxMovePixels())
         val mode = if (target.explicit) "manual_lock" else "auto_lock"
         if (star == null) {
             GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, null)
-            return StarChoice(null, "搜索范围内无法确认原星，请重新选星")
+            return StarChoice(null, "搜索范围内无法确认原星，请重新选星", stars)
         }
-        if (star.saturated && !target.explicit) {
+        if ((star.saturated || star.clippedCore) && !target.explicit) {
             GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, null, blocked = star)
-            return StarChoice(null, "自动选星后目标已饱和，请重新选星、缩短曝光或降低增益")
+            return StarChoice(null, "自动选星后目标已饱和，请重新选星、缩短曝光或降低增益", stars)
         }
+        // 已校准时选中的边缘星可能不够再次校准的行程。不能换一颗星去追原来的参考坐标。
+        if (calibrating && !target.explicit) {
+            val edge = Phd2AutoFind.edgeDistance(frame, detector, prefs.searchRegionPx,
+                calibrationDistancePx().toInt(), prefs.detectBin)
+            if (!Phd2AutoFind.clearOfEdge(frame, star.x, star.y, edge)) {
+                GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, null, edge = edge.toDouble(),
+                    blocked = star, blockedReason = "edge")
+                return StarChoice(null, "原星离边缘太近，请点选距边缘超过 ${edge}px 的星后再校准", stars)
+            }
+        }
+        // 已有自动锁定时，只在当前帧重新确定副星，原主星不参与换星排名。
+        val auto = if (!target.explicit && !calibrating && tracker.multiStar && tracker.maxStars > 1)
+            autoFind(frame, roi, false, null) else null
         GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, star)
-        return StarChoice(star, "")
+        return StarChoice(star, "", stars, auto)
     }
 
-    /** 直接启动时优先靠近画面中心，点击自动选星时优先亮星。两者使用相同的候选筛选。 */
-    private fun chooseAutoStar(
-        frame: FrameHub.Frame, stars: List<Star>, selectionId: Long?, preferCenter: Boolean = false,
-    ): StarChoice {
-        val edge = if (calibrated) 15.0 else 40.0
-        val mode = if (preferCenter) "center" else "peak"
-        fun rejected(message: String): StarChoice {
-            GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, null, emptyList(), edge)
-            return StarChoice(null, message)
+    private suspend fun autoFind(
+        frame: FrameHub.Frame, roi: IntArray?, calibrating: Boolean, selectionId: Long?,
+    ): Phd2AutoFind.Result {
+        val context = currentCoroutineContext()
+        val extra = if (calibrating || !calibrated) calibrationDistancePx().toInt() else 0
+        val scale = if (uvcSampling.current?.accepts(frame) == true) arcsecPerPixel() else prefs.pixelScale
+        // 选星协程和空闲监测可能重叠，各用独立的测量缓冲。
+        val photometry = StarDetector().also {
+            it.saturation = detector.saturation
+            it.minSnr = detector.minSnr
+            it.minHfd = detector.minHfd
+            it.maxHfd = detector.maxHfd
         }
-        if (stars.isEmpty()) return rejected(Msg.AUTOSEL_NO_STAR)
-        val cands = stars.filter {
-            it.x >= edge && it.y >= edge && it.x <= frame.width - edge && it.y <= frame.height - edge
-        }
-        if (cands.isEmpty()) return rejected(Msg.autoselNearEdge(stars.size))
-        val minSnr = prefs.minStarSnr
-        val good = cands.filter { it.snr >= minSnr }
-        if (good.isEmpty()) return rejected(Msg.autoselLowSnr(cands.size, minSnr))
+        val result = Phd2AutoFind.find(frame, photometry, prefs.searchRegionPx, extra, scale,
+            prefs.detectBin, roi, GuideDiagnostics.rejections(frame.seq, selectionId)) { context.ensureActive() }
+        context.ensureActive()
+        GuideDiagnostics.selection(selectionId, frame, result.stars, photometry, "psf", result.primary,
+            result.eligible, result.edge.toDouble(), auto = result)
+        return result
+    }
 
-        val pool = frame.autoGuideCandidates(good, detector.saturation.preferredPercent)
-        if (pool.isEmpty()) return rejected(Msg.AUTOSEL_SATURATED)
-        val chosen = if (preferCenter) pool.minBy { hypot(it.x - frame.width / 2.0, it.y - frame.height / 2.0) }
-            else pool.maxBy { it.peak }
-        GuideDiagnostics.selection(selectionId, frame, stars, detector, mode, chosen, pool, edge, minSnr)
-        return StarChoice(
-            chosen, Msg.autoSelected(chosen.x, chosen.y) +
-                "（%s，SNR ≥%.0f，离边缘 ≥%.0fpx，候选 %d 颗，排除饱和星 %d 颗）"
-                    .format(chosen.brief(), minSnr, edge, cands.size, good.count { it.saturated })
-        )
+    private suspend fun chooseAutoStar(
+        frame: FrameHub.Frame, selectionId: Long?, roi: IntArray? = null, calibrating: Boolean = false,
+    ): StarChoice {
+        val result = autoFind(frame, roi, calibrating, selectionId)
+        val chosen = result.primary
+        val message = when {
+            chosen != null -> Msg.autoSelected(chosen.x, chosen.y) +
+                "（%s，候选 %d 颗，排除饱和星 %d 颗）".format(chosen.brief(), result.stars.size, result.saturated)
+            result.saturated > 0 -> Msg.AUTOSEL_SATURATED
+            result.lowContrast > 0 -> "自动选星失败，星点太弱，跟踪器无法稳定识别，请增加曝光或调整增益"
+            result.badHfd > 0 -> Msg.autoselBadHfd(result.badHfd, detector.minHfdFor(frame),
+                detector.maxHfd * detector.hfdRefOf(frame.width, frame.height))
+            result.lowSnr > 0 -> Msg.autoselLowSnr(result.lowSnr, detector.minSnr)
+            result.crowded > 0 -> "自动选星失败，近邻星过密，请换到有孤立星的天区或手动选星"
+            result.nearEdge > 0 -> Msg.autoselNearEdge(result.nearEdge)
+            else -> Msg.AUTOSEL_NO_STAR
+        }
+        return StarChoice(chosen, message, result.stars, result)
     }
 
     /**

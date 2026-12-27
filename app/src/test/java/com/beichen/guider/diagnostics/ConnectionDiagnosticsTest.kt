@@ -4,6 +4,7 @@ import com.beichen.guider.camera.UvcConfig
 import com.beichen.guider.camera.UvcFormats
 import com.beichen.guider.camera.UvcStream
 import com.beichen.guider.camera.astro.AstroFormat
+import com.beichen.guider.camera.astro.FrameBrightness
 import com.beichen.guider.camera.astro.AstroVendor
 import com.beichen.guider.camera.astro.WordAlignment
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
@@ -19,6 +20,11 @@ import org.junit.Before
 import org.junit.Test
 
 class ConnectionDiagnosticsTest {
+    @Test fun toupFirstFrameIncludesFullGuideRange() {
+        ConnectionDiagnostics.toupBrightness(1, FrameBrightness.measure(byteArrayOf(6, 6)), false, 1536..1760)
+        assertTrue(rows.any { "min16=1536" in it && "max16=1760" in it })
+    }
+
     private val rows = mutableListOf<String>()
     private val link = object : OnStepLink {
         override val displayName = "private host 192.168.1.10"

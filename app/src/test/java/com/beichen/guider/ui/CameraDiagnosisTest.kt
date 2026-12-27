@@ -8,6 +8,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CameraDiagnosisTest {
+    @Test fun guideLevelsReportOriginalRangeEvenWhenEightBitPreviewWasFlat() {
+        assertEquals("", toupGuideLevels(shortArrayOf()))
+        assertTrue(toupGuideLevels(shortArrayOf(1536, 1760)).contains("1536–1760"))
+        assertTrue(toupGuideLevels(shortArrayOf(0, 0)).contains("整帧亮度相同"))
+        assertTrue(toupGuideLevels(shortArrayOf(65520.toShort(), 65520.toShort())).contains("整帧接近饱和"))
+    }
+
     @Test fun toupStreamDistinguishesWaitingAndRecoveringFromDisconnection() {
         assertNull(toupCameraHint(streamFresh = true, recovering = false))
         assertEquals("等待图谱出帧", toupCameraHint(streamFresh = false, recovering = false))

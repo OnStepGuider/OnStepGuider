@@ -31,7 +31,8 @@ import kotlinx.coroutines.*
 
 @Composable
 internal fun AstroRoleDialog(
-    name: String, deviceId: Int, guideHint: String?, mainHint: String?, choose: (AstroRole?) -> Unit,
+    name: String, deviceId: Int, guideHint: String?, mainHint: String?, uvc: Boolean = false,
+    choose: (AstroRole?) -> Unit,
 ) {
     val c = Beichen.colors
     ConsoleDialog({ choose(null) }, DialogProperties(usePlatformDefaultWidth = false)) {
@@ -39,7 +40,8 @@ internal fun AstroRoleDialog(
             color = c.surface, shape = RoundedCornerShape(18.dp)) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                Text("这台天文相机用来做什么？", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(if (uvc) "这台 UVC 相机用来做什么？" else "这台天文相机用来做什么？",
+                    color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Text("$name  ·  USB #$deviceId", color = c.accent, fontSize = 13.sp)
                 BeichenButton("作为导星相机", { choose(AstroRole.GUIDE) }, Modifier.fillMaxWidth(),
                     icon = Icons.Rounded.GpsFixed, enabled = guideHint == null, height = 44.dp, fontSize = 14.sp)
@@ -47,7 +49,8 @@ internal fun AstroRoleDialog(
                     fontSize = 12.sp)
                 BeichenButton("作为主相机", { choose(AstroRole.MAIN) }, Modifier.fillMaxWidth(),
                     icon = Icons.Rounded.PhotoCamera, enabled = mainHint == null, height = 44.dp, fontSize = 14.sp)
-                Text(mainHint ?: "在主相机页预览、单拍或连拍，保存 FITS", color = if (mainHint == null) c.textSecondary else c.warn,
+                Text(mainHint ?: if (uvc) "实时预览、拍摄 JPEG 照片或录制无声 MP4 视频" else "在主相机页预览、单拍或连拍，保存 FITS",
+                    color = if (mainHint == null) c.textSecondary else c.warn,
                     fontSize = 12.sp)
                 BeichenButton("暂不连接", { choose(null) }, Modifier.fillMaxWidth(), BeichenButtonVariant.Ghost)
             }
@@ -219,7 +222,7 @@ internal fun AstroMainPanel(
             Text("采集位深$maxBits", color = c.textSecondary, fontSize = 11.sp)
             Row(Modifier.tourTarget("camera.format"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 DepthMode.entries.forEach { mode ->
-                    BeichenButton(mode.label, { camera.settings = params.copy(depthMode = mode) },
+                    BeichenButton(mode.label, { camera.settings = camera.settings.copy(depthMode = mode) },
                         Modifier.weight(1f),
                         if (mode == params.depthMode) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal,
                         enabled = !camera.busy && (mode != DepthMode.HIGH || caps?.supportsWide != false),

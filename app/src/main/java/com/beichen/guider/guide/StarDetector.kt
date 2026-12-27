@@ -60,7 +60,7 @@ data class Star(
  */
 class StarDetector {
     internal var saturation = StarSaturation()
-    enum class Rejection { LOW_MASS, LOW_SNR, SMALL_HFD, LARGE_HFD }
+    enum class Rejection { LOW_MASS, LOW_SNR, SMALL_HFD, LARGE_HFD, LOW_CONTRAST }
 
     /** 候选峰值的粗筛门槛（全局，只为省 CPU；真正判定用每颗星的局部阈值） */
     var thresholdSigma = 5.0
@@ -102,7 +102,7 @@ class StarDetector {
 
     /** 合并模式的中间帧（复用，1920×1080 合并 2×2 后只有 518KB） */
     private var binBuf = ByteArray(0)
-    /** 饱和平台 BFS 的访问标记（复用，按 stamp 清零，免得每颗亮星都分配 w*h 的数组） */
+    /** 饱和平台的访问标记只覆盖搜索圆所在的方框，高分辨率选星也无需再开一份整帧数组。 */
     private var blobMark = IntArray(0)
     private var blobStamp = 0
 
@@ -298,7 +298,7 @@ class StarDetector {
         val smooth = smoothBuf
 
         // ---- 检星窗口（离边界留 1px 给 3×3 平滑，另留按分辨率折算后的背景环）----
-        val margin = ceil(BG_OUTER * (hfdRef / binPx)).toInt() + 1
+        val margin = trackingMargin(hfdRef, binPx)
         val rx1 = if (roiW <= 0 || roiH <= 0) w - 1 else roiX + roiW - 1
         val ry1 = if (roiW <= 0 || roiH <= 0) h - 1 else roiY + roiH - 1
         val wx0 = max(margin, roiX.coerceAtLeast(0))
@@ -320,10 +320,7 @@ class StarDetector {
         // 密星场里星点像素占得越多，p84 被抬得越狠，σ 就估得越大、门槛跟着变高。
         // 用 p50-p16 就与星点占多少像素无关，门槛只反映真实天空噪声。
         val sigma = max(sampleStep, bg - p16)
-        val minPeakScaled = if (minPeak > 0) minPeak.toDouble() * (if (isWide) 256.0 else 1.0) else 0.0
-        val coarseThreshold =
-            if (minPeak > 0) max(minPeakScaled, bg + thresholdSigma * sigma)
-            else bg + thresholdSigma * sigma
+        val coarseThreshold = trackingThreshold(bg, sigma, isWide)
 
         // ---- 峰值：PHD2 star.cpp:202-214 的 3×3 平滑（中心 4、边 2、角 1，÷16）----
         val sy0 = max(1, wy0 - 1)
@@ -399,19 +396,7 @@ class StarDetector {
             tested.add(idx)
             val st = findStar(frame, luma, w, h, px, py, lsbScale, binPx, geo, bg, sigma,
                 globalNbg = area.toDouble()) ?: continue
-            // 饱和星的 HFD 天然偏大（饱和平台 + 星晕，不是失焦）：上限按非饱和星卡它的话，
-            // 越亮的星越容易在「检出列表 / 导星跟踪」里被当成坏星过滤掉，手动锁上也每帧丢星。
-            // 只对饱和星放宽到 4 倍光圈半径（约 28–36px），整片过曝/眩光那种超大团块仍然挡在外面。
-            val hfdMinOk = st.hfd >= effectiveMinHfd
-            val hfdMaxOk = st.hfd <= maxHfd * hfdRef ||
-                (st.saturated && st.hfd <= maxOf(maxHfd * hfdRef, 4.0 * APERTURE * geo))
-            val rejection = when {
-                st.mass < minMass -> Rejection.LOW_MASS
-                st.snr < lowSnr || st.snr < minSnr -> Rejection.LOW_SNR
-                !hfdMinOk -> Rejection.SMALL_HFD
-                !hfdMaxOk -> Rejection.LARGE_HFD
-                else -> null
-            }
+            val rejection = rejection(st, effectiveMinHfd, hfdRef, geo)
             if (rejection != null) {
                 // 和成功候选一样，报告原帧像素坐标，不额外进行一次检星。
                 onRejected?.invoke(if (binPx == 1) st else st.copy(
@@ -517,6 +502,69 @@ class StarDetector {
         }
         return measureLuma(frame, luma, w = w, h = h, x = x, y = y,
             lsbScale = frame.lsbScale, binPx = 1, geoScale = hfdRefOf(w, h))
+    }
+
+    private fun trackingThreshold(bg: Double, sigma: Double, wide: Boolean) =
+        max(minPeak * (if (wide) 256.0 else 1.0), bg + thresholdSigma * sigma)
+
+    private fun rejection(st: Star, minHfdPx: Double, hfdRef: Double, geo: Double): Rejection? = when {
+        st.mass < minMass -> Rejection.LOW_MASS
+        st.snr < lowSnr || st.snr < minSnr -> Rejection.LOW_SNR
+        st.hfd < minHfdPx -> Rejection.SMALL_HFD
+        // 饱和平台和星晕会放大 HFD，保留可手动跟踪的亮星，但仍滤除大片眩光。
+        st.hfd > maxHfd * hfdRef && !(st.saturated && st.hfd <= 4.0 * APERTURE * geo) -> Rejection.LARGE_HFD
+        else -> null
+    }
+
+    /**
+     * AutoFind 只把 PSF 峰用作搜索起点。按 PHD2 Star::Find 在原分辨率搜索框内找 3×3
+     * 加权峰，再走与跟踪一致的光度测量和原始采样饱和检查。所有候选共用一份背景估计。
+     */
+    internal fun measurePeaks(
+        frame: FrameHub.Frame, luma: IntArray, peaks: List<PsfSearch.Peak>, search: Int, trackingBin: Int,
+        onRejected: ((Star, Rejection) -> Unit)?,
+    ): List<Pair<PsfSearch.Peak, Star>> {
+        if (peaks.isEmpty()) return emptyList()
+        val w = frame.width
+        val h = frame.height
+        val wide = frame.widePixels != null
+        val ref = hfdRefOf(w, h)
+        val minPx = minHfdFor(frame, ref)
+        val gs = globalBgSigma(luma, w * h, wide, frame.sourceStep.toDouble())
+        val floor = trackingThreshold(gs[0], gs[1], wide)
+        // 跟踪器在合并图上测量时，背景噪声、HFD 和星峰都可能变化。只用它确认能跟住，
+        // 排序、饱和与质心仍以 AutoFind 和未合并图为准。
+        val binned = if (trackingBin > 1) detect(frame, Int.MAX_VALUE, bin = trackingBin) else null
+        val found = ArrayList<Pair<PsfSearch.Peak, Star>>()
+        for (peak in peaks) {
+            var best = 0
+            var bx = peak.x
+            var by = peak.y
+            val x0 = maxOf(0, peak.x - search) + 1
+            val x1 = minOf(w - 1, peak.x + search) - 1
+            for (y in maxOf(0, peak.y - search) + 1..minOf(h - 1, peak.y + search) - 1) {
+                for (x in x0..x1) {
+                    val v = smoothPeakOf(luma, w, h, x, y)
+                    if (v > best) {
+                        best = v
+                        bx = x
+                        by = y
+                    }
+                }
+            }
+            if (best == 0) continue
+            val star = findStar(frame, luma, w, h, bx, by, if (wide) 1.0 else frame.lsbScale,
+                1, ref, gs[0], gs[1], gs[2]) ?: continue
+            val reason = rejection(star, minPx, ref, ref) ?: when {
+                star.saturated -> null
+                binned == null -> if (best / 16 < floor) Rejection.LOW_CONTRAST else null
+                binned.none { !it.saturated && hypot(it.x - star.x, it.y - star.y) < trackingBin } ->
+                    Rejection.LOW_CONTRAST
+                else -> null
+            }
+            if (reason == null) found.add(peak to star) else onRejected?.invoke(star, reason)
+        }
+        return found
     }
 
     /** [measureAt] 的实际实现：在给定亮度缓冲（8 位或 16 位域）里找落点附近的亮度峰，走完整套 findStar */
@@ -656,9 +704,10 @@ class StarDetector {
         frame: FrameHub.Frame, luma: IntArray, w: Int, h: Int, peakX: Int, peakY: Int,
         binPx: Int, fullScale: Int,
     ): Plateau? {
-        val total = w * h
         if (peakX < 0 || peakY < 0 || peakX >= w || peakY >= h) return null
-        if (blobMark.size < total) blobMark = IntArray(total)
+        val side = 2 * BLOB_MAX_R.toInt() + 1
+        val center = side * side / 2
+        if (blobMark.isEmpty()) blobMark = IntArray(side * side)
         val stamp = nextBlobStamp()
         val mark = blobMark
 
@@ -667,7 +716,7 @@ class StarDetector {
         var head = 0
         var tail = 0
         val startIdx = peakY * w + peakX
-        mark[startIdx] = stamp
+        mark[center] = stamp
         queue[tail++] = startIdx
         var sumX = 0L
         var sumY = 0L
@@ -685,13 +734,14 @@ class StarDetector {
                 val nx = if (k == 0) x + 1 else if (k == 1) x - 1 else x
                 val ny = if (k == 2) y + 1 else if (k == 3) y - 1 else y
                 if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue
-                val nidx = ny * w + nx
-                if (mark[nidx] == stamp) continue
-                if (frame.sourceValue(luma[nidx], nx, ny, binPx) < fullScale) continue
                 val ddx = nx - peakX
                 val ddy = ny - peakY
                 if (ddx * ddx + ddy * ddy > maxR2) continue
-                mark[nidx] = stamp
+                val visited = center + ddy * side + ddx
+                if (mark[visited] == stamp) continue
+                val nidx = ny * w + nx
+                if (frame.sourceValue(luma[nidx], nx, ny, binPx) < fullScale) continue
+                mark[visited] = stamp
                 if (tail < BLOB_MAX_PX) queue[tail++] = nidx
                 else break
             }
@@ -873,6 +923,15 @@ class StarDetector {
      * 按面积的线性比例（sqrt(面积比)）折算 —— 分辨率翻倍，同一颗星的 HFD 像素数也翻倍。
      * 夹在 1.0–6.0，避免奇怪的宽高比把上限放大到没边。
      */
+    private fun trackingMargin(ref: Double, bin: Int) = ceil(BG_OUTER * (ref / bin)).toInt() + 1
+
+    /** 找峰与跟踪的合并倍率可以不同，按跟踪器实际使用的背景环换回原图像素。 */
+    internal fun trackingMarginPx(frame: FrameHub.Frame, detectBin: Int): Int {
+        val bin = detectBin.coerceIn(1, 4)
+        return trackingMargin(hfdRefOf(frame.width, frame.height), bin) * bin +
+            maxOf(frame.width % bin, frame.height % bin)
+    }
+
     internal fun hfdRefOf(w: Int, h: Int): Double {
         val px = w.toDouble() * h.toDouble()
         if (px <= 0.0) return 1.0

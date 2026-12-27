@@ -495,6 +495,61 @@ class GuideSaturationTest {
         }
     }
 
+    @Test fun autoButtonAndGuidingRejectConfusablePairEvenWhenBrightAndCentral() = exercise(calibrated = true) {
+        // 18px 大于星斑直径，但两颗都落在 PHD2 的 15+5px 混淆范围内。
+        val field = scene(raw8, 320 to 0.85, 338 to 0.75, 220 to 0.55)
+        select(field)
+        assertEquals("button $messages", 220.0, engine.lockPosition()!![0], 0.1)
+        engine.clearStars()
+        engine.startGuiding()
+        feedUntil(field) { engine.state in listOf(GuideState.GUIDING, GuideState.ERROR) }
+        assertEquals(messages.toString(), GuideState.GUIDING, engine.state)
+        assertEquals(220.0, engine.lockPosition()!![0], 0.1)
+        assertEquals(1, engine.monitor!!.starsTotal)
+    }
+
+    @Test fun guidingWithoutALockUsesTheStrongestIsolatedPsfInsteadOfTheCenter() = exercise(calibrated = true) {
+        engine.startGuiding()
+        feedUntil(scene(raw8, 320 to 0.42, 210 to 0.76)) {
+            engine.state in listOf(GuideState.GUIDING, GuideState.ERROR)
+        }
+        assertEquals(messages.toString(), GuideState.GUIDING, engine.state)
+        assertEquals(210.0, engine.lockPosition()!![0], 0.1)
+    }
+
+    @Test fun calibrationUsesPsfAndRejectsCrowdedFieldsBeforeTheFirstPulse() = trace { events ->
+        engine.startCalibration()
+        feedUntil(scene(raw8, 320 to .8, 338 to .72)) { engine.state == GuideState.ERROR }
+        val decision = events.single { it.startsWith("selection\t") }
+        assertTrue(decision, "mode=psf" in decision && "crowded=2" in decision && "pass=0" in decision)
+        assertTrue(messages.toString(), messages.any { "近邻星" in it })
+        assertFalse(events.any { it.startsWith("pulse\t") })
+    }
+
+    @Test fun forcedCalibrationRechecksTravelEvenForAPreviouslyValidAutoLock() = trace(true) { events ->
+        val field = scene(raw8, 29 to .75, 195 to .52)
+        select(field)
+        assertEquals(29.0, engine.lockPosition()!![0], .1)
+        engine.startCalibration()
+        feedUntil(field) { engine.state == GuideState.ERROR || events.any { it.startsWith("pulse\t") } }
+        assertFalse(events.any { it.startsWith("pulse\t") })
+        assertEquals(GuideState.ERROR, engine.state)
+        assertTrue(messages.toString(), messages.any { "边缘" in it })
+    }
+
+    @Test fun autoLockKeepsItsIdentityAndOnlyRegistersIsolatedSecondaries() = trace(true) { events ->
+        select(scene(raw8, 280 to .75, 370 to .55, 388 to .43, 500 to .34))
+        assertEquals(280.0, engine.lockPosition()!![0], .1)
+        assertTrue(events.any { it.startsWith("candidate\t") && "reason=selected" in it && "psf=" in it })
+        engine.startGuiding()
+        feedUntil(scene(raw8, 280 to .73, 370 to .55, 388 to .43, 500 to .84, 167 to .41)) {
+            engine.state in listOf(GuideState.GUIDING, GuideState.ERROR)
+        }
+        assertEquals(messages.toString(), GuideState.GUIDING, engine.state)
+        assertEquals(280.0, engine.lockPosition()!![0], .1)
+        assertEquals(listOf(280, 167), engine.monitor!!.rows.map { it.x.roundToInt() })
+    }
+
     @Test fun sameAutomaticChoiceFromEightThroughSixteenBits() = exercise {
         for (format in formats) {
             for (bright in listOf(near, clipped)) {

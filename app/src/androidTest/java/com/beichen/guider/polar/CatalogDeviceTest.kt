@@ -2,7 +2,12 @@ package com.beichen.guider.polar
 
 import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
+import com.beichen.guider.dslr.FrelitD5100Camera
+import com.beichen.guider.dslr.FrelitRaw
+import com.beichen.guider.dslr.FrelitSensor
 import com.beichen.guider.onstep.OnStepClient
+import com.beichen.guider.ui.Core
+import com.beichen.guider.ui.FrelitPolarSession
 import com.beichen.guider.ui.PolarLiveImage
 import com.beichen.guider.ui.decodePolarJpeg
 import com.beichen.guider.ui.nextPolarImage
@@ -18,6 +23,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.exp
 
 class CatalogDeviceTest {
@@ -48,6 +54,34 @@ class CatalogDeviceTest {
 
     @Test fun liveViewSolvesWithoutShutterOrGuideCamera() = runBlocking { solveFrames(live = true) }
 
+    @Test fun d5100RawSolvesAllThreePointsWithoutJpeg() = runBlocking { solveFrames(live = false, raw = true) }
+
+    /** 保持参考星场的角尺度，居中放到 1232 × 816 的解算视场，再扩展回全幅 Bayer。 */
+    private class RawStars(val images: List<ByteArray>) : FrelitSensor {
+        var taken = 0
+        override fun heartbeat() {}
+        override fun effectiveUs(requestedUs: Long) = requestedUs.toFloat()
+        override fun close() {}
+        override fun capture(us: Long, gain: Int, cancel: AtomicBoolean, dst: ByteArray): Boolean {
+            assertEquals(100000L, us)
+            val image = images[taken++]
+            dst.fill(0)
+            for (i in image.indices) {
+                val intensity = image[i].toInt() and 255
+                if (intensity == 0) continue
+                val x = (i % 960 + 136) * 4
+                val y = (i / 960 + 138) * 4
+                for (dy in 0..3) for (dx in 0..3) {
+                    val pos = ((y + dy) * FrelitRaw.WIDTH + x + dx) * 2
+                    val value = intensity * 48
+                    dst[pos] = value.toByte()
+                    dst[pos + 1] = (value shr 8).toByte()
+                }
+            }
+            return !cancel.get()
+        }
+    }
+
     @Test fun liveViewDiscardsFramesRequestedBeforeSettling() = runBlocking {
         val preview = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
         val now = System.currentTimeMillis()
@@ -63,7 +97,7 @@ class CatalogDeviceTest {
         preview.recycle()
     }
 
-    private suspend fun solveFrames(live: Boolean) = coroutineScope {
+    private suspend fun solveFrames(live: Boolean, raw: Boolean = false) = coroutineScope {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val status = CatalogPlateSolver.prepare(context, useCustom = false)
         assertTrue(status.note, status.ready && status.count > 110_000)
@@ -89,26 +123,38 @@ class CatalogDeviceTest {
         controller.manualSite = true
         controller.latitudeDeg = 32.0
         controller.longitudeDeg = 118.0
-        controller.focalMm = 200.0
+        controller.focalMm = if (raw) 400.0 else 200.0
         controller.pixelUm = 3.75
         controller.exposureMs = if (live) 0 else 100
         controller.prepareGuideCamera = { error("不应操作导星相机") }
-        val jpegs = images.map { jpeg(it, fullSize = !live) }
-        controller.frameProvider = {
-            val started = System.currentTimeMillis()
-            delay(120)
-            val image = jpegs[controller.sampleSession.samples.value.take(3).count {
-                it.phase == PolarSamplePhase.COMPLETE
-            }.coerceAtMost(2)]
-            decodePolarJpeg(image, started, controller.exposureMs, if (live) 1920 else null)
-        }
+        val sensor = RawStars(images)
+        val camera = if (raw) FrelitD5100Camera(5, sensor) else null
+        val session = camera?.let { FrelitPolarSession(it, { false }, { false }) { 100 } }
         try {
+            if (session != null) {
+                check(Core.polarDslr.compareAndSet(null, session))
+                controller.cameraReady = { session.ready(false) }
+                controller.frameProvider = {
+                    session.sample(context.contentResolver, controller.exposureMs, null) {}
+                }
+            } else {
+                val jpegs = images.map { jpeg(it, fullSize = !live) }
+                controller.frameProvider = {
+                    val started = System.currentTimeMillis()
+                    delay(120)
+                    val image = jpegs[controller.sampleSession.samples.value.take(3).count {
+                        it.phase == PolarSamplePhase.COMPLETE
+                    }.coerceAtMost(2)]
+                    decodePolarJpeg(image, started, controller.exposureMs, if (live) 1920 else null)
+                }
+            }
             controller.start(80.35, 44.88)
             val finished = withTimeout(30_000) {
                 state.first { it.result != null || it.action == PolarAlignController.Action.RETRY ||
                     it.phase == PolarAlignController.Phase.ERROR }
             }
             assertEquals(finished.message, status.name, finished.result?.solverLabel)
+            if (raw) assertEquals(3, sensor.taken)
             controller.sampleSession.samples.value.take(3).forEachIndexed { i, sample ->
                 val result = checkNotNull(sample.result)
                 assertTrue(result.note, result.note.contains(status.name))
@@ -117,6 +163,11 @@ class CatalogDeviceTest {
             }
         } finally {
             controller.stop()
+            if (session != null) {
+                Core.polarDslr.compareAndSet(session, null)
+                session.release()
+            }
+            camera?.close()
         }
     }
 }

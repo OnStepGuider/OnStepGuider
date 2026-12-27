@@ -103,6 +103,57 @@ class PolarWorkflowTest {
             NinaAstro.RefractionParams.GEOMETRIC, true))
     }
 
+    @Test fun repeatedImageIsRejectedEvenWithNewTimestampAndRaWrap() {
+        val p = NinaPolarMath.SolvePoint(0.0, 79.46, 1700000000000L)
+        val other = p.copy(raDeg = 1.6, decDeg = 79.49, epochMillis = p.epochMillis + 15_000)
+        val repeat = p.copy(raDeg = 360.0, epochMillis = p.epochMillis + 30_000)
+        for (points in listOf(listOf(p, other, repeat), listOf(p, repeat, other), listOf(other, p, repeat))) {
+            assertNull(NinaPolarMath.determine(points, NinaAstro.Site(35.0, 110.0),
+                NinaAstro.RefractionParams.GEOMETRIC))
+        }
+    }
+
+    @Test fun manualWithoutMountRepositionsWithoutMisreportingSolveFailure() = runBlocking {
+        val state = MutableStateFlow(PolarAlignController.State())
+        val fields = listOf(350.0, 351.6, 5.0, 20.0)
+        var shots = 0
+        val solver = object : PlateSolver {
+            override val displayName = "test"
+            override fun solve(
+                luma: ByteArray, width: Int, height: Int, focalMm: Double, pixelUm: Double,
+                bin: Int, approxRaDeg: Double, approxDecDeg: Double,
+            ) = SolveResult(PolarAlignSolver.SkyPoint(fields[luma[0].toInt()], 50.0), 1.0, 1, "ok")
+        }
+        val controller = PolarAlignController(OnStepClient(), solver, this, { state.value = it }, {})
+        controller.manual = true
+        controller.manualSite = true
+        controller.exposureMs = 0
+        controller.automaticRefresh = false
+        controller.frameProvider = {
+            FrameHub.Frame(byteArrayOf((shots++).toByte()), 1, 1, System.currentTimeMillis(), shots.toLong())
+        }
+        try {
+            controller.start(350.0, 50.0)
+            withTimeout(20_000) {
+                state.first { it.action == PolarAlignController.Action.NEXT_POINT }
+                controller.advance()
+                val prompt = state.first { it.action != null && shots == 2 }
+                assertEquals(prompt.message, PolarAlignController.Action.NEXT_POINT, prompt.action)
+                assertTrue(prompt.message, "照片已解析" in prompt.message)
+                assertNull(controller.sampleSession.adviceFor(1))
+                assertEquals(PolarSamplePhase.REPOSITION, controller.sampleSession.samples.value[1].phase)
+                controller.advance()
+                state.first { it.step == 2 && it.action == PolarAlignController.Action.NEXT_POINT }
+                controller.advance()
+                val result = state.first { it.phase == PolarAlignController.Phase.RESULT }
+                assertEquals(listOf(350.0, 5.0, 20.0), result.measuredPoints.map { it.raDeg })
+                assertEquals(4, shots)
+            }
+        } finally {
+            controller.stop()
+        }
+    }
+
     @Test fun disconnectedDslrStopsBeforeTrackingOrCapture() = runBlocking {
         val state = MutableStateFlow(PolarAlignController.State())
         val control = PolarAlignController(OnStepClient(), CatalogPlateSolver(), this, { state.value = it }, {})

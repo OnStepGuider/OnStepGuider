@@ -131,12 +131,14 @@ class GuideSensorMatrixTest(private val scenario: Case) {
         if (dark != null) DarkFrameManager.setCurrent(dark)
         try {
             val (first, stars) = detect(1, 0.0, 0.0, 0.47)
-            val primary = checkNotNull(first.autoGuideCandidates(stars).maxByOrNull { it.peak }) {
-                "No primary in $scenario, detected $stars"
+            val auto = Phd2AutoFind.find(first, detector, searchRegion = 15, extraEdge = 25,
+                arcsecPerPixel = 1.0, detectBin = scenario.bin)
+            val primary = checkNotNull(auto.primary) {
+                "No primary in $scenario, detected $stars, AutoFind $auto"
             }
             assertTrue("wrong primary $primary", hypot(primary.x - x0, primary.y - y0) < 0.45)
             assertTrue(primary.snr.isFinite() && primary.snr >= detector.minSnr && primary.hfd > 0)
-            tracker.register(stars, primary.x, primary.y, W, H)
+            assertEquals(primary, tracker.registerAuto(auto.groupFor(primary, 9), W, H))
             assertFalse(tracker.stars.any { hypot(it.x - 118.0, it.y - 77.0) < 2.0 })
 
             val moved = tracker.track(detect(2, 1.65, -1.25, 0.47).second)

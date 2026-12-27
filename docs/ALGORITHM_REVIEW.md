@@ -12,6 +12,7 @@
 
 | 环节 | 核对与选择 | 回归依据 |
 | --- | --- | --- |
+| 自动选星 | 移植 [PHD2 AutoFind](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/star.cpp#L718-L1154) 的中值滤波、PSF 排名、近双星筛选、动态边距与副星间距。原图复测，排除饱和星和跟踪器无法确认的弱峰 | [560 帧同图对照](STAR_COMPARISON.md#自动选星同帧对照)和 [384 组相机回归](../app/src/test/java/com/beichen/guider/guide/GuideSensorMatrixTest.kt) |
 | 检星、饱和和质心 | 参考 [Star::Find](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/star.cpp#L227-L445) 先量位置再标记饱和。继续严格排除自动选星中的饱和星。已锁主星新出现严重平顶时保留锁定、暂停修正 | [固定星与亮度扫描](STAR_COMPARISON.md)，包括同帧改阈值、位深、邻星和脉冲回放 |
 | 起导和校准 | [原星搜索](https://github.com/OpenPHDGuiding/phd2/blob/03374a8385f4f3a26c00858ffddbe94ce43f447f/src/guider_multistar.cpp#L943-L990) 限制位置，再校验积分亮度、半流量直径和近邻歧义。按估算或实测速率限制单针位移至搜索半径的 80%，回程分针 | 原星消失时，旧版能改跟 70 px 外的星并继续发脉冲。现在等待原星，起始目标无法确认时拒绝启动 |
 | 正常导星丢星 | 丢星后全图检星，每三帧一次、半径 120 px 的宽窗回捕。副星充足时，窄窗内的同亮候选也要通过相对位置核验。宽窗回捕后同步重建主副星参考，清空控制器历史并跳过当帧修正 | ±70 px 的单星仍可回捕。新增远处暗星、等距双星、主副星整体重建回归。缺少可比对的副星时，光度和形状相似的陌生星仍有误认风险 |
@@ -65,6 +66,8 @@
 
 | 环节 | 选择 | 复现与处理 |
 | --- | --- | --- |
+| 三点极轴采点 | 参考 [TPPA 行程判断](https://github.com/isbeorn/nina.plugin.polaralignment/blob/56d2778a7f99ba94db814edd62bc43438a859f16/PolarAlignment/Instructions/PolarAlignment.cs#L288-L363)。自动和已连接架台的手动采点用架台赤经回读确认行程。未连接架台的手动采点才用照片赤经差估算 | `PolarMotionDeviceTest` 模拟架台转 15°、解算赤经变化 1.6°、停轴后减速约 1.8 秒。架台停稳满 3 秒后曝光，保留三点再检查几何关系。手动采点只读架台，误按确认时先核对位置 |
+| 三点几何检查 | 参考 [TPPA 三点判据](https://github.com/isbeorn/nina.plugin.polaralignment/blob/56d2778a7f99ba94db814edd62bc43438a859f16/PolarAlignment/TPAPAVM.cs#L819-L851)。对 J2000 视场排重，按各点曝光中点转换到地平坐标，检查弦长、叉积和夹角 | 近天极时解算赤经变化可能很小甚至反向。只对疑似重复或球面角距超出行程的附近解析用原图复核一次。三点仍重复、过近、近共线或存在无法用架台运动解释的跳变时，不输出调节方向 |
 | 三点极轴连续修正 | 采用 [TPPA 跟踪模型](https://github.com/isbeorn/nina.plugin.polaralignment/blob/56d2778a7f99ba94db814edd62bc43438a859f16/PolarAlignment/ContinuousPolarErrorEstimator.cs#L194-L288)，从参考曝光时刻出发，绕三点测得的实际轴按恒星时推进，北半球与南半球旋向相反 | 模拟不动旋钮跟踪 20 分钟，初始方位误差 0.5°，旧版北半球变为 0.55381°、南半球变为 0.55022°。独立旋转生成的两组参考值，现均在 1″ 以内 |
 | 连续解质量 | 沿用 TPPA 的条件数 10⁶、最终残差 10″ 上限。缺失或非有限结果直接失败 | 条件数有限仍可能无法解释观测。拒绝这种解，不更新旋钮提示 |
 | GOTO 后解算居中 | 对照 [CenteringSolver](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Platesolving/CenteringSolver.cs#L91-L145) 和 [Coordinates](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Astrometry/Coordinates.cs#L551-L568)。统一到 J2000 后算大圆角距，按球面最短旋转修正，再把指令转回 JNOW。沿用 App 无同步居中方式 | 目标 (0°, 88°) 与解算 (50°, 73.2°) 旧值 14.9025°，实为 15.5877°，应触发已有 15° 保护并停止二次 GOTO。另测跨极、跨零、无效坐标、停轴无回执 |
@@ -155,6 +158,7 @@ python -B tools/phd2_controller_compare.py build/algorithm-review/phd2
 python -B tools/phd2_dark_compare.py build/algorithm-review/phd2
 python -B tools/phd2_defect_compare.py build/algorithm-review/phd2
 python -B tools/phd2_star_compare.py build/algorithm-review/phd2 --out build/algorithm-review/star.csv
+python -B tools/phd2_autofind_compare.py build/algorithm-review/phd2 --out build/algorithm-review/autofind.csv
 ```
 
 暗场脚本的种子为 2614，针对两种尺寸、三组背景和六种输入运行 36 帧全幅扣除。它只比较像素，不验证子帧、缺陷图或星库解算。测星输出的解释见[固定星点对照](STAR_COMPARISON.md)。

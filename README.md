@@ -33,7 +33,7 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 
 在导星页再点一次「导星 ▾」，可以打开导星设置、星点侦测、校准数据和导星助手。
 
-| 三点极轴 · D5100 实拍（开发版） | 离线星图 · 猎户座大星云 M42 |
+| 三点极轴 · D5100 实拍 | 离线星图 · 猎户座大星云 M42 |
 | :---: | :---: |
 | ![D5100 直读 RAW14，前两点已解算，正转向第三点](docs/assets/preview-polar-d5100.png) | ![星图选中 M42，显示猎户座连线和目标坐标](docs/assets/preview-skychart.png) |
 | **导星助手 · 演示星场测量报告** | **观测仿真 · M45 双镜画面** |
@@ -55,14 +55,14 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 | --- | --- | --- |
 | ZWO ASI、Player One、ToupTek 图谱及部分贴牌机型 | 支持 | FITS 单拍、连拍 |
 | QHY5-II、QHY5L-II（实验性） | 8 位采集 | 8 位采集，保存 FITS |
-| UVC 免驱相机 | 支持多帧降噪 | JPEG 照片、无声 MP4 录像（开发版） |
+| UVC 免驱相机 | 支持多帧降噪 | JPEG 照片、无声 MP4 录像 |
 | Android 系统相机（Camera2） | 支持 | — |
 | 尼康单反 | — | USB PTP，部分机型支持自动 B 门，D5100 支持 RAW14 |
 | 索尼 Alpha 微单（实验性） | — | USB PC Remote |
 
 **同一台相机一次只能承担一种用途。** 接入天文相机或支持双用途的 UVC 相机时，选「作为导星相机」或「作为主相机」。切换前请先停止当前任务，再点「工具中心 → 相机来源 → 高级 → 选择用途」。
 
-> **版本区别**　[v0.1.4 测试版](https://github.com/OnStepGuider/OnStepGuider/releases/tag/v0.1.4)中的 UVC 仅用于导星，D5100 做三点极轴和星图居中需用普通 PTP。开发版还支持 UVC 主相机和 D5100 RAW14 直读解算。
+> **版本提示**　UVC 主相机和 D5100 RAW14 直读解算从 v0.1.5 测试版开始支持。使用旧版时，请先在「工具中心 → 应用更新」检查测试版更新。
 
 <details>
 <summary>UVC · 后台导星、切换分辨率与录像保存位置</summary>
@@ -116,7 +116,7 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 <summary>第三方项目与许可声明</summary>
 
 - [OnStep / OnStepX](https://github.com/hjd1964/OnStepX) 提供赤道仪控制协议。
-- 自动选星和导星助手参考 [PHD2](https://github.com/OpenPHDGuiding/phd2)，见[导星助手声明](app/src/main/assets/licenses/THIRD_PARTY_PHD2_GA.txt)及[第三方许可目录](app/src/main/assets/licenses/)。
+- 自动选星和导星助手参考 [PHD2](https://github.com/OpenPHDGuiding/phd2)，见[自动选星声明](app/src/main/assets/licenses/THIRD_PARTY_PHD2_AUTOFIND.txt)、[导星助手声明](app/src/main/assets/licenses/THIRD_PARTY_PHD2_GA.txt)及[第三方许可目录](app/src/main/assets/licenses/)。
 - 离线星图使用 [Stellarium Web Engine](https://github.com/Stellarium/stellarium-web-engine)，见 [AGPL-3.0 声明](app/src/main/assets/stellarium/THIRD_PARTY_STELLARIUM_WEB_ENGINE.txt) 和 [重建说明](tools/stellarium/README.md)。
 - 离线解算使用 [ASTAP](https://github.com/han-k59/astap)，见 [MPL-2.0](app/src/main/assets/licenses/ASTAP-MPL-2.0.txt)。
 - 三点极轴流程与星库镜像参考 [N.I.N.A. TPPA](https://github.com/isbeorn/nina.plugin.polaralignment) 和 [IndigoObservatory](https://github.com/Indigo2233/IndigoObservatory)。

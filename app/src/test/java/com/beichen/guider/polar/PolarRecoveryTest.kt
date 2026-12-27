@@ -43,6 +43,22 @@ class PolarRecoveryTest {
         suspend fun move() = sweep.move(SweepDirection.EAST, 10.0, 8) {}
     }
 
+    @Test fun slowReadingsCannotExtendTheNoProgressLimit() = runBlocking {
+        val rig = Rig().apply {
+            var readings = 0
+            ra = {
+                if (started) {
+                    now += 2_500
+                    readings++
+                }
+                if (readings < 2) "00:00:00" else "00:40:48"
+            }
+        }
+        val failure = runCatching { rig.move() }.exceptionOrNull()
+        assertTrue(failure?.message, failure?.message?.contains("未启动") == true)
+        assertEquals(listOf(":R8", ":Me", ":Qe", ":R4"), rig.commands)
+    }
+
     @Test fun decelerationAndOneMissingReplyDoNotLoseThePoint() = runBlocking {
         val rig = Rig().apply {
             stopReply = { elapsed -> when {

@@ -18,7 +18,7 @@
 
 | 问题 | 建议核对 |
 | --- | --- |
-| 选不上星 | 先看 `selection` 和同一 `seq`、`id` 的 `candidate`。核对原始峰值与 `rawThreshold`、平顶、边距、信噪比、星点直径。查看 `tap` 区分手动点选和自动筛选 |
+| 选不上星 | 按 `seq` 和 `id` 对应 `selection` 与 `candidate`。自动选星记录 `mode=psf`，`bin` 是找峰倍率，`crowded`、`nearEdge`、`lowContrast` 分别统计近邻混淆、边缘和无法稳定检出的候选。核对候选的 `psf` 分数、原始峰值与 `rawThreshold`、平顶、信噪比、星点直径。`pass=1` 为首选亮度，`pass=2` 为较亮的未饱和星，`pass=0` 为未选中。手动点选看 `tap` |
 | 导几帧就丢 | 沿 `guide` 核对实际主星、偏移、总亮度突变、搜索半径、副星和回捕。扩大范围回捕时同一帧可能先 lost 再 recovered，按该帧最后一次跟踪结果判断。检查 `correction` 计算量、`pulse` 发送结果和 `mount_io` 往返耗时，写出成功不保证机械动作完成 |
 | 丢星后附近仍有星却不恢复 | `reason=field_mismatch` 表示窄窗候选与已登记的星群位置不符，继续等待。结合 `previousLosses`、`wide` 和后续回捕结果判断。若为 `reason=saturated`，检查原始峰值和饱和设置 |
 | 还锁着星却暂停修正 | `guide` 中 `status=clipped`、`reason=clipped_core` 表示原本正常的星心出现连片满量程采样。此时保留参考点，暂停脉冲，适当缩短曝光或降低增益。只有 `clip=threshold` 时可能只是越过用户设定的上限，仍可测量 |
@@ -27,6 +27,7 @@
 | 固定亮点影响锁星 | 检查暗场状态里的缺陷图匹配和冷热像素数。对比抓帧里的原始亮度和检星输入。缺陷图启用时，坏点位置的检星峰值也会替换，健康像素仍使用原峰。重新拍暗场时绕过此校正 |
 | 相机断流 | 查 `usb`、`uvc_link`、`astro_link`、`astro_settings`、`astro_frame`、`camera2`、`ptp_link`。对比到帧统计、最新发布帧年龄、暂停送帧和采集恢复状态。有效位深未知时不把推测值当作实测值 |
 | 赤道仪连接或校准失败 | 看 `mount_link`、`mount_status`、`mount_io`、`calibration` 和 `cal_step`，区分未连接、写失败、回复超时与星点位移不足。状态复用已有查询，未轮询时可能没有状态行 |
+| 三点极轴卡在采点 | 按 `polar_point` 的 `point` 和 `stage` 查看停稳、拍摄、解算、原图复核及三点几何判定。`target_deg` 是目标间距，`mount_delta_deg` 是相邻采点的架台行程，`solved_ra_delta_deg` 是照片解算赤经差，后两项沿所选方向为正。`sky_sep_deg` 是两个视场中心的球面角距。未连接架台时不记录架台行程。近天极时三者可差别很大，不能把照片赤经差直接当作极轴误差 |
 
 - `summary.txt` 记录首尾配置、最后一次状态、保留条数、滚动丢弃数和图像序号。
 - `timeline.tsv` 用 UTF-8。五列依次为会话单调时间毫秒、UTC 时间戳毫秒、来源、事件名和以空格分开的 `键=值`。单调时间包含两次记录间的暂停，`start` 和 `stop` 标记分段。设备状态约每秒采样，设置变化及每 30 秒写入一次。高频同类链路事件会限频，次数以计数器为准。每次选择最多保留 16 颗已检出星和 8 颗检星拒绝明细。HFD 常规门限还需乘以 `hfdScale`。

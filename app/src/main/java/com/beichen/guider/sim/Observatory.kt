@@ -3,7 +3,7 @@ package com.beichen.guider.sim
 import com.beichen.guider.guide.HysteresisAlgorithm
 import com.beichen.guider.guide.Star
 import com.beichen.guider.guide.StarDetector
-import com.beichen.guider.guide.autoGuideCandidates
+import com.beichen.guider.guide.Phd2AutoFind
 import kotlin.math.*
 
 enum class LockState(val title: String) {
@@ -80,11 +80,8 @@ class Observatory(val config: Scenario, survey: SkySurvey) {
         val frame = exposure.frame
         val lastStar = previous
         val star = if (lastStar == null) {
-            val stars = detector.detect(frame, maxStars = Int.MAX_VALUE).filter {
-                it.x in 14.0..frame.width-14.0 && it.y in 14.0..frame.height-14.0 && it.snr >= 5
-            }
-            val usable = frame.autoGuideCandidates(stars)
-            usable.maxByOrNull { it.snr / it.hfd.coerceAtLeast(1.0) }
+            Phd2AutoFind.find(frame, detector, searchRegion = 15, extraEdge = 0,
+                arcsecPerPixel = config.guide.scale).primary
         } else {
             detector.measureAt(frame, lastStar.x, lastStar.y)?.takeIf {
                 it.snr >= 4 && hypot(it.x-lastStar.x,it.y-lastStar.y) < 6

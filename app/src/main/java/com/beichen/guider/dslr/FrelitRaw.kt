@@ -1,8 +1,9 @@
 package com.beichen.guider.dslr
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import java.io.ByteArrayOutputStream
+import com.beichen.guider.camera.FrameHub
+import java.io.IOException
+import java.io.OutputStream
 import kotlin.math.pow
 
 /**
@@ -23,6 +24,45 @@ object FrelitRaw {
     fun sample(raw: ByteArray, index: Int): Int {
         val o = index shl 1
         return ((raw[o].toInt() and 0xFF) or ((raw[o + 1].toInt() and 0xFF) shl 8)) and MAX_VALUE
+    }
+
+    /**
+     * 解析直接使用本次曝光的 RGGB 数据。每格累加全部 4×4 像素再归一到 16 位，
+     * 避免取景缩图跳行漏掉星点。仅对解算器的 8 位输入做线性拉伸，不修改 RAW。
+     */
+    internal fun solveFrame(raw: ByteArray, w: Int, h: Int, started: Long, exposureMs: Int): FrameHub.Frame {
+        require(w > 0 && h > 0 && w % 4 == 0 && h % 4 == 0 && raw.size.toLong() == w.toLong() * h * 2)
+        val wide = ShortArray(w / 4 * (h / 4))
+        val histogram = IntArray(65536)
+        var index = 0
+        for (y in 0 until h step 4) {
+            for (x in 0 until w step 4) {
+                var sum = 0
+                for (row in 0..3) {
+                    val p = (y + row) * w + x
+                    sum += sample(raw, p) + sample(raw, p + 1) + sample(raw, p + 2) + sample(raw, p + 3)
+                }
+                val value = (sum + 2) shr 2 // (sum / 16) * 4
+                histogram[value]++
+                wide[index++] = value.toShort()
+            }
+        }
+        fun quantile(rank: Int): Int {
+            var count = 0
+            for (v in histogram.indices) {
+                count += histogram[v]
+                if (count > rank) return v
+            }
+            return histogram.lastIndex
+        }
+        val black = quantile(wide.size / 100)
+        val span = (quantile(wide.lastIndex - wide.size / 10000) - black).coerceAtLeast(256)
+        val luma = ByteArray(wide.size) { i ->
+            val v = (wide[i].toInt() and 0xffff) - black
+            ((v * 255 + span / 2) / span).coerceIn(0, 255).toByte()
+        }
+        return FrameHub.Frame(luma, w / 4, h / 4, started + exposureMs, started,
+            pixelScaleFactor = 4.0, wide = wide, wideBits = 14)
     }
 
     /**
@@ -124,10 +164,17 @@ object FrelitRaw {
         h: Int,
         levels: Levels = analyzeLevels(raw, w, h),
     ): IntArray {
+        val out = IntArray(w * h)
+        renderRows(raw, w, h, levels) { y, row -> row.copyInto(out, y * w) }
+        return out
+    }
+
+    /** 编码时逐行写进 Bitmap，避免 1600 万像素的 IntArray 和 Bitmap 同时常驻。 */
+    private fun renderRows(raw: ByteArray, w: Int, h: Int, levels: Levels, emit: (Int, IntArray) -> Unit) {
         val lutR = buildLut(levels, levels.wbR)
         val lutG = buildLut(levels, 1f)
         val lutB = buildLut(levels, levels.wbB)
-        val out = IntArray(w * h)
+        val out = IntArray(w)
         fun fillRow(y: Int, dst: IntArray) {
             var o = y * w * 2
             for (x in 0 until w) {
@@ -143,7 +190,6 @@ object FrelitRaw {
         System.arraycopy(cur, 0, prev, 0, w) // 顶边复制首行
 
         for (y in 0 until h) {
-            val base = y * w
             val rLut = lutR
             val gLut = lutG
             val bLut = lutB
@@ -166,7 +212,7 @@ object FrelitRaw {
                         r = (cur[xl] + cur[xr]) shr 1
                         b = (prev[x] + next[x]) shr 1
                     }
-                    out[base + x] = (0xFF shl 24) or
+                    out[x] = (0xFF shl 24) or
                         ((rLut[r].toInt() and 0xFF) shl 16) or
                         ((gLut[g].toInt() and 0xFF) shl 8) or
                         (bLut[b].toInt() and 0xFF)
@@ -190,12 +236,13 @@ object FrelitRaw {
                         g = (cur[xl] + cur[xr] + prev[x] + next[x]) shr 2
                         r = (prev[xl] + prev[xr] + next[xl] + next[xr]) shr 2
                     }
-                    out[base + x] = (0xFF shl 24) or
+                    out[x] = (0xFF shl 24) or
                         ((rLut[r].toInt() and 0xFF) shl 16) or
                         ((gLut[g].toInt() and 0xFF) shl 8) or
                         (bLut[b].toInt() and 0xFF)
                 }
             }
+            emit(y, out)
             // 三行缓存轮转：旧 prev 缓冲区复用为下一行的 next
             val reuse = prev
             prev = cur
@@ -207,40 +254,23 @@ object FrelitRaw {
                 System.arraycopy(cur, 0, next, 0, w)
             }
         }
-        return out
     }
 
-    private fun compressArgb(argb: IntArray, w: Int, h: Int, quality: Int): ByteArray {
-        val bitmap = Bitmap.createBitmap(argb, w, h, Bitmap.Config.ARGB_8888)
+    /** 直接写文件流。内存紧张时 JPEG 可以半幅，FITS 始终保留全幅原始值。 */
+    internal fun writeJpeg(raw: ByteArray, w: Int, h: Int, levels: Levels, quality: Int, out: OutputStream) {
+        val bitmap = try {
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        } catch (_: OutOfMemoryError) {
+            Bitmap.createBitmap(previewArgb(raw, w, h, 2, levels), w / 2, h / 2, Bitmap.Config.ARGB_8888)
+        }
         try {
-            val baos = ByteArrayOutputStream(8 * 1024 * 1024)
-            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-            return baos.toByteArray()
+            if (bitmap.width == w) {
+                renderRows(raw, w, h, levels) { y, row -> bitmap.setPixels(row, 0, w, 0, y, w, 1) }
+            }
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) throw IOException("JPEG 编码失败")
         } finally {
             bitmap.recycle()
         }
-    }
-
-    /** 编码 JPEG：优先全幅双线性去马赛克，内存不足时回退 2×2 超像素半幅。 */
-    fun encodeJpeg(raw: ByteArray, w: Int = WIDTH, h: Int = HEIGHT, quality: Int = 92): ByteArray {
-        val levels = analyzeLevels(raw, w, h)
-        try {
-            return compressArgb(fullArgb(raw, w, h, levels), w, h, quality)
-        } catch (_: OutOfMemoryError) {
-            // 进入半幅回退前尽量让大数组先被回收
-            System.gc()
-        }
-        return compressArgb(previewArgb(raw, w, h, 2, levels), w / 2, h / 2, quality)
-    }
-
-    /** 由 JPEG 生成预览缩略图。 */
-    fun decodePreview(jpeg: ByteArray, maxWidth: Int = 1600): Bitmap? {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
-        var sample = 1
-        while (opts.outWidth / (sample * 2) >= maxWidth && sample < 8) sample *= 2
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, decodeOpts)
     }
 
     /** 2×2 超像素快速预览/半幅编码（factor=2 即 2464×1632）。 */

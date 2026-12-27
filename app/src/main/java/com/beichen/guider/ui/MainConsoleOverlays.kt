@@ -275,7 +275,7 @@ data class MainOverlayCallbacks(
     val onRefreshCameraScan: () -> Unit = {},
     val onConnectAstroDevice: (UsbDevice, AstroVendor) -> Unit = { _, _ -> },
     val onRequestUsbPermission: (UsbDevice) -> Unit = {},
-    val onConnectUvcCamera: () -> Unit = {},
+    val onConnectUvcCamera: (UsbDevice) -> Unit = {},
     val onOneTapConnectCamera: () -> Unit = {},
     val onConnectSystemCamera: (String) -> Unit = {},
     val onRequestSystemCameraPermission: () -> Unit = {},
@@ -2040,14 +2040,14 @@ private fun CameraSourceSheetBody(
                 usbList.forEach { info ->
                     val authorized = UsbScan.hasPermission(ctx, info.device)
                     val av = info.astroVendor
-                    val uvcNoAuth = av == null && (info.uvcLike || info.videoClassDevice)
+                    val isUvc = info.uvcCamera
                     val title = listOfNotNull(info.manufacturer, info.product)
                         .joinToString(" ")
                         .ifBlank { av?.displayName ?: "USB 设备" }
                     val tagText = when {
                         av == AstroVendor.QHY -> "QHY5-II / 5L-II · USB 直连（实验性）"
                         av != null -> "${av.displayName} · 原厂 SDK"
-                        info.uvcLike -> "USB 免驱 UVC 相机"
+                        isUvc -> "USB 免驱 UVC 相机"
                         else -> "未分类 USB 设备（可手动指定驱动）"
                     }
                     Surface(
@@ -2077,12 +2077,8 @@ private fun CameraSourceSheetBody(
                                     maxLines = 1,
                                 )
                                 Text(
-                                    text = when {
-                                        authorized -> "已授权"
-                                        uvcNoAuth && state.externalCamAvailable -> "免授权可开"
-                                        else -> "未授权"
-                                    },
-                                    color = if (authorized || (uvcNoAuth && state.externalCamAvailable)) c.ok else c.warn,
+                                    text = if (authorized) "已授权" else "未授权",
+                                    color = if (authorized) c.ok else c.warn,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
@@ -2092,10 +2088,10 @@ private fun CameraSourceSheetBody(
                                 color = c.textSecondary,
                                 style = TextStyle(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
                             )
-                            if (uvcNoAuth && state.externalCamAvailable) {
+                            if (isUvc) {
                                 Text(
-                                    text = "系统已识别为外部相机：走「系统相机」通道即可出画面，不需要 USB 授权框。",
-                                    color = c.ok,
+                                    text = "可用于导星，或在主相机页拍照、录像",
+                                    color = c.textSecondary,
                                     fontSize = 10.sp,
                                 )
                             }
@@ -2103,9 +2099,9 @@ private fun CameraSourceSheetBody(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                if (!authorized && av == null) {
+                                if (!authorized && av == null && !isUvc) {
                                     BeichenButton(
-                                        text = if (uvcNoAuth && state.externalCamAvailable) "相机权限打开" else "授权",
+                                        text = "授权",
                                         variant = BeichenButtonVariant.Tonal,
                                         height = 32.dp,
                                         fontSize = 11.sp,
@@ -2127,16 +2123,16 @@ private fun CameraSourceSheetBody(
                                             cb.onConnectAstroDevice(info.device, av)
                                         },
                                     )
-                                } else if (info.uvcLike) {
+                                } else if (isUvc) {
                                     BeichenButton(
-                                        text = "UVC 打开",
+                                        text = "选择用途 · UVC",
                                         variant = BeichenButtonVariant.Primary,
                                         height = 32.dp,
                                         fontSize = 11.sp,
                                         modifier = Modifier.weight(1f),
                                         onClick = {
                                             state.cameraSourceOpen = false
-                                            cb.onConnectUvcCamera()
+                                            cb.onConnectUvcCamera(info.device)
                                         },
                                     )
                                 }
@@ -2182,7 +2178,7 @@ private fun CameraSourceSheetBody(
                                         modifier = Modifier.weight(1f),
                                         onClick = {
                                             state.cameraSourceOpen = false
-                                            cb.onConnectUvcCamera()
+                                            cb.onConnectUvcCamera(info.device)
                                         },
                                     )
                                 }

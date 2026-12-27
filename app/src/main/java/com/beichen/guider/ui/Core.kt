@@ -19,9 +19,7 @@ object Core {
     /** 每次 USB 连接对应一个新会话，断开后旧的采样任务不能读取新机身。 */
     internal val polarDslr = MutableStateFlow<PolarDslrSession?>(null)
 
-    /** D5100 正以 FReLIT RAW14 独占连接（普通 PTP 极轴会话不可用）。 */
-    @Volatile
-    var frelitActive: Boolean = false
+    val frelitActive get() = polarDslr.value?.directRaw == true
 
     @Volatile
     var activeLinkName: String = ""

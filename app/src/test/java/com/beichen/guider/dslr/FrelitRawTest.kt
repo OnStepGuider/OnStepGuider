@@ -30,6 +30,42 @@ class FrelitRawTest {
         assertEquals(0x27EF, FrelitRaw.sample(raw, 2))
     }
 
+    @Test fun solveUsesAllBayerSitesWithOriginalScaleAndTime() {
+        // 把星点放到原取景降采样会跳过的位置。
+        val raw = writeRaw(12, 8) { x, y ->
+            when {
+                x >= 8 && y >= 4 -> 16383
+                x == 7 && y == 3 -> 4100
+                else -> 100
+            }
+        }
+        val frame = FrelitRaw.solveFrame(raw, 12, 8, 1234, 2000)
+        assertEquals(3, frame.width)
+        assertEquals(2, frame.height)
+        assertEquals(4.0, frame.pixelScaleFactor, 0.0)
+        assertEquals(3234L, frame.timestampMs)
+        assertEquals(1234L, frame.seq)
+        assertEquals(14, frame.wideBits)
+        assertEquals(listOf(400, 1400, 400, 400, 400, 65532), frame.wide!!.map { it.toInt() and 65535 })
+        assertEquals(0, frame.data.first().toInt())
+        assertTrue((frame.data[1].toInt() and 255) > 0)
+        assertEquals(255, frame.data.last().toInt() and 255)
+    }
+
+    @Test fun solveDistinguishesDimStarsAboveBrightBackground() {
+        val raw = writeRaw(40, 40) { x, y -> if (x < 4 && y < 4) 8060 else 8052 }
+        val frame = FrelitRaw.solveFrame(raw, 40, 40, 0L, 1000)
+        raw.fill(0)
+        assertTrue((frame.data[0].toInt() and 255) > 0)
+        assertEquals(0, frame.data[1].toInt())
+        assertEquals(8060 * 4, frame.wide!!.first().toInt() and 65535)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun solveRejectsTruncatedRaw() {
+        FrelitRaw.solveFrame(ByteArray(127), 8, 8, 0L, 1000)
+    }
+
     @Test
     fun analyzeLevelsComputesWhiteBalanceAndPercentile() {
         val w = 16

@@ -6,6 +6,31 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FrameBrightnessTest {
+    @Test fun recoveryUsesTheSameScaleForBothToupTekAlignments() {
+        for (left in listOf(false, true)) {
+            val format = toupFormat(true, true, intArrayOf(2, 12, if (left) 1 else 0), 1)
+            fun frame(adu: Int): AstroFrameConverter.LumaResult {
+                val word = if (left) adu shl 4 else adu
+                val raw = ByteArray(16 * 16 * 2) { i ->
+                    if (i % 2 == 0) word.toByte() else (word shr 8).toByte()
+                }
+                return AstroFrameConverter.guideLuma(raw, 16, 16, true, format)
+            }
+            val baseline = FrameBrightness.measure(frame(256).luma).mean
+            assertEquals(16.0, baseline, 0.0)
+            assertFalse(FrameBrightness.isDarkRestart(baseline, frame(256)))
+            assertTrue(FrameBrightness.isDarkRestart(baseline, frame(48)))
+            assertFalse(FrameBrightness.isDarkRestart(2.0, frame(0)))
+        }
+    }
+
+    @Test fun firstFrameReportIncludesLowBitsAndUnsignedPeaks() {
+        val input = ShortArray(100_000) { 1536 }
+        input[7999] = 1760
+        assertEquals(1536..1760, FrameBrightness.wideRange(input))
+        input[13] = 65520.toShort()
+        assertEquals(1536..65520, FrameBrightness.wideRange(input))
+    }
 
     @Test fun uniformFrameReportsExactValues() {
         val data = ByteArray(1000) { 42.toByte() }

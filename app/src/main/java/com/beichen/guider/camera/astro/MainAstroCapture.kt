@@ -104,7 +104,9 @@ internal suspend fun captureMain(
 
 /** Downsample only the on-screen image. A percentile stretch makes dim stars visible. */
 internal fun AstroPhoto.previewBitmap(): Bitmap {
-    val step = maxOf(if (bayer == null) 1 else 2, (maxOf(width, height) + 1023) / 1024)
+    val scale = (maxOf(width, height) + 1023) / 1024
+    // 彩色 RAW 按整组 Bayer 单元缩图，单色与彩色都覆盖整幅，避免抽点漏掉小星像。
+    val step = if (bayer == null) scale else (scale + 1) / 2 * 2
     val w = (width + step - 1) / step
     val h = (height + step - 1) / step
     val values = IntArray(w * h)
@@ -112,10 +114,15 @@ internal fun AstroPhoto.previewBitmap(): Bitmap {
     for (i in values.indices) {
         val x = i % w * step
         val y = i / w * step
-        val p = y * width + x
-        val v = if (bayer != null && x + 1 < width && y + 1 < height) {
-            (sample(p) + sample(p + 1) + sample(p + width) + sample(p + width + 1)) / 4
-        } else sample(p)
+        val right = minOf(width, x + step)
+        val bottom = minOf(height, y + step)
+        val count = (right - x) * (bottom - y)
+        var sum = 0L
+        for (sy in y until bottom) {
+            var p = sy * width + x
+            for (sx in x until right) sum += sample(p++)
+        }
+        val v = ((sum + count / 2) / count).toInt()
         values[i] = v
         histogram[v]++
     }

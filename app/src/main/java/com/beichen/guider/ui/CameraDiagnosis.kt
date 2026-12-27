@@ -3,6 +3,19 @@ package com.beichen.guider.ui
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.astro.ActiveCameraProfile
 import com.beichen.guider.camera.astro.CameraDriverType
+import com.beichen.guider.camera.astro.FrameBrightness
+
+/** 取检星实际收到的亮度，包含暗场校正，尚未做显示拉伸。 */
+internal fun toupGuideLevels(words: ShortArray): String {
+    val range = FrameBrightness.wideRange(words) ?: return ""
+    val hint = when {
+        range.first >= 64000 -> "整帧接近饱和，请降低曝光或增益。"
+        range.first == range.last -> "整帧亮度相同，请检查镜盖、曝光和暗场设置。"
+        else -> ""
+    }
+    return "\n16 位导星亮度 ${range.first}–${range.last}（显示拉伸前）" +
+        if (hint.isEmpty()) "" else "\n$hint"
+}
 
 internal fun toupCameraHint(streamFresh: Boolean, recovering: Boolean): String? = when {
     recovering -> "正在恢复采集"

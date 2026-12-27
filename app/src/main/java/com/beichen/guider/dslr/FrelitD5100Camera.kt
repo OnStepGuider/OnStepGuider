@@ -6,6 +6,7 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.SystemClock
 import android.util.Log
+import com.beichen.guider.camera.FrameHub
 import com.indigo.mobileobservatory.camera.frelit.D5100
 import java.io.Closeable
 import java.io.File
@@ -28,13 +29,26 @@ class FrelitPhoto(
     val jpegFile: File,
     val fitsFile: File?,
     val fitsError: String?,
-    val jpegBytes: ByteArray,
-    val preview: Bitmap?,
     val effectiveUs: Float,
     val captureMs: Long,
     val width: Int,
     val height: Int,
 )
+
+/** 同一条串行 USB 通道，实机实现只通过 FReLIT 的整帧采集接口读图。 */
+internal interface FrelitSensor : Closeable {
+    fun heartbeat()
+    fun effectiveUs(requestedUs: Long): Float
+    fun capture(us: Long, gain: Int, cancel: AtomicBoolean, dst: ByteArray): Boolean
+}
+
+private class D5100Sensor(private val camera: D5100) : FrelitSensor {
+    override fun heartbeat() = camera.heartbeat()
+    override fun effectiveUs(requestedUs: Long) = camera.effectiveUs(requestedUs)
+    override fun capture(us: Long, gain: Int, cancel: AtomicBoolean, dst: ByteArray) =
+        camera.capture(us, gain, cancel, 0, 0, FrelitRaw.WIDTH, FrelitRaw.HEIGHT, dst)
+    override fun close() = camera.close()
+}
 
 /**
  * 尼康 D5100（仅 VID 04B0 / PID 0429，固件 v1.01b）FReLIT 1.3.0 原生驱动的 Kotlin 桥接。
@@ -44,9 +58,9 @@ class FrelitPhoto(
  * - 曝光请求 232 µs – 3600 s；增益 0–300（默认 100）。
  * - 驱动会在相机 RAM 中运行 FR80 程序并临时修改机身设置，断开时由原生层统一恢复。
  */
-class FrelitD5100Camera private constructor(
+class FrelitD5100Camera internal constructor(
     val deviceId: Int,
-    private val camera: D5100,
+    private val camera: FrelitSensor,
 ) : Closeable {
 
     companion object {
@@ -84,7 +98,7 @@ class FrelitD5100Camera private constructor(
                 throw IOException(friendlyOpenError(e), e)
             }
             Log.i(TAG, "D5100 FReLIT 1.3.0 open OK: 4928x3264 RGGB14, serial=${d.javaClass.simpleName}")
-            return FrelitD5100Camera(device.deviceId, d)
+            return FrelitD5100Camera(device.deviceId, D5100Sensor(d))
         }
 
         private fun friendlyOpenError(e: Throwable): String {
@@ -116,8 +130,9 @@ class FrelitD5100Camera private constructor(
 
     @Volatile private var closed = false
     @Volatile private var failed = false
-    private var previewBuf: ByteArray? = null
-    private var photoBuf: ByteArray? = null
+    internal val usable get() = !closed && !failed
+    // 预览、成片和解算都在 worker 内用完原始数据，只有独立的处理结果能离开线程。
+    private var rawBuf: ByteArray? = null
 
     /** 心跳/传输发生不可恢复错误时回调（在后台线程触发）。 */
     @Volatile var onLinkLost: ((String) -> Unit)? = null
@@ -153,6 +168,32 @@ class FrelitD5100Camera private constructor(
         }
     }
 
+    /** 只有驱动通信失败才断开相机。取消时严禁把复用缓冲区里的上次曝光交给调用者。 */
+    private fun readRaw(us: Long, gain: Int, cancel: AtomicBoolean): ByteArray? {
+        checkUsable()
+        if (cancel.get()) return null
+        val buf = rawBuf ?: ByteArray(RAW_BYTES).also { rawBuf = it }
+        val ok = try {
+            camera.capture(us, gain, cancel, buf)
+        } catch (e: IOException) {
+            failed = true
+            onLinkLost?.invoke(e.message ?: "RAW14 读取失败")
+            throw e
+        }
+        return if (ok && !cancel.get() && !closed) buf else null
+    }
+
+    /** 解析不写盘，不走 PTP 文件列表、JPEG 或主相机的旧预览。 */
+    internal fun captureForSolve(exposureMs: Int, gain: Int, cancel: AtomicBoolean): FrameHub.Frame? {
+        val us = (exposureMs * 1000L).coerceIn(MIN_EXPOSURE_US, MAX_EXPOSURE_US)
+        return runOnWorker(Callable {
+            val started = System.currentTimeMillis()
+            val buf = readRaw(us, clampGain(gain), cancel) ?: return@Callable null
+            FrelitRaw.solveFrame(buf, WIDTH, HEIGHT, started, (us / 1000L).toInt())
+                .takeUnless { cancel.get() || closed }
+        })
+    }
+
     /** 查询量化后的实际曝光时间（微秒），不发 USB 命令。 */
     fun effectiveUs(requestedUs: Long): Float =
         try {
@@ -169,10 +210,7 @@ class FrelitD5100Camera private constructor(
         val us = exposureUs.coerceIn(MIN_EXPOSURE_US, MAX_EXPOSURE_US)
         val g = clampGain(gain)
         return runOnWorker(Callable {
-            checkUsable()
-            val buf = previewBuf ?: ByteArray(RAW_BYTES).also { previewBuf = it }
-            val ok = camera.capture(us, g, cancel, 0, 0, WIDTH, HEIGHT, buf)
-            if (!ok || cancel.get()) return@Callable null
+            val buf = readRaw(us, g, cancel) ?: return@Callable null
             var factor = 2
             while (WIDTH / factor > previewWidth && factor < 32) factor += 2
             val argb = FrelitRaw.previewArgb(buf, WIDTH, HEIGHT, factor)
@@ -191,21 +229,27 @@ class FrelitD5100Camera private constructor(
         cancel: AtomicBoolean,
         saveFits: Boolean = true,
         jpegQuality: Int = 92,
+        onPreview: (Bitmap) -> Unit = {},
     ): FrelitPhoto? {
         val us = exposureUs.coerceIn(MIN_EXPOSURE_US, MAX_EXPOSURE_US)
         val g = clampGain(gain)
         return runOnWorker(Callable {
-            checkUsable()
-            val buf = photoBuf ?: ByteArray(RAW_BYTES).also { photoBuf = it }
             val started = SystemClock.elapsedRealtime()
-            val ok = camera.capture(us, g, cancel, 0, 0, WIDTH, HEIGHT, buf)
-            if (!ok || cancel.get()) return@Callable null
+            val observed = Date()
+            val buf = readRaw(us, g, cancel) ?: return@Callable null
             val captureMs = SystemClock.elapsedRealtime() - started
             val effectiveUs = effectiveUs(us)
+            val levels = FrelitRaw.analyzeLevels(buf, WIDTH, HEIGHT)
+            val preview = runCatching {
+                val argb = FrelitRaw.previewArgb(buf, WIDTH, HEIGHT, 4, levels)
+                Bitmap.createBitmap(argb, WIDTH / 4, HEIGHT / 4, Bitmap.Config.ARGB_8888)
+            }.onFailure { Log.w(TAG, "RAW preview failed", it) }.getOrNull()
+            if (cancel.get() || closed) return@Callable null
+            preview?.let(onPreview)
 
-            outDir.mkdirs()
+            if (!outDir.isDirectory && !outDir.mkdirs()) throw IOException("已收到 RAW14，无法创建手机照片目录")
             val stampFormat = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
-            val stamp = stampFormat.format(Date())
+            val stamp = stampFormat.format(observed)
             val base = "FRELIT_$stamp"
             val jpgFile = File(outDir, "$base.jpg")
             val fitsFile = File(outDir, "$base.fits")
@@ -216,30 +260,34 @@ class FrelitD5100Camera private constructor(
                 try {
                     val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
                         .apply { timeZone = TimeZone.getTimeZone("UTC") }
-                        .format(Date())
+                        .format(observed)
                     FrelitFits.write(buf, WIDTH, HEIGHT, fitsFile, effectiveUs / 1e6, g, iso)
                     fitsPath = fitsFile
                 } catch (t: Throwable) {
+                    File(outDir, "$base.fits.part").delete()
                     fitsError = t.message ?: t.javaClass.simpleName
                     Log.w(TAG, "FITS write failed", t)
                 }
             }
 
-            val jpeg = FrelitRaw.encodeJpeg(buf, WIDTH, HEIGHT, jpegQuality)
             val tmp = File(outDir, "$base.jpg.part")
-            FileOutputStream(tmp).use { it.write(jpeg) }
-            if (jpgFile.exists()) jpgFile.delete()
-            if (!tmp.renameTo(jpgFile)) {
-                tmp.copyTo(jpgFile, overwrite = true)
+            try {
+                FileOutputStream(tmp).buffered(65536).use {
+                    FrelitRaw.writeJpeg(buf, WIDTH, HEIGHT, levels, jpegQuality, it)
+                }
+                if (tmp.length() == 0L || !tmp.renameTo(jpgFile)) throw IOException("未能保存 JPEG")
+            } catch (e: Throwable) {
+                val saved = fitsPath?.let { "FITS 已保存至 ${it.absolutePath}" } ?: "请检查手机存储空间"
+                throw IOException("已收到 RAW14，JPEG 写入失败（$saved）：${e.message}", e)
+            } finally {
                 tmp.delete()
             }
-            val preview = FrelitRaw.decodePreview(jpeg, 1600)
             Log.i(
                 TAG,
                 "capture ok: req=${us}us eff=${"%.1f".format(Locale.US, effectiveUs)}us gain=$g " +
-                    "jpeg=${jpeg.size / 1024}KB fits=${fitsPath?.length() ?: 0} captureMs=$captureMs",
+                    "jpeg=${jpgFile.length() / 1024}KB fits=${fitsPath?.length() ?: 0} captureMs=$captureMs",
             )
-            FrelitPhoto(jpgFile, fitsPath, fitsError, jpeg, preview, effectiveUs, captureMs, WIDTH, HEIGHT)
+            FrelitPhoto(jpgFile, fitsPath, fitsError, effectiveUs, captureMs, WIDTH, HEIGHT)
         })
     }
 
@@ -266,8 +314,7 @@ class FrelitD5100Camera private constructor(
             Log.w(TAG, "close wait: ${t.message}")
         }
         worker.shutdown()
-        previewBuf = null
-        photoBuf = null
+        rawBuf = null
         Log.i(TAG, "D5100 session closed")
     }
 }

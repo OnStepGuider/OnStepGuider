@@ -49,9 +49,11 @@ internal fun FrameHub.Frame.starPeak(value: Int): StarPeak {
 
 /** 亮度上限只决定优先顺序。没有较暗的合格星时也绝不使用饱和星。 */
 internal fun FrameHub.Frame.autoGuideCandidates(stars: List<Star>, preferredPercent: Int = 90): List<Star> {
-    val usable = stars.filterNot { it.saturated }
-    return usable.filter {
-        val peak = it.sourcePeak ?: starPeak(it.peak)
-        peak.value * 100 < peak.fullScale * preferredPercent
-    }.ifEmpty { usable }
+    val usable = stars.filterNot { it.saturated || it.clippedCore }
+    return usable.filter { preferredPeak(it, preferredPercent) }.ifEmpty { usable }
+}
+
+internal fun FrameHub.Frame.preferredPeak(star: Star, preferredPercent: Int): Boolean {
+    val peak = star.sourcePeak ?: starPeak(star.peak)
+    return peak.value * 100 < peak.fullScale * preferredPercent
 }

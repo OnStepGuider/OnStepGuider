@@ -1018,7 +1018,6 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
 
     /** 勾选了「GOTO 后解析居中」但当前无法自动居中时返回原因；null 表示单反可用。 */
     private fun centerSkipReason(): String? {
-        if (Core.frelitActive) return "D5100 正被 FReLIT 独占"
         val s = Core.polarDslr.value
         if (s == null || !s.connected) return "单反未连接"
         if (s.occupied) return "单反正忙"
@@ -1140,14 +1139,13 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     /**
-     * 解析居中的一次取帧：单反主相机拍一帧 JPEG（由 [PolarDslrSession.sample] 自动退出取景/设快门/等回传），
+     * 解析居中的一次取帧：由 [PolarDslrSession.sample] 自动退出取景，获取新 JPEG 或 D5100 RAW14，
      * 先用指令坐标做附近解析，匹配不上再对同一帧做一次全天盲解。
      */
     private suspend fun captureAndSolveForCenter(
         ctx: Context, approxRaDeg: Double, approxDecDeg: Double,
         focalMm: Double, pixelUm: Double, bin: Int, builtinOnly: Boolean,
     ): GotoCenter.Solved {
-        if (Core.frelitActive) return GotoCenter.Solved.Fail("D5100 正被 FReLIT 独占，无法用普通 PTP 拍照")
         val session = Core.polarDslr.value
         if (session == null || !session.connected) return GotoCenter.Solved.Fail("单反已断开")
         val status = try {
@@ -1172,10 +1170,11 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         val solver = CatalogPlateSolver()
         val solved = withContext(Dispatchers.Default) {
             val pixelScaleUm = pixelUm * frame.pixelScaleFactor
-            solver.solve(frame.data, frame.width, frame.height, focalMm, pixelScaleUm, bin,
+            val sensorBin = if (session.directRaw) 1 else bin
+            solver.solve(frame.data, frame.width, frame.height, focalMm, pixelScaleUm, sensorBin,
                 approxRaDeg, approxDecDeg, blind = false)
                 ?: if (solver.canRetryBlind) {
-                    solver.solve(frame.data, frame.width, frame.height, focalMm, pixelScaleUm, bin,
+                    solver.solve(frame.data, frame.width, frame.height, focalMm, pixelScaleUm, sensorBin,
                         approxRaDeg, approxDecDeg, blind = true)
                 } else null
         }

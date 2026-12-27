@@ -150,11 +150,11 @@ App 查询赤道仪的转动状态时没有收到应答，已请求停止转向�
 <table>
   <tr>
     <td width="84" align="center"><img src="app/src/main/res/drawable-nodpi/contributor_paomian.webp" width="56" alt=""></td>
-    <td><strong><a href="https://space.bilibili.com/277748832">泡面不放辣就好了</a> · 项目发起人</strong><br>负责早期维护，搭建工程框架，编写导星算法、赤道仪协议和星图底层代码。</td>
+    <td><strong><a href="https://space.bilibili.com/277748832">泡面不放辣就好了</a> · 项目发起人</strong><br>负责项目早期维护，搭建工程框架，移植导星算法、赤道仪协议和星图底层代码。</td>
   </tr>
   <tr>
     <td width="84" align="center"><img src="app/src/main/res/drawable-nodpi/contributor_tifisht.png" width="56" alt=""></td>
-    <td><strong><a href="https://github.com/tifisht">tifisht</a> · 项目维护者</strong><br>长期维护项目，修复 GitHub Issues 中反馈的问题。重新设计用户界面与交互，负责算法迁移测试与兼容性修复，以及单反 USB PTP 控制、自动 B 门、多设备协同等硬件适配。</td>
+    <td><strong><a href="https://github.com/tifisht">tifisht</a> · 项目维护者</strong><br>长期维护项目，修复 GitHub Issues 中反馈的问题。重新设计用户界面与交互，负责算法移植测试与兼容性修复，以及单反 USB PTP 控制、自动 B 门、多设备协同等硬件适配。</td>
   </tr>
 </table>
 
@@ -181,7 +181,7 @@ App 查询赤道仪的转动状态时没有收到应答，已请求停止转向�
 <summary>第三方项目与许可声明</summary>
 
 - 双相机接线图中的[尼康 D5100 照片](https://commons.wikimedia.org/wiki/File:Nikon_D5100_18-55mm_front.jpg)由 Nikon 提供，采用 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) 许可。
-- 自动选星和导星助手参考 [PHD2](https://github.com/OpenPHDGuiding/phd2)，见[自动选星声明](app/src/main/assets/licenses/THIRD_PARTY_PHD2_AUTOFIND.txt)、[导星助手声明](app/src/main/assets/licenses/THIRD_PARTY_PHD2_GA.txt)及[第三方许可目录](app/src/main/assets/licenses/)。
+- 自动选星和导星助手的部分算法移植自 [PHD2](https://github.com/OpenPHDGuiding/phd2)，见[自动选星声明](app/src/main/assets/licenses/THIRD_PARTY_PHD2_AUTOFIND.txt)、[导星助手声明](app/src/main/assets/licenses/THIRD_PARTY_PHD2_GA.txt)及[第三方许可目录](app/src/main/assets/licenses/)。
 - 离线星图使用 [Stellarium Web Engine](https://github.com/Stellarium/stellarium-web-engine)，见 [AGPL-3.0 声明](app/src/main/assets/stellarium/THIRD_PARTY_STELLARIUM_WEB_ENGINE.txt) 和 [重建说明](tools/stellarium/README.md)。
 - 离线解算使用 [ASTAP](https://github.com/han-k59/astap)，见 [MPL-2.0](app/src/main/assets/licenses/ASTAP-MPL-2.0.txt)。
 - 三点极轴对准的部分代码移植自 [IndigoObservatory](https://github.com/Indigo2233/IndigoObservatory#许可证)（`AGPL-3.0-only`），算法参考 [N.I.N.A. TPPA](https://github.com/isbeorn/nina.plugin.polaralignment)。星库镜像信息也来自 IndigoObservatory。

@@ -4,14 +4,14 @@
 
 # 地平线上 · OnStepGuider
 
-用 Android 手机控制 OnStep / OnStepX 赤道仪，边导星边拍摄。<br>
+**一台手机、一个扩展坞、几根数据线**，连上 OnStep / OnStepX 赤道仪、导星相机和主相机，就能边导星边拍摄。<br>
 三点极轴对准 · 离线星图与 GOTO · 多星导星 · 长曝光连拍
 
 **[下载测试版 APK · 国内 CNB](https://cnb.cool/OnStepGuider/beta/-/releases)** · **[GitHub 下载](https://github.com/OnStepGuider/OnStepGuider/releases)** · [版本记录](https://github.com/OnStepGuider/OnStepGuider/wiki/Changelog)
 
 Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 OTG
 
-[设备支持](#设备支持) · [用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki) · [常见问题](https://github.com/OnStepGuider/OnStepGuider/wiki/Troubleshooting) · [开发者手册](docs/README.md) · [参与贡献](CONTRIBUTING.md)
+[硬件与接线](https://github.com/OnStepGuider/OnStepGuider/wiki/Quick-Start-and-Hardware#需要哪些硬件) · [设备支持](#设备支持) · [用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki) · [常见问题](https://github.com/OnStepGuider/OnStepGuider/wiki/Troubleshooting) · [开发者手册](docs/README.md) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
@@ -41,7 +41,9 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 
 ## 设备支持
 
-OnStep 和 OnStepX 可通过 Wi-Fi、USB 串口、经典蓝牙 SPP 或 BLE 连接。接两台相机时，建议使用独立供电的 OTG 集线器，通过 Wi-Fi 或蓝牙控制赤道仪。
+- **双相机**　手机通过 OTG 连接扩展坞，导星相机和主相机各接一根 USB 数据线。建议选带独立供电、至少有两个 USB 数据口的扩展坞。
+- **赤道仪**　可通过 Wi-Fi、经典蓝牙 SPP 或 BLE 连接手机。若用 USB 串口，再留一个数据口和一根数据线。
+- **单相机**　赤道仪用无线连接、相机供电充足时，手机可通过 OTG 直连相机，省去扩展坞。
 
 | 相机 | 导星 | 主相机拍摄 |
 | --- | --- | --- |

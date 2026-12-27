@@ -449,6 +449,12 @@ class GuiFlowsTest {
     }
 
     @Test fun shortcuts() = flow {
+        click("@btnTools")
+        expect("工具中心")
+        checkContributors()
+        checkAboutPage()
+        back()
+        gone("工具中心")
         tool("应用更新", "检查更新") {
             expect("正式版")
             expect("测试版")
@@ -596,6 +602,72 @@ class GuiFlowsTest {
         }
     }
 
+    // 拦截外部跳转，专用模拟器无需浏览器，也不会实际分享。
+    private fun GuiDriver.checkLaunch(label: String, filter: IntentFilter) {
+        scrollTo(label)
+        val monitor = inst.addMonitor(filter, null, true)
+        try {
+            click(label)
+            waitFor("$label 发起正确的跳转") { monitor.hits == 1 }
+        } finally {
+            inst.removeMonitor(monitor)
+        }
+    }
+
+    private fun GuiDriver.checkLink(label: String, host: String, path: String) {
+        checkLaunch(label, IntentFilter(Intent.ACTION_VIEW).apply {
+            addDataScheme("https")
+            addDataAuthority(host, null)
+            addDataPath(path, android.os.PatternMatcher.PATTERN_LITERAL)
+        })
+    }
+
+    private fun GuiDriver.checkProfiles() {
+        expect("贡献者")
+        checkLink("泡面不放辣就好了", "space.bilibili.com", "/277748832")
+        checkLink("tifisht", "github.com", "/tifisht")
+    }
+
+    private fun GuiDriver.checkContributors() {
+        scrollTo("tifisht", atEnd = true)
+        expect("哔哩哔哩")
+        expect("GitHub")
+        checkProfiles()
+        expect("工具中心")
+        snapshot()
+    }
+
+    private fun GuiDriver.checkAboutPage() {
+        val beta = context.getString(R.string.update_channel) == "beta"
+        val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        val versionLabel = "OnStepGuider  ·  V$version  ·  " + if (beta) "测试版" else "正式版"
+        // 两页复用同一个标题节点，Android 14+ 可能缓存切换前的文本。
+        fun expectPage(about: Boolean) {
+            waitFor(if (about) "进入关于页" else "返回工具中心") {
+                if (Build.VERSION.SDK_INT >= 34) inst.uiAutomation.clearCache()
+                if (about) has("关于") && has(versionLabel) && !has("工具中心")
+                else has("工具中心") && has("关于") && !has(versionLabel)
+            }
+        }
+        click("关于")
+        expectPage(true)
+        expect(context.getString(R.string.app_name))
+        expect("■ STOP")
+        checkProfiles()
+        checkLink("项目主页", "github.com", "/OnStepGuider/OnStepGuider")
+        checkLink("问题反馈", "github.com", "/OnStepGuider/OnStepGuider/issues")
+        checkLaunch("分享应用", IntentFilter(Intent.ACTION_CHOOSER))
+        scrollTo("DIY谐波赤道仪的交流群群友")
+        expect("致谢")
+        click("返回")
+        expectPage(false)
+        expect("tifisht")
+        click("关于")
+        expectPage(true)
+        back()
+        expectPage(false)
+    }
+
     @Test fun saveSettings() = flow { main ->
         changeInterval(300, 400)
         scatter(main, true)
@@ -619,6 +691,8 @@ class GuiFlowsTest {
         click("星点顶部削平检测")
         displayOptions()
         click("误差散点图")
+        scrollTo("PHD2 兼容服务器", atEnd = true)
+        check(!has("贡献者") && !has("tifisht") && !has("泡面不放辣就好了"))
         click("取消")
         gone("导星参数设置")
         scatter(main, true)

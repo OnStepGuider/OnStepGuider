@@ -1,7 +1,9 @@
 package com.beichen.guider.ui
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -27,6 +29,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,6 +47,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.beichen.guider.ui.components.BeichenButton
+import com.beichen.guider.ui.components.BeichenButtonVariant
+import com.beichen.guider.ui.components.BeichenSideSheet
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenThemeState
 
@@ -55,7 +64,7 @@ private data class Tool(
 internal class ToolsLayout(width: Dp, height: Dp, fontScale: Float) {
     private val scale = fontScale.coerceAtLeast(1f)
     // 标准行除文字外需要 68dp（两侧留白、图标和间距），紧凑行需要 42dp。
-    val compact = height < 280.dp || width < 500.dp || (width - 28.dp) / 3 < 70.dp + 56.dp * scale
+    val compact = height < 310.dp || width < 500.dp || (width - 28.dp) / 3 < 70.dp + 56.dp * scale
     val gap = if (compact) 8.dp else 14.dp
     private val columnWidth = (width - gap * 2) / 3
     // 大字号优先保留分组和四字入口，放不下图标时先收起图标。
@@ -63,9 +72,14 @@ internal class ToolsLayout(width: Dp, height: Dp, fontScale: Float) {
     val showIcons = stacked || columnWidth >= 44.dp + 52.dp * scale
     val headingHeight = (if (compact) 26.dp else 32.dp).coerceAtLeast(18.dp * scale + 4.dp)
     val footerHeight = if (compact) 48.dp else 54.dp
+    val contributorHeight = 48.dp
+    // 头像、内边距和箭头约 70dp，最长昵称 8 个汉字。窄屏先释放标题占用的列宽。
+    private val cardWidth = 70.dp + 96.dp * scale
+    val alignContributorColumns = columnWidth >= cardWidth
+    val inlineContributorTitle = width >= cardWidth * 2 + gap * 2 + 36.dp * scale
     // 给两条分隔线及像素取整留余量。更矮的窗口允许滚动，不压缩触控区。
     val rowHeight = if (stacked) 64.dp else
-        ((height - headingHeight - gap - footerHeight - 4.dp) / 3).coerceIn(48.dp, 84.dp)
+        ((height - headingHeight - gap * 2 - footerHeight - contributorHeight - 4.dp) / 3).coerceIn(48.dp, 84.dp)
     val showHints = stacked || (rowHeight >= 33.dp * scale + 8.dp &&
         columnWidth >= (if (compact) 44.dp else 70.dp) + 66.dp * scale)
     val showDetails = !compact && columnWidth >= 84.dp + 108.dp * scale
@@ -73,7 +87,41 @@ internal class ToolsLayout(width: Dp, height: Dp, fontScale: Float) {
 }
 
 @Composable
-internal fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallbacks) {
+internal fun MainToolsSheet(state: MainOverlayState, cb: MainOverlayCallbacks) {
+    var about by remember(state.toolsOpen) { mutableStateOf(false) }
+    val backToTools = { about = false }
+    BackHandler(state.toolsOpen && about, backToTools)
+    BeichenSideSheet(
+        visible = state.toolsOpen,
+        title = if (about) "关于" else "工具中心",
+        width = 640.dp,
+        compactOnShortScreens = true,
+        onBack = if (about) backToTools else null,
+        headerActions = {
+            if (!about) {
+                state.updates?.let { updates ->
+                    BeichenButton(
+                        text = if (updates.notice) "有更新" else "应用更新",
+                        modifier = Modifier.tourTarget("tool.更新"),
+                        variant = if (updates.notice) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal,
+                        horizontalPadding = 8.dp,
+                        onClick = { state.toolsOpen = false; updates.open() },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
+                BeichenButton("关于", { about = true }, Modifier.widthIn(min = 64.dp), horizontalPadding = 8.dp)
+            }
+        },
+        onDismiss = { state.toolsOpen = false },
+    ) {
+        val toolsScroll = rememberScrollState()
+        if (about) AppAboutPage(state.updates?.local?.name)
+        else MainToolsSheetBody(state, cb, toolsScroll)
+    }
+}
+
+@Composable
+private fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallbacks, toolsScroll: ScrollState) {
     val c = Beichen.colors
     val context = LocalContext.current
     // 抽屉淡出期间仍在组合树中，避免连点打开第二个工具。
@@ -144,7 +192,7 @@ internal fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallback
         }
 
         val gap = Arrangement.spacedBy(layout.gap)
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), gap) {
+        Column(Modifier.fillMaxWidth().verticalScroll(toolsScroll), gap) {
             state.developer?.takeIf { it.enabled }?.let { dev ->
                 ToolShortcut("开发者工具", Icons.Rounded.Terminal,
                     if (dev.recording) "● 正在记录" else "设备、选星与诊断包",
@@ -154,6 +202,7 @@ internal fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallback
             else Row(Modifier.fillMaxWidth(), gap) { Groups(Modifier.weight(1f)) }
             if (layout.stackShortcuts) Shortcuts(Modifier.fillMaxWidth())
             else Row(Modifier.fillMaxWidth(), gap) { Shortcuts(Modifier.weight(1f)) }
+            AppContributors(layout)
         }
     }
 }

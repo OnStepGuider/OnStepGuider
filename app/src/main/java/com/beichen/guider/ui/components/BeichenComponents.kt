@@ -970,11 +970,27 @@ fun BeichenSideSheet(
     onDismiss: () -> Unit,
     width: Dp = 360.dp,
     compactOnShortScreens: Boolean = false,
+    onBack: (() -> Unit)? = null,
     headerActions: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = Beichen.colors
     var expandedPortrait by remember(visible) { mutableStateOf(false) }
+
+    @Composable
+    fun Header(buttonSize: Dp) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (onBack != null) {
+                IconChipButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onBack, size = buttonSize)
+                Spacer(Modifier.width(10.dp))
+            }
+            Text(title, Modifier.weight(1f), color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            MountStop(Modifier.padding(end = 6.dp).tourStopAnchor())
+            headerActions()
+            Spacer(Modifier.width(6.dp))
+            IconChipButton(Icons.Rounded.Close, "关闭", onDismiss, size = buttonSize)
+        }
+    }
 
     AnimatedVisibility(
         visible = visible,
@@ -1046,27 +1062,7 @@ fun BeichenSideSheet(
                                     )
                                 }
                                 Spacer(Modifier.height(4.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = title,
-                                        color = c.textPrimary,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    MountStop(Modifier.padding(end = 6.dp).tourStopAnchor())
-                                    headerActions()
-                                    Spacer(Modifier.width(6.dp))
-                                    IconChipButton(
-                                        icon = Icons.Rounded.Close,
-                                        contentDescription = "关闭",
-                                        size = 32.dp,
-                                        onClick = onDismiss,
-                                    )
-                                }
+                                Header(32.dp)
                                 Spacer(Modifier.height(8.dp))
                                 Box(
                                     modifier = Modifier
@@ -1108,26 +1104,7 @@ fun BeichenSideSheet(
                                     .fillMaxSize()
                                     .padding(horizontal = 14.dp, vertical = if (compactHeader) 6.dp else 14.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = title,
-                                        color = c.textPrimary,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    MountStop(Modifier.padding(end = 6.dp).tourStopAnchor())
-                                    headerActions()
-                                    Spacer(Modifier.width(6.dp))
-                                    IconChipButton(
-                                        icon = Icons.Rounded.Close,
-                                        contentDescription = "关闭",
-                                        onClick = onDismiss,
-                                    )
-                                }
+                                Header(36.dp)
                                 Spacer(Modifier.height(dividerGap))
                                 Box(
                                     modifier = Modifier

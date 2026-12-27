@@ -5,6 +5,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ToolsLayoutTest {
+    @Test fun contributorCardsFitBelowShortcutsAndLeaveRoomForLongNames() {
+        for (height in listOf(300, 315, 322)) {
+            val layout = ToolsLayout(612.dp, height.dp, 1f)
+            assertTrue(layout.inlineContributorTitle && layout.alignContributorColumns)
+            assertTrue(layout.headingHeight + layout.rowHeight * 3 + 2.dp + layout.gap * 2 +
+                layout.footerHeight + layout.contributorHeight <= height.dp)
+        }
+        val narrow = ToolsLayout(430.dp, 235.dp, 1f)
+        assertTrue(narrow.inlineContributorTitle)
+        assertFalse(narrow.alignContributorColumns)
+        assertFalse(ToolsLayout(430.dp, 235.dp, 1.3f).inlineContributorTitle)
+    }
+
     @Test fun landscapeIncludesAllToolsAndShortcutsWithoutScrolling() {
         for ((width, height, scale) in listOf(
             Triple(612, 322, 1f), // 1600 × 720，280 dpi

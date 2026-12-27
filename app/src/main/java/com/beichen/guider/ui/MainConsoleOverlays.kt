@@ -723,27 +723,7 @@ fun MainConsoleOverlayHost(
                 GuideAssistantBody(state.intro, state.assistant, cb)
             }
 
-            // 工具抽屉
-            BeichenSideSheet(
-                visible = state.toolsOpen,
-                title = "工具中心",
-                width = 640.dp,
-                compactOnShortScreens = true,
-                headerActions = {
-                    state.updates?.let { updates ->
-                        BeichenButton(
-                            text = if (updates.notice) "有更新" else "应用更新",
-                            modifier = Modifier.tourTarget("tool.更新"),
-                            variant = if (updates.notice) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal,
-                            horizontalPadding = 8.dp,
-                            onClick = { state.toolsOpen = false; updates.open() },
-                        )
-                    }
-                },
-                onDismiss = { state.toolsOpen = false },
-            ) {
-                MainToolsSheetBody(state, cb)
-            }
+            MainToolsSheet(state, cb)
             state.updates?.let { AppUpdateSheet(it, state.developer) }
             state.developer?.let { DeveloperSheet(it) }
 

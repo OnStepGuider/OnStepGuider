@@ -100,20 +100,24 @@ internal class GuiDriver {
         expect(value)
     }
 
-    fun scrollTo(key: String) {
+    fun scrollTo(key: String, atEnd: Boolean = false) {
         // Compose's page scroll can skip a whole row behind the bottom fade on short displays.
         // Drag part of the visible panel, ending slowly to avoid a fling.
         var forward = true
         repeat(12) {
             if (Build.VERSION.SDK_INT >= 34) ui.clearCache()
-            if (has(key)) return
+            if (!atEnd && has(key)) return
             val panel = root()?.search { it.isScrollable }
             if (panel == null) {
+                if (atEnd && has(key)) return
                 SystemClock.sleep(160)
                 return@repeat
             }
             val actions = panel.actionList
-            if (AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD !in actions) forward = false
+            if (AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD !in actions) {
+                if (atEnd && has(key)) return
+                forward = false
+            }
             if (AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD !in actions) forward = true
             step("滚动查找 $key · " + if (forward) "向下" else "向上")
             val bounds = Rect().also(panel::getBoundsInScreen)

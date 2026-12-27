@@ -1,0 +1,19 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎分享你用 OnStepGuider 出野的这一晚！标题可以写「第一次拍到 M42」或「山顶等云散的三小时」。
+        这里公开可见。请使用自己拍摄或获准分享的照片，发布前检查照片定位信息和截图里的精确坐标。
+  - type: textarea
+    id: story
+    attributes:
+      label: 照片和出野记录
+      description: 拖入、粘贴或上传现场照和成片，写几句当晚的经历。可以穿插多张照片。
+      placeholder: 今晚拍了什么？架好设备后，最难忘的一刻是什么？
+    validations:
+      required: true
+  - type: input
+    id: equipment
+    attributes:
+      label: 器材与拍摄参数（选填）
+      placeholder: 例如 72ED、D5100、OnStep，单张 60 秒，叠加 40 张

@@ -11,7 +11,7 @@
 
 Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 OTG
 
-[硬件与接线](https://github.com/OnStepGuider/OnStepGuider/wiki/Quick-Start-and-Hardware#需要哪些硬件) · [设备支持](#设备支持) · [用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki) · [常见问题](https://github.com/OnStepGuider/OnStepGuider/wiki/Troubleshooting) · [开发者手册](docs/README.md) · [参与贡献](CONTRIBUTING.md)
+[硬件与接线](https://github.com/OnStepGuider/OnStepGuider/wiki/Quick-Start-and-Hardware#需要哪些硬件) · [设备支持](#设备支持) · [用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki) · [常见问题](https://github.com/OnStepGuider/OnStepGuider/wiki/Troubleshooting) · [出野分享](#出野分享) · [开发者手册](docs/README.md) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
@@ -38,6 +38,12 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 | ![D5100 直读 RAW14，前两点已解算，正转向第三点](docs/assets/preview-polar-d5100.png) | ![星图选中 M42，显示猎户座连线和目标坐标](docs/assets/preview-skychart.png) |
 | **导星助手 · 演示星场测量报告** | **观测仿真 · M45 双镜画面** |
 | ![导星助手根据两分钟漂移采样给出参数建议](docs/assets/preview-guiding-assistant.png) | ![主镜和导星镜同时观测昴星团 M45，下方显示导星误差曲线](docs/assets/preview-simulation.png) |
+
+## 出野分享
+
+**[看看大家拍了什么](https://github.com/OnStepGuider/OnStepGuider/discussions/categories/出野分享)** · **[分享我的出野记录](https://github.com/OnStepGuider/OnStepGuider/discussions/new?category=出野分享)**
+
+一张架好设备的现场照、一幅星云成片，或是等了一夜云才散的故事，都欢迎发到这里。贴上照片，写几句当晚的经历，也可以聊聊器材和曝光参数。
 
 ## 设备支持
 

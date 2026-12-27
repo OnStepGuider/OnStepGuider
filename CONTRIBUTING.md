@@ -41,7 +41,7 @@ macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查
 # 非界面 Android 设备测试
 .\verify.ps1 device --serial emulator-5554
 
-# 首页与全部 13 条 GUI 自动化流程
+# 首页与全部 GUI 自动化流程
 .\verify.ps1 full --serial emulator-5554
 
 # 单独复现某一条 GUI 流程（如 guide、saveSettings、mount）
@@ -116,8 +116,8 @@ macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查
 为了避免 [README.md](README.md) 再次膨胀成杂乱的长文，请按以下约定维护文档：
 
 - **[README.md](README.md)**：只保留项目门面信息（定位、核心亮点、预览图、设备一览、下载与导航入口），**不要将单次 Bug 修复记录或长篇操作教程直接堆入 README**。
-- **`docs/` 目录**：与代码强绑定的技术架构、算法说明、CI 测试和发版文档（如 [ARCHITECTURE.md](docs/ARCHITECTURE.md)、[CI.md](docs/CI.md)、[GUIDING_ASSISTANT.md](docs/GUIDING_ASSISTANT.md)、[APP_UPDATES.md](docs/APP_UPDATES.md)），**随代码 PR 同步更新**。
-- **[GitHub Wiki](https://github.com/OnStepGuider/OnStepGuider/wiki)**（正式开源后上线）：面向普通天文用户的操作手册与设备接入教程。如果 PR 改变了用户可见的操作方式，请在 PR 描述中注明需要同步更新的 Wiki 章节，由维护者统一维护。
+- **[开发者手册](docs/README.md)** 放在主仓库 `docs/` 下。源码入口、架构约束、驱动适配、算法对照、测试和发布说明随代码 PR 更新。
+- **[用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki)** 在独立的 GitHub Wiki 仓库维护，面向观测用户，介绍设备连接、实际操作和排障。若 PR 改变了操作方式，请在描述中注明涉及页面和适用版本。维护者可用 `git clone https://github.com/OnStepGuider/OnStepGuider.wiki.git wiki` 单独检出，核对首页、侧栏和页面链接后在该目录提交和推送。主仓库的推送不会更新 Wiki。
 - **[app/src/main/assets/release-notes.txt](app/src/main/assets/release-notes.txt)**：面向终端用户的当版更新摘要（打包进 APK 并自动同步到 Release 与应用内更新提示），通常在准备打标签发布前整理，详见 [填写本版更新内容](docs/APP_UPDATES.md#填写本版更新内容)。
 
 ---

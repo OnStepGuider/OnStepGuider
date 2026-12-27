@@ -7,6 +7,8 @@
 /build
 /app/build
 /simulator/build/
+# GitHub 用户手册独立检出，避免把 Wiki 的 Git 仓库提交为子模块
+/wiki/
 /simulator/sim-*/
 /sim-*/
 /outputs/observatory/

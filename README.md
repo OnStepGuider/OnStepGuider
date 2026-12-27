@@ -6,7 +6,7 @@
 
 用 Android 手机控制 OnStep / OnStepX 赤道仪和相机，完成极轴对准、离线寻星、多星导星和长曝光拍摄。
 
-**[下载测试版 APK](https://cnb.cool/OnStepGuider/beta/-/releases)** · [本版更新](app/src/main/assets/release-notes.txt) · [设备支持](#设备支持) · [参与开发](CONTRIBUTING.md)
+**[下载测试版 APK](https://cnb.cool/OnStepGuider/beta/-/releases)** · **[用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki)** · **[开发者手册](docs/README.md)** · [本版更新](app/src/main/assets/release-notes.txt) · [设备支持](#设备支持) · [参与开发](CONTRIBUTING.md)
 
 Android 7.0 及以上 · 仅支持 64 位 ARM（`arm64-v8a`）
 
@@ -19,6 +19,8 @@ Android 7.0 及以上 · 仅支持 64 位 ARM（`arm64-v8a`）
 ![导星工作台，左侧显示锁定的星点，右侧显示实时导星误差曲线](docs/assets/preview-guiding.png)
 
 ## 从连接设备到拍摄
+
+[用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki) 提供分步操作说明。第一次使用可从[设备连接](https://github.com/OnStepGuider/OnStepGuider/wiki/Quick-Start-and-Hardware)开始，遇到丢星、断连或拍照回传失败可查[常见问题](https://github.com/OnStepGuider/OnStepGuider/wiki/Troubleshooting)。
 
 1. **连接设备**　跟随「使用引导」连接导星相机和赤道仪。接入天文相机时，选择「作为导星相机」或「作为主相机」。
 2. **对准极轴**　打开「工具中心 → 三点极轴」，用导星相机、单反或微单拍摄三处星场。看不到北极星也能对准。
@@ -71,12 +73,9 @@ Android 7.0 及以上 · 仅支持 64 位 ARM（`arm64-v8a`）
 
 ## 开发与测试
 
-[贡献指南](CONTRIBUTING.md) · [架构与驱动](docs/ARCHITECTURE.md) · [构建与测试](docs/CI.md) · [更新与发布](docs/APP_UPDATES.md) · [CI 状态](https://github.com/OnStepGuider/OnStepGuider/actions/workflows/ci.yml)
+[开发者手册](docs/README.md) 从本地构建开始，按任务列出源码、测试和设备适配流程。导星问题可用[诊断包回放](docs/DEVELOPER_MODE.md)或[双镜观测仿真](simulator/README.md)复现。
 
-- [开发者模式](docs/DEVELOPER_MODE.md)　连点左上角版本号 10 次，从「工具中心 → 开发者工具」记录设备连接和选星过程，按需抓帧、导出和离线回放。
-- [导星助手](docs/GUIDING_ASSISTANT.md) 介绍 PHD2 指标、后台极轴监测和验证方法。
-- [算法对照](docs/ALGORITHM_REVIEW.md) 记录与 PHD2、N.I.N.A. 的实现差异，以及用相同输入复测控制器、暗场与星点的方法。
-- [观测仿真](simulator/README.md) 可在「工具中心」或电脑上运行，模拟光污染和月光对主镜、导星镜成像的影响。
+[贡献指南](CONTRIBUTING.md) · [架构与驱动](docs/ARCHITECTURE.md) · [算法对照](docs/ALGORITHM_REVIEW.md) · [导星助手](docs/GUIDING_ASSISTANT.md) · [构建与测试](docs/CI.md) · [更新与发布](docs/APP_UPDATES.md) · [CI 状态](https://github.com/OnStepGuider/OnStepGuider/actions/workflows/ci.yml)
 
 ## 贡献者与致谢
 

@@ -15,9 +15,9 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 
 </div>
 
-![导星工作台，左侧显示锁定的星点，右侧显示赤经和赤纬误差曲线](docs/assets/preview-guiding.png)
+![无设备演示中，导星工作台锁定主星，右侧显示赤经和赤纬误差曲线](docs/assets/preview-guiding.png)
 
-**没有设备也能试导星。** 在首次引导中点「目录 → 无设备演示」。看到星点后，点「自动选星 → 开始导星」，双轴校准完成后就能看到误差曲线。退出后可从「工具中心 → 使用引导」再次进入。
+**没有设备也能试导星。** 上图来自 App 的离线演示星场。首次引导中点「目录 → 无设备演示」，看到星点后点「自动选星 → 开始导星」，双轴校准完成后就能看到误差曲线。退出后可从「工具中心 → 使用引导」再次进入。
 
 想看月光和光污染的影响？在「工具中心 → [观测仿真](https://github.com/OnStepGuider/OnStepGuider/wiki/Sky-Chart-and-Simulation)」选 M45，改变天空亮度，比较主镜拍到的星数和导星镜的信噪比。
 
@@ -33,9 +33,11 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 
 在导星页再点一次「导星 ▾」，可以打开导星设置、星点侦测、校准数据和导星助手。
 
-| 离线星图 · 搜索与转向 | 导星助手 · 极轴偏差与参数建议 |
+| 三点极轴 · D5100 实拍（开发版） | 离线星图 · 猎户座大星云 M42 |
 | :---: | :---: |
-| ![离线星图和天体搜索](docs/assets/preview-skychart.png) | ![导星助手测量报告](docs/assets/preview-guiding-assistant.png) |
+| ![D5100 直读 RAW14，前两点已解算，正转向第三点](docs/assets/preview-polar-d5100.png) | ![星图选中 M42，显示猎户座连线和目标坐标](docs/assets/preview-skychart.png) |
+| **导星助手 · 演示星场测量报告** | **观测仿真 · M45 双镜画面** |
+| ![导星助手根据两分钟漂移采样给出参数建议](docs/assets/preview-guiding-assistant.png) | ![主镜和导星镜同时观测昴星团 M45，下方显示导星误差曲线](docs/assets/preview-simulation.png) |
 
 ## 设备支持
 

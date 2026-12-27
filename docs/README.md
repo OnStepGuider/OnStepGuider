@@ -66,3 +66,10 @@ macOS / Linux 在仓库根目录执行 `python3 -B tools/ci/verify.py quick`。�
 - 贡献者按[贡献指南](../CONTRIBUTING.md)从自己的分支提交 PR。请写明改动目的、验证结果和未测项目，截图及日志先脱敏。
 - 维护者按[发布流程](APP_UPDATES.md)处理签名、版本号与 GitHub / CNB 分发。推送版本标签会触发发布。文档更新只需推送对应仓库，保留当前版本号。
 - 技术说明和本手册放在主仓库 `docs/`，与代码一起评审。观测操作与故障排查单独在 [GitHub Wiki](https://github.com/OnStepGuider/OnStepGuider/wiki) 维护，详见[文档分工](../CONTRIBUTING.md#文档放在哪里重要)。
+
+## 项目主页（GitHub Pages）
+
+本地直接打开 [index.html](index.html) 即可预览，无需构建。首次发布时，在仓库的 **Settings → Pages** 选择 **Deploy from a branch**，分支设为 `master`，目录选 `/docs`。[GitHub Pages 发布源说明](https://docs.github.com/zh/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
+
+- 更新版本时同步修改 `index.html` 的版本号、Release 链接和相机实测范围。截图与说明在 [site.js](site.js) 中维护，演示星场和仿真画面需保留标注。
+- 首屏使用 [M42 猎户座大星云观测照片](https://www.eso.org/public/images/eso1723a/)（ESO/G. Beccari，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)），通过 CSS 裁切并叠色。照片仅作背景，署名和许可链接保留在图旁。

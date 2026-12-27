@@ -9,17 +9,43 @@
 
 **[下载测试版 APK · 国内 CNB](https://cnb.cool/OnStepGuider/beta/-/releases)** · **[GitHub 下载](https://github.com/OnStepGuider/OnStepGuider/releases)** · [版本记录](https://github.com/OnStepGuider/OnStepGuider/wiki/Changelog)
 
-Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 OTG
+支持大部分符合以下要求的旧安卓设备。<br>
+Android 7.0 及以上 · 64 位 ARM 系统（`arm64-v8a`）· 连接 USB 设备需要 OTG
 
-[硬件与接线](https://github.com/OnStepGuider/OnStepGuider/wiki/Quick-Start-and-Hardware#需要哪些硬件) · [设备支持](#设备支持) · [用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki) · [常见问题](https://github.com/OnStepGuider/OnStepGuider/wiki/Troubleshooting) · [出野分享](#出野分享) · [开发者手册](docs/README.md) · [参与贡献](CONTRIBUTING.md)
+[硬件与接线](https://github.com/OnStepGuider/OnStepGuider/wiki/Quick-Start-and-Hardware#需要哪些硬件) · [设备支持](#设备支持) · [用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki) · [常见问题](https://github.com/OnStepGuider/OnStepGuider/wiki/Troubleshooting) · [出野分享](#出野分享) · [开发者手册](docs/README.md)
+
+[![提交希望兼容的设备，填写设备支持 Issue 表单](docs/assets/request-device.svg)](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml) [![帮助地平线上兼容更多设备，参与设备适配](docs/assets/contribute.svg)](CONTRIBUTING.md#设备适配)
+
+**[提交实测](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml)&ensp;[报告故障](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml)&ensp;[完善文档](CONTRIBUTING.md#文档放在哪里重要)&ensp;[贡献代码](CONTRIBUTING.md#通过-fork-提交-pr)**
 
 </div>
 
-![无设备演示中，导星工作台锁定主星，右侧显示赤经和赤纬误差曲线](docs/assets/preview-guiding.png)
+[![双相机接线图：安卓手机通过 USB OTG 连接扩展坞，导星相机和主相机各接一个 USB 数据口，手机通过蓝牙或 Wi-Fi 直连赤道仪](docs/assets/hardware-wiring.png)](docs/assets/hardware-wiring.svg)
 
-**没有设备也能试导星。** 上图来自 App 的离线演示星场。首次引导中点「目录 → 无设备演示」，看到星点后点「自动选星 → 开始导星」，双轴校准完成后就能看到误差曲线。退出后可从「工具中心 → 使用引导」再次进入。
+## 星友实测
 
-想看月光和光污染的影响？在「工具中心 → [观测仿真](https://github.com/OnStepGuider/OnStepGuider/wiki/Sky-Chart-and-Simulation)」选 M45，改变天空亮度，比较主镜拍到的星数和导星镜的信噪比。
+| 导星相机 | 主相机 | 实测功能 |
+| --- | --- | --- |
+| 1200KPF | 尼康 D5100 单反 | 三点极轴对准、单反遥控拍摄、导星 |
+
+感谢群友 **0426** 的实机测试和现场返图！点击图片可查看原图。
+
+<table>
+  <tr>
+    <th width="73%">三点极轴微调</th>
+    <th width="27%">导星校准</th>
+  </tr>
+  <tr>
+    <td>
+      <a href="docs/assets/preview-polar-d5100-adjustment.png"><img src="docs/assets/preview-polar-d5100-adjustment.png" alt="D5100 直读 RAW14 星场，完成三点采样后的微调结果"></a>
+      <p><strong>左图 · 尼康 D5100</strong><br>拍完三处星场后，这次测得的极轴误差为 6.4′。App 提示抬高 34″、向西调 6′21″。</p>
+      <p><strong>右图 · 图谱 1200KPF</strong><br>曝光 1 秒，增益 100，检出 10 颗星。北向校准时丢星，截图中 App 正在等待重新锁定。</p>
+    </td>
+    <td><a href="docs/assets/preview-guiding-1200kpf.png"><img src="docs/assets/preview-guiding-1200kpf.png" alt="图谱 GPCMOS01200KPF 拍到的星场和导星校准状态"></a></td>
+  </tr>
+</table>
+
+更多设备还在测试中。哪怕只试了一台相机，也欢迎[提交实测结果](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml)，或在 [Discussions](https://github.com/OnStepGuider/OnStepGuider/discussions) 里聊聊。写上 App 版本、设备型号、怎么接的、哪一步跑通了，就能帮到用同款设备的星友。
 
 ## 从连接设备到拍摄
 
@@ -33,17 +59,29 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 
 在导星页再点一次「导星 ▾」，可以打开导星设置、星点侦测、校准数据和导星助手。
 
-| 三点极轴 · D5100 实拍 | 离线星图 · 猎户座大星云 M42 |
+<details>
+<summary>查看赤道仪连接和离线星图界面</summary>
+
+| 赤道仪 · 蓝牙 SPP 连接 | 离线星图 · 猎户座大星云 M42 |
 | :---: | :---: |
-| ![D5100 直读 RAW14，前两点已解算，正转向第三点](docs/assets/preview-polar-d5100.png) | ![星图选中 M42，显示猎户座连线和目标坐标](docs/assets/preview-skychart.png) |
-| **导星助手 · 演示星场测量报告** | **观测仿真 · M45 双镜画面** |
-| ![导星助手根据两分钟漂移采样给出参数建议](docs/assets/preview-guiding-assistant.png) | ![主镜和导星镜同时观测昴星团 M45，下方显示导星误差曲线](docs/assets/preview-simulation.png) |
+| ![赤道仪通过蓝牙 SPP 连接，右侧显示赤经、赤纬、高度和方位](docs/assets/preview-mount-bluetooth.png) | ![星图中选中 M42，显示猎户座连线和目标坐标](docs/assets/preview-skychart.png) |
+
+</details>
+
+<details>
+<summary>星图 GOTO 提示「无法确认赤道仪已停稳」怎么办？</summary>
+
+App 查询赤道仪的转动状态时没有收到应答，已请求停止转向。**请先确认架台实际停稳**，再检查手机与赤道仪的连接。关闭星图后，架台仍可能继续转动。
+
+![星图转向天囷增十五时，App 提示转动状态查询无应答，已请求停止](docs/assets/preview-goto-unconfirmed.png)
+
+</details>
 
 ## 出野分享
 
 **[看看大家拍了什么](https://github.com/OnStepGuider/OnStepGuider/discussions/categories/出野分享)** · **[分享我的出野记录](https://github.com/OnStepGuider/OnStepGuider/discussions/new?category=出野分享)**
 
-一张架好设备的现场照、一幅星云成片，或是等了一夜云才散的故事，都欢迎发到这里。贴上照片，写几句当晚的经历，也可以聊聊器材和曝光参数。
+出野时，给架好的设备也拍一张吧。手机怎么接扩展坞、两台相机怎么供电，往往一张现场照就能说清楚。也欢迎晒单张原片或叠加成片，写上拍摄目标、器材组合和曝光参数。
 
 ## 设备支持
 
@@ -51,14 +89,18 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 - **赤道仪**　可通过 Wi-Fi、经典蓝牙 SPP 或 BLE 连接手机。若用 USB 串口，再留一个数据口和一根数据线。
 - **单相机**　赤道仪用无线连接、相机供电充足时，手机可通过 OTG 直连相机，省去扩展坞。
 
-| 相机 | 导星 | 主相机拍摄 |
-| --- | --- | --- |
-| ZWO ASI、Player One、ToupTek 图谱及部分贴牌机型 | 支持 | FITS 单拍、连拍 |
-| QHY5-II、QHY5L-II（实验性） | 8 位采集 | 8 位采集，保存 FITS |
-| UVC 免驱相机 | 支持多帧降噪 | JPEG 照片、无声 MP4 录像 |
-| Android 系统相机（Camera2） | 支持 | — |
-| 尼康单反 | — | USB PTP，部分机型支持自动 B 门，D5100 支持 RAW14 |
-| 索尼 Alpha 微单（实验性） | — | USB PC Remote |
+| 相机 | 导星 | 主相机拍摄 | 实机测试 |
+| --- | --- | --- | --- |
+| ZWO ASI | 支持 | FITS 单拍、连拍 | 待实测 |
+| Player One | 支持 | FITS 单拍、连拍 | 待实测 |
+| ToupTek 图谱及部分贴牌机型 | 支持 | FITS 单拍、连拍 | **1200KPF** 导星已实测，主相机拍摄待实测 |
+| QHY5-II、QHY5L-II（实验性） | 8 位采集 | 8 位采集，保存 FITS | 待实测 |
+| UVC 免驱相机 | 支持多帧降噪 | JPEG 照片、无声 MP4 录像 | 待实测 |
+| Android 系统相机（Camera2） | 支持 | — | 待实测 |
+| 尼康单反 | — | USB PTP，部分机型支持自动 B 门，D5100 支持 RAW14 | **D5100** 已实测三点极轴对准、遥控拍摄 |
+| 索尼 Alpha 微单（实验性） | — | USB PC Remote | 待实测 |
+
+实测结果仅适用于表中注明的机型和功能。其余机型和功能均待实测，项目暂未收录相应的实机记录。
 
 **同一台相机一次只能承担一种用途。** 接入天文相机或支持双用途的 UVC 相机时，选「作为导星相机」或「作为主相机」。切换前请先停止当前任务，再点「工具中心 → 相机来源 → 高级 → 选择用途」。
 
@@ -103,24 +145,56 @@ Android 7.0 及以上 · 64 位 ARM（`arm64-v8a`）· 连接 USB 设备需要 O
 - **复现导星问题**　[诊断包回放](docs/DEVELOPER_MODE.md) · [双镜观测仿真](simulator/README.md) · [PHD2 选星对照](docs/STAR_COMPARISON.md) · [导星助手](docs/GUIDING_ASSISTANT.md) · [算法对照](docs/ALGORITHM_REVIEW.md)
 - **构建与发布**　[测试指南](docs/CI.md) · [CI 状态](https://github.com/OnStepGuider/OnStepGuider/actions/workflows/ci.yml) · [应用更新](docs/APP_UPDATES.md) · [本版更新说明](app/src/main/assets/release-notes.txt)
 
-## 贡献者与致谢
+## 核心开发者与贡献者
 
-| 贡献者 | 主要工作 |
+<table>
+  <tr>
+    <td width="84" align="center"><img src="app/src/main/res/drawable-nodpi/contributor_paomian.webp" width="56" alt=""></td>
+    <td><strong><a href="https://space.bilibili.com/277748832">泡面不放辣就好了</a> · 项目发起人</strong><br>负责早期维护，搭建工程框架，编写导星算法、赤道仪协议和星图底层代码。</td>
+  </tr>
+  <tr>
+    <td width="84" align="center"><img src="app/src/main/res/drawable-nodpi/contributor_tifisht.png" width="56" alt=""></td>
+    <td><strong><a href="https://github.com/tifisht">tifisht</a> · 项目维护者</strong><br>长期维护项目，修复 GitHub Issues 中反馈的问题。重新设计用户界面与交互，负责算法迁移测试与兼容性修复，以及单反 USB PTP 控制、自动 B 门、多设备协同等硬件适配。</td>
+  </tr>
+</table>
+
+**实测与反馈**　感谢 **0426** 用 1200KPF 和尼康 D5100 反复实测，提供现场截图、日志和录屏。也感谢 **DIY 谐波赤道仪交流群** 的星友分享设备组合、观测记录和改进建议。[查看代码贡献记录](https://github.com/OnStepGuider/OnStepGuider/graphs/contributors)
+
+## 开源项目致谢
+
+| 用途 | 项目与贡献 |
 | --- | --- |
-| [泡面不放辣就好了](https://space.bilibili.com/277748832) | 发起项目并负责早期维护，搭建工程框架，编写导星算法、赤道仪协议和星图底层代码 |
-| [tifisht](https://github.com/tifisht) | 项目维护、问题修复、界面交互和硬件适配，包括单反 USB PTP、自动 B 门和多设备支持 |
+| 赤道仪控制 | 适配 [OnStep](https://github.com/hjd1964/OnStep) 和 [OnStepX](https://github.com/hjd1964/OnStepX) 的控制协议 |
+| 导星 | 从 [PHD2](https://github.com/OpenPHDGuiding/phd2) 移植自动选星和导星助手的部分算法 |
+| 离线星图与解算 | [Stellarium Web Engine](https://github.com/Stellarium/stellarium-web-engine) 渲染星图，[ASTAP](https://github.com/han-k59/astap) 解算星场 |
+| 三点极轴对准 | 部分代码移植自 [IndigoObservatory](https://github.com/Indigo2233/IndigoObservatory)，算法参考 [N.I.N.A. TPPA](https://github.com/isbeorn/nina.plugin.polaralignment) |
+| USB 设备 | [AndroidUSBCamera](https://github.com/jiangdongguo/AndroidUSBCamera) 提供 UVC 采集，[usb-serial-for-android](https://github.com/mik3y/usb-serial-for-android) 提供串口通信 |
+| QHY5L-II | 传感器时序数据来自 [Open Astro Project](https://github.com/openastroproject/openastro) |
 
-感谢 **DIY谐波赤道仪的交流群群友** 带着不同的设备实测，分享观测记录、日志和改进建议。
+## 开源协议
+
+地平线上（OnStepGuider）的原创源代码采用 [GNU Affero 通用公共许可证](LICENSE)（`AGPL-3.0-only`，仅第 3 版）。
+
+第三方代码、相机 SDK、固件和图片仍适用各自的许可。当前 APK 包含[仅限非商业用途的 FReLIT 驱动](app/src/main/assets/licenses/THIRD_PARTY_FRELIT.txt)，用于尼康 D5100 的 RAW14 直读。重新分发 APK 前，请核对所含组件的授权条件。
 
 <details>
 <summary>第三方项目与许可声明</summary>
 
-- [OnStep / OnStepX](https://github.com/hjd1964/OnStepX) 提供赤道仪控制协议。
+- 双相机接线图中的[尼康 D5100 照片](https://commons.wikimedia.org/wiki/File:Nikon_D5100_18-55mm_front.jpg)由 Nikon 提供，采用 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) 许可。
 - 自动选星和导星助手参考 [PHD2](https://github.com/OpenPHDGuiding/phd2)，见[自动选星声明](app/src/main/assets/licenses/THIRD_PARTY_PHD2_AUTOFIND.txt)、[导星助手声明](app/src/main/assets/licenses/THIRD_PARTY_PHD2_GA.txt)及[第三方许可目录](app/src/main/assets/licenses/)。
 - 离线星图使用 [Stellarium Web Engine](https://github.com/Stellarium/stellarium-web-engine)，见 [AGPL-3.0 声明](app/src/main/assets/stellarium/THIRD_PARTY_STELLARIUM_WEB_ENGINE.txt) 和 [重建说明](tools/stellarium/README.md)。
 - 离线解算使用 [ASTAP](https://github.com/han-k59/astap)，见 [MPL-2.0](app/src/main/assets/licenses/ASTAP-MPL-2.0.txt)。
-- 三点极轴流程与星库镜像参考 [N.I.N.A. TPPA](https://github.com/isbeorn/nina.plugin.polaralignment) 和 [IndigoObservatory](https://github.com/Indigo2233/IndigoObservatory)。
+- 三点极轴对准的部分代码移植自 [IndigoObservatory](https://github.com/Indigo2233/IndigoObservatory#许可证)（`AGPL-3.0-only`），算法参考 [N.I.N.A. TPPA](https://github.com/isbeorn/nina.plugin.polaralignment)。星库镜像信息也来自 IndigoObservatory。
 - 尼康 D5100 原生 14 位驱动来自 [FReLIT-D5100-Main](https://github.com/Cubeastron/FReLIT-D5100-Main) 和 [FReLIT-CMOS](https://github.com/Narrowcat/FReLIT-CMOS)，依照 [PolyForm Noncommercial 1.0.0](app/src/main/assets/licenses/THIRD_PARTY_FRELIT.txt) **仅限非商业用途**。
 - QHY5-II 时序与临时固件来自 [Open Astro Project](https://github.com/openastroproject/openastro) 和 QHYCCD SDK，见 [来源说明](app/src/main/assets/qhy/NOTICE.txt)。
 
 </details>
+
+## GitHub Star 趋势
+
+<a href="https://www.star-history.com/?repos=OnStepGuider/OnStepGuider&amp;type=date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=OnStepGuider/OnStepGuider&amp;type=date&amp;theme=dark&amp;legend=top-left" />
+    <img alt="OnStepGuider 的 GitHub Star 数量随时间的变化" src="https://api.star-history.com/chart?repos=OnStepGuider/OnStepGuider&amp;type=date&amp;legend=top-left" />
+  </picture>
+</a>

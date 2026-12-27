@@ -1,6 +1,13 @@
 # 参与开发与贡献指南
 
-感谢你对「地平线上（OnStepGuider）」感兴趣！本文帮助新开发者快速配好本地环境、了解项目必须遵守的硬件与架构红线，并顺利提交第一个 Pull Request。
+不写代码也能帮上忙。比如你手里的老相机接上手机后能出图，告诉大家型号和接法，下一位星友就少走一段弯路。
+
+- **试过设备**　[提交实测结果](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml)，第一项选「分享兼容性实测结果」。写清 App 版本、型号、接法和试过的功能。没试过的部分写「未测」就行。
+- **遇到故障**　[报告断联、丢星或拍摄异常](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml)，写下出问题前的操作。发图前请遮住观测位置、设备序列号等隐私信息。
+- **想补文档**　[查看文档分工](#文档放在哪里重要)。可以从补一段接线步骤、纠正一个过时的菜单名称开始。
+- **想写代码**　从[搭建开发环境](#一环境准备)开始，或直接看[设备适配](#设备适配)和[提交 PR 的步骤](#通过-fork-提交-pr)。
+
+提交原创代码前，请确认你有权按 [AGPL-3.0-only](LICENSE)（仅第 3 版）授权。引入第三方代码、SDK 或固件时，请在 PR 中注明来源和许可，保留原有版权声明，并核对能否随项目一起分发。
 
 ---
 
@@ -90,11 +97,14 @@ macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查
 
 ### 设备适配
 
+**帮地平线上兼容更多设备，测一台也行。** 先在[已有的设备需求](https://github.com/OnStepGuider/OnStepGuider/issues?q=is%3Aissue%20%22%E8%AE%BE%E5%A4%87%E6%94%AF%E6%8C%81%22%20in%3Atitle)里找找你的型号。有同款就直接回复，附上 App 版本、设备型号、接法和测试结果。
+
 | 你要做的事 | 入口 | 最有用的信息 |
 | --- | --- | --- |
-| 申请新型号、补充功能或分享可用组合 | [设备支持 Issue](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml) | 完整型号、用途、希望同时完成的操作。没有实机也可以提需求 |
+| 我有设备，愿意帮忙测试 | [分享实测结果](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml) | 第一项选「分享兼容性实测结果」，写清可用、不可用和未测的功能 |
+| 我能写驱动或补识别规则 | [USB 相机适配示例](docs/README.md#示例--适配一台-usb-天文相机) · [设备适配 PR 模板](.github/PULL_REQUEST_TEMPLATE/device_support.md) | 支持范围、接入方式、实机和模拟验证的结果、已知限制 |
+| 我希望支持新型号或新功能 | [提交设备需求](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml) | 完整型号、用途、想完成的操作。没有实机也可以提需求 |
 | 报告已有设备的断联、丢星或拍摄异常 | [设备故障 Issue](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml) | 每台设备怎样接、哪一步开始异常、其他设备还能否工作 |
-| 提交驱动、识别规则或联动改动 | [设备支持 PR 模板](.github/PULL_REQUEST_TEMPLATE/device_support.md) | 实机与模拟验证的范围、未测组合和已知限制 |
 
 例如，两台同型号相机接在同一个供电 Hub 上，A 导星、B 拍摄，赤道仪走蓝牙。请分别记录单机出图、双机同时工作、B 回传照片时 A 的导星状态，以及安全停止 B 后 A 是否继续工作。没有测过的项目写「未测」即可。日志、照片和截图公开前请遮盖坐标、设备序列号、账号、网络地址和凭据。
 
@@ -113,7 +123,8 @@ macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查
 4. 使用 [PR 模板](.github/pull_request_template.md) 记录验证范围。其他作者提交的 PR 由 `@tifisht` 审核当前提交。推送新提交后需要重新审批。所有者自己的 PR 无法自批，需要按上面的人工流程复核。
 
 ### 文档放在哪里（重要）
-为了避免 [README.md](README.md) 再次膨胀成杂乱的长文，请按以下约定维护文档：
+
+手册里的菜单和 App 对不上，或是接线步骤没写清楚？欢迎在 [Discussions](https://github.com/OnStepGuider/OnStepGuider/discussions) 贴出页面链接，告诉我们你卡在哪一步、建议怎么改。想自己动笔的星友，可以按内容选位置。
 
 - **[README.md](README.md)**：只保留项目门面信息（定位、核心亮点、预览图、设备一览、下载与导航入口），**不要将单次 Bug 修复记录或长篇操作教程直接堆入 README**。
 - **[开发者手册](docs/README.md)** 放在主仓库 `docs/` 下。源码入口、架构约束、驱动适配、算法对照、测试和发布说明随代码 PR 更新。

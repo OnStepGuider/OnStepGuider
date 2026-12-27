@@ -88,11 +88,21 @@ macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查
 
 ## 五、PR 提交与文档分工
 
-### 当前的私有协作边界
+### 设备适配
 
-组织默认仓库权限为 `None`。普通贡献者按需单独授予本仓库的 `Read` 权限，可克隆代码、下载 Actions 构建产物、提交 Issue 和参与讨论。私有 Fork 当前关闭。只读成员可以在本地分支开发，用 `git format-patch origin/master..HEAD` 导出补丁，通过约定的私下渠道发给维护者审核。只有受信任且能管理发布凭据的维护者才应获得写权限。
+| 你要做的事 | 入口 | 最有用的信息 |
+| --- | --- | --- |
+| 申请新型号、补充功能或分享可用组合 | [设备支持 Issue](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml) | 完整型号、用途、希望同时完成的操作。没有实机也可以提需求 |
+| 报告已有设备的断联、丢星或拍摄异常 | [设备故障 Issue](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml) | 每台设备怎样接、哪一步开始异常、其他设备还能否工作 |
+| 提交驱动、识别规则或联动改动 | [设备支持 PR 模板](.github/PULL_REQUEST_TEMPLATE/device_support.md) | 实机与模拟验证的范围、未测组合和已知限制 |
 
-已有本地副本可运行 `git remote set-url origin https://github.com/OnStepGuider/OnStepGuider.git` 更新 HTTPS 地址。报告设备问题请使用[设备故障表单](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml)，提交前遮盖密钥、站点坐标及日志中的个人信息。
+例如，两台同型号相机接在同一个供电 Hub 上，A 导星、B 拍摄，赤道仪走蓝牙。请分别记录单机出图、双机同时工作、B 回传照片时 A 的导星状态，以及安全停止 B 后 A 是否继续工作。没有测过的项目写「未测」即可。日志、照片和截图公开前请遮盖坐标、设备序列号、账号、网络地址和凭据。
+
+### 通过 Fork 提交 PR
+
+仓库已公开。没有写权限也可以 [Fork 仓库](https://github.com/OnStepGuider/OnStepGuider/fork)，将开发分支推到自己的 Fork，再向 `OnStepGuider/OnStepGuider` 的 `master` 提交 PR。
+
+普通 PR 默认加载[通用模板](.github/pull_request_template.md)。设备适配 PR 可以复制[专用模板](.github/PULL_REQUEST_TEMPLATE/device_support.md)，也可以在选好来源分支的比较页地址末尾加上 `?quick_pull=1&template=device_support.md`。如果地址已有 `?`，追加 `&template=device_support.md` 即可。请在填写正文前选择模板，避免丢失草稿。
 
 维护者打开外部补丁前先审阅工作流、构建脚本、依赖、原生库与发布脚本的变化。在不含发布密钥的隔离环境验证后再导入。由维护者代开的 PR 请记录原作者与实际审阅人。当前没有 GitHub 原生强制合并检查，合并前需人工确认最新 PR 提交、审核结果和 **Android verification**。详见[签名与权限边界](docs/APP_UPDATES.md#发布触发与签名密钥)。
 

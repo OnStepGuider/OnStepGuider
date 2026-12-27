@@ -1,0 +1,84 @@
+name: 设备支持申请与兼容性实测
+description: 申请适配新型号、补全设备功能，或分享多设备同时工作的实测结果
+title: "[设备支持] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        标题请写上**品牌、型号和用途**，例如「[设备支持] 两台同型号 ASI120MM Mini 分别导星和拍摄」。
+        先搜索已有 Issue，同一型号可以直接补充实测结果。已经支持的设备出现丢星、断联或闪退，请用[设备故障表单](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml)。
+        这是公开页面。请隐去序列号、账号、网络地址和观测位置。没有设备也可以提需求。
+  - type: dropdown
+    id: request
+    attributes:
+      label: 这次想做什么？
+      options:
+        - 适配新品牌或新型号
+        - 为已有设备补充功能
+        - 支持新的多设备组合或用途切换
+        - 分享兼容性实测结果
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: 品牌与完整型号
+      description: 有多个硬件版本或贴牌型号时，请写明具体版本。组合使用可填多个型号。
+      placeholder: 例如 ZWO ASI120MM Mini × 2、OnStepX 赤道仪
+    validations:
+      required: true
+  - type: dropdown
+    id: roles
+    attributes:
+      label: 设备用途（可多选）
+      description: 同一款相机希望兼顾导星和拍摄时，两项都选。
+      multiple: true
+      options:
+        - 导星相机
+        - 主相机（天文相机、单反或微单等）
+        - 赤道仪或控制器
+        - 电动调焦器
+        - 滤镜轮
+        - 其他设备或配件
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: 想完成什么操作？目前能做到哪一步？
+      description: 未实测可只写希望实现的操作。已实测请分开写可用、不可用和未测试的功能。
+      placeholder: |
+        希望 A 持续导星，B 同时连拍，赤道仪继续接收修正。
+        A、B 单独使用都能出图。同时连接后能看到两台，但无法指定哪一台拍摄。
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: 设备组合与接法
+      description: 每台设备写一行，注明用途、连接方式（USB、蓝牙、Wi-Fi 等）、供电和连接顺序。同型号可用 A、B 区分。单机只写一行即可。
+      placeholder: |
+        手机 → 独立供电的 USB 3.0 OTG Hub
+        A 导星 → Hub 口 1，先连接
+        B 拍摄 → Hub 口 2，后连接
+        赤道仪 → 手机蓝牙，导星期间保持连接
+  - type: textarea
+    id: environment
+    attributes:
+      label: 实测环境与对比结果
+      description: 请写 App 版本、手机型号、Android 版本、固件和关键参数。有条件时补充交换接入顺序、切换用途或安全重连后的表现。
+      placeholder: 例如单机各运行 10 分钟，双机同时运行 30 分钟。结束拍摄后断开 B，A 仍在导星。
+  - type: textarea
+    id: references
+    attributes:
+      label: 识别信息与公开资料
+      description: 可提供 USB VID/PID、协议、已有驱动名称、厂商 SDK 或说明书链接。无需上传私有 SDK、固件或完整 USB 日志。
+      placeholder: 例如 UVC（MJPG / YUY2）、USB PTP、OnStep 串口、BLE 或 Wi-Fi
+  - type: dropdown
+    id: testing
+    attributes:
+      label: 能否协助实机验证？
+      options:
+        - 有设备，可以试用测试版并在此反馈
+        - 可以提供脱敏日志或设备资料
+        - 暂时无法测试

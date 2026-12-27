@@ -5,7 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        每个问题单独提交。未使用的设备请填“未使用”，参数不详可填“未知”。
+        每个问题单独提交。需要适配新设备或分享可用组合时，请用[设备支持表单](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml)。
+        与本次问题无关的设备参数可以跳过，不确定的参数可填“未知”。
         请先遮盖经纬度、设备序列号、账号、网络地址和令牌。涉及限位或碰撞风险时，请先停机，不要为录屏重复危险动作。
   - type: input
     id: version
@@ -25,8 +26,12 @@ body:
   - type: textarea
     id: cameras
     attributes:
-      label: 导星及主相机的品牌、型号与固件
-      placeholder: 请区分导星相机和主相机，并注明使用的驱动或模式。
+      label: 涉及的设备、用途和接法
+      description: 每台设备写一行，标明品牌、型号、固件、驱动和接入顺序。同型号用 A、B 区分，使用 Hub 时请写明供电方式。
+      placeholder: |
+        A 导星相机 → USB 2.0 → 独立供电 Hub
+        B 主相机 → USB PTP → 同一个 Hub
+        赤道仪 → 蓝牙
     validations:
       required: true
   - type: dropdown
@@ -49,16 +54,12 @@ body:
   - type: input
     id: mount
     attributes:
-      label: 赤道仪型号、控制器及固件版本
-    validations:
-      required: true
+      label: 赤道仪型号、控制器及固件版本（如涉及）
   - type: textarea
     id: capture
     attributes:
       label: 曝光、增益、位深、分辨率及格式
       placeholder: 例如导星 1 s，增益 150，12 bit，1280×960。UVC 请写 MJPG 或 YUY2 和取帧间隔。
-    validations:
-      required: true
   - type: dropdown
     id: dark
     attributes:
@@ -68,8 +69,12 @@ body:
         - 已启用但未匹配或不确定
         - 未使用
         - 不适用
-    validations:
-      required: true
+  - type: textarea
+    id: coexistence
+    attributes:
+      label: 单机与多设备同时工作时有何不同？
+      description: 多设备问题请写明哪台先异常，其他设备是否还能工作。只填写已观察到的结果，不必在拍摄中拔线复现。
+      placeholder: 单独导星正常。主相机开始回传照片时导星停帧约 5 秒，赤道仪仍可控制。
   - type: textarea
     id: reproduce
     attributes:
@@ -86,4 +91,4 @@ body:
     id: evidence
     attributes:
       label: 已脱敏的日志、截图或录屏
-      description: 可拖入附件，标明出现异常的时间点。丢星或亮度变化时可补充天气、SNR、HFD 和导星曲线。
+      description: 可按[现场记录说明](https://github.com/OnStepGuider/OnStepGuider/blob/master/docs/DEVELOPER_MODE.md)导出日志，标明异常时间点。丢星或亮度变化时可补充天气、SNR、HFD 和导星曲线。

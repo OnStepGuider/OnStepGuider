@@ -33,6 +33,8 @@ Android 7.0 及以上 · 仅支持 64 位 ARM（`arm64-v8a`）
 
 ## 设备支持
 
+[申请适配或分享实测结果](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml) · [报告设备故障](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml) · [提交设备适配 PR](CONTRIBUTING.md#设备适配)
+
 | 设备 | 支持范围 | 用途 |
 | --- | --- | --- |
 | 赤道仪 | OnStep / OnStepX | 通过 Wi-Fi、USB 串口、经典蓝牙 SPP 或 BLE 连接 |
@@ -65,7 +67,7 @@ Android 7.0 及以上 · 仅支持 64 位 ARM（`arm64-v8a`）
 ## 更新与反馈
 
 - **检查更新**　点首页版本号或打开「工具中心 → 应用更新」，选择测试版或正式版。手动下载可前往 [CNB 测试版](https://cnb.cool/OnStepGuider/beta/-/releases)、[CNB 正式版](https://cnb.cool/OnStepGuider/releases/-/releases) 或 [GitHub Releases](https://github.com/OnStepGuider/OnStepGuider/releases)。
-- **[反馈设备问题](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml)**　请附上应用版本、手机与设备型号、连接方式和复现步骤。分享日志或录屏前，请隐去观测地点等个人信息。
+- **[问题反馈](https://github.com/OnStepGuider/OnStepGuider/issues)**　多设备问题请写清每台设备的用途、连接顺序和供电方式，说明单独使用和同时工作时有什么不同。分享日志或录屏前，请隐去观测地点、设备序列号等个人信息。
 
 ## 开发与测试
 

@@ -725,6 +725,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .tourTarget("mount.location")
                 .clip(RoundedCornerShape(14.dp))
                 .clickable { oneKeyCalibrate() },
             shape = RoundedCornerShape(14.dp),
@@ -782,7 +783,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         val c = Beichen.colors
         val transports = listOf("Wi-Fi", "蓝牙", "USB")
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.tourTarget("mount.transport"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1063,7 +1064,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                         text = if (connected) "断开" else "连接",
                         onClick = { onHeroPowerClick() },
                         variant = if (connected) BeichenButtonVariant.Danger else BeichenButtonVariant.Primary,
-                        modifier = Modifier.height(34.dp),
+                        modifier = Modifier.height(34.dp).tourTarget("mount.connect"),
                     )
                 }
 
@@ -1081,7 +1082,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
 
                 // 地平坐标系：Alt + Az 两个输入，共用一个「GOTO」
                 Surface(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)),
+                    modifier = Modifier.fillMaxWidth().tourTarget("mount.goto").clip(RoundedCornerShape(12.dp)),
                     shape = RoundedCornerShape(12.dp),
                     color = c.surfaceInput,
                 ) {
@@ -1190,6 +1191,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 IconChipButton(
                     icon = Icons.Rounded.ReceiptLong,
                     contentDescription = "指令日志",
+                    modifier = Modifier.tourTarget("mount.log"),
                     active = logSheetOpen,
                     size = 34.dp,
                     onClick = { logSheetOpen = true },
@@ -1203,6 +1205,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 IconChipButton(
                     icon = Icons.Rounded.Settings,
                     contentDescription = "赤道仪高级设置（站点/限位/停放与零位/调焦与旋转）",
+                    modifier = Modifier.tourTarget("mount.settings"),
                     active = settingsSheetOpen,
                     size = 34.dp,
                     onClick = { settingsSheetOpen = true },
@@ -1210,7 +1213,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.tourTarget("mount.coordinates"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     WatermarkStatusCard(
                         title = "赤经 RA",
                         value = if (connected && raText != "—") raText else "N/A",
@@ -1248,7 +1251,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                         onClick = { refreshAllManually() },
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.tourTarget("mount.speedHome"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     // GOTO 速度：点击展开直接的速度调节面板，不再跳转高级设置
                     WatermarkStatusCard(
                         title = "GOTO 速度",

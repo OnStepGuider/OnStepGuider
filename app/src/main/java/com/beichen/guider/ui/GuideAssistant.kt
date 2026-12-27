@@ -79,7 +79,8 @@ internal fun GuideAssistantBody(status: GuideIntro, ui: AssistantUiState, cb: Ma
     var backlash by remember(allowBacklash, ui.profile) { mutableStateOf(false) }
     var index by remember(ui.history) { mutableIntStateOf(0) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        BeichenSegmentedControl(listOf("极轴监测", "主动测量", "测量报告"), ui.tab, { ui.tab = it }, height = 42.dp)
+        BeichenSegmentedControl(listOf("极轴监测", "主动测量", "测量报告"), ui.tab, { ui.tab = it }, height = 42.dp,
+            selectedModifier = Modifier.tourTarget(listOf("assistant.monitor", "assistant.measure", "assistant.report")[ui.tab]))
         key(ui.tab, index, active) {
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {

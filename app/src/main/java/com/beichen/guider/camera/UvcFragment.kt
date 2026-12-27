@@ -9,10 +9,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
-import android.view.Gravity
 import android.view.LayoutInflater
-import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -25,6 +22,31 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+/** 绑定一次物理接入。无序列号的相机仅重开 USB 句柄时沿用暗场，拔出后即使地址复用也须更换。 */
+internal class UvcAttachment {
+    private var deviceId: Int? = null
+    var key = ""
+        private set
+    var darkSource = ""
+        private set
+
+    fun connect(id: Int, vendor: Int, product: Int, serial: String?) {
+        val next = "$id:$vendor:$product"
+        val source = DarkSource.usb(vendor, product, "uvc", serial)
+        if (key == next && DarkSource.temporary(source) && DarkSource.temporary(darkSource)) return
+        deviceId = id
+        key = next
+        darkSource = source
+    }
+
+    fun forget(id: Int? = null) {
+        if (id != null && deviceId != id) return
+        deviceId = null
+        key = ""
+        darkSource = ""
+    }
+}
+
 /**
  * UVC 免驱相机页 —— 直接用 libuvc（com.serenegiant.usb.USBMonitor + UVCCamera）。
  *
@@ -36,17 +58,33 @@ import java.util.concurrent.TimeUnit
  *     再叠加上界面自动重下发、定时 retryPreview(force)、重建 Fragment，
  *     多路 close/open 交错 → native 层崩溃（Java catch 不住）。
  *
- * 硬件操作只在 uvc-engine 上串行执行。切换时保留 USB 授权和 SurfaceView，
+ * 硬件操作只在 uvc-engine 上串行执行。切换时保留 USB 授权，
  * 但不同分辨率不能复用同一个 native 预览帧池。确认收到完整帧后再保存设置。
  *
  * 画面数据仍然走 libuvc 原始帧回调（PIXEL_FORMAT_YUV420SP，NV21 排列，Y 平面在前），
- * 交给 FrameHub 做预览与导星；预览 SurfaceView 只是给 libuvc 一个显示目标。
+ * 交给 FrameHub 做预览与导星。libuvc 需要的显示目标由流自己持有，不受切页、锁屏影响。
  */
 class UvcFragment : Fragment() {
 
     companion object {
         @Volatile
         var onCameraStateChanged: ((Boolean, String?) -> Unit)? = null
+
+        /** 两个回调都在 uvc-engine 上串行执行。仅已出帧的流确实停止时通知一次。 */
+        @Volatile
+        var onStreamInterrupted: (() -> Unit)? = null
+
+        /** 新流通过验证后、任何帧交给 FrameHub 前，先让导星引擎校验相机身份和尺寸。 */
+        @Volatile
+        var onStreamReady: ((deviceKey: String, width: Int, height: Int) -> Unit)? = null
+
+        /** 仅换流前取旧帧。即使没有可用帧也传 null，取消上次尚未完成的测量。 */
+        @Volatile
+        internal var onBeforeModeChange: ((FrameHub.Frame?, String) -> Unit)? = null
+
+        /** 物理相机、含传输格式的帧来源及协商尺寸。包括回退，每个新流只在发布前通知一次。 */
+        @Volatile
+        internal var onSamplingModeReady: ((String, String, Int, Int) -> Unit)? = null
 
         /** 新预览通过出帧验证、设置落盘后通知界面。 */
         @Volatile
@@ -61,25 +99,22 @@ class UvcFragment : Fragment() {
     private var workerThread: HandlerThread? = null
     @Volatile private var worker: Handler? = null
     @Volatile private var destroyed = false
-
-    // ------------------------------------------------------------------ 视图
-
-    private var rootView: FrameLayout? = null
-    private var surfaceView: SurfaceView? = null
+    @Volatile private var cameraState = UvcLifecycle()
+    @Volatile private var targetDeviceId: Int? = null
+    private val canOpen get() = !destroyed && cameraState.canOpen
+    internal val keepStream get() = !destroyed && cameraState.keepStream
 
     // ------------------------------------------------------------------ 仅 worker 线程读写的状态
 
     @Volatile private var monitor: USBMonitor? = null
     private var cam: UVCCamera? = null
+    private var previewSink: UvcPreviewSink? = null
     private var ctrlBlock: USBMonitor.UsbControlBlock? = null
     // UsbControlBlock 只弱引用设备，销毁相机克隆句柄后 monitor 也会移除映射。
     private var openedDevice: UsbDevice? = null
-    private var darkSource = ""
+    private val attachment = UvcAttachment()
     private val openedDeviceId get() = openedDevice?.deviceId ?: -1
     @Volatile private var closingSelf = false
-
-    /** 预览面是否有效（SurfaceHolder 已 surfaceCreated 且尚未 surfaceDestroyed） */
-    @Volatile private var surfaceReady = false
 
     @Volatile private var active: UvcTrial? = null
     @Volatile private var confirmed: UvcStream? = null
@@ -97,25 +132,50 @@ class UvcFragment : Fragment() {
     private var permBlockedUntil = 0L
 
     private lateinit var prefs: Prefs
+    private lateinit var appContext: Context
 
     // 回调线程不等待 worker。destroy() 会等待 native 回调线程退出，反向等待会死锁。
     private fun onNativeFrame(trial: UvcTrial, buf: ByteBuffer?) {
         try {
-            if (active !== trial || buf == null) return
+            if (active !== trial || !keepStream || buf == null) return
             val stream = trial.stream
             if (buf.capacity() != stream.bytes) {
                 ConnectionDiagnostics.uvc(CameraState.INVALID_FRAME, stream)
                 trial.acceptFrame(buf.capacity())
                 return
             }
+            // 某些驱动会停发几十秒却不报告 USB 断开。复流时先冻结旧参考，
+            // 不在 native 回调线程等待 worker，期间到达的帧也不能抢先发布。
+            if (trial.validatingResume) return
+            if (trial.recordRaw(SystemClock.elapsedRealtime()) && confirmed != null) {
+                trial.validatingResume = true
+                postWorker {
+                    try {
+                        if (active === trial && keepStream) {
+                            ConnectionDiagnostics.uvc(CameraState.TIMEOUT, stream)
+                            onStreamInterrupted?.invoke()
+                        }
+                    } finally {
+                        trial.validatingResume = false
+                    }
+                }
+                return
+            }
             val starting = confirmed == null
             if (starting && !trial.acceptFrame(buf.capacity())) return
             buf.duplicate().apply { clear() }.get(trial.luma)
-            trial.input.push(trial.luma, stream.width, stream.height) { active === trial }
-            if (starting) postWorker {
-                if (active !== trial || destroyed || !surfaceReady) return@postWorker
-                confirmStream(stream)
-                trial.pendingRequest?.let { reconfigure(it) }
+            if (starting) {
+                // acceptFrame 达到 3 后拒绝继续写 luma，直到 worker 用 confirmed 放行后续回调。
+                postWorker {
+                    if (active !== trial || !keepStream) return@postWorker
+                    onSamplingModeReady?.invoke(attachment.darkSource, trial.source, stream.width, stream.height)
+                    onStreamReady?.invoke(attachment.key, stream.width, stream.height)
+                    trial.input.push(trial.luma, stream.width, stream.height) { active === trial && keepStream }
+                    confirmStream(stream)
+                    trial.pendingRequest?.let { reconfigure(it) }
+                }
+            } else {
+                trial.input.push(trial.luma, stream.width, stream.height) { active === trial && keepStream }
             }
         } catch (t: Throwable) {
             // 不向 native 回调线程抛异常。无有效帧时由 worker 超时回退。
@@ -129,7 +189,7 @@ class UvcFragment : Fragment() {
         override fun onAttach(device: UsbDevice?) {
             if (device == null || !isVideoDevice(device)) return
             postWorker {
-                if (destroyed) return@postWorker
+                if (!canOpen) return@postWorker
                 if (cam == null && ctrlBlock == null) ensurePermission(device, userInitiated = false)
             }
         }
@@ -137,10 +197,13 @@ class UvcFragment : Fragment() {
         override fun onDetach(device: UsbDevice?) {
             if (device == null) return
             postWorker {
+                // onDisconnect 可能先到并清掉 openedDevice，但设备真正拔出时仍要使临时身份失效。
+                attachment.forget(device.deviceId)
                 if (device.deviceId == openedDeviceId) {
                     ConnectionDiagnostics.uvc(CameraState.UNPLUGGED, confirmed)
                     closeCameraInternal(notify = true, reason = "UVC 相机已拔出")
                     releaseControlBlock()
+                    lastPermDevId = -1
                 }
             }
         }
@@ -152,14 +215,18 @@ class UvcFragment : Fragment() {
         ) {
             if (device == null || ctrlBlock == null || !isVideoDevice(device)) return
             postWorker {
-                if (destroyed) return@postWorker
+                if (!canOpen || ctrlBlock.getUSBMonitor() !== monitor || !ownsDevice(device.deviceId)) {
+                    if (ctrlBlock !== this@UvcFragment.ctrlBlock) runCatching { ctrlBlock.close() }
+                    return@postWorker
+                }
                 if (cam != null && openedDeviceId == device.deviceId) return@postWorker
                 if (cam != null) closeCameraInternal(notify = true, reason = "切换 UVC 相机")
                 if (openedDeviceId != device.deviceId) {
                     releaseControlBlock()
-                    darkSource = DarkSource.usb(device, "uvc")
                     blocked = false
                 }
+                attachment.connect(device.deviceId, device.vendorId, device.productId,
+                    runCatching { device.serialNumber }.getOrNull())
                 this@UvcFragment.ctrlBlock = ctrlBlock
                 openedDevice = device
                 openCameraInternal()
@@ -180,9 +247,12 @@ class UvcFragment : Fragment() {
         }
 
         override fun onCancel(device: UsbDevice?) {
-            ConnectionDiagnostics.uvc(CameraState.PERMISSION_DENIED)
-            permBlockedUntil = SystemClock.elapsedRealtime() + 30_000L
-            postWorker { notifyUi("USB 相机授权被拒绝") }
+            postWorker {
+                if (!canOpen || (device != null && !ownsDevice(device.deviceId))) return@postWorker
+                ConnectionDiagnostics.uvc(CameraState.PERMISSION_DENIED)
+                permBlockedUntil = SystemClock.elapsedRealtime() + 30_000L
+                notifyUi("USB 相机授权被拒绝")
+            }
         }
     }
 
@@ -191,7 +261,8 @@ class UvcFragment : Fragment() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         destroyed = false
-        prefs = Prefs(requireContext().applicationContext)
+        appContext = requireContext().applicationContext
+        prefs = Prefs(appContext)
         startWorker()
     }
 
@@ -204,63 +275,31 @@ class UvcFragment : Fragment() {
         worker = Handler(t.looper)
     }
 
-    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
-        val root = FrameLayout(inflater.context).apply {
-            setBackgroundColor(0xFF000000.toInt())
-        }
-        val sv = SurfaceView(inflater.context)
-        sv.holder.setFormat(android.graphics.PixelFormat.RGBX_8888)
-        sv.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                onSurfaceReady(holder)
-            }
-
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                onSurfaceGone(holder)
-            }
-        })
-        root.addView(
-            sv,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER,
-            )
-        )
-        rootView = root
-        surfaceView = sv
-        return root
-    }
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
+        FrameLayout(inflater.context)
 
     override fun onStart() {
         super.onStart()
         destroyed = false
         startWorker()
-        registerMonitor()
-        postWorker { startFlow(userInitiated = false) }
+        updateState(cameraState.copy(started = true))
     }
 
     override fun onStop() {
-        postWorker {
-            closeCameraInternal(notify = false)
-            releaseControlBlock()
-        }
-        unregisterMonitor()
+        updateState(cameraState.copy(started = false))
         super.onStop()
     }
 
     override fun onDestroyView() {
         destroyed = true
-        surfaceReady = false
+        cameraState = cameraState.copy(started = false, backgroundGuiding = false)
         val h = worker
         val t = workerThread
         if (h != null && t != null && t.isAlive) {
             val latch = CountDownLatch(1)
             val queued = h.post {
                 try {
-                    closeCameraInternal(notify = false)
+                    releaseSession()
                 } catch (_: Throwable) {
                 } finally {
                     latch.countDown()
@@ -271,49 +310,49 @@ class UvcFragment : Fragment() {
         }
         worker = null
         workerThread = null
-        rootView = null
-        surfaceView = null
         onCameraStateChanged?.invoke(false, null)
         super.onDestroyView()
     }
 
-    // ------------------------------------------------------------------ 预览面（主线程回调）
-
-    private fun onSurfaceReady(holder: SurfaceHolder) {
-        if (holder !== surfaceView?.holder) return
-        surfaceReady = true
+    private fun updateState(next: UvcLifecycle) {
+        val old = cameraState
+        if (old == next) return
+        cameraState = next
         postWorker {
-            if (destroyed) return@postWorker
-            openCameraInternal()
-        }
-    }
-
-    /**
-     * 预览面即将销毁：必须在回调返回前把 native 预览停掉（Surface 一返回就失效，
-     * 还让 native 持有 ANativeWindow 就是必崩）。这里在 worker 上同步停流，最多等 700ms。
-     */
-    private fun onSurfaceGone(holder: SurfaceHolder) {
-        if (holder !== surfaceView?.holder) return
-        surfaceReady = false
-        val h = worker
-        if (h == null) return
-        val latch = CountDownLatch(1)
-        val queued = h.post {
-            try {
-                closeCameraInternal(notify = false)
-            } catch (_: Throwable) {
-            } finally {
-                latch.countDown()
+            // 快速切回前台时，过时的 onStop 不得关闭已继续使用的流。
+            if (cameraState !== next || destroyed) return@postWorker
+            when {
+                !next.keepStream || (!next.canOpen && active == null) -> releaseSession()
+                !next.started -> ConnectionDiagnostics.uvc(CameraState.SOFT_PAUSE, confirmed)
+                else -> {
+                    if (!old.started && active != null) ConnectionDiagnostics.uvc(CameraState.RESUMED, confirmed)
+                    registerMonitor()
+                    startFlow(userInitiated = false)
+                }
             }
         }
-        if (queued) runCatching { latch.await(700, TimeUnit.MILLISECONDS) }
     }
 
     // ------------------------------------------------------------------ USB monitor
 
+    // 所有权顺序：停止原生线程和离屏窗口，再释放 USB 句柄，最后销毁监听器。
+    private fun releaseSession() {
+        try {
+            closeCameraInternal(notify = false)
+        } finally {
+            releaseControlBlock()
+            unregisterMonitor()
+            lastPermDevId = -1
+            // 待机释放句柄时 Activity 仍监听拔出广播，真正拔出时会取消选择 UVC。
+            if (!cameraState.selected || destroyed) {
+                attachment.forget()
+                targetDeviceId = null
+            }
+        }
+    }
+
     private fun registerMonitor() {
-        val ctx: Context = context?.applicationContext ?: return
-        val m = monitor ?: runCatching { USBMonitor(ctx, usbListener) }.getOrNull()?.also { monitor = it }
+        val m = monitor ?: runCatching { USBMonitor(appContext, usbListener) }.getOrNull()?.also { monitor = it }
         if (m != null && !m.isRegistered) {
             runCatching { m.register() }.onFailure { notifyUi("USB 监听注册失败：${it.message}") }
         }
@@ -338,6 +377,14 @@ class UvcFragment : Fragment() {
     }
 
     // ------------------------------------------------------------------ 对外接口（主线程调用）
+
+    /** 由相机选择决定取流，不能根据某个页面是否可见判断用户已断开相机。 */
+    fun setCameraEnabled(enabled: Boolean) = updateState(cameraState.copy(selected = enabled))
+
+    fun setBackgroundGuiding(enabled: Boolean) = updateState(cameraState.copy(backgroundGuiding = enabled))
+
+    /** 拔出广播可能先到 USBMonitor，也可能先到 Activity，保留目标到用户切换相机。 */
+    fun ownsDevice(deviceId: Int): Boolean = cameraState.selected && targetDeviceId == deviceId
 
     /** 相机报告的可用预览尺寸（按传输格式模式过滤；-1 = 用当前偏好模式） */
     fun supportedSizes(mode: Int = -1): List<Pair<Int, Int>> {
@@ -377,7 +424,16 @@ class UvcFragment : Fragment() {
     }
 
     private fun startFlow(userInitiated: Boolean) {
-        if (destroyed || active != null) return
+        if (!canOpen) return
+        val running = active
+        if (running != null) {
+            // 只有用户明确重连且原始视频已停发时才销毁原生句柄，后台轮询不能反复重启。
+            val stream = confirmed
+            if (userInitiated && stream != null && running.stalled(SystemClock.elapsedRealtime())) {
+                startStream(UvcAttempt(stream.config, stream))
+            }
+            return
+        }
         if (blocked && ctrlBlock != null) {
             if (!userInitiated) return
             // 单档相机若因进程中断耗尽候选，允许用户明确点连接后再试一次自动档。
@@ -392,13 +448,8 @@ class UvcFragment : Fragment() {
         }
         // 之前已拿到授权句柄：直接重开，不再弹授权框
         if (ctrlBlock != null) {
-            if (!surfaceReady) return // 预览面还没好：保留句柄等 surfaceCreated 再开
             openCameraInternal()
             return
-        }
-        if (!userInitiated) {
-            // 自动流程（onStart / retryPreview(false)）只在有预览面时尝试，避免空面启动
-            if (!surfaceReady) return
         }
         val m = monitor ?: return
         val devs = runCatching { m.deviceList }.getOrNull() ?: emptyList()
@@ -414,22 +465,27 @@ class UvcFragment : Fragment() {
 
     private fun ensurePermission(dev: UsbDevice, userInitiated: Boolean) {
         val m = monitor ?: return
-        if (cam != null) return
+        if (!canOpen || cam != null) return
         val now = SystemClock.elapsedRealtime()
         if (!userInitiated) {
             if (now < permBlockedUntil) return
             if (dev.deviceId == lastPermDevId && now - lastPermAt < 8_000L) return
         }
         val has = runCatching { m.hasPermission(dev) }.getOrDefault(false)
+        targetDeviceId = dev.deviceId
         lastPermDevId = dev.deviceId
         lastPermAt = now
         if (!has) notifyUi("等待 USB 相机授权（请在系统弹窗点「确定」）…")
-        val ok = runCatching { m.requestPermission(dev) }.getOrDefault(false)
-        if (!ok) notifyUi("USB 授权请求发送失败，请重新插拔相机")
+        // USBMonitor 3.2.3 用 true 表示失败，已授权直接 processConnect 也返回 false。
+        val failed = runCatching { m.requestPermission(dev) }.getOrDefault(true)
+        if (failed) {
+            ConnectionDiagnostics.uvc(CameraState.USB_FAILED)
+            notifyUi("USB 授权请求发送失败，请重新插拔相机")
+        }
     }
 
     private fun openCameraInternal() {
-        if (blocked || active != null || ctrlBlock == null || destroyed || !surfaceReady) return
+        if (blocked || active != null || ctrlBlock == null || !canOpen) return
         val interrupted = prefs.interruptedUvc(deviceKey)
         val request = prefs.uvcStartupConfig(interrupted.isNotEmpty())
         if (interrupted.isNotEmpty() || request != UvcConfig(prefs.camWidth, prefs.camHeight, prefs.uvcFormat)) {
@@ -439,7 +495,7 @@ class UvcFragment : Fragment() {
     }
 
     private fun reconfigure(request: UvcConfig) {
-        if (destroyed || ctrlBlock == null || !surfaceReady) return
+        if (!canOpen || ctrlBlock == null) return
         val old = confirmed
         val trial = active ?: return
         if (old == null) {
@@ -453,21 +509,20 @@ class UvcFragment : Fragment() {
             return
         }
         blocked = false
+        onBeforeModeChange?.invoke(trial.input.snapshotForModeChange(old.width, old.height), attachment.darkSource)
         startStream(UvcAttempt(request, old))
     }
 
     /** 一个 native 实例只启动一条流。destroy 内部已经 stopPreview 并等待采集线程结束。 */
     private fun startStream(attempt: UvcAttempt) {
         val cb = ctrlBlock ?: return
-        val holder = surfaceView?.holder ?: return
-        if (!surfaceReady || destroyed || !holder.surface.isValid) return
         synchronized(HW_LOCK) {
-            if (destroyed || !surfaceReady || !holder.surface.isValid) return
+            if (!canOpen) return
             try {
                 val replacing = active != null
                 releaseCamera()
-                if (replacing && !destroyed && surfaceReady) FrameHub.reset()
-                if (destroyed || !surfaceReady || !holder.surface.isValid) return
+                if (replacing && canOpen) FrameHub.reset()
+                if (!canOpen) return
                 val c = UVCCamera()
                 cam = c
                 ConnectionDiagnostics.uvc(CameraState.OPENING)
@@ -488,10 +543,16 @@ class UvcFragment : Fragment() {
                         false
                     }
                 } ?: error("没有支持的安全分辨率或传输格式")
-                if (destroyed || !surfaceReady || !holder.surface.isValid) return
-                val trial = UvcTrial(stream, "${darkSource}_${stream.format}")
+                if (!canOpen) {
+                    closeCameraInternal(notify = false)
+                    return
+                }
+                val trial = UvcTrial(stream, "${attachment.darkSource}_${stream.format}")
                 c.setFrameCallback(IFrameCallback { buf -> onNativeFrame(trial, buf) }, UVCCamera.PIXEL_FORMAT_YUV420SP)
-                c.setPreviewDisplay(holder)
+                val sink = UvcPreviewSink(stream)
+                previewSink = sink
+                check(sink.surface.isValid) { "UVC 离屏窗口不可用" }
+                c.setPreviewDisplay(sink.surface)
                 runCatching { c.setAutoFocus(true) }
                 runCatching { c.setAutoWhiteBlance(true) }
                 active = trial
@@ -499,7 +560,7 @@ class UvcFragment : Fragment() {
                 ConnectionDiagnostics.uvc(CameraState.STARTED, stream)
                 runCatching { c.updateCameraParams() }
                 postWorker(delayMs = 6_000L) {
-                    if (!destroyed && surfaceReady && active === trial && confirmed == null) {
+                    if (keepStream && active === trial && confirmed == null) {
                         ConnectionDiagnostics.uvc(CameraState.TIMEOUT, stream)
                         recoverStream(attempt, "等待有效帧超时")
                     }
@@ -523,7 +584,7 @@ class UvcFragment : Fragment() {
 
     private fun recoverStream(attempt: UvcAttempt, reason: String) {
         val fallback = attempt.fallback()
-        if (fallback != null && !destroyed && surfaceReady) {
+        if (fallback != null && canOpen) {
             ConnectionDiagnostics.uvc(CameraState.FALLBACK)
             notifyUi("UVC 切换失败（$reason），正在恢复预览")
             startStream(fallback)
@@ -546,7 +607,9 @@ class UvcFragment : Fragment() {
         val previous = active
         active = null
         previous?.input?.detach()
+        val wasStreaming = confirmed != null
         confirmed = null
+        if (wasStreaming) runCatching { onStreamInterrupted?.invoke() }
         val c = cam ?: return
         cam = null
         closingSelf = true
@@ -554,18 +617,20 @@ class UvcFragment : Fragment() {
             c.destroy()
         } finally {
             closingSelf = false
+            previewSink?.close()
+            previewSink = null
         }
     }
 
     private fun closeCameraInternal(notify: Boolean, reason: String? = null) {
-        val was = active != null
+        val previous = active?.stream
         synchronized(HW_LOCK) {
             releaseCamera()
             pendingWrite?.let { prefs.cancelUvcPending(deviceKey, it) }
             pendingWrite = null
         }
-        if (notify && was) onCameraStateChanged?.invoke(false, reason)
-        if (was) ConnectionDiagnostics.uvc(CameraState.CLOSED)
+        if (notify && previous != null) onCameraStateChanged?.invoke(false, reason)
+        if (previous != null) ConnectionDiagnostics.uvc(CameraState.CLOSED, previous)
     }
 
     private fun publishSizes(c: UVCCamera) {

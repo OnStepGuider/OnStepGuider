@@ -13,9 +13,9 @@ import kotlin.math.abs
 import kotlin.math.max
 
 /**
- * 导星误差曲线：横轴是最近 N 次采样，纵轴是像素误差。
+ * 导星误差曲线。UVC 使用当前锁星时的角秒比例，其他来源沿用像素。
  * 青线 = 校准后的赤经误差，橙线 = 校准后的赤纬误差，
- * 上下 ±range 像素，看曲线贴着中轴走就说明导得稳。
+ * 上下 ±range，切换单位时清除旧点。
  */
 class GuideTraceView @JvmOverloads constructor(
     context: Context,
@@ -27,6 +27,7 @@ class GuideTraceView @JvmOverloads constructor(
     private val xErr = ArrayDeque<Float>()
     private val yErr = ArrayDeque<Float>()
     private var range = 3f
+    private var unit = "px"
 
     private val raPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FF5EB8FF")
@@ -56,13 +57,18 @@ class GuideTraceView @JvmOverloads constructor(
         textSize = 20f
     }
 
-    fun addSample(raPx: Double, decPx: Double) {
+    fun addSample(ra: Double, dec: Double, angular: Boolean = false) {
+        val next = if (angular) "″" else "px"
+        if (unit != next) {
+            clear()
+            unit = next
+        }
         if (xErr.size >= maxSamples) xErr.removeFirst()
         if (yErr.size >= maxSamples) yErr.removeFirst()
-        xErr.addLast(raPx.toFloat())
-        yErr.addLast(decPx.toFloat())
+        xErr.addLast(ra.toFloat())
+        yErr.addLast(dec.toFloat())
 
-        // 纵轴自适应，至少 ±3 像素
+        // 纵轴自适应，至少 ±3
         var peak = 3f
         for (v in xErr) peak = max(peak, abs(v))
         for (v in yErr) peak = max(peak, abs(v))
@@ -114,7 +120,7 @@ class GuideTraceView @JvmOverloads constructor(
         val lastX = xErr.lastOrNull() ?: 0f
         val lastY = yErr.lastOrNull() ?: 0f
         canvas.drawText(
-            "RA %+.2f px   DEC %+.2f px   ±%.1f".format(lastX, lastY, range),
+            "RA %+.2f $unit   DEC %+.2f $unit   ±%.1f".format(lastX, lastY, range),
             4f * d, 13f * d, textPaint
         )
     }

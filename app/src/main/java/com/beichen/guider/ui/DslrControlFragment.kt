@@ -712,7 +712,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                             onRead = ::readFocus, onMove = ::moveFocus, onRelease = ::releaseFocus,
                             onStop = { stopFocuser(force = true) },
                         ) else AnimatedContent(
-                            targetState = panel,
+                            // 回看引导时临时展示全套控件，保留用户选择的净屏/快捷模式。
+                            targetState = if (host?.tourActive == true) PreviewPanel.FULL else panel,
                             modifier = Modifier.fillMaxSize(),
                             transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(90)) },
                             label = "取景控件",
@@ -1075,6 +1076,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     border = BorderStroke(0.8.dp, if (connected) c.borderAccent.copy(alpha = 0.6f) else c.border),
                     modifier = Modifier
                         .size(38.dp)
+                        .tourTarget("camera.connect")
                         .clip(CircleShape)
                         .clickable { onConnectClick() },
                 ) {
@@ -1102,11 +1104,13 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                             icon = if (liveRunning) Icons.Rounded.VideocamOff else Icons.Rounded.Videocam,
                             desc = if (liveRunning) "停止预览" else "开启预览",
                             active = liveRunning,
+                            modifier = Modifier.tourTarget("camera.preview"),
                             onClick = { guard { toggleLive() } },
                         )
                         LandRailIconBtn(
                             icon = Icons.Rounded.CenterFocusWeak,
                             desc = "镜头或望远镜对焦",
+                            modifier = Modifier.tourTarget("camera.focus"),
                             onClick = ::openFocus,
                         )
                         LandRailIconBtn(
@@ -1340,6 +1344,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             ) {
                 LandCategoryCell(
                     label = if (willUseBulb) "S·B门" else "S 快门",
+                    modifier = Modifier.tourTarget("camera.exposure"),
                     value = shutterShort,
                     active = landPanelMode == LandPanelMode.SHUTTER,
                     onClick = {
@@ -1356,12 +1361,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 )
                 LandCategoryCell(
                     label = "存储",
+                    modifier = Modifier.tourTarget("camera.format"),
                     value = if (sonyConnected) sonyStorage.label else if (phoneTarget) "手机" else "SD",
                     active = phoneTarget,
                     onClick = ::toggleStorage,
                 )
                 LandCategoryCell(
                     label = "定时",
+                    modifier = Modifier.tourTarget("camera.sequence"),
                     value = if (timerRunning) "运行" else if (burstEnabled) "连拍" else "关闭",
                     active = landPanelMode == LandPanelMode.SCHEDULE || timerRunning,
                     onClick = {
@@ -1370,6 +1377,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 )
                 LandCategoryCell(
                     label = "设备",
+                    modifier = Modifier.tourTarget("camera.device"),
                     value = if (connected) "在线" else "日志",
                     active = landPanelMode == LandPanelMode.DEVICE,
                     onClick = {
@@ -1389,6 +1397,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             ) {
                 Surface(
                     modifier = Modifier
+                        .tourTarget("camera.mode")
                         .clip(RoundedCornerShape(999.dp))
                         .clickable {
                             burstEnabled = !burstEnabled
@@ -1467,11 +1476,12 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         icon: androidx.compose.ui.graphics.vector.ImageVector,
         desc: String,
         active: Boolean = false,
+        modifier: Modifier = Modifier,
         onClick: () -> Unit,
     ) {
         val c = Beichen.colors
         Box(
-            modifier = Modifier
+            modifier = modifier
                 .size(34.dp)
                 .clip(CircleShape)
                 .background(if (active) c.accentSoft else Color.Transparent)
@@ -1492,11 +1502,12 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         label: String,
         value: String,
         active: Boolean,
+        modifier: Modifier = Modifier,
         onClick: () -> Unit,
     ) {
         val c = Beichen.colors
         Row(
-            modifier = Modifier
+            modifier = modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(if (active) c.accentSoft.copy(alpha = 0.65f) else Color.Transparent)
@@ -1574,6 +1585,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 ) {
                     Row(
                         modifier = Modifier
+                            .tourTarget("camera.connect")
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onConnectClick() }
                             .padding(horizontal = 2.dp, vertical = 1.dp),
@@ -1695,11 +1707,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 label = if (liveRunning) "停预览" else "预览",
                 icon = if (liveRunning) Icons.Rounded.VideocamOff else Icons.Rounded.Videocam,
                 active = liveRunning,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).tourTarget("camera.preview"),
                 onClick = { guard { toggleLive() } },
             )
             DslrToolBtn("照片", Icons.Rounded.PhotoLibrary, Modifier.weight(1f)) { guard { showLastPhoto() } }
-            DslrToolBtn("对焦", Icons.Rounded.CenterFocusWeak, Modifier.weight(1f)) {
+            DslrToolBtn("对焦", Icons.Rounded.CenterFocusWeak, Modifier.weight(1f).tourTarget("camera.focus")) {
                 openFocus()
             }
             DslrToolBtn("刷新", Icons.Rounded.Refresh, Modifier.weight(1f)) { guard { refreshAll() } }
@@ -1747,7 +1759,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         val c = Beichen.colors
         val parsedSec = shutterInput.trim().toDoubleOrNull()
         val willUseBulb = parsedSec != null && PtpCameraLink.needsBulbMode(parsedSec, shutterMaxSec)
-        val tabLabels = listOf("曝光", "定时", "设备")
+        val tabs = listOf("曝光" to "camera.exposure", "定时" to "camera.sequence", "设备" to "camera.device")
+        val visibleTab = if ((activity as? MainActivity)?.tourActive == true) 0 else rightTabIdx
 
         Column(modifier = modifier) {
             // 图 1 同款左对齐下划线标签 + 右侧模式徽标
@@ -1759,10 +1772,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     horizontalArrangement = Arrangement.spacedBy(22.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    tabLabels.forEachIndexed { idx, label ->
-                        val selected = idx == rightTabIdx
+                    tabs.forEachIndexed { idx, (label, target) ->
+                        val selected = idx == visibleTab
                         Column(
                             modifier = Modifier
+                                .tourTarget(target)
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable { rightTabIdx = idx }
                                 .padding(top = 2.dp),
@@ -1808,7 +1822,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     .weight(1f),
             ) {
                 AnimatedContent(
-                    targetState = rightTabIdx,
+                    targetState = visibleTab,
                     transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
                     label = "dslrTab",
                 ) { idx ->
@@ -1934,6 +1948,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 ) {
                     Row(
                         modifier = Modifier
+                            .tourTarget("camera.format")
                             .clip(RoundedCornerShape(8.dp))
                             .clickable(onClick = ::toggleStorage)
                             .padding(horizontal = 2.dp, vertical = 4.dp),
@@ -2100,6 +2115,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 Row(
                     modifier = Modifier
                         .weight(1f)
+                        .tourTarget("camera.mode")
                         .clip(RoundedCornerShape(10.dp))
                         .clickable(enabled = !canStop) {
                             burstEnabled = !burstEnabled
@@ -2174,6 +2190,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         Surface(
             modifier = Modifier
                 .size(size)
+                .tourTarget("camera.capture")
                 .clip(CircleShape)
                 .clickable { guard { onCaptureClick() } },
             shape = CircleShape,

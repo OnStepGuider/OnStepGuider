@@ -39,12 +39,12 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
 
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
-    private var device: CameraDevice? = null
+    @Volatile private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     @Volatile private var reader: ImageReader? = null
     private var texture: TextureView? = null
 
-    private var wantId: String? = null
+    @Volatile private var wantId: String? = null
     private var opening = false
     private var frameSize: Size = Size(640, 480)
     private var lastNote = ""
@@ -65,7 +65,8 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
                 }
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                    closeSession()
+                    // 用户已切至 UVC 时，旧 TextureView 的销毁不能再重置正在导星的 FrameHub。
+                    if (wantId != null) closeSession(keepSelection = true)
                     return true
                 }
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
@@ -86,7 +87,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
         wantId = cameraId
         val tv = ensureTexture()
         if (tv.isAvailable) {
-            Thread { if (!openNow(cameraId)) wantId = null }.start()
+            Thread { if (!openNow(cameraId) && wantId == cameraId) wantId = null }.start()
         }
     }
 
@@ -102,9 +103,11 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
     }
 
     @Suppress("MissingPermission")
+    @Synchronized
     private fun openNow(cameraId: String): Boolean {
-        if (device != null && wantId == cameraId) return true
-        closeSession()
+        if (wantId != cameraId) return false
+        if (device?.id == cameraId) return true
+        closeSession(keepSelection = true)
         val tv = texture ?: return false
         if (!tv.isAvailable) {
             // 等 SurfaceTextureListener 回调里再开
@@ -124,14 +127,22 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
                 frameSize.width, frameSize.height, ImageFormat.YUV_420_888, 3
             ).also { r -> r.setOnImageAvailableListener({ pushFrame(it, uvc, source) }, ensureHandler()) }
 
+            val target = reader
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(cam: CameraDevice) {
-                    device = cam
-                    opening = false
+                    synchronized(this@Camera2Preview) {
+                        if (reader !== target || wantId != cameraId) {
+                            cam.close()
+                            return
+                        }
+                        device = cam
+                        opening = false
+                    }
                     createSession(cam)
                 }
 
                 override fun onDisconnected(cam: CameraDevice) {
+                    if (reader !== target) return cam.close()
                     device = null
                     opening = false
                     cam.close()
@@ -139,6 +150,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
                 }
 
                 override fun onError(cam: CameraDevice, error: Int) {
+                    if (reader !== target) return cam.close()
                     device = null
                     opening = false
                     cam.close()
@@ -160,6 +172,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
             reader?.surface?.let { outputs.add(it) }
             cam.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
+                    if (cam !== device) return s.close()
                     session = s
                     try {
                         val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -188,7 +201,9 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
         }
     }
 
-    fun closeSession() {
+    @Synchronized
+    fun closeSession(keepSelection: Boolean = false) {
+        if (!keepSelection) wantId = null
         try {
             session?.stopRepeating()
             session?.close()

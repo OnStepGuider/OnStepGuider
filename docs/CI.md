@@ -20,12 +20,18 @@
 adb devices
 .\verify.ps1 device --serial emulator-5554
 
-# 本地完整验证，再加测首页与 13 条 GUI 流程
+# 本地完整验证，再加测首页与 16 条 GUI 流程
 .\verify.ps1 full --serial emulator-5554
 
 # 单独复现一条 GUI 流程，同样先执行 quick 并核对已安装 APK
 .\verify.ps1 gui --scenario guide
+.\verify.ps1 gui --scenario backgroundGuide
+.\verify.ps1 gui --scenario uvcSampling
 .\verify.ps1 gui --scenario saveSettings
+
+# 可选长测，在无密码的专用 AVD 上用 1080p 星场连续熄屏 60 秒
+$env:ONSTEP_UVC_SOAK = '1'
+try { .\verify.ps1 gui --scenario backgroundGuide } finally { Remove-Item Env:ONSTEP_UVC_SOAK }
 ```
 
 macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Windows 也可直接运行 `python -B tools/ci/verify.py quick`。只有一个模拟器时可以省略 `--serial`。脚本会覆盖安装同包名的 Debug 应用和测试包，请用测试专用 AVD。它只接受 Android 模拟器，不向实体手机安装应用。
@@ -81,6 +87,7 @@ macOS 和 Linux 使用 `./gradlew`。新增组合时请保持场景编号唯一�
 
 | 名字 | 实际检查 |
 | --- | --- |
+| `tour` | 开屏后进入遮罩导览，检查上一步、目录、跳过与继续、四页各步骤高亮、普通高亮只翻页、STOP 不翻页、完成后手动回看 |
 | `mount` | 连接帮助、赤道仪、指令日志、高级设置的站点与时间、限位、停放与零位、调焦与旋转，返回导星页 |
 | `astroMain` | 选择主相机，开启连拍抖动但未导星时检查未打开相机且未写文件。用 8 位模拟帧检查预览仅有 1 颗可用星、HFR 在 1.6–2.1 px 且不存盘。停止后切回自动，再选高位深单拍，检查 14 位饱和像素计数、清空旧 HFR、FITS 像素与位深标记，最后重新选择用途。USB 授权、热插拔与双机并行需真机验证 |
 | `dslr` | 单反定时触发、修改和保存连拍抖动设置、设备信息和返回 |
@@ -93,6 +100,8 @@ macOS 和 Linux 使用 `./gradlew`。新增组合时请保持场景编号唯一�
 | `saveSettings` | 从「导星 ▾」打开二级菜单，检查导星设置五页、阈值冲突提示、取消和保存。取帧间隔改为 0.4 秒，保存 95% 饱和阈值、85% 选星上限，关闭削平检测并隐藏散点图 |
 | `reopenSettings` | 用新进程读回上述设置，再用界面恢复默认选星参数、0.3 秒和散点图 |
 | `developer` | 单击更新、十连点开关、事件标记、演示模式抓 5 帧、自动选星、停录与 ZIP 内容检查。用测试缓存文件代替系统文件选择器，其余走 App 导出流程。详见[开发者模式](DEVELOPER_MODE.md) |
+| `backgroundGuide` | 专用 AVD 须关闭 USB 直通。经 UVC 取流开关向真实导星引擎注入 640×480 合成星场，使用预置校准并关闭脉冲输出。切后台、熄屏和返回前台时检查新帧、星数、原锁点、前台服务和 CPU 唤醒锁。模拟“等待授权”状态后仍应能跟踪，停止后应释放服务和锁。仅无安全锁屏的 AVD 执行熄屏步骤，结束时唤醒。USB 驱动和手机厂商省电策略仍需真机验证 |
+| `uvcSampling` | 在无 USB 直通的专用 AVD 上，通过 UVC 回调与取帧通道注入同一片六星星场。640×480 升至 1280×960，检查旧校准作废、星距倍率匹配和多星搜索范围从 15 增到 30 像素。切回低档后检查范围恢复 15 像素，估算角秒/像素为标称值的两倍（允许 2% 偏差），同档重开仍保留。通过分辨率弹窗应用 4.25″/px，再恢复估算。真实相机的读出方式仍需实拍验证 |
 | `guide` | 进入无设备演示、自动选星、启动双轴校准和导星。检查至少 3 帧有效采样、主星峰值和占比、模拟修正脉冲、RMS 数字和曲线变化。导星中尝试更新并切换渠道，确认更新被阻止且导星继续。调用连拍抖动计划，验证锁点改变并重新稳定。点停止后，确认星场继续出帧且 2 秒内没有新脉冲 |
 
 每条流程由 [gui.py](../tools/ci/gui.py) 启动独立的测试进程。准备和恢复不计入用例数。开始前，在应用私有目录备份 `guider_prefs`、`sky_site` 和 `app_updates`，设置为横屏、关闭服务端和自动检查更新，初始取帧间隔为 0.3 秒。结束时尝试恢复这三组偏好。若模拟器被强制关机，下次执行会沿用保留的备份。请用专用 AVD，其他应用数据、系统弹窗和首次运行权限不在恢复范围。

@@ -72,6 +72,7 @@ import com.beichen.guider.guide.CalibAlert
 import com.beichen.guider.guide.DarkFrameManager
 import com.beichen.guider.guide.DefectMapLibrary
 import com.beichen.guider.guide.captureDarkBatch
+import com.beichen.guider.guide.GuideDiagnostics
 import com.beichen.guider.guide.GuideEngine
 import com.beichen.guider.guide.GuideExposureCamera
 import com.beichen.guider.guide.GuideExposureOptions
@@ -146,9 +147,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 当前可见工作区页（单窗口四页横向切换：0 导星 / 1 赤道仪 / 2 单反 / 3 星图） */
     private var activeTab by mutableStateOf(BeichenTab.GUIDER)
+    internal var tourSession by mutableStateOf<TourSession?>(null)
+        private set
+    internal val tourActive get() = tourSession != null
 
     /** 宿主处于 onStart..onStop 之间时为 true，配合 activeTab 控制 :GU# 轮询互斥 */
-    private var activityStarted = false
+    @Volatile private var activityStarted = false
 
     /** 画面来源：系统相机通道（外部相机 / 手机相机） */
     private var cam: Camera2Preview? = null
@@ -161,7 +165,23 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var useAstroCam = false
 
     /** true = 用 UVC（AUSBC）那一路出画面，false = 用系统相机通道 */
-    private var useUvc = false
+    @Volatile private var useUvc = false
+        set(value) {
+            val leaving = field && !value
+            field = value
+            if (leaving) {
+                uvcStream = null
+                uvcResWindowPrompted = false
+                stopAndClearGuide()
+                engine.detachUvc()
+                syncUvcBackground()
+            }
+            uvcFragment()?.setCameraEnabled(value)
+        }
+
+    private data class UvcStreamId(val deviceKey: String, val width: Int, val height: Int)
+    @Volatile private var uvcStream: UvcStreamId? = null
+    private var backgroundGuiding = false
 
     /** 「USB 上有视频类设备但没出画面」的自动切换只做一次，避免来回重开 */
     private var uvcAutoTried = false
@@ -761,6 +781,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             onMessage = { msg ->
                 runOnUiThread {
                     appendLog(msg)
+                    if (msg.startsWith("星场间距") && engine.state == GuideState.IDLE) updateGuideInfo()
                     // 点星/自动选星这类「一次性操作」的结果也弹个 toast，免得被日志刷过去看不见
                     if (msg.startsWith("已选中星点") || msg.startsWith("没点中星点") ||
                         msg.startsWith("还没检出星点") || msg.startsWith("自动选星")
@@ -785,7 +806,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         // 每次启动都播放 5 秒全屏「假广告 · 真开源致敬」动效页（用户要求每次都有）。
         // savedInstanceState != null 表示 Activity 因旋转等被系统重建，此时不重播，避免打断操作。
-        // 播完后直接进入主界面，不再立刻强弹导星相机/设备向导（仅后续使用 UVC 相机时才按需引导）。
+        // 首次正常启动在开屏结束后展示导览，USB 设备交接和工具直达优先。
         val showFirstLaunchTribute = savedInstanceState == null
 
         // 开机把上次存盘的校准读回来（PHD2 的「自动使用上一次校准数据」）；设备变过就自动作废
@@ -803,7 +824,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 else -> cam?.isRunning == true
             }
             override fun darkCapturing(): Boolean = this@MainActivity.darkCapturing
-            override fun pixelScale(): Double = prefs.pixelScale
+            override fun pixelScale(): Double = engine.arcsecPerPixel()
             override fun lastErrors(): DoubleArray? = lastErr
             override fun exposureMs(): Int = prefs.exposureMs
             override fun profileName() = DeviceStore.currentName(this@MainActivity)
@@ -886,17 +907,46 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
         }
 
+        UvcFragment.onBeforeModeChange = { frame, attachment ->
+            if (useUvc) engine.uvcSampling.beforeChange(frame, attachment)
+        }
+        UvcFragment.onSamplingModeReady = { attachment, source, w, h ->
+            if (useUvc) {
+                val old = engine.uvcSampling.current
+                if (old != null && (old.source != source || old.width != w || old.height != h)) {
+                    stopAndClearGuide()
+                }
+                engine.onUvcModeReady(attachment, source, w, h)
+            }
+        }
+        // 仅真实停流才冻结控制。授权、探测和状态文案均不代表相机被拔出。
+        UvcFragment.onStreamInterrupted = {
+            if (useUvc) {
+                GuideDiagnostics.emit("uvc_session") { "event=interrupted\tvisible=$activityStarted\tguide=${engine.state}" }
+                when (engine.state) {
+                    GuideState.GUIDING, GuideState.STAR_LOST -> engine.onUvcStreamInterrupted()
+                    else -> stopAndClearGuide()
+                }
+            }
+        }
+        UvcFragment.onStreamReady = { key, w, h ->
+            if (useUvc) {
+                // 在第一张新帧发布前核对，不能把上一台相机的锁星坐标用于新星场。
+                val next = UvcStreamId(key, w, h)
+                val previous = uvcStream
+                uvcStream = next
+                if (previous != null && previous.deviceKey != next.deviceKey) stopAndClearGuide()
+                GuideDiagnostics.emit("uvc_session") {
+                    "event=ready\tsame=${previous == next}\twidth=$w\theight=$h\tvisible=$activityStarted"
+                }
+                runOnUiThread { syncUvcBackground() }
+            }
+        }
         UvcFragment.onCameraStateChanged = { opened, msg ->
             runOnUiThread {
-                // 分辨率窗口只属于 UVC：相机断开/切换时复位「本次连接是否已自动弹窗」
-                if (!opened) uvcResWindowPrompted = false
+                if (!useUvc || isDestroyed || isFinishing) return@runOnUiThread
                 if (!opened) {
                     b.tvCameraHint.visibility = View.VISIBLE
-                    // 相机没了：清掉过期的星点图/锁定点，靶心回画面中心
-                    runCatching { engine.clearStars() }
-                    b.overlay.clearLock()
-                    b.starImage.update(null, null)
-                    b.starImage.updateInfo("", false)
                 }
                 if (msg != null) appendLog("相机：$msg")
                 // UVC 真正出首帧（已连接并开始传输）后，主动弹一次「设置分辨率」窗口；
@@ -904,7 +954,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 if (opened && msg?.startsWith("UVC 首帧") == true && useUvc && !uvcResWindowPrompted) {
                     uvcResWindowPrompted = true
                     b.root.postDelayed({
-                        if (!isFinishing && !isDestroyed && useUvc && !prefs.demoMode &&
+                        if (activityStarted && activeTab == BeichenTab.GUIDER && engine.state == GuideState.IDLE &&
+                            !isFinishing && !isDestroyed && useUvc && !prefs.demoMode &&
                             FrameHub.isCameraFresh() && uvcFragment() != null
                         ) {
                             showUvcResolutionWindow(auto = true)
@@ -930,6 +981,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             ?.takeIf { it >= 0 }
             ?: intent.getIntExtra(EXTRA_TARGET_TAB, -1)
         val initialTab = BeichenTab.byIndex(initialTabIdx) ?: BeichenTab.GUIDER
+        val offerTour = !intent.getBooleanExtra(EXTRA_OPEN_TOOLS, false) &&
+            !intent.hasExtra(EXTRA_TARGET_TAB) && initialTab == BeichenTab.GUIDER &&
+            (intent.action == null || intent.action == Intent.ACTION_MAIN)
         installBackNavigation()
         initPageStage(initialTab)
         if (intent.getBooleanExtra(EXTRA_OPEN_TOOLS, false)) {
@@ -958,10 +1012,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 tributeSplashDialog = null
                 if (!isFinishing && !isDestroyed) {
                     setupCamera()
+                    if (offerTour) b.root.post { offerFirstTour() }
                 }
             }
         } else {
             setupCamera()
+            if (savedInstanceState?.containsKey("tour.directory") == true) {
+                b.root.post { beginTour(savedInstanceState.getBoolean("tour.directory")) }
+            } else if (offerTour) b.root.post { offerFirstTour() }
         }
         appendLog("等待连接赤道仪")
 
@@ -1153,11 +1211,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             return
         }
 
-        // 2) UVC 免驱相机 —— 优先走系统 Camera2 外部相机通道（和第三方 OTG 相机 App 一样，
-        //    只要 CAMERA 权限、免 USB 授权框）；系统没注册外部相机才降级到 USB 授权 + AUSBC。
+        // 2) UVC 直连可保持后台采集。仍允许用户明确指定 Camera2 或在 USB 授权失败后换通道。
         val uvc = devices.firstOrNull { it.astroVendor == null && (it.uvcLike || it.videoClassDevice) }
         if (uvc != null) {
-            if (openExternalCameraIfAvailable()) return
+            if (prefs.cameraSourceMode == CameraSourceMode.CAMERA2.id && openExternalCameraIfAvailable()) return
             overlayState.cameraConnectProgress = "正在打开 UVC 相机…"
             if (UsbScan.hasPermission(this, uvc.device)) {
                 oneTapPending = false
@@ -1165,7 +1222,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 startUvcWaitForFrame()
             } else {
                 oneTapPending = true
-                appendLog("一键连接：系统无外部相机通道，请求 USB 授权，请在系统弹窗点「允许」")
+                appendLog("一键连接：UVC 直连需要 USB 授权，请在系统弹窗点「允许」")
                 requestUsbPermission(uvc.device)
             }
             return
@@ -1243,7 +1300,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putInt(STATE_ACTIVE_TAB, activeTab.index)
+        // 重建时先恢复用户原来的页面，导览画面由进度重新打开。
+        outState.putInt(STATE_ACTIVE_TAB, tourSession?.returnTab ?: activeTab.index)
+        tourSession?.let { outState.putBoolean("tour.directory", it.directory) }
     }
 
     private fun pageView(tab: BeichenTab): View = when (tab) {
@@ -1403,7 +1462,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         var closed = false
         if (s.toolsOpen) { s.toolsOpen = false; closed = true }
-        if (s.introOpen) { s.introOpen = false; closed = true }
         if (s.assistantOpen) { s.assistantOpen = false; closed = true }
         if (s.settingsOpen) { s.settingsOpen = false; closed = true }
         if (s.cameraSourceOpen) { s.cameraSourceOpen = false; closed = true }
@@ -1475,6 +1533,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     @Suppress("DEPRECATION")
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED ||
+            intent.hasExtra(EXTRA_TARGET_TAB) || intent.hasExtra(EXTRA_OPEN_TOOLS)) endTour()
         setIntent(intent)
         val targetIdx = intent.getIntExtra(EXTRA_TARGET_TAB, -1)
         if (targetIdx >= 0) {
@@ -1529,6 +1589,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             } ?: "USB 设备"
             when (action) {
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    endTour()
                     overlayState.developer?.usb("attached", dev)
                     if (overlayState.cameraSourceOpen) refreshCameraScan()
                     if (dev != null && isPtpCameraDevice(dev)) {
@@ -1570,23 +1631,21 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                             ?.onUsbDeviceDetached(dev)
                     } else {
                         val wasAstro = dev != null && astroCam?.onUsbDetached(dev) == true
-                        // 同一 HUB 的其他设备断开，不清空仍在取帧的图谱相机和锁定点。
-                        if (!wasAstro && astroCam?.currentCaps?.vendor == AstroVendor.TOUPTEK) {
+                        // 只处理当前导星相机，不能因为同一 HUB 上的其他设备拔出而丢星。
+                        if (!wasAstro && (!useUvc || dev == null || uvcFragment()?.ownsDevice(dev.deviceId) != true)) {
                             appendLog("$name 已拔出")
                             return
                         }
                         if (wasAstro) {
                             useAstroCam = false
+                            stopAndClearGuide()
                             refreshExpoChip()
                         } else {
-                            if (useUvc) useUvc = false
+                            useUvc = false
                             appendLog("$name 已拔出")
                         }
                         uvcAutoTried = false
                         runCatching { FrameHub.reset() }
-                        runCatching { engine.clearStars() }
-                        runCatching { b.overlay.clearLock() }
-                        runCatching { b.starImage.update(null, null) }
                         syncActiveCameraProfile()
                         updateCameraHint()
                     }
@@ -1623,6 +1682,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             supportFragmentManager.beginTransaction()
                 .replace(com.beichen.guider.R.id.uvcHost, UvcFragment())
                 .commitNowAllowingStateLoss()
+            uvcFragment()?.setCameraEnabled(useUvc)
+            uvcFragment()?.setBackgroundGuiding(backgroundGuiding)
             appendLog("UVC 已重建，重新扫描 USB 设备")
         }.onFailure { appendLog("UVC 重建失败：${it.message}") }
     }
@@ -1661,26 +1722,118 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             return
         }
         val status = currentIntro()
-        if (overlayState.introOpen || overlayState.toolsOpen || overlayState.assistantOpen) overlayState.intro = status
+        if (tourActive || overlayState.assistantOpen) overlayState.intro = status
+        if (tourActive && observationBusy()) endTour()
         if (overlayState.assistantOpen) refreshAssistant()
         renderedEntry = status.entry
         renderedEntry?.let { if (b.btnGuide.text != it.label) b.btnGuide.text = it.label }
     }
 
-    private fun openGuideIntro() {
+    private fun openGuideIntro() = beginTour(directory = true)
+
+    private fun observationBusy(): Boolean =
+        !::engine.isInitialized || !::server.isInitialized ||
+            engine.state !in setOf(GuideState.IDLE, GuideState.ERROR) || darkCapturing ||
+            server.remoteCaptureActive || (Core.client.isReady() && mountGoto) ||
+            roles.busy || mainAstro?.busy == true ||
+            (tabFragment(BeichenTab.DSLR) as? DslrControlFragment)?.observationActive == true ||
+            (tabFragment(BeichenTab.SKYCHART) as? StelSkyFragment)?.observationActive == true
+
+    private fun offerFirstTour() {
+        if (prefs.tourProgress.isNotEmpty() || tourActive || activeTab != BeichenTab.GUIDER ||
+            overlayState.toolsOpen || overlayState.settingsOpen || roleDialog != null ||
+            overlayState.cameraSourceOpen || observationBusy() || Core.client.isReady() ||
+            (getSystemService(USB_SERVICE) as android.hardware.usb.UsbManager).deviceList.isNotEmpty()) return
+        beginTour(directory = false)
+    }
+
+    private fun beginTour(directory: Boolean) {
+        if (tourActive || isFinishing || isDestroyed || supportFragmentManager.isStateSaved) return
+        if (observationBusy() || solarWarningDialogShowing || siteCheckDialogShowing || roleDialog != null) {
+            toast("请在观测任务或设备连接结束后再打开导览")
+            return
+        }
         overlayState.toolsOpen = false
         overlayState.intro = currentIntro()
-        overlayState.introOpen = true
+        val plan = TourPlan(mainAstro != null)
+        val session = TourSession(plan, activeTab.index, guiderHudLevel, plan.resume(prefs.tourProgress), directory)
+        tourSession = session
+        if (!directory) visitTourStep(session.index)
+    }
+
+    private fun visitTourStep(index: Int) {
+        val tour = tourSession ?: return
+        if (supportFragmentManager.isStateSaved) return
+        if (observationBusy()) return endTour()
+        if (index !in tour.plan.stops.indices) {
+            if (index == tour.plan.stops.size) prefs.tourProgress = "done"
+            return endTour()
+        }
+        tour.index = index
+        tour.directory = false
+        val step = tour.step
+        prefs.tourProgress = step.target
+        val tab = when (tour.plan.chapterOf(step).page) {
+            TourPage.GUIDE -> BeichenTab.GUIDER
+            TourPage.MOUNT -> BeichenTab.MOUNT
+            TourPage.SKY -> BeichenTab.SKYCHART
+            TourPage.CAMERA -> BeichenTab.DSLR
+        }
+        selectTab(tab, animate = false)
+        if (tab == BeichenTab.GUIDER) hudGesture.expand()
+        // 仅展示原页面和抽屉。导览从不转发点击或提交表单。
+        overlayState.toolsOpen = step.target.startsWith("tool.")
+        overlayState.assistantOpen = step.assistantTab != null
+        if (step.assistantTab != null) {
+            refreshAssistant(reload = true)
+            overlayState.assistant.tab = step.assistantTab
+        }
+        if (step.settingsTab != null) showSettings(step.settingsTab)
+        else overlayState.settingsOpen = false
+    }
+
+    private fun endTour() {
+        val tour = tourSession ?: return
+        overlayState.assistantOpen = false
+        overlayState.toolsOpen = false
+        overlayState.settingsOpen = false
+        if (!isDestroyed && !isFinishing && !supportFragmentManager.isStateSaved) {
+            selectTab(BeichenTab.byIndex(tour.returnTab) ?: BeichenTab.GUIDER, animate = false)
+            hudGesture.restore(tour.returnHud)
+        }
+        tourSession = null
+    }
+
+    private fun tourView(target: String): View? = when (target) {
+        "navigation" -> b.topBar
+        "tabs" -> b.portraitDock.takeIf { isPortraitMode() }
+        "tools" -> b.btnTools.takeUnless { isPortraitMode() }
+        "stop" -> b.btnPadStop
+        "night" -> b.btnNightCompose
+        "link" -> b.tvLinkStatus
+        "tracking" -> b.trackPillGroup
+        "pad" -> b.btnDpadToggle.takeIf { it.isShown } ?: b.padBox
+        "source" -> chipCamBadge
+        "preview" -> b.tvCameraHint.takeIf { it.isShown } ?: b.tvStarLine
+        "exposure" -> chipExpo
+        "noise" -> chipNoise?.takeIf { it.isShown } ?: chipBar
+        "dark" -> chipDark
+        "pick" -> chipAutoStar
+        "start" -> b.btnGuide
+        "graph" -> b.graphPanel.takeIf { it.isShown } ?: b.rightCol
+        "panels" -> b.panelsRow.takeIf { it.isShown } ?: b.rightCol
+        "handle" -> if (isPortraitMode()) b.hudHandlePortrait else b.hudHandleLand
+        else -> null
     }
 
     private fun followGuideIntro(demo: Boolean) {
-        if (!overlayState.introOpen && !overlayState.assistantOpen) return
+        if (!tourActive && !overlayState.assistantOpen) return
         val status = currentIntro()
         if (status.step != overlayState.intro.step || (demo && !status.canTryDemo)) {
             overlayState.intro = status
             return
         }
-        overlayState.introOpen = false
+        endTour()
         overlayState.assistantOpen = false
         if (activeTab != BeichenTab.GUIDER) selectTab(BeichenTab.GUIDER)
         hudGesture.expand()
@@ -1719,6 +1872,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         cam = c
         c.onState = { ok, msg ->
             runOnUiThread {
+                if (cam !== c || useUvc || useAstroCam || prefs.demoMode) return@runOnUiThread
                 overlayState.developer?.camera2(ok)
                 if (msg != null) appendLog("相机：$msg")
                 if (ok) {
@@ -2283,6 +2437,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /** 断开当前导星相机（不退出演示模式以外的其他模块，保持赤道仪与单反连接） */
     private fun disconnectGuideCamera() {
         darkCaptureJob?.cancel()
+        if (!useUvc) stopAndClearGuide()
         cancelGuideConnection()
         oneTapWatchJob?.cancel()
         overlayState.cameraConnectProgress = ""
@@ -2295,8 +2450,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             applyDemoMode(autoOpen = false)
         }
         runCatching { FrameHub.reset() }
-        runCatching { engine.clearStars() }
-        runCatching { b.overlay.clearLock() }
         clearLivePreview()
         b.uvcHost.visibility = View.GONE
         b.cameraHost.visibility = View.GONE
@@ -2569,7 +2722,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         if (prefs.demoMode) return
         val generation = livePreviewGeneration
         var lastMs = 0L
-        FrameHub.onNewFrame = { f ->
+        FrameHub.onNewFrame = preview@{ f ->
+            if (!activityStarted) return@preview
             // 原厂相机已经按硬件曝光出帧；其余相机按设置的间隔更新显示。
             val gap = if (useAstroCam) 50L else prefs.exposureMs.toLong()
             val now = android.os.SystemClock.elapsedRealtime()
@@ -2620,6 +2774,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         Core.client.demoMode = on
         if (on) {
+            useUvc = false
             cancelGuideConnection()
             astroCam?.close()
             useAstroCam = false
@@ -2690,6 +2845,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             if (bootingQhy && camera.vendor == AstroVendor.QHY && camera.pid == Qhy5Protocol.READY) continue
             roles.offer(camera)
         }
+        if (roles.next != null) endTour()
         roleDialog = roles.next
     }
 
@@ -2846,7 +3002,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             applyDemoMode(autoOpen = false)
         }
         val qhy = candidate.vendor == AstroVendor.QHY
-        runCatching { engine.clearStars() }
+        if (!useUvc) stopAndClearGuide()
         useUvc = false
         cam?.closeSession()
         b.cameraHost.visibility = View.GONE
@@ -2876,6 +3032,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val mode = CameraSourceMode.fromId(prefs.cameraSourceMode)
         when (mode) {
             CameraSourceMode.AUTO -> {
+                val uvcDev = UsbScan.scan(this).firstOrNull { it.uvcLike && it.astroVendor == null }
+                if (uvcDev != null && UsbScan.hasPermission(this, uvcDev.device)) {
+                    useUvcPreview()
+                    return
+                }
                 if (hasCameraPermission()) {
                     val ext = ExtCam.list(this).filter { it.external }
                     if (ext.isNotEmpty()) {
@@ -2883,10 +3044,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         cam?.open(ext.first().id)
                         return
                     }
-                }
-                val uvcDev = UsbScan.scan(this).firstOrNull { it.uvcLike && it.astroVendor == null }
-                if (uvcDev != null && UsbScan.hasPermission(this, uvcDev.device)) {
-                    useUvcPreview()
                 }
             }
             CameraSourceMode.ASTRO_SDK -> Unit
@@ -2919,7 +3076,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         // 换相机源时旧星点/SNR 是上一路画面的，不清掉会显示「星点 9/9、检出 0 颗」这种自相矛盾的状态
         cancelGuideConnection()
-        runCatching { engine.clearStars() }
+        if (!useUvc) stopAndClearGuide()
         astroCam?.close()
         useAstroCam = false
         appendLog("打开相机 $id")
@@ -2932,18 +3089,22 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     /** 切到 UVC（AUSBC）出画面：这条路用的是 USB 设备权限，不是相机权限 */
-    private fun useUvcPreview() {
+    internal fun useUvcPreview() {
+        if (useUvc && !prefs.demoMode && engine.state != GuideState.IDLE && engine.state != GuideState.ERROR) {
+            uvcFragment()?.retryPreview()
+            return
+        }
         if (prefs.demoMode) {
             prefs.demoMode = false
             applyDemoMode(autoOpen = false)
             appendLog("切换到 UVC 相机，演示模式已自动关闭")
         }
         cancelGuideConnection()
-        runCatching { engine.clearStars() }
+        stopAndClearGuide()
         astroCam?.close()
         useAstroCam = false
-        useUvc = true
         cam?.closeSession()
+        useUvc = true
         b.cameraHost.visibility = View.GONE
         b.uvcHost.visibility = View.VISIBLE
         installLivePreview()
@@ -2959,7 +3120,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         ) {
             maybeShowDeviceWizard()
         }
-        // 新引擎的 USBMonitor 从 App 启动起就常驻监听，插上设备会自动枚举；只有页面丢失时才需要重建。
+        // 选中 UVC 后由现有 Fragment 注册 USBMonitor，只有页面丢失时才需要重建。
         // 旧逻辑「没出帧就重建」会在授权弹窗还没点确定时把旧 Fragment/旧 Monitor 销毁重建，
         // 授权广播和重开交错，是连接瞬间闪退的来源之一。
         if (uvcFragment() == null) rebuildUvcFragment()
@@ -2981,11 +3142,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /** 仅在本次 UVC 流连续出帧、偏好已确认后同步设备档案，不再延时回写旧尺寸。 */
     private fun onActualFrameSize(w: Int, h: Int) {
         if (!useUvc || prefs.demoMode || isDestroyed) return
-        if (lastActualW > 0 && (lastActualW != w || lastActualH != h)) {
-            engine.clearStars()
-            b.overlay.clearLock()
-            b.starImage.update(null, null)
-        }
         if (prefs.calibrationRecord.isNotEmpty() &&
             prefs.calibrationRecord.substringBefore(',') != prefs.calibrationFingerprint()
         ) {
@@ -3000,6 +3156,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         overlayState.camFormat = prefs.uvcFormat
         overlayState.camSupportedSizes = uvcFragment()?.supportedSizes().orEmpty()
         camResBtn?.text = camResBtnText()
+        if (engine.state == GuideState.IDLE) updateGuideInfo()
         syncActiveCameraProfile()
         DeviceStore.syncCurrent(this, prefs)
     }
@@ -3123,6 +3280,48 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 applyCamSize(sz.first, sz.second)
             }
             .setNeutralButton("传输格式") { _, _ -> showUvcFormatQuickPicker() }
+            .setPositiveButton("采样比例") { _, _ -> showUvcSampling() }
+            .setNegativeButton("关闭", null)
+            .showWithMountStop()
+    }
+
+    private fun showUvcSampling() {
+        val mode = engine.uvcSampling.current ?: return toast("请等待 UVC 相机出帧")
+        val scale = engine.uvcSampling.scale()
+        val limit = engine.verifiedSearchLimit()
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), 0, dp(24), 0)
+        }
+        val input = addNumber(body, "本档实测角秒/像素（可选）", "").apply {
+            hint = "填入星图解算得到的数值"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        fun applyScale(value: Double?) {
+            if (engine.state != GuideState.IDLE && engine.state != GuideState.ERROR)
+                return toast("请先停止导星或校准")
+            if (!useUvc || !engine.uvcSampling.setAnchor(mode, value))
+                return toast("正在比对星场或画幅已变，请稍后重新打开")
+            updateGuideInfo()
+            appendLog("当前采样比例 %.3f″/px".format(engine.arcsecPerPixel()))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("采样比例 · ${mode.width}×${mode.height}")
+            .setMessage(buildString {
+                append(if (scale?.anchored == true) "已校正 " else "估算 ")
+                append("%.3f″/px".format(engine.arcsecPerPixel()))
+                if (scale?.matched == true) append("  ·  相对最低采样 %.2f 倍".format(scale.density))
+                append("\n搜索 ±${prefs.searchRegionPx} px")
+                if (limit > prefs.searchRegionPx) append("  ·  多星验证可至 ±$limit px")
+                append("\n\n在同一片星空切换分辨率，自动比较星间距。未校正时，按已比对档中采样最密的一档估算。实测值仅用于本次连接的角度换算。")
+            })
+            .setView(body)
+            .setPositiveButton("应用") { _, _ ->
+                val value = input.text.toString().trim().replace(',', '.').toDoubleOrNull()
+                if (value == null || value !in 0.01..600.0) toast("请输入 0.01 到 600 之间的数值")
+                else applyScale(value)
+            }
+            .setNeutralButton("恢复估算") { _, _ -> applyScale(null) }
             .setNegativeButton("关闭", null)
             .showWithMountStop()
     }
@@ -3571,6 +3770,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     override fun onDestroy() {
+        UvcFragment.onBeforeModeChange = null
+        UvcFragment.onSamplingModeReady = null
+        if (::engine.isInitialized) engine.uvcSampling.clear()
+        UvcFragment.onStreamInterrupted = null
+        UvcFragment.onStreamReady = null
+        UvcFragment.onCameraStateChanged = null
+        UvcFragment.onFrameSizeChanged = null
+        syncUvcBackground(shutdown = true)
         overlayState.developer?.dispose()
         roleJob?.cancel()
         releaseMainAstro()
@@ -3594,8 +3801,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         Core.client.onLog = null
         Core.client.onIo = null
         Core.client.onConnectionChanged = null
-        UvcFragment.onCameraStateChanged = null
-        UvcFragment.onFrameSizeChanged = null
         FrameHub.consumerActive = false
         FrameHub.onNewFrame = null
         FrameHub.onPreviewOnly = null
@@ -4126,6 +4331,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
+    /** 仅导星页可见时轮询状态，其余页面与锁屏期间避免争用指令通道。 */
     private fun syncMainStatusPoll() {
         if (activityStarted && activeTab == BeichenTab.GUIDER) {
             startStatusPoll()
@@ -4135,13 +4341,40 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
-    /**
-     * 状态轮询只在「导星」页当前可见且宿主处于前台时跑。
-     * 切到赤道仪/单反/星图页立即停掉，避免后台每 1.5 秒抢同一条指令互斥锁。
-     */
+    private fun stopAndClearGuide() {
+        if (engine.state != GuideState.IDLE && engine.state != GuideState.ERROR) engine.stop()
+        engine.clearStars()
+        runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            b.overlay.clearLock()
+            b.starImage.update(null, null)
+            b.starImage.updateInfo("", false)
+        }
+    }
+
+    /** 仅在前台已确认 UVC 出帧且有活动任务时申请保活。锁屏期间不重新申请权限。 */
+    private fun syncUvcBackground(shutdown: Boolean = false) {
+        val needed = !shutdown && !isDestroyed && !isFinishing && useUvc && uvcStream != null &&
+            !prefs.demoMode && engine.state != GuideState.IDLE && engine.state != GuideState.ERROR
+        if (needed == backgroundGuiding) return
+        if (needed) {
+            if (!activityStarted) return
+            if (!GuideKeepAliveService.start(this)) {
+                toast("无法保持后台导星，请让应用留在前台并保持亮屏")
+                return
+            }
+        } else {
+            GuideKeepAliveService.stop(this)
+        }
+        backgroundGuiding = needed
+        uvcFragment()?.setBackgroundGuiding(needed)
+    }
+
     override fun onStart() {
         super.onStart()
         activityStarted = true
+        syncUvcBackground()
+        if (backgroundGuiding) GuideDiagnostics.emit("uvc_session") { "event=foreground\tguide=${engine.state}" }
         syncMainStatusPoll()
         syncFullscreenForActiveTab()
     }
@@ -4158,6 +4391,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     override fun onStop() {
         hudGesture.reset()
         activityStarted = false
+        if (backgroundGuiding) GuideDiagnostics.emit("uvc_session") { "event=background\tguide=${engine.state}" }
         syncMainStatusPoll()
         super.onStop()
     }
@@ -4538,14 +4772,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     // ------------------------------------------------------------------ 状态
 
     private fun showSample(s: GuideSample) {
-        b.traceView.addSample(s.raErrorPx, s.decErrorPx)
-        b.scatterView.addPoint(s.raErrorPx, s.decErrorPx)
+        b.traceView.addSample(s.plotRa, s.plotDec, angular = s.uvc)
+        b.scatterView.addPoint(s.plotRa, s.plotDec, angular = s.uvc)
         lastErr = doubleArrayOf(s.raErrorPx, s.decErrorPx)
 
-        val raArc = s.raErrorPx * prefs.pixelScale
-        val decArc = s.decErrorPx * prefs.pixelScale
+        val scale = s.arcsecPerPixel.takeIf { it > 0 } ?: engine.arcsecPerPixel()
+        val raArc = s.raErrorPx * scale
+        val decArc = s.decErrorPx * scale
         applyRmsSize(false)
-        b.tvRms.text = "RMS %.2f″".format(s.rmsArcsec)
+        b.tvRms.text = "RMS %s%.2f″".format(if (s.estimatedScale) "≈" else "", s.rmsArcsec)
         refreshHudHandleText()
         b.tvErr.text = "RA %+.2f″  DEC %+.2f″".format(raArc, decArc)
         server.notifyGuideStep(s)
@@ -4733,6 +4968,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     private fun updateGuideState(st: GuideState) {
+        if (isDestroyed) return
+        syncUvcBackground()
         val p = BeichenThemeState.currentPalette()
         if (st != GuideState.ASSISTANT) {
             assistantTickerJob?.cancel()
@@ -4789,7 +5026,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             }
         }
         // 导星/校准期间按偏好锁定方向，防止手机平放托盘时误翻转
-        val guidingActive = st == GuideState.GUIDING || st == GuideState.CALIBRATING ||
+        val guidingActive = st == GuideState.GUIDING || st == GuideState.STAR_LOST || st == GuideState.CALIBRATING ||
             st == GuideState.ACQUIRING || st == GuideState.ASSISTANT
         applyOrientationPreference(
             mode = prefs.orientationMode,
@@ -4860,8 +5097,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         applyRmsSize(false)
         b.tvRms.text = "RMS —"
         refreshHudHandleText()
-        b.tvErr.text = "%.2f″/px · %s".format(
-            prefs.pixelScale,
+        val estimated = useUvc && engine.uvcSampling.scale()?.anchored != true
+        b.tvErr.text = "%s%.2f″/px · %s".format(
+            if (estimated) "≈" else "", engine.arcsecPerPixel(),
             prefs.pulseRateText().substringBefore("（"),
         )
     }
@@ -5048,11 +5286,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun installComposeConsoleOverlays() {
         val updates = com.beichen.guider.update.AppUpdates(this) {
-            !::engine.isInitialized || !::server.isInitialized ||
-                engine.state != GuideState.IDLE || darkCapturing || server.remoteCaptureActive ||
-                (Core.client.isReady() && mountGoto) || roles.busy || mainAstro?.busy == true ||
-                (tabFragment(BeichenTab.DSLR) as? DslrControlFragment)?.observationActive == true ||
-                (tabFragment(BeichenTab.SKYCHART) as? StelSkyFragment)?.observationActive == true
+            tourActive || observationBusy() || engine.state != GuideState.IDLE
         }
         overlayState.updates = updates
         val sampler = DeveloperSampler()
@@ -5134,10 +5368,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     appendLog("校准数据已清除，下次开始导星会自动重新校准")
                 }
             },
-            onClearStars = {
-                engine.clearStars()
-                appendLog("星点记录已清除，下次导星重新选星")
-            },
+            onClearStars = ::requestNewGuideStar,
             onCmdMonitor = { showCmdMonitor() },
             onCameraDiag = { showCameraDiag() },
             onStopTrackingConfirmed = {
@@ -5239,26 +5470,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             },
             onRequestUsbPermission = { dev ->
                 overlayState.cameraSourceOpen = false
-                // UVC 相机优先走系统相机通道（免 USB 授权框）；只有系统没注册外部相机时才申请 USB 授权。
-                // 天文 SDK 相机没有外部相机通道，仍走原来的 USB 授权。
                 val info = UsbScan.scan(this).firstOrNull { it.device.deviceId == dev.deviceId }
-                val isUvc = info?.astroVendor == null && (info?.uvcLike == true || info?.videoClassDevice == true)
                 val vendor = info?.astroVendor
                 if (vendor != null) {
                     chooseAstro(AstroDeviceCandidate(dev, vendor, dev.vendorId, dev.productId, info.product ?: vendor.displayName))
-                } else if (isUvc && openExternalCameraIfAvailable()) {
-                    // 已由系统相机通道接管
                 } else {
                     requestUsbPermission(dev)
                 }
             },
             onConnectUvcCamera = {
                 overlayState.cameraSourceOpen = false
-                // 优先系统 Camera2 外部相机通道（免 USB 授权），系统没注册才走 AUSBC
-                if (!openExternalCameraIfAvailable()) {
-                    useUvcPreview()
-                    startUvcWaitForFrame()
-                }
+                useUvcPreview()
+                startUvcWaitForFrame()
             },
             onOneTapConnectCamera = {
                 overlayState.cameraSourceOpen = false
@@ -5312,6 +5535,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val overlayView = androidx.compose.ui.platform.ComposeView(this).apply {
             setContent {
                 MainConsoleOverlayHost(overlayState, callbacks, prefs = prefs, algoCb = algoCallbacks)
+                tourSession?.let { tour ->
+                    AppTour(tour, overlayState.intro, b.root, ::tourView, ::visitTourStep, ::endTour, ::followGuideIntro)
+                }
                 androidx.compose.runtime.LaunchedEffect(updates.notice, developer.recording) {
                     b.tvBrandName.text = "V" + updates.local.name +
                         (if (updates.notice) " •" else "") + (if (developer.recording) " ●" else "")
@@ -5384,7 +5610,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         overlayState.linkInfoText =
             "赤道仪：$link\n导星相机：$camera\n\n" +
                 "比例：%.2f″/px（%.0fmm / %.2fµm / bin%d）\n".format(
-                    prefs.pixelScale, prefs.focalMm, prefs.pixelUm, prefs.binning
+                    engine.arcsecPerPixel(), prefs.focalMm, prefs.pixelUm, prefs.binning
                 ) +
                 "导星速率：${prefs.pulseRateText()}  ${prefs.pulseRateVerdict()}\n" +
                 "算法：${engine.algorithmText()}\n" +
@@ -5723,11 +5949,19 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         StarMonitorPanel(
             this, prefs, engine,
             onParamsChanged = { appendLog("星点侦测参数已更新，下次导星生效") },
-            onClearStars = {
+            onClearStars = ::requestNewGuideStar,
+        ).show()
+    }
+
+    private fun requestNewGuideStar() {
+        when (engine.state) {
+            GuideState.IDLE, GuideState.ERROR -> {
                 engine.clearStars()
                 appendLog("星点记录已清除，重新检星")
-            },
-        ).show()
+            }
+            GuideState.STAR_LOST -> engine.autoSelectStar()
+            else -> toast("请先停止当前任务，再重新选星")
+        }
     }
 
     // ------------------------------------------------------------------ OTG 相机扫描
@@ -5847,10 +6081,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             append("脉冲：单步 ${info.pulseMs} ms，西向 ${info.wSteps} 步（共 ${info.wTotalMs} ms）、北向 ${info.nSteps} 步（共 ${info.nTotalMs} ms）\n\n")
             append("—— 实测向量 ——\n")
             append("· 西向   dx %+.3f  dy %+.3f  px/ms\n".format(info.wDx, info.wDy))
-            append("         合计 %.3f px/ms（%.3f″/ms）\n".format(rateW, rateW * prefs.pixelScale))
+            append("         合计 %.3f px/ms（%.3f″/ms）\n".format(rateW, rateW * engine.arcsecPerPixel()))
             if (hasDec) {
                 append("· 北向   dx %+.3f  dy %+.3f  px/ms\n".format(info.nDx, info.nDy))
-                append("         合计 %.3f px/ms（%.3f″/ms）\n\n".format(rateN, rateN * prefs.pixelScale))
+                append("         合计 %.3f px/ms（%.3f″/ms）\n\n".format(rateN, rateN * engine.arcsecPerPixel()))
             } else append("· 赤纬轴未校准，仅支持赤经导星。\n\n")
             append("—— 角度 ——\n")
             append("· RA 轴相对相机 X 轴 %+.1f°\n".format(info.raAngleDeg))
@@ -6176,7 +6410,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         if (Core.client.isReady()) lifecycleScope.launch { readGuideRate() }
         appendLog(
             "参数已保存：%.2f″/px，导星速率 %s，%s".format(
-                prefs.pixelScale, prefs.pulseRateText(), engine.algorithmText()
+                engine.arcsecPerPixel(), prefs.pulseRateText(), engine.algorithmText()
             )
         )
     }

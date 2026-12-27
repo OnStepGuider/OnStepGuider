@@ -1,5 +1,6 @@
 """Run UI cases in separate AndroidJUnitRunner processes on a verified, dedicated emulator."""
 from pathlib import Path
+import os
 import re
 import subprocess
 import time
@@ -8,6 +9,7 @@ from checks import instrumentation
 
 GUI_PACKAGE = "com.beichen.guider.gui"
 FLOWS = {
+    "tour": "首次导览、章节、跳过续看、逐步高亮与完成",
     "mount": "连接帮助、赤道仪与高级设置",
     "astroMain": "天文相机用途、预览与 FITS 拍摄",
     "dslr": "主相机、定时与设备",
@@ -20,6 +22,8 @@ FLOWS = {
     "saveSettings": "导星菜单、选星阈值与五页设置",
     "reopenSettings": "重启后读回与恢复设置",
     "developer": "开发者十连点、抓帧、选星与诊断包",
+    "backgroundGuide": "UVC 后台与熄屏导星、锁星保持、前台服务和唤醒锁释放",
+    "uvcSampling": "UVC 切换分辨率、星场倍率、搜索范围与旧校准失效",
     "guide": "演示选星、校准、导星和停止",
 }
 
@@ -50,11 +54,13 @@ def capture(adb, package, out: Path, name, *, failed=True):
 def run_case(adb, package, out: Path, name):
     path = out / f"gui-{name}.log"
     print(f"[GUI] {name} · {FLOWS.get(name, name)}", flush=True)
+    soak = name == "backgroundGuide" and os.environ.get("ONSTEP_UVC_SOAK") == "1"
     command = [*adb, "shell", "am", "instrument", "-w", "-r", "-e", "ciGui", "1",
+               *(["-e", "uvcSoak", "1"] if soak else []),
                "-e", "class", f"{GUI_PACKAGE}.GuiFlowsTest#{name}",
                f"{package}.test/androidx.test.runner.AndroidJUnitRunner"]
     with path.open("wb") as log:
-        subprocess.run(command, check=True, timeout=310 if name == "guide" else 120,
+        subprocess.run(command, check=True, timeout=310 if soak or name in ("guide", "tour") else 120,
                        stdout=log, stderr=subprocess.STDOUT)
     log = path.read_text(encoding="utf-8", errors="replace")
     result = instrumentation(log)

@@ -25,6 +25,7 @@ import kotlinx.coroutines.awaitCancellation
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.SystemClock
 import android.view.View
@@ -42,6 +43,7 @@ import com.beichen.guider.ui.Core
 import com.beichen.guider.ui.DarkExposurePicker
 import com.beichen.guider.ui.DefectMapDialog
 import com.beichen.guider.ui.MainActivity
+import com.beichen.guider.ui.TourPlan
 import com.beichen.guider.util.Prefs
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -91,6 +93,7 @@ class GuiFlowsTest {
         check(store("app_updates").edit().putBoolean("auto", false).putString("channel", "stable").commit())
         prefs.apply {
             tributeSplashShown = true
+            tourProgress = "done"
             orientationMode = 2
             serverMode = false
             exposureMs = 300
@@ -108,10 +111,10 @@ class GuiFlowsTest {
         driver.step("恢复模拟器设置")
     }
 
-    private fun flow(block: GuiDriver.(MainActivity) -> Unit) {
+    private fun flow(marker: String = "@btnTools", block: GuiDriver.(MainActivity) -> Unit) {
         check(session.getBoolean("backedUp", false))
         try {
-            driver.block(driver.launch())
+            driver.block(driver.launch(marker))
         } catch (e: Throwable) {
             runCatching { driver.evidence() }
             throw e
@@ -126,6 +129,77 @@ class GuiFlowsTest {
                 kotlin.math.abs(view.translationX) < 1f
         }
         shown
+    }
+
+    @Test fun tour() {
+        check(session.getBoolean("backedUp", false))
+        val tools = "@btnTools"
+        val plan = TourPlan(false)
+        val stops = plan.stops
+        prefs.tourProgress = ""
+        try {
+            flow("欢迎使用地平线上") { main ->
+                expect("高亮：" + stops.first().title, 2_000)
+                click("下一步")
+                expect(stops[1].title)
+                click("上一步")
+                expect(stops.first().title)
+                click("目录")
+                expect("使用引导")
+                val firstChapter = plan.chapters.first().title
+                scrollTo(firstChapter)
+                click(firstChapter)
+                expect(stops.first().title)
+                click("下一步")
+                expect(stops[1].title)
+                click("跳过")
+                expect("@btnGuide")
+                check(prefs.tourProgress == stops[1].target)
+                click(tools)
+                expect("工具中心")
+                scrollTo("使用引导")
+                click("使用引导")
+                expect("继续导览")
+                click("继续导览")
+                for (i in 1..stops.lastIndex) {
+                    val stop = stops[i]
+                    step("导览 ${i + 1}/${stops.size} · ${stop.target}")
+                    expect(stop.title)
+                    val highlight = "高亮：" + stop.title
+                    waitFor("定位高亮 ${stop.target}", 2_000) { has(highlight) }
+                    check(prefs.tourProgress == stop.target)
+                    check(!Core.client.connected && !DemoHarness.running && Core.engine?.state == GuideState.IDLE)
+                    when {
+                        i == stops.lastIndex -> click("完成")
+                        stop.target == "stop" || stop.target == "sky.stop" -> {
+                            click(highlight)
+                            inst.waitForIdleSync()
+                            check(prefs.tourProgress == stop.target) { "STOP 不应推进导览" }
+                            click("下一步")
+                        }
+                        stop.target in setOf("mount.goto", "sky.search", "start", "camera.capture") -> click(highlight)
+                        else -> click("下一步")
+                    }
+                }
+                expect(tools)
+                page(main, R.id.mainBody)
+                check(prefs.tourProgress == "done" && !prefs.demoMode)
+                check(!Core.client.connected && !DemoHarness.running && Core.engine?.state == GuideState.IDLE)
+                click(tools)
+                expect("工具中心")
+                scrollTo("使用引导")
+                click("使用引导")
+                expect("从头开始")
+                expect("无设备演示")
+                back()
+                expect("@btnGuide")
+                step("完成 ${plan.chapters.size} 章 ${stops.size} 步，未连接设备或启动导星")
+            }
+        } finally {
+            // 如导览失败，仍保证其余流程可正常进入工作台。
+            prefs.tourProgress = "done"
+            check(store("guider_prefs").edit().commit())
+        }
     }
 
     @Test fun mount() = flow { main ->
@@ -390,7 +464,7 @@ class GuiFlowsTest {
             expect("已关闭自动检查，仍可手动检查更新。")
             waitFor("关闭自动检查") { !store("app_updates").getBoolean("auto", true) }
         }
-        tool("使用引导", "使用引导 · 首次导星")
+        tool("使用引导", "从头开始") { expect("无设备演示") }
         tool("观测仿真", "单帧") {
             val settings = if (has("设置")) "设置" else "环境与设备"
             click(settings)
@@ -677,6 +751,40 @@ class GuiFlowsTest {
             prefs.demoMode = false
             prefs.developerMode = false
             check(store("guider_prefs").edit().commit())
+        }
+    }
+
+    @Test fun backgroundGuide() {
+        val soak = InstrumentationRegistry.getArguments().getString("uvcSoak") == "1"
+        syntheticUvc(soak) { main -> verifyBackgroundGuide(main, soak) }
+    }
+
+    @Test fun uvcSampling() = syntheticUvc(soak = false) { main -> verifyUvcSampling(main) }
+
+    private fun syntheticUvc(soak: Boolean, verify: GuiDriver.(MainActivity) -> Unit) {
+        check(session.getBoolean("backedUp", false))
+        check(context.getSystemService(UsbManager::class.java)?.deviceList.isNullOrEmpty()) {
+            "UVC 回归只允许无 USB 直通设备的专用模拟器"
+        }
+        // 独立进程之间仍共享偏好。尤其不能让合成校准和关闭输出的设置流入下一条演示测试。
+        val active = store("guider_prefs")
+        val saved = store("ci_before_background_guide")
+        copy(active, saved)
+        try {
+            prefs.apply {
+                demoMode = false
+                guideOutput = false
+                exposureMs = 300
+                cameraSourceMode = CameraSourceMode.UVC.id
+                camWidth = if (soak) 1920 else 640
+                camHeight = if (soak) 1080 else 480
+                autoLoadCalibration = true
+                calibrationRecord = calibrationFingerprint() + ",0.002,0,0,0.002,750,25,25,25,0,10,10,0,0,1"
+            }
+            flow(block = verify)
+        } finally {
+            copy(saved, active)
+            check(saved.edit().clear().commit())
         }
     }
 

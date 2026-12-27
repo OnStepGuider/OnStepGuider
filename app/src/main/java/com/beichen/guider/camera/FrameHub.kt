@@ -127,6 +127,16 @@ object FrameHub {
         recorder?.cancel()
     }
 
+    /** 比较两个 UVC 档位的星场时只使用正式发布的亮场。视频流不能沿用长曝光相机的超时。 */
+    internal fun latestUvcForSampling(): Frame? = synchronized(uvcLock) {
+        samplingFrameLocked(System.currentTimeMillis())
+    }
+
+    private fun samplingFrameLocked(nowMs: Long): Frame? = latest?.takeIf {
+        captureSource != null && !collectingDark && !remoteStopped && !publishPaused &&
+            it.uvcSamples > 0 && nowMs - it.timestampMs in 0L..2_000L
+    }
+
     @Volatile
     var consumerActive: Boolean = false
 
@@ -448,6 +458,15 @@ object FrameHub {
         fun detach() = synchronized(uvcLock) {
             if (captureSource === streamId) invalidateCaptureSource()
         }
+
+        /** 在 detach/reset 前调用。UvcAverage 已将像素复制到独立数组，切流后可继续只读。 */
+        fun snapshotForModeChange(width: Int, height: Int, nowMs: Long = System.currentTimeMillis()): Frame? =
+            synchronized(uvcLock) {
+                if (captureSource !== streamId) return@synchronized null
+                samplingFrameLocked(nowMs)?.takeIf {
+                    it.darkSource == darkSource && it.width == width && it.height == height
+                }
+            }
 
         fun push(data: ByteArray, width: Int, height: Int, active: () -> Boolean) {
             val now = System.currentTimeMillis()

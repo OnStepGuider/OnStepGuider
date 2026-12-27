@@ -148,9 +148,7 @@ class StarDetector {
         onRejected: ((Star, Rejection) -> Unit)? = null,
     ): List<Star> {
         val b = bin.coerceIn(1, 4)
-        // HFD 上下限是按 640×480 的像素口径给的（PHD2 的默认 10 也是在它那个采样尺度上）。
-        // 同一颗星在 1920×1080 上占的像素是 3 倍宽，HFD 也是 3 倍 —— 不折算的话上限 10 会把
-        // 大分辨率下的星全部砍掉，表现就是「分辨率越大越找不到星」。
+        // 以画幅估计较宽星像所需的背景环和 HFD 上限。裁切模式的星像未必同比变大。
         val hfdRef = hfdRefOf(frame.width, frame.height)
         val wide = frame.widePixels
         if (wide != null) {
@@ -381,6 +379,7 @@ class StarDetector {
         val suppress2 = suppress * suppress
         val tested = ArrayList<Int>(MAX_EVAL)
         val stars = ArrayList<Star>(minOf(candidates.size, MAX_EVAL))
+        val effectiveMinHfd = minHfdFor(frame, hfdRef)
         var scanned = 0
         for (idx in candidates) {
             if (tested.size >= MAX_EVAL || scanned >= MAX_SCAN) break
@@ -403,7 +402,7 @@ class StarDetector {
             // 饱和星的 HFD 天然偏大（饱和平台 + 星晕，不是失焦）：上限按非饱和星卡它的话，
             // 越亮的星越容易在「检出列表 / 导星跟踪」里被当成坏星过滤掉，手动锁上也每帧丢星。
             // 只对饱和星放宽到 4 倍光圈半径（约 28–36px），整片过曝/眩光那种超大团块仍然挡在外面。
-            val hfdMinOk = st.hfd >= minHfd * hfdRef
+            val hfdMinOk = st.hfd >= effectiveMinHfd
             val hfdMaxOk = st.hfd <= maxHfd * hfdRef ||
                 (st.saturated && st.hfd <= maxOf(maxHfd * hfdRef, 4.0 * APERTURE * geo))
             val rejection = when {
@@ -870,7 +869,7 @@ class StarDetector {
     }
 
     /**
-     * HFD 门槛的分辨率折算系数：以 640×480（307200 像素）为基准，
+     * 星像测量窗口的分辨率折算系数：以 640×480（307200 像素）为基准，
      * 按面积的线性比例（sqrt(面积比)）折算 —— 分辨率翻倍，同一颗星的 HFD 像素数也翻倍。
      * 夹在 1.0–6.0，避免奇怪的宽高比把上限放大到没边。
      */
@@ -879,6 +878,11 @@ class StarDetector {
         if (px <= 0.0) return 1.0
         return sqrt(px / 307200.0).coerceIn(1.0, 6.0)
     }
+
+    // UVC 无法仅从输出尺寸区分传感器裁切和缩放。HFD 已换算回原帧像素，直接使用
+    // 用户的热像素下限，否则 1080p 会把默认 1.5 px 抬至 3.90 px，误删正常小星。
+    internal fun minHfdFor(frame: FrameHub.Frame, scale: Double = hfdRefOf(frame.width, frame.height)) =
+        if (frame.uvcSamples > 0) minHfd else minHfd * scale
 
     /** star.cpp:203-208 的 3×3 平滑分子（不除 16） */
     private fun smoothPeakOf(luma: IntArray, w: Int, h: Int, x: Int, y: Int): Int {

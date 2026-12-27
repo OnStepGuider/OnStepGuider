@@ -26,6 +26,10 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- UVC 直接使用已授权的 USB 设备。通知权限只影响通知抽屉，不作为导星条件。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- 走系统「外部相机」通道取 OTG 相机画面：只要一次相机权限，不需要 USB 授权框 -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -50,6 +54,12 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.OnStepGuider"
         android:usesCleartextTraffic="true">
+
+        <service
+            android:name=".ui.GuideKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="true" />
 
         <provider
             android:name=".update.UpdateFileProvider"

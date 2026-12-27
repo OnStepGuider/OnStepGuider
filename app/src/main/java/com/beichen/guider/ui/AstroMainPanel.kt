@@ -189,7 +189,8 @@ internal fun AstroMainPanel(
     @Composable fun image(mod: Modifier) {
         Column(mod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val bitmap = camera.preview
-            Box(Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(14.dp)).background(Color.Black),
+            Box(Modifier.fillMaxWidth().weight(1f).tourTarget("camera.focus")
+                .clip(RoundedCornerShape(14.dp)).background(Color.Black),
                 contentAlignment = Alignment.Center) {
                 if (bitmap != null) Image(bitmap.asImageBitmap(), "主相机预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                 else Text(if (camera.busy) "等待第一帧…" else "等待拍摄", color = c.textMuted, fontSize = 14.sp)
@@ -199,11 +200,14 @@ internal fun AstroMainPanel(
     }
     @Composable fun controls(mod: Modifier) {
         Column(mod.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("主相机 · $name", fontWeight = FontWeight.SemiBold, color = c.textPrimary, fontSize = 15.sp)
+            Text("主相机 · $name", Modifier.tourTarget("camera.connect"),
+                fontWeight = FontWeight.SemiBold, color = c.textPrimary, fontSize = 15.sp)
             Text(camera.detail, color = c.textSecondary, fontSize = 12.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.tourTarget("camera.exposure"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 fields.forEachIndexed { i, label ->
-                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                    val field = Modifier.weight(1f)
+                    Column(if (i == 2) field.tourTarget("camera.mode") else field,
+                        horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(label, color = c.textSecondary, fontSize = 11.sp)
                         BeichenButton(values[i], { edit = i }, Modifier.fillMaxWidth(), enabled = !camera.busy,
                             fontSize = 14.sp, horizontalPadding = 2.dp)
@@ -213,7 +217,7 @@ internal fun AstroMainPanel(
             val caps = camera.capability
             val maxBits = caps?.sensorBitDepth?.takeIf { it > 0 }?.let { " · 标称 $it 位" }.orEmpty()
             Text("采集位深$maxBits", color = c.textSecondary, fontSize = 11.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.tourTarget("camera.format"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 DepthMode.entries.forEach { mode ->
                     BeichenButton(mode.label, { camera.settings = params.copy(depthMode = mode) },
                         Modifier.weight(1f),
@@ -222,20 +226,22 @@ internal fun AstroMainPanel(
                         fontSize = 12.sp, horizontalPadding = 2.dp, height = 34.dp)
                 }
             }
-            Text(error.ifEmpty { camera.status }, color = if (error.isNotEmpty() || camera.failed) c.warn else c.ok, fontSize = 12.sp)
+            Text(error.ifEmpty { camera.status }, Modifier.tourTarget("camera.sequence"),
+                color = if (error.isNotEmpty() || camera.failed) c.warn else c.ok, fontSize = 12.sp)
             if (camera.busy) {
                 BeichenButton("停止", camera::stop, Modifier.fillMaxWidth(), BeichenButtonVariant.Danger, height = 44.dp)
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    BeichenButton("实时预览", { error = ""; start(true) }, Modifier.weight(1f), height = 44.dp)
+                    BeichenButton("实时预览", { error = ""; start(true) },
+                        Modifier.weight(1f).tourTarget("camera.preview"), height = 44.dp)
                     BeichenButton(if (params.frames == 1) "拍摄" else "连拍 ${params.frames} 张",
-                        { error = ""; start(false) }, Modifier.weight(1.35f), BeichenButtonVariant.Primary,
+                        { error = ""; start(false) }, Modifier.weight(1.35f).tourTarget("camera.capture"), BeichenButtonVariant.Primary,
                         icon = Icons.Rounded.PhotoCamera, height = 44.dp)
                 }
             }
             if (params.frames > 1) CaptureDitherControl(enabled = !camera.busy, modifier = Modifier.fillMaxWidth())
             if (camera.lastSaved.isNotEmpty()) Text(camera.lastSaved, color = c.textSecondary, fontSize = 11.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.tourTarget("camera.device"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 BeichenButton("重新选择用途", reassign, Modifier.weight(1f), BeichenButtonVariant.Ghost, enabled = !camera.busy)
                 BeichenButton("断开主相机", disconnect, Modifier.weight(1f), BeichenButtonVariant.Ghost, enabled = !camera.busy)
             }

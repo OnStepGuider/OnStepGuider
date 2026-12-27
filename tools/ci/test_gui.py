@@ -112,6 +112,16 @@ class GuiTests(unittest.TestCase):
         self.assertIn('href="gui-sky.logcat.txt"', html)
         self.assertIn('href="gui-guide.png"', html)
 
+    def test_uvc_soak_only_applies_to_background_guiding(self):
+        for flag, method, enabled in (("1", "backgroundGuide", True), ("0", "backgroundGuide", False),
+                                      ("1", "prepare", False)):
+            with patch.dict("os.environ", {"ONSTEP_UVC_SOAK": flag}), \
+                    patch("gui.subprocess.run", side_effect=TimeoutExpired("adb", 10)) as launch:
+                with self.assertRaises(TimeoutExpired):
+                    gui.run_case(["adb"], "app", self.out, method)
+                self.assertEqual("uvcSoak" in launch.call_args.args[0], enabled)
+                self.assertEqual(launch.call_args.kwargs["timeout"], 310 if enabled else 120)
+
     def test_two_android_processes_for_settings(self):
         with patch("gui.run_case") as launch:
             self.run_flows("reopenSettings")

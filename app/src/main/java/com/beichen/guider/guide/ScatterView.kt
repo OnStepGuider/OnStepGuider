@@ -15,7 +15,7 @@ import kotlin.math.sqrt
 
 /**
  * 散点图：PHD2「显示散点图」那个面板。
- * 每个采样点画在 (赤经误差, 赤纬误差) 平面上，带 0.5 / 1 / 1.5 / 2 像素参考圈，
+ * 每个采样点画在 (赤经误差, 赤纬误差) 平面上，参考圈与曲线共用单位，
  * 点越往里聚说明越稳；偏心/拖尾说明有系统漂移。
  */
 class ScatterView @JvmOverloads constructor(
@@ -26,6 +26,7 @@ class ScatterView @JvmOverloads constructor(
 
     private val maxPoints = 400
     private val pts = ArrayDeque<Pair<Float, Float>>()
+    private var unit = "px"
 
     private val axisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FF1F2D44")
@@ -53,9 +54,14 @@ class ScatterView @JvmOverloads constructor(
         textSize = 18f
     }
 
-    fun addPoint(raPx: Double, decPx: Double) {
+    fun addPoint(ra: Double, dec: Double, angular: Boolean = false) {
+        val next = if (angular) "″" else "px"
+        if (unit != next) {
+            clear()
+            unit = next
+        }
         if (pts.size >= maxPoints) pts.removeFirst()
-        pts.addLast(raPx.toFloat() to decPx.toFloat())
+        pts.addLast(ra.toFloat() to dec.toFloat())
         postInvalidateOnAnimation()
     }
 
@@ -86,7 +92,7 @@ class ScatterView @JvmOverloads constructor(
         canvas.drawLine(0f, cy, w, cy, axisPaint)
         canvas.drawLine(cx, 0f, cx, h, axisPaint)
 
-        // 自适应量程：至少 2 像素，最大点撑到 1.1 倍
+        // 自适应量程：至少 2，最大点撑到 1.1 倍
         var peak = 2f
         for (p in pts) peak = max(peak, max(abs(p.first), abs(p.second)))
         val range = peak * 1.1f
@@ -145,8 +151,8 @@ class ScatterView @JvmOverloads constructor(
         }
         val axes = if (compact) "R %.2f D %.2f" else "RA %.2f  DEC %.2f"
         val total = "总 %.2f".format(rmsTot)
-        val summary = "$total  ±%.1fpx".format(range)
-        drawLine(if (textPaint.measureText(summary) <= available) summary else "$total px", botY)
+        val summary = "$total  ±%.1f$unit".format(range)
+        drawLine(if (textPaint.measureText(summary) <= available) summary else "$total $unit", botY)
         drawLine(axes.format(rmsRa, rmsDec), topY)
     }
 }

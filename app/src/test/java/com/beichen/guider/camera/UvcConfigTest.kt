@@ -2,11 +2,70 @@ package com.beichen.guider.camera
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UvcConfigTest {
+    @Test fun silentDriverGapIsIndependentOfTheGuidePublicationInterval() {
+        val trial = UvcTrial(UvcStream(640, 480, UvcFormats.FRAME_MJPEG, UvcConfig.AUTO))
+        assertFalse(trial.stalled(90_000))
+        repeat(90) { assertFalse(trial.recordRaw(90_000L + 100 * it)) }
+        assertTrue(trial.stalled(153_900))
+        assertTrue(trial.recordRaw(153_900))
+        assertFalse(trial.recordRaw(154_000))
+        assertFalse(trial.stalled(154_150))
+    }
+
+    @Test fun seriallessReopenKeepsItsSourceOnlyUntilTheMatchingUsbDetach() {
+        val camera = UvcAttachment()
+        camera.connect(7, 123, 456, null)
+        val original = camera.darkSource
+        assertTrue(DarkSource.temporary(original))
+        camera.forget(8) // HUB 上的另一台设备拔出
+        camera.connect(7, 123, 456, "0000")
+        assertEquals(original, camera.darkSource)
+        assertEquals("7:123:456", camera.key)
+        camera.forget(7)
+        camera.connect(7, 123, 456, null) // 另一台同型号设备复用相同 USB 地址
+        assertNotEquals(original, camera.darkSource)
+        val other = camera.darkSource
+        camera.connect(9, 123, 456, null)
+        assertNotEquals(other, camera.darkSource)
+    }
+
+    @Test fun serialNumbersRemainDistinctEvenWhenUsbAddressesAreReused() {
+        val camera = UvcAttachment()
+        camera.connect(7, 123, 456, "camera-A")
+        val original = camera.darkSource
+        camera.connect(7, 123, 456, "camera-B")
+        assertNotEquals(original, camera.darkSource)
+        camera.forget()
+        camera.connect(8, 123, 456, "camera-A")
+        assertEquals(original, camera.darkSource)
+    }
+
+    @Test fun lockingTheScreenKeepsGuidingButCannotOpenAnotherCamera() {
+        val foreground = UvcLifecycle(selected = true, started = true, backgroundGuiding = true)
+        assertTrue(foreground.canOpen)
+        val locked = foreground.copy(started = false)
+        assertTrue(locked.keepStream)
+        assertFalse(locked.canOpen)
+        assertTrue(locked.copy(started = true).keepStream)
+        assertFalse(locked.copy(backgroundGuiding = false).keepStream)
+        assertFalse(locked.copy(selected = false).keepStream)
+    }
+
+    @Test fun idleCameraReleasesOnStopAndSelectingOtherSourcesDisablesAutomaticOpening() {
+        val idle = UvcLifecycle(selected = true, started = true)
+        assertTrue(idle.keepStream)
+        assertFalse(idle.copy(started = false).keepStream)
+        val other = idle.copy(selected = false, backgroundGuiding = true)
+        assertFalse(other.canOpen)
+        assertFalse(other.keepStream)
+    }
+
     private val hd = UvcConfig(1920, 1080, UvcFormats.AUTO)
     private val reduced = UvcConfig(1280, 720, UvcFormats.MJPEG)
     private val mj = listOf(1920 to 1080, 1280 to 720, 640 to 480)

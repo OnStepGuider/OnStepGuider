@@ -7,6 +7,28 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class UvcPreviewDeviceTest {
+    @Test(timeout = 15000L)
+    fun offscreenSurfaceDrainsWithoutAViewAndSurvivesRepeatedSizeChanges() {
+        // 模拟原生 ANativeWindow 连续写 RGBA 帧。无人消费时写满几个缓冲区就会卡住。
+        for ((w, h) in listOf(640 to 480, 1920 to 1080, 640 to 480)) {
+            val stream = UvcStream(w, h, UvcFormats.FRAME_MJPEG, UvcConfig.AUTO)
+            UvcPreviewSink(stream).use { sink ->
+                val surface = sink.surface
+                assertTrue(surface.isValid)
+                repeat(32) { i ->
+                    val canvas = surface.lockCanvas(null)
+                    try {
+                        assertEquals(w, canvas.width)
+                        assertEquals(h, canvas.height)
+                        canvas.drawColor(0xff000000.toInt() or i)
+                    } finally {
+                        surface.unlockCanvasAndPost(canvas)
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun fullHdWindowSamplesFourFramesAtThirtyFps() {
         val data = ByteArray(1920 * 1080)
         val average = UvcAverage()

@@ -60,6 +60,7 @@ internal object GuideDiagnostics {
             "seq=${frame.seq}\tid=$id\tmode=$mode\tdetected=${stars.size}\teligible=$eligible\tselected=${selected != null}" +
                 "\tminSnr=$minSnr\tminHfd=${detector.minHfd}\tmaxHfd=${detector.maxHfd}\tedge=$edge" +
                 "\thfdScale=${detector.hfdRefOf(frame.width, frame.height)}" +
+                "\tminHfdPx=${detector.minHfdFor(frame)}" +
                 "\tlimitPercent=${sat.limitPercent}\tthreshold=$threshold\trawThreshold=$rawThreshold" +
                 "\tpreferredPercent=${sat.preferredPercent}\tflatTop=${sat.detectFlatTop}"
         }
@@ -89,32 +90,73 @@ internal object GuideDiagnostics {
         }
     }
 
+    /** 只在开发者日志开启时记录。失败帧保留离上次主星最近的拒绝原因，无需再次扫图。 */
+    class Detection(private val frame: FrameHub.Frame, primary: GuideStarRef?) {
+        private val start = System.nanoTime()
+        private val x = primary?.x
+        private val y = primary?.y
+        private var costUs = 0L
+        private var nearestPx: Double? = null
+        private var rejectedPx = Double.POSITIVE_INFINITY
+        private var rejectedHfd = 0.0
+        private var rejection: StarDetector.Rejection? = null
+
+        fun rejected(star: Star, reason: StarDetector.Rejection) {
+            if (x == null || y == null) return
+            val d = kotlin.math.hypot(star.x - x, star.y - y)
+            if (d < rejectedPx) {
+                rejectedPx = d
+                rejectedHfd = star.hfd
+                rejection = reason
+            }
+        }
+
+        fun finish(stars: List<Star>) {
+            costUs = (System.nanoTime() - start) / 1000
+            if (x != null && y != null) nearestPx = stars.minOfOrNull { kotlin.math.hypot(it.x - x, it.y - y) }
+        }
+
+        fun fields(lost: Boolean) = buildString {
+            append("\twidth=${frame.width}\theight=${frame.height}\tdetectUs=$costUs")
+            if (lost) {
+                append("\tnearestPx=$nearestPx")
+                if (rejection != null) append("\tnearestReject=$rejection\trejectPx=$rejectedPx\trejectHfd=$rejectedHfd")
+            }
+        }
+    }
+
     fun tracking(
         seq: Long, detected: Int, result: TrackResult, tracker: MultiStarTracker, lostFrames: Int, wide: Boolean,
+        recoveringUvc: Boolean = false, detection: Detection? = null,
     ) {
         emit("guide") {
             val status = when {
                 !result.primaryFound -> "lost"
                 result.clippingRejected -> "clipped"
                 result.massRejected -> "mass_rejected"
-                lostFrames > 0 -> "recovered"
+                recoveringUvc || lostFrames > 0 -> "recovered"
                 else -> "tracked"
             }
             val primary = tracker.primary
             val measurement = tracker.primaryMeasurement ?: result.rejectedStar
             val reason = when {
+                result.starsTotal == 0 -> "reason=missing_reference"
                 result.clippingRejected -> "reason=clipped_core"
                 result.massRejected -> "medianMass=${result.medianMass}\tmassThreshold=${tracker.massThreshold}"
+                recoveringUvc && result.primaryFound -> "action=rebase"
                 result.primaryFound -> "dx=${result.offsetX}\tdy=${result.offsetY}"
                 result.rejectedStar != null -> if (result.rejectedStar.saturated || result.rejectedStar.clippedCore)
-                    "reason=saturated" else "reason=field_mismatch"
+                    "reason=saturated" else if (recoveringUvc) "reason=unverified_target" else "reason=field_mismatch"
                 detected == 0 -> "reason=no_stars"
                 else -> "reason=outside_window"
             }
             "seq=$seq\tstatus=$status\tdetected=$detected\tused=${result.starsUsed}\ttotal=${result.starsTotal}" +
                 "\tsecondaryLost=${result.secondariesLost}\trefined=${result.refined}\twide=$wide" +
-                "\tpreviousLosses=$lostFrames\tsearchPx=${tracker.searchRegion}\texposureMs=${tracker.exposureMs}" +
+                "\tpreviousLosses=$lostFrames\tsearchPx=${if (recoveringUvc && wide) 120 else tracker.searchRegion}\texposureMs=${tracker.exposureMs}" +
+                (if (tracker.verifiedSearchRegion > tracker.searchRegion) "\tgroupSearchPx=${tracker.verifiedSearchRegion}\tgroupVerified=${result.verifiedSearch}" else "") +
                 "\trefX=${primary?.refX}\trefY=${primary?.refY}\t$reason" +
+                detection?.fields(!result.primaryFound).orEmpty() +
+                (if (recoveringUvc) "\ttrigger=uvc_restart" else "") +
                 if (measurement == null) "" else "\t${star(measurement)}"
         }
     }

@@ -1,6 +1,7 @@
 package com.beichen.guider.ui.components
 
 import android.content.res.Configuration
+import com.beichen.guider.ui.tourStopAnchor
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
@@ -611,6 +612,7 @@ fun BeichenSegmentedControl(
     icons: List<ImageVector>? = null,
     height: Dp = 36.dp,
     underlined: Boolean = false,
+    selectedModifier: Modifier = Modifier,
 ) {
     val c = Beichen.colors
     if (underlined) {
@@ -637,6 +639,7 @@ fun BeichenSegmentedControl(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
+                            .then(if (selected) selectedModifier else Modifier)
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onSelect(idx) },
                         contentAlignment = Alignment.Center,
@@ -713,6 +716,7 @@ fun BeichenSegmentedControl(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .then(if (selected) selectedModifier else Modifier)
                         .clip(RoundedCornerShape(9.dp))
                         .background(bg)
                         .clickable { onSelect(idx) },
@@ -1053,7 +1057,7 @@ fun BeichenSideSheet(
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    MountStop(Modifier.padding(end = 6.dp))
+                                    MountStop(Modifier.padding(end = 6.dp).tourStopAnchor())
                                     headerActions()
                                     Spacer(Modifier.width(6.dp))
                                     IconChipButton(
@@ -1115,7 +1119,7 @@ fun BeichenSideSheet(
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    MountStop(Modifier.padding(end = 6.dp))
+                                    MountStop(Modifier.padding(end = 6.dp).tourStopAnchor())
                                     headerActions()
                                     Spacer(Modifier.width(6.dp))
                                     IconChipButton(

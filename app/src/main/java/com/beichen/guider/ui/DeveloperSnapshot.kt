@@ -98,6 +98,8 @@ internal class DeveloperSampler {
             "mean8=${mean.one()}", "processed8=${corrected.one()}", "mount=${client.isReady()}",
             "tx=${client.txCount}", "rx=${client.rxCount}", "timeouts=${client.timeoutCount}", "rttMs=${client.lastRttMs}",
             "guide=${engine.state}", "monitorSeq=${m?.frameSeq}", "rms=${engine.lastRmsArcsec.one()}",
+            "arcsecPerPx=${engine.arcsecPerPixel()}", "groupSearchPx=${engine.verifiedSearchLimit()}",
+            "uvcAnchored=${engine.uvcSampling.scale()?.anchored}",
             "heapMiB=$heap", "nativeMiB=$native", "cpuPct=$cpuPct",
         ).joinToString("\t")
         return DeveloperSnapshot(

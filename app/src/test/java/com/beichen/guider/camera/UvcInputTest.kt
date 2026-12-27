@@ -7,6 +7,8 @@ import org.junit.Test
 import java.util.concurrent.Executor
 
 class UvcInputTest {
+    private fun input() = FrameHub.UvcInput(Executor { it.run() }, darkSource = "usb-A_1")
+
     @Before @After fun reset() {
         FrameHub.resetGateStateForTest()
         FrameHub.framePreprocess = null
@@ -41,6 +43,63 @@ class UvcInputTest {
         push()
         finish()
         assertEquals(1, FrameHub.latest!!.uvcSamples)
+    }
+
+    @Test fun snapshotSurvivesBufferReuseButNeverBelongsToAnotherTrialEvenAfterFallback() {
+        val first = input()
+        val pixels = ByteArray(128) { 17 }
+        first.push(pixels, 16, 8) { true }
+        val old = requireNotNull(first.snapshotForModeChange(16, 8))
+        pixels.fill(63)
+        first.detach()
+        assertNull(FrameHub.latestUvcForSampling())
+        assertNull(first.snapshotForModeChange(16, 8))
+        FrameHub.reset()
+        val failed = input()
+        val restored = input()
+        assertNull(failed.snapshotForModeChange(16, 8))
+        restored.push(pixels, 16, 8) { true }
+        failed.detach()
+        assertNull(first.snapshotForModeChange(16, 8))
+        assertNull(failed.snapshotForModeChange(16, 8))
+        val fresh = requireNotNull(restored.snapshotForModeChange(16, 8))
+        assertSame(fresh, FrameHub.latestUvcForSampling())
+        assertTrue(fresh.seq > old.seq)
+        assertEquals(old.darkSource, fresh.darkSource)
+        assertArrayEquals(ByteArray(128) { 17 }, old.data)
+        assertArrayEquals(pixels, fresh.data)
+    }
+
+    @Test fun snapshotRejectsWrongGeometryStaleFramesAndClockRewindsEvenWithLongGuideInterval() {
+        val input = input()
+        FrameHub.expectedFrameGapMs = 30_000
+        input.push(ByteArray(128), 16, 8) { true }
+        val timestamp = requireNotNull(FrameHub.latest).timestampMs
+        assertNotNull(input.snapshotForModeChange(16, 8, timestamp))
+        assertNull(input.snapshotForModeChange(8, 16, timestamp))
+        assertNull(input.snapshotForModeChange(16, 8, timestamp + 2_001))
+        assertNull(input.snapshotForModeChange(16, 8, timestamp - 1))
+    }
+
+    @Test fun samplingExcludesPausedDarkAndNonUvcFrames() {
+        val input = input()
+        val pixels = ByteArray(128) { 35 }
+        input.push(pixels, 16, 8) { true }
+        FrameHub.pausePublishing()
+        assertNull(input.snapshotForModeChange(16, 8))
+        assertNull(FrameHub.latestUvcForSampling())
+        FrameHub.resumePublishing()
+        FrameHub.configureUvc(UvcDenoise(frames = 1), rawDark = true)
+        input.push(pixels, 16, 8) { true }
+        assertNotNull(FrameHub.latest)
+        assertNull(FrameHub.latestUvcForSampling())
+        assertNull(input.snapshotForModeChange(16, 8))
+        FrameHub.configureUvc(UvcDenoise())
+        assertNull(FrameHub.latestUvcForSampling())
+        FrameHub.push(pixels, 16, 8)
+        assertEquals(0, FrameHub.latest!!.uvcSamples)
+        assertNull(input.snapshotForModeChange(16, 8))
+        assertNull(FrameHub.latestUvcForSampling())
     }
 
     @Test fun darkCaptureIsRawAndGuideReceivesSameFilteredFrameAsPreview() {

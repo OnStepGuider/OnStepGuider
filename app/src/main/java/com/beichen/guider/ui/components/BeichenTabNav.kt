@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import com.beichen.guider.R
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.ui.MainActivity
+import com.beichen.guider.ui.tourTarget
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 
@@ -167,7 +168,7 @@ fun BeichenLandscapeTabBar(
         val c = Beichen.colors
         var menuOpen by remember(active) { mutableStateOf(false) }
         Surface(
-            modifier = modifier.height(34.dp),
+            modifier = modifier.tourTarget("tabs").height(34.dp),
             shape = RoundedCornerShape(999.dp),
             color = if (glass) c.surface.copy(alpha = 0.56f) else c.surfaceInput,
             border = BorderStroke(0.8.dp, if (glass) c.border else c.borderSubtle),
@@ -182,6 +183,7 @@ fun BeichenLandscapeTabBar(
                     val menu = onGuideAction?.takeIf { selected && tab == BeichenTab.GUIDER }
                     Surface(
                         modifier = Modifier
+                            .tourTarget(tab.tourId)
                             .fillMaxHeight()
                             .clip(RoundedCornerShape(999.dp))
                             .clickable(onClickLabel = if (menu != null) "展开导星菜单" else null) {
@@ -285,7 +287,7 @@ fun BeichenPortraitDock(
                         label = tab.label,
                         icon = tab.icon,
                         selected = selected,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).tourTarget(tab.tourId),
                         guideMenu = onGuideAction?.takeIf { selected && tab == BeichenTab.GUIDER },
                         onClick = { if (!selected) onSelect(tab) },
                     )
@@ -294,12 +296,19 @@ fun BeichenPortraitDock(
                     label = "更多",
                     icon = Icons.Rounded.GridView,
                     selected = false,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).tourTarget("tools"),
                     onClick = onMore,
                 )
             }
         }
     }
+}
+
+private val BeichenTab.tourId get() = when (this) {
+    BeichenTab.GUIDER -> "guide.menu"
+    BeichenTab.MOUNT -> "nav.mount"
+    BeichenTab.DSLR -> "nav.camera"
+    BeichenTab.SKYCHART -> "nav.sky"
 }
 
 @Composable

@@ -46,6 +46,7 @@ internal class GuiderHudGesture(
     }
 
     fun expand() = settle(GuiderHudLevel.FULL)
+    fun restore(level: GuiderHudLevel) = settle(level)
     fun collapse() = settle(GuiderHudLevel.COLLAPSED)
 
     fun configure(stops: HudStops?) {

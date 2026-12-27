@@ -129,7 +129,6 @@ import com.beichen.guider.ui.theme.swatchNameForArgb
 class MainOverlayState {
     internal var developer: DeveloperTools? = null
     internal var updates: com.beichen.guider.update.AppUpdates? = null
-    var introOpen by mutableStateOf(false)
     internal var intro by mutableStateOf(GuideIntro())
     var assistantOpen by mutableStateOf(false)
     internal val assistant = AssistantUiState()
@@ -689,7 +688,7 @@ fun MainConsoleOverlayHost(
 ) {
     BeichenTheme {
         BackHandler(
-            enabled = state.introOpen || state.assistantOpen || state.toolsOpen || state.settingsOpen || state.trackMenuOpen ||
+            enabled = state.assistantOpen || state.toolsOpen || state.settingsOpen || state.trackMenuOpen ||
                 state.themeDialogOpen || state.algoPickerForRa != null || state.decModePickerOpen
         ) {
             when {
@@ -697,7 +696,6 @@ fun MainConsoleOverlayHost(
                 state.algoPickerForRa != null -> state.algoPickerForRa = null
                 state.decModePickerOpen -> state.decModePickerOpen = false
                 else -> {
-                    state.introOpen = false
                     state.assistantOpen = false
                     state.toolsOpen = false
                     state.settingsOpen = false
@@ -713,15 +711,6 @@ fun MainConsoleOverlayHost(
                         .fillMaxSize()
                         .background(Color(0x36A80814))
                 )
-            }
-
-            BeichenSideSheet(
-                visible = state.introOpen,
-                title = "使用引导 · 首次导星",
-                width = 430.dp,
-                onDismiss = { state.introOpen = false },
-            ) {
-                GuideIntroBody(state.intro, onAction = { cb.onIntroAction(false) }, onDemo = { cb.onIntroAction(true) })
             }
 
             BeichenSideSheet(
@@ -744,6 +733,7 @@ fun MainConsoleOverlayHost(
                     state.updates?.let { updates ->
                         BeichenButton(
                             text = if (updates.notice) "有更新" else "应用更新",
+                            modifier = Modifier.tourTarget("tool.更新"),
                             variant = if (updates.notice) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal,
                             horizontalPadding = 8.dp,
                             onClick = { state.toolsOpen = false; updates.open() },
@@ -1027,6 +1017,7 @@ private fun MainSettingsSheetBody(
             val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
             BeichenSegmentedControl(
                 items = listOf("光学", "算法", "选星", "丢星", "显示"),
+                selectedModifier = Modifier.tourTarget(listOf("optics", "algorithm", "stars", "lost", "display")[tabIdx]),
                 icons = if (maxWidth.value >= 180 + 125 * scale) listOf(
                     Icons.Rounded.CameraAlt, Icons.Rounded.Tune, Icons.Rounded.StarOutline,
                     Icons.Rounded.Science, Icons.Rounded.DisplaySettings,

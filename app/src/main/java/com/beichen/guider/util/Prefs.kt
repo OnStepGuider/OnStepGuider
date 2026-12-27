@@ -725,6 +725,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("lock_orient_guiding", true)
         set(v) = sp.edit().putBoolean("lock_orient_guiding", v).apply()
 
+    /** 空值仅在首次正常启动时自动展示，之后由用户手动继续或重看。 */
+    var tourProgress: String
+        get() = sp.getString("tour_progress", "").orEmpty()
+        set(value) = sp.edit().putString("tour_progress", value).apply()
+
     /** 首次启动开源致敬开屏是否已播放过（仅首启播放一次） */
     var tributeSplashShown: Boolean
         get() = sp.getBoolean("tribute_splash_shown", false)

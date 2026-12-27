@@ -36,12 +36,12 @@ internal class GuiDriver {
         inst.sendStatus(2, Bundle().apply { putString("gui", message) })
     }
 
-    fun launch(): MainActivity {
+    fun launch(marker: String = "@btnTools"): MainActivity {
         step("启动导星主页")
         val activity = inst.startActivitySync(
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         ) as MainActivity
-        expect("@btnTools")
+        expect(marker, 20_000)
         return activity
     }
 
@@ -86,6 +86,18 @@ internal class GuiDriver {
             while (node != null && !node.isClickable) node = node.parent
             node?.isEnabled == true && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
+    }
+
+    /** 用于只有一个输入框的弹窗，不调起系统键盘或读取剪贴板。 */
+    fun enterDialogValue(value: String) {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+        }
+        waitFor("填写弹窗输入框") {
+            val input = root()?.search { it.isEditable && it.isEnabled }
+            input?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
+        }
+        expect(value)
     }
 
     fun scrollTo(key: String) {

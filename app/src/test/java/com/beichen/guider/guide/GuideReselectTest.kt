@@ -17,6 +17,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.lang.reflect.Proxy
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import kotlin.math.exp
 import kotlin.math.roundToInt
 
@@ -26,6 +27,7 @@ class GuideReselectTest {
     private val b = 420
     private val samples = CopyOnWriteArrayList<GuideSample>()
     private lateinit var engine: GuideEngine
+    private var uvcSource: String? = null
 
     // 只提供测试所需的 Android 偏好读取，使用已保存的正交校准，不连接硬件。
     private class Settings(stopAt: Int) : ContextWrapper(null) {
@@ -53,7 +55,12 @@ class GuideReselectTest {
             data[(160 + dy) * 480 + x + dx] = (15 + signal.roundToInt()).coerceAtMost(255).toByte()
         }
         FrameHub.resetPushThrottleForTest()
-        FrameHub.push(data, 480, 320)
+        val source = uvcSource
+        if (source == null) FrameHub.push(data, 480, 320)
+        else {
+            // 每次取新流的首帧，绕开平均器的真实时间节流，保留 UVC 来源和预处理。
+            FrameHub.UvcInput(Executor { it.run() }, source).push(data, 480, 320) { true }
+        }
         return FrameHub.latest!!.seq
     }
 
@@ -62,7 +69,8 @@ class GuideReselectTest {
         while (engine.state != GuideState.IDLE && engine.monitor?.frameSeq != seq) delay(5)
     }
 
-    private fun guiding(stopAt: Int = 0, secondary: Int = b, test: suspend () -> Unit) = runBlocking {
+    private fun guiding(stopAt: Int = 0, secondary: Int = b, uvcField: IntArray? = null,
+                        test: suspend () -> Unit) = runBlocking {
         val settings = Settings(stopAt)
         val prefs = Prefs(settings)
         settings.record = prefs.calibrationFingerprint() + ",0.002,0,0,0.002,750,25,25,25,0,10,10,0,0,1"
@@ -72,17 +80,20 @@ class GuideReselectTest {
             onSample = { samples.add(it) }, onStars = { _, _ -> }, onMessage = {}, onState = {},
         )
         FrameHub.resetGateStateForTest()
+        if (uvcField != null) uvcSource = "uvc-A"
         try {
             assertTrue(engine.restoreCalibration())
             engine.startGuiding()
             withTimeout(5000) {
                 while (engine.state != GuideState.GUIDING) {
-                    push(a, secondary)
+                    if (uvcField == null) push(a, secondary) else push(*uvcField)
                     delay(30)
                 }
-                frame(secondary)
-                assertEquals(GuideState.STAR_LOST, engine.state)
-                assertTrue(engine.starLost)
+                if (uvcField == null) {
+                    frame(secondary)
+                    assertEquals(GuideState.STAR_LOST, engine.state)
+                    assertTrue(engine.starLost)
+                } else assertLocked(a)
                 test()
             }
         } finally {
@@ -207,5 +218,73 @@ class GuideReselectTest {
         while (engine.state == GuideState.STAR_LOST) delay(5)
         assertEquals(GuideState.IDLE, engine.state)
         assertFalse(engine.starLost)
+    }
+
+    @Test fun uvcRestartRebasesEvenWhenTheFieldIsStillInsideTheNarrowWindow() =
+        guiding(uvcField = intArrayOf(a, a - 90, a + 120)) {
+            val before = samples.size
+            engine.onUvcStreamInterrupted()
+            frame(a + 8, a - 82, a + 128)
+            assertLocked(a + 8)
+            assertEquals(before, samples.size)
+            frame(a + 8, a - 82, a + 128)
+            while (samples.size == before) delay(5)
+            assertEquals(0.0, samples.last().errArcsec, 0.01)
+        }
+
+    @Test fun uvcRestartRejectsLookalikeUntilOriginalFieldIsVerifiedInWideSearch() =
+        guiding(uvcField = intArrayOf(a, a - 90, a + 120)) {
+            val before = samples.size
+            engine.onUvcStreamInterrupted()
+            repeat(2) {
+                frame(a + 2, a + 45, a - 45, a + 165)
+                assertTrue(engine.starLost)
+                assertEquals(3, engine.monitor!!.starsTotal)
+                assertEquals(0, engine.monitor!!.starsUsed)
+                assertEquals(a.toDouble(), engine.lockPosition()!![0], 0.1)
+            }
+            frame(a + 2, a + 45, a - 45, a + 165)
+            assertLocked(a + 45)
+            assertEquals(before, samples.size)
+        }
+
+    @Test fun uvcRestartInSparseFieldDoesNotGuessAtADistantStarAndStillAcceptsTap() =
+        guiding(uvcField = intArrayOf(a)) {
+            engine.onUvcStreamInterrupted()
+            repeat(3) { frame(a + 60) }
+            assertTrue(engine.starLost)
+            assertTrue(engine.selectStarAt(a + 60.0, 160.0))
+            frame(a + 60)
+            assertLocked(a + 60)
+        }
+
+    @Test fun unrelatedUvcSourceDoesNotInheritALockEvenWithIdenticalStars() =
+        guiding(uvcField = intArrayOf(a, a - 90, a + 120)) {
+            engine.onUvcStreamInterrupted()
+            uvcSource = "uvc-B"
+            frame(a, a - 90, a + 120)
+            assertEquals(GuideState.IDLE, engine.state)
+            assertNull(engine.lockPosition())
+        }
+
+    @Test fun missingReferenceStopsAndReportsTheCauseInsteadOfSearchingAnEmptyTable() = guiding() {
+        val events = CopyOnWriteArrayList<String>()
+        val previous = GuideDiagnostics.sink
+        GuideDiagnostics.sink = { event, fields -> if (event == "guide") events.add(fields) }
+        try {
+            engine.clearStars()
+            frame(a, a - 90, a + 120)
+            assertEquals(GuideState.IDLE, engine.state)
+            assertTrue(events.any { "reason=missing_reference" in it && "total=0" in it })
+            assertFalse(events.any { "outside_window" in it })
+        } finally {
+            GuideDiagnostics.sink = previous
+        }
+    }
+
+    @Test fun uvcNotificationDoesNotChangeOrdinarySparseRecoveryForOtherSources() = guiding() {
+        engine.onUvcStreamInterrupted()
+        repeat(2) { frame(a + 70) }
+        assertLocked(a + 70)
     }
 }

@@ -1,5 +1,15 @@
 package com.beichen.guider.camera
 
+/** 主线程只替换快照。进入后台可保留已开始的观测，不能弹 USB 授权或擅自打开新设备。 */
+internal data class UvcLifecycle(
+    val selected: Boolean = false,
+    val started: Boolean = false,
+    val backgroundGuiding: Boolean = false,
+) {
+    val canOpen get() = selected && started
+    val keepStream get() = selected && (started || backgroundGuiding)
+}
+
 /** 用户偏好与实际协商的流分开记录。自动档即使出的是 640×480，也仍然保存为自动。 */
 internal data class UvcConfig(val width: Int, val height: Int, val mode: Int) {
     companion object {
@@ -84,12 +94,27 @@ internal class UvcAttempt(
 }
 
 /** 每次启动都创建独立的回调和计数器。只有本次流连续交付完整帧才确认配置。 */
-internal class UvcTrial(val stream: UvcStream, source: String = "") {
+internal class UvcTrial(val stream: UvcStream, val source: String = "") {
     val input = FrameHub.UvcInput(darkSource = source)
     // 原生回调串行复用，仅取亮度，平均器在本次回调内完成读取。
     val luma by lazy(LazyThreadSafetyMode.NONE) { ByteArray(stream.width * stream.height) }
     // 仅 worker 访问；未验证时连续点选只执行最后一档。
     var pendingRequest: UvcConfig? = null
+
+    // 原始回调时间独立于导星间隔、多帧平均和脉冲停发。常规 UVC 以视频帧率连续回调。
+    @Volatile private var lastRawMs = -1L
+    @Volatile var validatingResume = false
+
+    fun stalled(nowMs: Long): Boolean {
+        val last = lastRawMs
+        return last >= 0 && nowMs - last >= 8_000L
+    }
+
+    fun recordRaw(nowMs: Long): Boolean {
+        val resumed = stalled(nowMs)
+        lastRawMs = nowMs
+        return resumed
+    }
 
     // 仅本次流的 native 回调线程访问。
     private var frames = 0

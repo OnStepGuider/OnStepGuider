@@ -63,6 +63,8 @@ data class TrackResult(
     val rejectedStar: Star? = null,
     /** 仍能看到原星，但新出现的满量程平台使质心不可用于修正。 */
     val clippingRejected: Boolean = false,
+    /** 已通过星群验证并使用了常规窄窗最近点以外的质心。校准、重建锁定点不走这条路径。 */
+    val verifiedSearch: Boolean = false,
 )
 
 /**
@@ -83,6 +85,10 @@ class MultiStarTracker {
         set(v) {
             field = v.coerceIn(7, 50)
         }
+
+    /** 仅导星时按已验证的 UVC 采样倍率设置。默认关闭，不改变窄窗和校准步长。 */
+    internal var verifiedSearchRegion: Int = 0
+        set(value) { field = value.coerceIn(0, 50) }
 
     /** 最多用几颗星。PHD2 DEFAULT_MAX_STAR_COUNT = 9（guider_multistar.cpp:189） */
     var maxStars = 9
@@ -213,19 +219,18 @@ class MultiStarTracker {
         val p = stars.firstOrNull() ?: return TrackResult(false, 0.0, 0.0, 0, 0, 0, false)
         p.used = false
 
-        val found = nearest(all, p.x, p.y, searchRegion.toDouble())
+        val narrow = nearest(all, p.x, p.y, searchRegion.toDouble())
+        val verify = verifiedSearchRegion > searchRegion && multiStar && maxStars >= 3 && stars.size >= 3
+        val found = if (verify) verifiedCandidate(all, p, narrow) else narrow
+        val verifiedSearch = found != null && found !== narrow
         // 丢星后即使窄窗命中也要验证星群，防止整场平移把副星送到旧主星附近。
         // 只在恢复时检查，连续跟踪中的轻微过曝和正常帧处理保持原行为。
         val rejectRecovery = p.wasLost && found != null && (
             found.saturated || found.clippedCore || (multiStar && stars.size >= 3 && !matchesField(found, all))
         )
         if (found == null || rejectRecovery) {
-            p.wasLost = true
-            p.snr = 0.0
-            p.hfd = 0.0
-            p.mass = 0.0
-            for (s in stars) s.used = false
-            return TrackResult(false, 0.0, 0.0, 0, stars.size, 0, false, rejectedStar = found)
+            val rejected = found ?: narrow ?: if (verify) nearest(all, p.x, p.y, verifiedSearchRegion.toDouble()) else null
+            return lost(rejected)
         }
 
         // 新出现的削顶会改变双星的相对权重。保留最近可靠位置，不让异常值进入亮度历史。
@@ -296,6 +301,20 @@ class MultiStarTracker {
                 }
             }
 
+            // 大平移后按原副星坐标搜可能把主星自己或邻星混入加权。稳定期跳过加权时
+            // 也要更新查找中心，避免下一帧 ROI 仍围绕旧位置。质量检查前不改动参考。
+            val translated = if (verifiedSearch) HashSet<Star>() else null
+            if (translated != null && (stabilizing || primaryDistance == 0.0)) {
+                for (s in stars) if (!s.primary) {
+                    s.used = false
+                    val f = matchSecondary(found, s, all)?.takeIf { translated.add(it) }
+                    s.wasLost = f == null
+                    if (f == null) secondariesLost++ else {
+                        s.x = f.x
+                        s.y = f.y
+                    }
+                }
+            }
             if (!stabilizing && (sumX != 0.0 || sumY != 0.0)) {
                 var sumWeights = 1.0
 
@@ -308,7 +327,8 @@ class MultiStarTracker {
                     // 丢失的副星按「主星 + 原始偏移」去找，没丢的按上次位置找（:807-818）
                     val ex = if (s.wasLost) p.x + s.offsetFromPrimaryX else s.x
                     val ey = if (s.wasLost) p.y + s.offsetFromPrimaryY else s.y
-                    val f = nearest(all, ex, ey, searchRegion.toDouble())
+                    val f = if (translated != null) matchSecondary(found, s, all)?.takeIf { translated.add(it) }
+                        else nearest(all, ex, ey, searchRegion.toDouble())
 
                     if (f == null || (s.wasLost && f.saturated)) {
                         s.wasLost = true
@@ -404,14 +424,73 @@ class MultiStarTracker {
             starsTotal = stars.size,
             secondariesLost = secondariesLost,
             refined = refined,
+            verifiedSearch = verifiedSearch,
         )
+    }
+
+    /**
+     * 窄窗和扩展窗必须一起判定：整场平移时，一颗原副星可能正好占住旧主星位置。
+     * 两套星群都能成立就保留原参考等待，不凭距离猜。云层暂时遮住副星、没有冲突
+     * 证据时仍走通常的窄窗跟踪，包括原有的过曝保护和质量突变检查。
+     */
+    private fun verifiedCandidate(all: List<Star>, p: GuideStarRef, narrow: Star?): Star? {
+        val radius = verifiedSearchRegion.toDouble()
+        var match: Star? = null
+        for (candidate in all) {
+            if (hypot(candidate.x - p.x, candidate.y - p.y) >= radius || !matchesField(candidate, all)) continue
+            if (match != null) return null
+            match = candidate
+        }
+        if (match == null) {
+            if (narrow == null || p.wasLost) return null
+            // 主星本身可能没检出。若窄窗命中的是随星群一起平移的某颗副星，拒绝替代。
+            if (all.size >= 2) for (i in 1 until stars.size) {
+                val ref = stars[i]
+                val x = narrow.x - ref.offsetFromPrimaryX
+                val y = narrow.y - ref.offsetFromPrimaryY
+                if (matchesField(narrow.copy(x = x, y = y), all)) return null
+            }
+            return narrow
+        }
+        if (match === narrow) return narrow
+        val previous = previousAtExposure() ?: return null
+        if (match.saturated || match.clippedCore || !(match.mass > 0 && match.hfd > 0 &&
+                previous.mass > 0 && previous.hfd > 0) || !match.consistentWith(previous)) return null
+        return match
+    }
+
+    private fun lost(rejected: Star?): TrackResult {
+        primaryMeasurement = null
+        primary?.apply {
+            wasLost = true
+            snr = 0.0
+            hfd = 0.0
+            mass = 0.0
+        }
+        for (s in stars) s.used = false
+        starsUsed = 0
+        return TrackResult(false, 0.0, 0.0, 0, stars.size, 0, false, rejectedStar = rejected)
+    }
+
+    /**
+     * 断流后不能假设旧质心附近的星就是主星。只用原参考验证，失败时不更新亮度基准。
+     * 有星群才允许扩大搜索；稀疏视场只接受窄窗内唯一匹配，若有一颗副星也必须对得上。
+     * 成功帧只重建参考，不产生位移测量。
+     */
+    internal fun recoverAfterInterruption(all: List<Star>, wide: Boolean): TrackResult {
+        val radius = if (wide && multiStar && stars.size >= 3) 120.0 else searchRegion.toDouble()
+        if (reacquire(all, radius, interrupted = true) != null)
+            return TrackResult(true, 0.0, 0.0, 0, stars.size, 0, false)
+        return lost(primary?.let { nearest(all, it.x, it.y, radius) })
     }
 
     /**
      * 丢星后的重新捕获（PHD2 在 STATE_SELECTED 之后靠 Star::Find + searchRegion 找，找不到就一直 Lost；
      * 手机端给一个更宽的回捕窗口，避免被迫重来）。
      */
-    fun reacquire(all: List<Star>, radiusPx: Double): Star? {
+    fun reacquire(all: List<Star>, radiusPx: Double): Star? = reacquire(all, radiusPx, interrupted = false)
+
+    private fun reacquire(all: List<Star>, radiusPx: Double, interrupted: Boolean): Star? {
         val p = stars.firstOrNull() ?: return null
         // 扩大搜索后，仍停在原位的副星往往离丢失点最近。不能自动把它当成回来的主星。
         val candidates = all.filterNot { candidate ->
@@ -421,16 +500,13 @@ class MultiStarTracker {
         val closest = nearest(candidates, p.x, p.y, radiusPx) ?: return null
         if (closest.saturated || closest.clippedCore) return null
         // 丢星期间自动延长曝光时，按相同曝光量比较积分亮度。
-        val last = lastAccepted ?: return null
-        val previous = if (autoExposure && lastAcceptedExposureMs > 0 && exposureMs > 0 &&
-            exposureMs != lastAcceptedExposureMs) last.copy(mass = last.mass * exposureMs / lastAcceptedExposureMs)
-        else last
-        val found = if (multiStar && stars.size >= 3) {
+        val previous = previousAtExposure() ?: return null
+        val found = if (interrupted || (multiStar && stars.size >= 3)) {
             // 无法唯一解释原星群时，继续等，保留旧锁定点。
             candidates.singleOrNull { candidate ->
                 !candidate.saturated && !candidate.clippedCore && candidate.consistentWith(previous) &&
                     hypot(candidate.x - p.x, candidate.y - p.y) < radiusPx &&
-                    matchesField(candidate, all)
+                    (stars.size == 1 || matchesField(candidate, all))
             } ?: return null
         } else {
             if (!closest.consistentWith(previous)) return null
@@ -444,19 +520,28 @@ class MultiStarTracker {
         return register(all, found.x, found.y, registeredWidth, registeredHeight)
     }
 
+    private fun previousAtExposure(): Star? {
+        val last = lastAccepted ?: return null
+        return if (autoExposure && lastAcceptedExposureMs > 0 && exposureMs > 0 && exposureMs != lastAcceptedExposureMs)
+            last.copy(mass = last.mass * exposureMs / lastAcceptedExposureMs) else last
+    }
+
+    private fun matchSecondary(candidate: Star, ref: GuideStarRef, all: List<Star>): Star? {
+        val x = candidate.x + ref.offsetFromPrimaryX
+        val y = candidate.y + ref.offsetFromPrimaryY
+        return all.singleOrNull {
+            val dx = it.x - x
+            val dy = it.y - y
+            dx * dx + dy * dy <= 9.0 && !it.saturated && !it.clippedCore
+        }
+    }
+
     /** 用 PHD2 的副星相对偏移反验主星候选。至少两颗、且超过半数的副星应符合相同平移。 */
     private fun matchesField(candidate: Star, all: List<Star>): Boolean {
         val matched = HashSet<Star>()
         for (i in 1 until stars.size) {
-            val ref = stars[i]
-            val x = candidate.x + ref.offsetFromPrimaryX
-            val y = candidate.y + ref.offsetFromPrimaryY
             // 允许 3 px 的星心抖动。窗口内出现双星或相邻窗口复用同一颗星时，不能重复计票。
-            val star = all.singleOrNull {
-                val dx = it.x - x
-                val dy = it.y - y
-                dx * dx + dy * dy <= 9.0 && !it.saturated && !it.clippedCore
-            } ?: continue
+            val star = matchSecondary(candidate, stars[i], all) ?: continue
             matched.add(star)
             if (matched.size * 2 > stars.size - 1) return true
         }

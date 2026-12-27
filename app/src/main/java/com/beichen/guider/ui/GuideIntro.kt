@@ -1,21 +1,6 @@
 package com.beichen.guider.ui
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.beichen.guider.guide.GuideState
-import com.beichen.guider.ui.components.BeichenButton
-import com.beichen.guider.ui.components.BeichenButtonVariant
-import com.beichen.guider.ui.theme.Beichen
 
 internal enum class GuideStep { CAMERA, MOUNT, STAR, START, ACTIVE }
 internal enum class GuideEntry(val label: String) {
@@ -69,45 +54,6 @@ internal data class GuideIntro(
             GuideState.STAR_LOST -> "星点丢失。检查云层、对焦和相机画面，必要时停止导星后重新选星。"
             GuideState.ASSISTANT -> "导星助手正在测量，请等待测量完成。"
             else -> "导星正在运行。查看 RMS 和误差曲线，收起面板不会停止导星。"
-        }
-    }
-}
-
-@Composable
-internal fun GuideIntroBody(status: GuideIntro, onAction: () -> Unit, onDemo: () -> Unit) {
-    val c = Beichen.colors
-    val labels = listOf("相机", "赤道仪", "选星", "导星")
-    val done = listOf(status.camera, status.mount, status.camera && status.selected, status.state == GuideState.GUIDING)
-    val index = status.step.ordinal.coerceAtMost(3)
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                labels.forEachIndexed { i, label ->
-                    val color = when {
-                        done[i] -> c.ok
-                        i == index -> c.accent
-                        else -> c.textMuted
-                    }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Box(Modifier.fillMaxWidth().height(3.dp).background(color, RoundedCornerShape(3.dp)))
-                        Text(if (done[i]) "✓ $label" else "${i + 1} $label", color = color, fontSize = 12.sp)
-                    }
-                }
-            }
-            Column(Modifier.fillMaxWidth().background(c.surfaceElevated, RoundedCornerShape(14.dp)).padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Text(if (status.step == GuideStep.ACTIVE) "当前任务" else "第 ${index + 1} 步 · ${status.action}",
-                    fontSize = 16.sp, color = c.textPrimary, fontWeight = FontWeight.Bold)
-                Text(status.instruction, fontSize = 13.sp, lineHeight = 20.sp, color = c.textSecondary)
-            }
-            Text(if (status.demo) "点顶栏「演示模式」可退出演示。"
-                else "引导可随时关闭，之后从「工具中心 → 使用引导」继续。", color = c.textMuted, fontSize = 12.sp)
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            if (status.canTryDemo) BeichenButton("无设备演示", onClick = onDemo, modifier = Modifier.weight(1f), height = 44.dp)
-            BeichenButton(status.action, onClick = onAction, modifier = Modifier.weight(1.25f),
-                height = 44.dp, variant = BeichenButtonVariant.Primary)
         }
     }
 }

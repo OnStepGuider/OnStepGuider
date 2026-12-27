@@ -1330,6 +1330,10 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     @Composable
     private fun StelSkyScreen() {
         val c = Beichen.colors
+        // 导览只暂时收起面板，保留首次进入星图时的位置设置与用户已有的搜索内容。
+        val touring = (activity as? MainActivity)?.tourActive == true
+        val showSearch = searchOpen && !touring
+        val showSettings = settingsOpen && !touring
         // GOTO 太阳危险确认窗为全局锁定：返回键不可取消，只能点「取消 / 我已知晓，风险自负」
         BackHandler(enabled = pendingDangerousGoto != null) { /* 吞掉返回键 */ }
         BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFF000000))) {
@@ -1340,10 +1344,10 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             val panelTop = if (stacked && compact) (88 + 34 * scale).dp else (92 + 17 * scale).dp
             val tightCard = maxHeight - (if (stacked) panelTop else 68.dp) < (76 + 110 * scale).dp
             val stopping = slewing || gotoBusy || centering
-            val quiet = skyQuiet && engineReady && !stopping && !settingsOpen && selected == null
+            val quiet = skyQuiet && engineReady && !stopping && !settingsOpen && selected == null && !touring
             val imeHeight = with(LocalDensity.current) { WindowInsets.ime.getBottom(this).toDp() }
             val imeVisible = imeHeight > 0.dp
-            val showToolbar = !searchOpen && !(settingsOpen && imeVisible)
+            val showToolbar = !showSearch && !(showSettings && imeVisible)
             val cardWidth = if (maxWidth < maxHeight) maxWidth - 24.dp else
                 (maxWidth / 2 - 78.dp).coerceIn(148.dp, 320.dp)
             val status = if (!engineReady) "$engineMsg（点按重试）" else {
@@ -1371,6 +1375,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             ) {
                 Row(
                     Modifier
+                        .tourTarget("sky.coordinates")
                         .background(c.surfaceElevated.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
                         .then(if (engineReady) Modifier else Modifier.clickable { webView?.reload() })
                         .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1391,6 +1396,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(12.dp)
+                    .tourTarget("sky.toolbar")
                     .reserveSkyArea(1),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1400,7 +1406,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         searchOpen = true
                         doSearch(searchQuery)
                     },
-                    modifier = Modifier.background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
+                    modifier = Modifier.tourTarget("sky.search").background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
                 ) { Icon(Icons.Rounded.Search, "搜索", tint = c.accent) }
                 if (!quiet || followMount) IconButton(
                     onClick = {
@@ -1412,26 +1418,26 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         evalSky("BeichenSky.setFollowMount($followMount);")
                         if (followMount && !connected) showToast("跟随赤道仪需先连接赤道仪；未连接时星图不会移动")
                     },
-                    modifier = Modifier.background(
+                    modifier = Modifier.tourTarget("sky.mount").background(
                         if (followMount) c.accentSoft else c.surfaceElevated,
                         RoundedCornerShape(10.dp)
                     ).size(44.dp)
                 ) { Icon(Icons.Rounded.MyLocation, "跟随赤道仪", tint = if (followMount) c.accent else c.textSecondary) }
                 if (!quiet || followPhone) IconButton(
                     onClick = { togglePhoneFollow() },
-                    modifier = Modifier.background(
+                    modifier = Modifier.tourTarget("sky.phone").background(
                         if (followPhone) c.accentSoft else c.surfaceElevated,
                         RoundedCornerShape(10.dp)
                     ).size(44.dp)
                 ) { Icon(Icons.Rounded.Explore, "手机跟随（转手机星图跟着转）", tint = if (followPhone) c.accent else c.textSecondary) }
                 IconButton(
                     onClick = { searchOpen = false; settingsOpen = !settingsOpen },
-                    modifier = Modifier.background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
+                    modifier = Modifier.tourTarget("sky.settings").background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
                 ) { Icon(Icons.Rounded.Settings, "显示设置", tint = if (settingsOpen) c.accent else c.textSecondary) }
                 // 关闭星图：直接退出本界面，切回导星主页。
                 IconButton(
                     onClick = { closeSkyChart() },
-                    modifier = Modifier.background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
+                    modifier = Modifier.tourTarget("sky.close").background(c.surfaceElevated, RoundedCornerShape(10.dp)).size(44.dp)
                 ) { Icon(Icons.Rounded.Close, "关闭星图", tint = c.danger) }
             }
 
@@ -1440,6 +1446,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = 64.dp, end = 12.dp)
+                    .tourTarget("sky.night")
                     .reserveSkyArea(2)
                     .background(c.surfaceElevated.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
                     .clickable {
@@ -1474,7 +1481,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             }
 
             // 显示设置：IndigoObservatory同款网格/星座开关 + 跟随赤道仪
-            if (settingsOpen) {
+            if (showSettings) {
                 Column(
                     Modifier
                         .align(Alignment.TopEnd)
@@ -1544,7 +1551,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             }
 
             // 选中目标卡
-            if (!searchOpen && !settingsOpen) selected?.let { hit ->
+            if (!touring && !searchOpen && !settingsOpen) selected?.let { hit ->
                 Column(
                     Modifier
                         .align(Alignment.BottomStart)
@@ -1601,7 +1608,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             }
 
             // 保持星图画布尺寸不变，让搜索栏和结果列表共用键盘以上的区域。
-            if (searchOpen) {
+            if (showSearch) {
                 val focusManager = LocalFocusManager.current
                 val short = imeVisible && maxHeight - imeHeight < 114.dp
                 Column(
@@ -1755,7 +1762,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             }
 
             // 首次打开星图：位置 / 时间同步弹窗。
-            if (siteSetupOpen) {
+            if (siteSetupOpen && !touring) {
                 Box(
                     Modifier
                         .fillMaxSize()
@@ -1831,6 +1838,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             com.beichen.guider.ui.components.MountStop(
                 Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout)
                     .imePadding().padding(end = 10.dp, bottom = if (imeVisible) 4.dp else 10.dp)
+                    .tourStopAnchor(sky = true).tourTarget("sky.stop")
                     .reserveSkyArea(6),
                 moving = stopping,
             )

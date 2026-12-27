@@ -132,9 +132,9 @@ internal fun MainToolsSheetBody(state: MainOverlayState, cb: MainOverlayCallback
         @Composable
         fun Shortcuts(modifier: Modifier) {
             val slot = modifier.heightIn(min = layout.footerHeight)
-            ToolShortcut("使用引导", Icons.AutoMirrored.Rounded.HelpOutline, state.intro.action,
-                slot, layout.showDetails) { openTool(cb.onGuideIntro) }
-            ToolShortcut("观测仿真", Icons.Rounded.Science, "离线双镜", slot, layout.showDetails) {
+            ToolShortcut("使用引导", Icons.AutoMirrored.Rounded.HelpOutline, "分步导览与演示",
+                slot.tourTarget("tool.使用引导"), layout.showDetails) { openTool(cb.onGuideIntro) }
+            ToolShortcut("观测仿真", Icons.Rounded.Science, "离线双镜", slot.tourTarget("tool.观测仿真"), layout.showDetails) {
                 openTool { context.startActivity(Intent(context, ObservatoryActivity::class.java)) }
             }
             ToolShortcut("外观配色", Icons.Rounded.Palette,
@@ -163,7 +163,7 @@ private fun ToolRow(tool: Tool, tint: Color, layout: ToolsLayout, onClick: () ->
     val c = Beichen.colors
     val compact = layout.compact
     Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = layout.rowHeight)
+        modifier = Modifier.tourTarget("tool." + tool.title).fillMaxWidth().heightIn(min = layout.rowHeight)
             .clickable(role = Role.Button, onClickLabel = if (layout.showHints) null else tool.hint, onClick = onClick)
             .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,

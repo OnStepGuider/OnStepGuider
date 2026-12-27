@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -34,7 +35,7 @@ private tailrec fun Context.console(): MainActivity? = when (this) {
 
 /** 弹窗拦截了主窗口的触摸，必须在当前窗口提供同一条停止指令。 */
 @Composable
-internal fun MountStop(modifier: Modifier = Modifier, moving: Boolean = false) {
+internal fun MountStop(modifier: Modifier = Modifier, moving: Boolean = false, compact: Boolean = false) {
     val console = LocalContext.current.console() ?: return
     val red = Beichen.colors.danger
     val shape = RoundedCornerShape(10.dp)
@@ -46,7 +47,9 @@ internal fun MountStop(modifier: Modifier = Modifier, moving: Boolean = false) {
             .padding(horizontal = 9.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text("■ STOP", color = if (moving) Color.White else red, fontSize = 12.sp,
+        // The tour overlays an existing, fixed-width control. Keep the entire STOP label visible.
+        val size = if (compact) with(LocalDensity.current) { minOf(14.dp, 12.sp.toDp()).toSp() } else 12.sp
+        Text(if (compact) "STOP" else "■ STOP", color = if (moving) Color.White else red, fontSize = size,
             maxLines = 1, fontWeight = FontWeight.Bold)
     }
 }

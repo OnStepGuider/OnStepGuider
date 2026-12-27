@@ -308,7 +308,9 @@ class StarMonitorPanel(
     }
 
     private fun refreshChips() {
-        btnSearch.text = chipText("搜索区域", "±${prefs.searchRegionPx} px")
+        val group = engine.verifiedSearchLimit()
+        btnSearch.text = chipText("搜索区域", if (group > prefs.searchRegionPx)
+            "±${prefs.searchRegionPx} / 多星 $group px" else "±${prefs.searchRegionPx} px")
         btnStars.text = chipText("最多用星", "${prefs.maxStars} 颗")
         btnThreshold.text = chipText(
             "星点门槛",

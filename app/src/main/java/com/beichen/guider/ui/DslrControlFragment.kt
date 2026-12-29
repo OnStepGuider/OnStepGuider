@@ -4414,7 +4414,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 val totalClock = PtpCameraLink.formatDurationClock(expSec)
                 bulbProgressText = "00:00 / $totalClock · 准备 B 门…"
                 statusText = "B门启动（目标 ${fmtSec(expSec)}）…"
-                log("开始 B 门曝光：目标 ${fmtSec(expSec)}（再点红色按钮可随时提前结束）")
+                log("准备 B 门曝光，目标 ${fmtSec(expSec)}（再点红色按钮可随时提前结束）")
             } else {
                 statusText = "拍摄中…"
                 if (expSec >= 2.0 && expSec.isFinite()) {
@@ -4437,14 +4437,18 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             withContext(NonCancellable + Dispatchers.IO) {
                 // NonCancellable 仅用于已触发快门的收尾，不能让排队期间取消的连拍重新开门。
                 curJob?.ensureActive()
+                var firstBulbProgress = true
                 ptp.captureTo(
                     target = target,
                     exposureSec = expSec,
                     onBulbProgress = { elapsed, total ->
+                        val started = firstBulbProgress
+                        firstBulbProgress = false
                         val elStr = PtpCameraLink.formatDurationClock(elapsed)
                         val totStr = PtpCameraLink.formatDurationClock(total)
                         lifecycleScope.launch(Dispatchers.Main) {
                             if (captureInFlight) {
+                                if (started) log("开始 B 门计时，目标 ${fmtSec(total)}")
                                 bulbExposing = true
                                 bulbProgressFraction = if (total > 0.0) (elapsed / total).toFloat().coerceIn(0f, 1f) else 0f
                                 bulbProgressText = "已用 $elStr / $totStr"

@@ -23,14 +23,17 @@ internal class FujiRemote(
         const val VID = 0x04cb
         const val MODE_HINT = "请在富士机身选择 USB 联机拍摄（自动或固定），切到照片单拍、手动对焦和 JPEG 后重连"
         private const val EXTENDED_INFO = 0x902b
+        private const val FOCUS_MODE = 0x500a
+        private const val MANUAL_FOCUS = 0x0001
         private const val QUALITY = 0xd018
         private const val DRIVE = 0xd201
         private const val PRIORITY = 0xd207
         private const val RELEASE = 0xd208
-        private const val AF = 0xd209
+        private const val AF_STATUS = 0xd209
         private const val EVENTS = 0xd212
         private const val OLD_SHUTTER = 0xd219
         private const val HALF = 0x0200
+        private const val HALF_SETTLE_MS = 300L
         private const val HALF_UP = 0x0004
         private const val FULL = 0x0304
         private const val BULB_ON = 0x0500
@@ -57,6 +60,8 @@ internal class FujiRemote(
     private var shutter: PropDesc? = null
     private var sensitivity: PropDesc? = null
     private var photo: ByteArray? = null
+    private var focusMode: Int? = null
+    private var focusStatus = "未检查"
 
     @Volatile override var sequence = 0L
         private set
@@ -66,7 +71,8 @@ internal class FujiRemote(
         private set
     override val description get() = "富士 X / GFX · USB 联机拍摄"
     override val diagnostic get() = "$description · 取景 $previewSupported · B 门 ${shutterRange.supportsBulb} · " +
-        "快门 ${shutter?.code?.toString(16)} = ${shutter?.current()} · ISO ${sensitivity?.current()} · D208 ${gestures.size} 档"
+        "快门 ${shutter?.code?.toString(16)} = ${shutter?.current()} · ISO ${sensitivity?.current()} · D208 ${gestures.size} 档" +
+        " · 对焦 500A=${focusMode?.let { hex(it) } ?: "未知"} · D209=$focusStatus"
     override val previewSupported get() = supportsPreview(ops)
     override val iso get() = sensitivity?.current()?.let(Codec::iso)
     override val isoAuto get() = sensitivity?.current()?.let(Codec::isAutoIso) == true
@@ -93,6 +99,7 @@ internal class FujiRemote(
     private fun Response.bytes() = data.takeIf { ok }
     private fun read(code: Int) = send(Ptp.OC_GET_DEVICE_PROP_VALUE, code).bytes()
     private fun read16(code: Int) = Codec.value(Ptp.DT_UINT16, read(code))
+    private fun hex(value: Int) = "0x%04X".format(value)
     private fun write(code: Int, value: Int, type: Int = Ptp.DT_UINT16) =
         exchange(Ptp.OC_SET_DEVICE_PROP_VALUE, intArrayOf(code), Codec.encode(type, value))
     private fun descriptor(code: Int): PropDesc? {
@@ -112,10 +119,13 @@ internal class FujiRemote(
         val priority = read16(PRIORITY)
         val explicit = commands != null || RELEASE in properties
         if (!explicit && priority !in 1..2) return MODE_HINT
-        if (read16(AF) !in 0..3) return MODE_HINT
         if (commands != null && (commands.dataType != Ptp.DT_UINT16 || commands.readOnly)) return MODE_HINT
         gestures = commands?.options().orEmpty().toSet()
         if (gestures.isNotEmpty() && !gestures.containsAll(setOf(HALF, HALF_UP, FULL))) return MODE_HINT
+        refreshFocusMode()?.let { return error }
+        // X-T3 的 D209 枚举包含 4，连接时不能据此拒绝机身，也不能据此推断 MF。
+        // 只有明确提供遥控快门的 MF 机身可以不报告 AF 状态。
+        if ((!explicit || focusMode != MANUAL_FOCUS) && read16(AF_STATUS) !in 0..4) return MODE_HINT
         if (priority == 1) {
             restorePriority = true
             if (!write(PRIORITY, 2).ok || read16(PRIORITY) != 2) {
@@ -303,19 +313,54 @@ internal class FujiRemote(
         ok
     }
 
+    // X-T3 的 500A 记录见 https://github.com/gphoto/libgphoto2/issues/496 。
+    // 每张只读当前值。曝光 M 档、AF 失败或未知状态均不能当作 MF。
+    private fun refreshFocusMode(): Response? {
+        fun Response.unsupported() = code == Ptp.RC_DEVICE_PROP_NOT_SUPPORTED ||
+            code == Ptp.RC_OPERATION_NOT_SUPPORTED || code == Ptp.RC_PARAMETER_NOT_SUPPORTED
+        var mode = send(Ptp.OC_GET_DEVICE_PROP_VALUE, FOCUS_MODE)
+        // 仅在机身声明了该属性时尝试读取描述符的当前值。旧机身仍走 AF 检查。
+        val useDesc = mode.unsupported() && FOCUS_MODE in properties && Ptp.OC_GET_DEVICE_PROP_DESC in ops
+        if (useDesc) mode = send(Ptp.OC_GET_DEVICE_PROP_DESC, FOCUS_MODE)
+        focusStatus = "未检查"
+        focusMode = if (useDesc) {
+            Codec.propDesc(mode.bytes())?.takeIf { it.code == FOCUS_MODE && it.dataType == Ptp.DT_UINT16 }?.current()
+        } else {
+            Codec.value(Ptp.DT_UINT16, mode.bytes())
+        }
+        if (!mode.ok && !mode.unsupported())
+            return fail(mode.code, "读取富士对焦模式失败（500A，${hex(mode.code)}），未触发快门")
+        return null
+    }
+
     private fun focus(cancelled: () -> Boolean): Response? {
+        if (!opened || cancelled()) return result(Ptp.RC_TRANSACTION_CANCELLED)
+        refreshFocusMode()?.let { return it }
+        val manual = focusMode == MANUAL_FOCUS
         val half = press(HALF, cancelled)
         if (!half.ok) return half
         val start = now()
-        // 不能无间隔地从 S1 跳到 S2。部分机身会先返回上一次的空闲状态。
+        // MF 也需要 S1 及稳定时间，但 D209 是自动对焦进度，不能用来确认半按是否生效。
+        if (manual) {
+            focusStatus = "MF 跳过"
+            while (now() - start < HALF_SETTLE_MS) {
+                if (!opened || cancelled()) return result(Ptp.RC_TRANSACTION_CANCELLED)
+                pause(50)
+            }
+            return null // press 会在全按前再次确认连接及取消状态
+        }
         pause(50)
         while (opened && !cancelled() && now() - start < 5000) {
-            val state = send(Ptp.OC_GET_DEVICE_PROP_VALUE, AF)
-            when (if (state.code == Ptp.RC_DEVICE_BUSY) 1 else Codec.value(Ptp.DT_UINT16, state.bytes())) {
-                0, 2 -> if (now() - start >= 300) return null
+            val state = send(Ptp.OC_GET_DEVICE_PROP_VALUE, AF_STATUS)
+            val value = Codec.value(Ptp.DT_UINT16, state.bytes())
+            focusStatus = if (state.ok) value?.let { hex(it) } ?: "数据异常" else "响应 ${hex(state.code)}"
+            if (!state.ok && state.code != Ptp.RC_DEVICE_BUSY)
+                return fail(state.code, "读取富士自动对焦状态失败（D209，$focusStatus）")
+            when (if (state.code == Ptp.RC_DEVICE_BUSY) 1 else value) {
+                0, 2 -> if (now() - start >= HALF_SETTLE_MS) return null
                 1 -> Unit
-                3 -> return fail(Ptp.RC_GENERAL_ERROR, "富士对焦失败，请切换至手动对焦 MF")
-                else -> return fail(Ptp.RC_GENERAL_ERROR, "无法确认富士半按快门状态")
+                3 -> return fail(Ptp.RC_GENERAL_ERROR, "富士自动对焦失败，请切至 MF。转接望远镜请开启「无镜头拍摄」")
+                else -> return fail(Ptp.RC_GENERAL_ERROR, "富士对焦状态未知（D209=$focusStatus），请核对机身对焦拨杆")
             }
             pause(50)
         }

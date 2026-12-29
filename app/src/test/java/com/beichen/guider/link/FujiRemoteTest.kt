@@ -24,6 +24,7 @@ class FujiRemoteTest {
         var shutter = 1_000_000
         var iso = -3
         var af = 2
+        var focusMode: Int? = null
         var priority = 1
         var mode = 1
         var quality = 2
@@ -62,6 +63,7 @@ class FujiRemoteTest {
                 0x1015 -> when (code) {
                     0xd207 -> ok(Ptp.uint16(priority))
                     0xd209 -> ok(Ptp.uint16(af))
+                    0x500a -> focusMode?.let { ok(Ptp.uint16(it)) } ?: fail(Ptp.RC_DEVICE_PROP_NOT_SUPPORTED)
                     0xd201 -> ok(Ptp.uint16(mode))
                     0xd018 -> ok(Ptp.uint16(quality))
                     0x500d -> ok(ints(shutter))
@@ -301,6 +303,131 @@ class FujiRemoteTest {
             assertEquals(listOf(0x200, 4), b.triggers)
             assertTrue(b.clock <= 5000L)
         }
+    }
+
+    @Test fun manualFocusStillHalfPressesWithoutWaitingForAutofocus() {
+        for (bulb in listOf(false, true)) {
+            val b = Body().apply {
+                focusMode = 1
+                if (bulb) shutter = -1
+            }
+            b.open()
+            b.calls.clear()
+            // MF 半按后的 AF 状态可能不可用，不能用它决定是否合焦。
+            b.af = if (bulb) 4 else 3
+            b.intercept = { op, _ ->
+                if (op == 0x100e && b.action in listOf(0x304, 0x500)) assertTrue(b.clock >= 300)
+                null
+            }
+            assertTrue(b.shoot(if (bulb) 60.0 else 1.0, bulb).ok)
+            assertEquals(if (bulb) listOf(0x200, 0x500, 12) else listOf(0x200, 0x304), b.triggers)
+            assertFalse(b.calls.contains(listOf(0x1015, 0xd209)))
+            assertEquals(listOf(9), b.downloads)
+            assertSame(jpg, b.remote.jpeg { true })
+            assertTrue(b.remote.diagnostic.contains("MF"))
+        }
+    }
+
+    @Test fun manualFocusConnectsWithoutAfStatusAndCancelsBeforeFullPress() {
+        val b = Body().apply { focusMode = 1 }
+        b.intercept = { op, args ->
+            if (op == 0x1015 && args.single() == 0xd209) fail(Ptp.RC_DEVICE_PROP_NOT_SUPPORTED) else null
+        }
+        b.open()
+        assertEquals(Ptp.RC_TRANSACTION_CANCELLED, b.shoot { b.clock >= 100 }.code)
+        assertEquals(listOf(0x200, 4), b.triggers)
+        assertTrue(b.downloads.isEmpty())
+        assertTrue(b.shoot().ok)
+    }
+
+    @Test fun xt3DescriptorUsesCurrentModeNotDefaultAndKeepsBulbRelease() {
+        // X-T3 实机属性表 https://github.com/gphoto/libgphoto2/issues/496
+        val b = Body(props = setOf(0xd201, 0xd018, 0x500a)).apply {
+            shutter = -1
+            priority = 2
+            quality = 4
+            af = 4
+        }
+        var selected = 0x8001
+        b.intercept = { op, args ->
+            if (op != 0x1014) null else when (val code = args.single()) {
+                0x500a -> ok(desc(code, 4, selected, 1, 0x8001, 0x8002).also {
+                    Ptp.uint16(1).copyInto(it, 5) // 出厂值 MF，当前值取拨杆
+                })
+                0xd201 -> ok(desc(code, 4, 4, 4, 8))
+                0xd208 -> ok(desc(code, 4, 772, 260, 512, 4, 772, 1280, 12, 40960, 6,
+                    36864, 2, 37120, 1, 37376, 64, 37632, 5, 2052, 128))
+                else -> null
+            }
+        }
+        b.open()
+        assertFalse(b.shoot(60.0, true).ok)
+        assertEquals(listOf(0x200, 4), b.triggers)
+        selected = 1
+        assertTrue(b.shoot(60.0, true).ok)
+        assertEquals(listOf(0x200, 4, 0x200, 0x500, 12), b.triggers)
+        assertEquals(listOf(9), b.downloads)
+        assertTrue(b.writes.all { it.first == 0xd208 })
+    }
+
+    @Test fun readFocusSwitchForEachFrameAndDoNotBypassAfFailure() {
+        val b = Body().apply { focusMode = 0x8001 }
+        b.open()
+        b.focusMode = 1
+        b.af = 3
+        assertTrue(b.shoot().ok)
+        for (mode in listOf(0x8001, 0x8002, 0x1234, null)) {
+            b.focusMode = mode
+            b.triggers.clear()
+            assertFalse(b.shoot().ok)
+            assertEquals(listOf(0x200, 4), b.triggers)
+            assertNull(b.remote.thumbnail())
+        }
+        assertEquals(listOf(9), b.downloads)
+    }
+
+    @Test fun manualFocusDoesNotBypassIoErrorsOrFailedHalfPress() {
+        for (code in listOf(Ptp.RC_LOCAL_IO, Ptp.RC_SESSION_NOT_OPEN)) {
+            for (half in listOf(false, true)) {
+                val b = Body().apply { focusMode = 1 }
+                b.open()
+                b.intercept = { op, args ->
+                    when {
+                        !half && op == 0x1015 && args.single() == 0x500a -> fail(code)
+                        half && op == 0x100e && b.action == 0x200 -> fail(code)
+                        else -> null
+                    }
+                }
+                assertEquals(code, b.shoot().code)
+                assertEquals(if (half) listOf(0x200, 4) else emptyList<Int>(), b.triggers)
+                assertTrue(b.downloads.isEmpty())
+            }
+        }
+    }
+
+    @Test fun unknownAfStatusIsNotProofOfManualFocus() {
+        val b = Body().apply { focusMode = 0x8001 }
+        b.open()
+        b.af = 4
+        assertFalse(b.shoot().ok)
+        assertEquals(listOf(0x200, 4), b.triggers)
+        assertTrue(b.remote.error.contains("D209"))
+        assertTrue(b.remote.error.contains("0x0004"))
+    }
+
+    @Test fun invalidModeAndUnavailableAfNeverBecomeManualFocus() {
+        val b = Body().apply { focusMode = 1 }
+        b.open()
+        b.intercept = { op, args ->
+            when {
+                op == 0x1015 && args.single() == 0x500a -> ok(byteArrayOf(1)) // 截断的 UINT16
+                op == 0x1015 && args.single() == 0xd209 -> fail(Ptp.RC_LOCAL_IO)
+                else -> null
+            }
+        }
+        assertEquals(Ptp.RC_LOCAL_IO, b.shoot().code)
+        assertEquals(listOf(0x200, 4), b.triggers)
+        assertTrue(b.remote.diagnostic.contains("0xFFFF"))
     }
 
     @Test fun unknownFullPressNeverFallsBackOrRepeats() {

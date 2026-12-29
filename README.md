@@ -2,10 +2,10 @@
 
 <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="84" alt="地平线上应用图标" />
 
-# 地平线上 · OnStepGuider
+# 地平线上 OnStepGuider · 开源安卓手机导星软件
 
-开源安卓手机导星软件，支持 OnStep / OnStepX 赤道仪控制和深空摄影。<br>
-**一台手机、一个扩展坞、几根数据线**，连上导星相机和主相机，就能边导星边拍摄。<br>
+手机分析导星相机拍到的星点，自动修正 OnStep / OnStepX 赤道仪的跟踪误差，全程无需电脑。<br>
+**一台手机、一个扩展坞、几根数据线**，接上导星相机和主相机，就能边导星边拍摄。<br>
 三点极轴对准 · 离线星图与 GOTO · 多星导星 · 长曝光连拍
 
 **[下载测试版 APK · 国内 CNB](https://cnb.cool/OnStepGuider/beta/-/releases)** · **[GitHub 下载](https://github.com/OnStepGuider/OnStepGuider/releases)** · [官网与设备查询](https://onstepguider.github.io/#devices) · [版本记录](https://github.com/OnStepGuider/OnStepGuider/wiki/Changelog)
@@ -13,6 +13,7 @@
 支持大部分符合以下要求的旧安卓设备。<br>
 Android 7.0 及以上 · 64 位 ARM 系统（`arm64-v8a`）· 连接 USB 设备需要 OTG
 
+**[手机导星入门 · 从接线到第一次锁星](https://onstepguider.github.io/mobile-guiding.html)**<br>
 [硬件与接线](https://github.com/OnStepGuider/OnStepGuider/wiki/Quick-Start-and-Hardware#需要哪些硬件) · [设备支持](#设备支持) · [用户手册](https://github.com/OnStepGuider/OnStepGuider/wiki) · [常见问题](https://github.com/OnStepGuider/OnStepGuider/wiki/Troubleshooting) · [出野分享](#出野分享) · [开发者手册](docs/README.md)
 
 [![提交希望兼容的设备，填写设备支持 Issue 表单](docs/assets/request-device.svg)](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml) [![帮助地平线上兼容更多设备，参与设备适配](docs/assets/contribute.svg)](CONTRIBUTING.md#设备适配)

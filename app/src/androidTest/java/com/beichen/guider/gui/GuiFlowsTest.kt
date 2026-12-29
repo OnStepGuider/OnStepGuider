@@ -709,7 +709,7 @@ class GuiFlowsTest {
         scrollTo("0426 · 实测图谱 1200KPF、尼康 D5100 和佳能 EOS R10")
         scrollTo("╄→遺莣Dê · 实测富士 X-T3 并反馈手动对焦问题")
         scrollTo("tifisht · 实测索尼 A7M4")
-        scrollTo("泡面不放辣就好了 · 实测索尼 610")
+        scrollTo("泡面不放辣就好了 · 实测尼康 D610")
         click("返回")
         expectPage(false)
         checkNoProfiles()

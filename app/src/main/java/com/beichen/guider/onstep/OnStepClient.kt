@@ -187,10 +187,14 @@ class OnStepClient {
             while (true) {
                 val idx = rx.indexOf("#")
                 if (idx < 0) break
-                val token = rx.substring(0, idx).trim()
+                val w = pending
+                // OnStep / OnStepX 的 :D 是例外：单独的 '#' 表示 GOTO 结束。
+                // 只承认实际收到的空帧；空白、超时、其它指令的可选尾 '#' 仍不能算应答。
+                val token = if (idx == 0 && rx.length == 1 && w?.command == MountCmd.IS_MOVING && !w.deferred.isCompleted) {
+                    "#"
+                } else rx.substring(0, idx).trim()
                 rx.delete(0, idx + 1)
                 if (token.isEmpty()) continue
-                val w = pending
                 // 部分蓝牙/串口模块会把刚发出去的命令原样回显，它不是应答，别拿去满足等待者
                 if (w != null && token == w.command) continue
                 if (w != null && !w.deferred.isCompleted) {
@@ -262,7 +266,12 @@ class OnStepClient {
             lastRttMs = rtt
             ConnectionDiagnostics.mountIo(this, l, command, IoResult.REPLY, rtt, timeoutMs)
             if (command == OnStepCmd.STATUS) ConnectionDiagnostics.mountStatus(false) { OnStepCmd.parseStatus(r) }
-            onIo?.invoke("← $r    （往返 ${rtt}ms）")
+            val display = if (command == MountCmd.IS_MOVING) when (r) {
+                "#" -> "#（GOTO 结束）"
+                "\u007f" -> "0x7F#（GOTO 中）"
+                else -> r
+            } else r
+            onIo?.invoke("← $display    （往返 ${rtt}ms）")
             r
         } catch (e: Exception) {
             val result = when {

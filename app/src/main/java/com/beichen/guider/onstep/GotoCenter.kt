@@ -8,8 +8,8 @@ import kotlin.math.atan2
  *
  * 流程：
  *  1. 按当前指令坐标下发 GOTO（:Sr/:Sd/:MS）；
- *  2. 轮询赤道仪是否停稳（:D）：看到移动后再连续两次静止即到位；短位移/原地不动时等宽限期后直接认为到位；
- *  3. 停稳后等待 [settleMs]，由调用方拍照并解析出实际视场中心；
+ *  2. 等待连续两次有效静止，没看到起转的短位移还要等满起转宽限期；
+ *  3. 再等 [settleMs] 并复查静止，之后由调用方拍照并解析出实际视场中心；
  *  4. 若实测与目标的大圆角距超过 [toleranceArcsec]，把实测方向转向本次指令方向的
  *     最短旋转作用于目标，按修正后的坐标重新 GOTO，不改动赤道仪的同步模型；
  *  5. 偏差进入容差即居中成功；最多尝试 [maxIterations] 次（含首次）。
@@ -25,7 +25,7 @@ class GotoCenter(
     /** 停稳后再等多久才拍照（避开赤道仪刚停的残余抖动/回差） */
     private val settleMs: Long = 1200,
     private val pollMs: Long = 400,
-    /** GOTO 后最初多久没看到 :D 报移动就认为已到位（原地不动/极短位移/固件不报 :D） */
+    /** 没看到起转时，最早允许确认静止的时刻。无应答不能靠等待通过。 */
     private val startGraceMs: Long = 3000,
     /** 单次 GOTO 等待停稳的最长时间 */
     private val maxSlewMs: Long = 300_000,
@@ -36,7 +36,7 @@ class GotoCenter(
      * 超过它说明星表误配或赤道仪根本没指向该天区，绝不据此下发修正 GOTO。
      */
     private val maxSolveOffsetArcsec: Double = 15.0 * 3600.0,
-    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val pause: suspend (Long) -> Unit = { ms -> if (ms > 0) kotlinx.coroutines.delay(ms) },
 ) {
     sealed interface StartResult {
@@ -118,7 +118,7 @@ class GotoCenter(
                 is StartResult.Rejected -> return Result.GotoRejected(iteration, r.message)
                 StartResult.Started -> Unit
             }
-            when (awaitSlewDoneOutcome(moving)) {
+            when (awaitSlewDoneOutcome(moving, settleMs)) {
                 AwaitOutcome.STOPPED -> Unit
                 AwaitOutcome.TIMEOUT -> {
                     onEvent("居中第 $iteration 次等待到位超时（${maxSlewMs} ms）")
@@ -126,12 +126,11 @@ class GotoCenter(
                 }
                 AwaitOutcome.UNCONFIRMED -> {
                     val waited = nowMs() - start
-                    onEvent("居中第 $iteration 次无法确认赤道仪已停稳（$waited ms 内转动状态查询无有效应答）")
+                    onEvent("居中第 $iteration 次无法确认赤道仪已停稳（已等待 $waited ms，停稳复查缺少有效读数）")
                     return Result.StopUnconfirmed(iteration, waited)
                 }
             }
-            onEvent("居中第 $iteration 次已到位（%d ms），等待 %d ms 后拍照解析".format(nowMs() - start, settleMs))
-            pause(settleMs)
+            onEvent("居中第 $iteration 次已确认停稳（%d ms），开始拍照解析".format(nowMs() - start))
             val solved = when (val s = capture(cmdRa, cmdDec)) {
                 is Solved.Fail -> return Result.SolveFailed(iteration, s.reason)
                 is Solved.Ok -> s
@@ -185,37 +184,37 @@ class GotoCenter(
 
     /**
      * 等本次 GOTO 停稳，并区分「已停稳 / 一直转到超时 / 无法确认是否停稳」。
-     * - 看到移动后，连续两次静止才返回 [AwaitOutcome.STOPPED]（过滤 :MS 刚下发还来不及起转时 :D 偶尔先回 0）；
-     * - 一直没看到移动但 :D 有效回 0（原地不动/极小位移/已被限位拦住），等 [startGraceMs] 后返回 STOPPED；
-     * - :D 无应答（null）**不算静止**：一直没收到有效应答、或转动中作答中断超过 [noReplyTimeoutMs]，
+     * - 连续两次静止才允许进入消振等待。没看到移动时还需等满 [startGraceMs]。
+     * - 消振等待后再查一次。运动或读数中断都必须重新累计，不能拿等待前的读数曝光。
+     * - 无应答（null）**不算静止**：一直没收到有效应答、或转动中作答中断超过 [noReplyTimeoutMs]，
      *   返回 [AwaitOutcome.UNCONFIRMED]，由调用方停止 GOTO 并提示，绝不当作已到位去拍照；
      * - 持续有效报告在转动、超过 [maxSlewMs] 返回 [AwaitOutcome.TIMEOUT]。
      */
-    private suspend fun awaitSlewDoneOutcome(moving: suspend () -> Boolean?): AwaitOutcome {
+    private suspend fun awaitSlewDoneOutcome(moving: suspend () -> Boolean?, settle: Long = 0): AwaitOutcome {
         val start = nowMs()
         var sawMoving = false
         var still = 0
-        var lastValidAt = -1L
+        var checkingAfterSettle = false
+        var lastValidAt = start
         while (true) {
             val m = moving()
             val t = nowMs()
-            if (m == true) {
-                sawMoving = true
-                still = 0
-                lastValidAt = t
-            } else if (m == false) {
-                lastValidAt = t
-                if (sawMoving) {
-                    still++
-                    if (still >= 2) return AwaitOutcome.STOPPED
-                } else if (t - start >= startGraceMs) {
-                    return AwaitOutcome.STOPPED
-                }
-            }
-            // 没有任何有效应答 → 从开始计；转动中作答中断 → 从最后一次有效应答计
-            val silenceSince = if (lastValidAt < 0) start else maxOf(start, lastValidAt)
-            if (t - silenceSince >= noReplyTimeoutMs) return AwaitOutcome.UNCONFIRMED
+            if (m != null) lastValidAt = t
+            if (t - lastValidAt >= noReplyTimeoutMs) return AwaitOutcome.UNCONFIRMED
             if (t - start >= maxSlewMs) return AwaitOutcome.TIMEOUT
+            if (m == false) {
+                still++
+                if (still >= 2 && (sawMoving || t - start >= startGraceMs)) {
+                    if (checkingAfterSettle || settle <= 0) return AwaitOutcome.STOPPED
+                    checkingAfterSettle = true
+                    pause(settle)
+                    continue
+                }
+            } else {
+                if (m == true) sawMoving = true
+                still = 0
+                checkingAfterSettle = false
+            }
             pause(pollMs)
         }
     }

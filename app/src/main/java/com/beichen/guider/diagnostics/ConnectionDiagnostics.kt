@@ -11,6 +11,7 @@ import com.beichen.guider.link.BtSppLink
 import com.beichen.guider.link.OnStepLink
 import com.beichen.guider.link.TcpLink
 import com.beichen.guider.link.UsbSerialLink
+import com.beichen.guider.onstep.GotoMotion
 import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.onstep.OnStepCmd
 
@@ -76,7 +77,8 @@ internal object ConnectionDiagnostics {
 
     private fun group(command: String) = when (command.take(3)) {
         ":MG", ":Mg" -> "pulse"
-        ":GU", ":GX", ":D", ":GW" -> "status"
+        ":D" -> "goto_motion"
+        ":GU", ":GX", ":GW" -> "status"
         ":GR", ":GD", ":GA", ":GZ" -> "position"
         ":Sr", ":Sd", ":MS", ":MA", ":MN", ":MP" -> "goto"
         ":CM", ":CS" -> "sync"
@@ -103,6 +105,10 @@ internal object ConnectionDiagnostics {
             "transport=$type\tgroup=$group\tresult=$result\tms=$ms\ttimeout_ms=$timeoutMs" +
                 "\ttx=${client.txCount}\trx=${client.rxCount}\ttimeouts=${client.timeoutCount}" + exception(error)
         }
+    }
+
+    fun gotoMotion(sample: GotoMotion.Sample) = emit("goto_motion", "goto:$sample") {
+        "state=$sample"
     }
 
     // Reuse only existing :GU observations. Never poll the mount on behalf of recording.

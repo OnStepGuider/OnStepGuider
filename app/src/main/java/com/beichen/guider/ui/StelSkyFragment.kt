@@ -98,9 +98,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import com.beichen.guider.onstep.Epoch
 import com.beichen.guider.onstep.GotoCenter
+import com.beichen.guider.onstep.GotoMotion
 import com.beichen.guider.onstep.MountCmd
+import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.polar.CatalogPlateSolver
 import com.beichen.guider.polar.PolarCaptureFailure
@@ -526,14 +529,19 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             if (mountRa.isFinite() && mountDec.isFinite()) {
                 evalSky("BeichenSky.setMount($mountRa,$mountDec);")
             }
-            // 用 :D（IS_MOVING）检测赤道仪是否仍在物理转动，驱动"GOTO 中…"按钮状态。
-            // OnStep :D 返回 '0'/'N'/'n' 表示停止，其余（如 '1'）表示正在移动。
-            val d = try { Core.client.cmd(":D", 500).trim().trimEnd('#') } catch (e: Exception) { "" }
-            val moving = d.isNotEmpty() && d != "0" && !d.equals("N", true) && !d.equals("n", true)
+            // 居中期间由闭环独占 :D，星图仍刷新指向。普通 GOTO 也不能把超时当成到位。
+            if (centering || gotoBusy) return
+            val moving = when {
+                Core.client.demoMode -> false
+                else -> MountCmd.parseGotoMoving(safeCmd(MountCmd.IS_MOVING, 500))
+                    // 仅普通 GOTO 的按钮可用完整状态字回退，自动曝光必须完成全部复核。
+                    ?: if (slewing && !centering) GotoMotion.parseStatus(safeCmd(OnStepCmd.STATUS))?.slewing else null
+            } ?: return
+            if (centering || gotoBusy) return
             if (moving) {
                 if (!slewing) slewing = true
             } else if (slewing) {
-                // demo 模式 :D 为空：用 2.5s 兜底，避免按钮一直亮"GOTO 中"
+                // 短暂的起转宽限期，防止刚发 :MS 就熄灭按钮。
                 if (gotoCmdAtMs == 0L || System.currentTimeMillis() - gotoCmdAtMs > 2500L) {
                     slewing = false
                     gotoCmdAtMs = 0L
@@ -1061,6 +1069,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     toleranceArcsec = centerToleranceArcsec,
                     maxIterations = centerMaxIterations,
                 )
+                val mount = Core.client.CommandSession()
+                val motion = GotoMotion { command -> safeCmd(command, 1000, mount) }
                 // 星图搜索给的是 JNOW（当前历元）坐标，星表解析出的中心是 J2000：
                 // 目标先岁差回 J2000 再比较；首次 GOTO 仍发星图原坐标（JNOW），与普通 GOTO 一致。
                 val commandYear = Epoch.nowYear()
@@ -1070,12 +1080,22 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     targetDecDeg = targetJ2000.second,
                     initialRaDeg = hit.ra * 15.0,
                     initialDecDeg = hit.dec,
-                    goto = { ra, dec -> sendGotoForCenter(hit, ra, dec) },
-                    moving = ::queryMountMoving,
+                    goto = { ra, dec ->
+                        motion.reset()
+                        sendGotoForCenter(hit, ra, dec, mount)
+                    },
+                    moving = {
+                        if (!mount.ready()) null
+                        else if (Core.client.demoMode) false
+                        else motion.poll().also { motion.last?.let(ConnectionDiagnostics::gotoMotion) }
+                    },
                     capture = { approxRa, approxDec ->
+                        if (!mount.ready()) return@run GotoCenter.Solved.Fail("赤道仪连接已变更，已取消拍照")
+                        gotoCmdAtMs = 0L
+                        slewing = false
                         // 指令坐标是 JNOW，星表附近解析起点要 J2000
                         val approx = Epoch.precess(approxRa / 15.0, approxDec, commandYear, Epoch.J2000)
-                        captureAndSolveForCenter(ctx, approx.first * 15.0, approx.second,
+                        captureAndSolveForCenter(ctx, mount, approx.first * 15.0, approx.second,
                             focalMm, pixelUm, bin, builtinOnly)
                     },
                     toCommandEpoch = { ra, dec ->
@@ -1084,13 +1104,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     },
                     onEvent = { msg -> Log.i(TAG, msg) },
                 )
-                if (result is GotoCenter.Result.SlewTimeout || result is GotoCenter.Result.StopUnconfirmed) {
-                    // 等待停稳超时 / 无法确认已停稳：主动停 GOTO，避免赤道仪一直转、按钮一直锁着
-                    runCatching { Core.client.fire(OnStepCmd.STOP_ALL) }
-                    gotoCmdAtMs = 0L
-                    slewing = false
-                }
-                val text = describeCenterResult(hit, result)
+                val text = finishCenter(hit, result, mount, motion.last)
                 Log.i(TAG, "解析居中结果：$text")
                 showToast(text, 4500)
             } catch (e: CancellationException) {
@@ -1105,20 +1119,23 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     /** 解析居中闭环里下发一次坐标 GOTO（:Sr / :Sd / :MS），失败原因已格式化为中文。 */
-    private suspend fun sendGotoForCenter(hit: SkyHit, raDeg: Double, decDeg: Double): GotoCenter.StartResult {
+    private suspend fun sendGotoForCenter(
+        hit: SkyHit, raDeg: Double, decDeg: Double, mount: OnStepClient.CommandSession,
+    ): GotoCenter.StartResult {
         gotoBusy = true
         try {
             val raCmd = MountCmd.setTargetRa(GotoCenter.normRa(raDeg) / 15.0)
             val decCmd = MountCmd.setTargetDec(decDeg)
-            val r1 = safeCmd(raCmd)
-            val r2 = safeCmd(decCmd)
-            Log.d(TAG, "居中 GOTO ${hit.name}: RA=%.4f° Dec=%.4f° -> %s=%s, %s=%s".format(raDeg, decDeg, raCmd, r1, decCmd, r2))
-            if (r1 == "0" || r2 == "0") {
-                return GotoCenter.StartResult.Rejected("GOTO ${hit.name}：失败，原因：固件拒绝坐标输入（$raCmd / $decCmd）")
+            if (safeCmd(raCmd, session = mount) != "1" || safeCmd(decCmd, session = mount) != "1") {
+                return GotoCenter.StartResult.Rejected("GOTO ${hit.name}：赤道仪未确认目标坐标，未发送转动指令")
             }
-            val r3 = safeCmd(MountCmd.GOTO, 2000)
+            val r3 = safeCmd(MountCmd.GOTO, 2000, mount)
             Log.d(TAG, "居中 GOTO ${hit.name}: :MS -> $r3")
-            return if (MountCmd.gotoResult(r3 ?: "") == MountCmd.GotoResult.STARTED) {
+            if (r3 == null || r3.length != 1 || r3[0] !in '0'..'9') {
+                // 写出 :MS 后失去应答或收到其它指令的迟到回包，不能确认转动是否已开始。
+                return GotoCenter.StartResult.Rejected("GOTO ${hit.name}：启动应答缺失或异常，${requestCenterStop(mount)}")
+            }
+            return if (MountCmd.gotoResult(r3) == MountCmd.GotoResult.STARTED) {
                 gotoCmdAtMs = System.currentTimeMillis()
                 slewing = true
                 GotoCenter.StartResult.Started
@@ -1130,20 +1147,12 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    /** 查 :D（IS_MOVING）是否仍在物理转动；true=转动、false=静止、null=无应答/演示模式 */
-    private suspend fun queryMountMoving(): Boolean? {
-        if (Core.client.demoMode) return false
-        val raw = safeCmd(MountCmd.IS_MOVING, 500)?.trim()?.trimEnd('#')?.trim()
-        if (raw.isNullOrEmpty()) return null
-        return raw != "0" && !raw.equals("N", true) && !raw.equals("n", true)
-    }
-
     /**
      * 解析居中的一次取帧：由 [PolarDslrSession.sample] 自动退出取景，获取新 JPEG 或 D5100 RAW14，
      * 先用指令坐标做附近解析，匹配不上再对同一帧做一次全天盲解。
      */
     private suspend fun captureAndSolveForCenter(
-        ctx: Context, approxRaDeg: Double, approxDecDeg: Double,
+        ctx: Context, mount: OnStepClient.CommandSession, approxRaDeg: Double, approxDecDeg: Double,
         focalMm: Double, pixelUm: Double, bin: Int, builtinOnly: Boolean,
     ): GotoCenter.Solved {
         val session = Core.polarDslr.value
@@ -1156,6 +1165,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             return GotoCenter.Solved.Fail("星表加载失败：${e.message ?: e.javaClass.simpleName}")
         }
         if (!status.ready) return GotoCenter.Solved.Fail("星表未就绪：${status.note}")
+        if (!mount.ready()) return GotoCenter.Solved.Fail("赤道仪连接已变更，已取消拍照")
         val frame = try {
             withContext(Dispatchers.IO) {
                 session.sample(ctx.contentResolver, centerExposureMs, null) { msg -> Log.i(TAG, "居中拍照：$msg") }
@@ -1186,17 +1196,30 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         return GotoCenter.Solved.Ok(solved.center.raDeg, solved.center.decDeg)
     }
 
-    private fun describeCenterResult(hit: SkyHit, r: GotoCenter.Result): String = when (r) {
+    private suspend fun requestCenterStop(mount: OnStepClient.CommandSession): String {
+        val sent = mount.ready() && Core.client.fire(OnStepCmd.STOP_ALL)
+        gotoCmdAtMs = 0L
+        slewing = false
+        return if (sent) "已请求停止，请检查架台" else "未能发送停止指令，请立即检查架台"
+    }
+
+    private suspend fun finishCenter(
+        hit: SkyHit, r: GotoCenter.Result, mount: OnStepClient.CommandSession, last: GotoMotion.Sample?,
+    ): String = when (r) {
         is GotoCenter.Result.Centered ->
             "已居中 ${hit.name}：偏差 %.1f″（第 %d 次解析）".format(r.errorArcsec, r.iterations)
         is GotoCenter.Result.OffTarget ->
             "GOTO ${hit.name}：已尝试 %d 次仍有 %.1f″ 偏差（容差 %.0f″）".format(
                 r.iterations, r.errorArcsec, centerToleranceArcsec)
         is GotoCenter.Result.GotoRejected -> r.message
-        is GotoCenter.Result.SlewTimeout ->
-            "GOTO ${hit.name}：等待停稳超时（%.0f 秒），已请求停止".format(r.waitedMs / 1000.0)
-        is GotoCenter.Result.StopUnconfirmed ->
-            "GOTO ${hit.name}：无法确认赤道仪已停稳（转动状态查询无应答），已请求停止，请检查赤道仪连接与架台"
+        is GotoCenter.Result.SlewTimeout, is GotoCenter.Result.StopUnconfirmed -> {
+            val reason = when {
+                !mount.ready() -> "赤道仪已断开或重新连接"
+                r is GotoCenter.Result.SlewTimeout -> "等待停稳超时"
+                else -> last?.detail ?: "停稳复查无有效应答"
+            }
+            "GOTO ${hit.name}：无法确认停稳（$reason），${requestCenterStop(mount)}"
+        }
         is GotoCenter.Result.SolveFailed ->
             "GOTO ${hit.name}：第 %d 次解析居中失败：%s".format(r.iteration, r.reason)
     }
@@ -1238,8 +1261,11 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    private suspend fun safeCmd(cmd: String, timeout: Long = 1500): String? = try {
-        Core.client.cmd(cmd, timeout).trim().ifEmpty { null }
+    private suspend fun safeCmd(
+        cmd: String, timeout: Long = 1500, session: OnStepClient.CommandSession? = null,
+    ): String? = try {
+        val raw = session?.cmd(cmd, timeout) ?: Core.client.cmd(cmd, timeout)
+        if (session != null && !session.ready()) null else raw.trim().ifEmpty { null }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) { null }

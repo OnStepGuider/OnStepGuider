@@ -109,6 +109,13 @@ object MountCmd {
     const val SYNC = ":CM"
     const val IS_MOVING = ":D"
 
+    /** :D 的单独 '#' 由接收层保留；没有收到帧与收到空帧含义不同。 */
+    fun parseGotoMoving(reply: String?): Boolean? = when (reply?.trim()) {
+        "#", "0", "N", "n" -> false
+        "\u007f", "1" -> true
+        else -> null
+    }
+
     // 地平坐标 GOTO（AltAz mount）：:Sa[sDD*MM]# 设高度、:Sz[DDD*MM]# 设方位、:MA# 开始 Goto
     //   → Goto.command.cpp；仅地平式/ALTALT 赤道仪支持，GEM 用 :Sr/:Sd/:MS
     // 注意：:Sz 的方位角是 0~360 的无符号值，固件按固定 3 位解析。

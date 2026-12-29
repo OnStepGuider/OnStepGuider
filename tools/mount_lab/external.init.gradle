@@ -1,0 +1,9 @@
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.pluginManager.withPlugin('com.android.application') {
+            project.extensions.getByName('androidComponents').finalizeDsl { dsl ->
+                dsl.sourceSets.getByName('androidTest').java.srcDir(project.rootProject.file('tools/mount_lab/src'))
+            }
+        }
+    }
+}

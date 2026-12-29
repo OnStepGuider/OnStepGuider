@@ -50,6 +50,10 @@ macOS / Linux 把 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。Window
 
 准备跑设备或界面测试时，直接选 `device`、`gui` 或 `full` 即可，它们已经包含快速检查。若刚在干净的同一提交上跑过 `jvm` 或 `quick`，可以显式复用自己的 Debug 单测报告，例如 `.\verify.ps1 gui --scenario guide --reuse-jvm build/verify/<时间>/report.json`。这仍会检查 Lint、构建和核对 APK。脚本拒绝跨提交、未提交改动、失败或二次转用的结果。修改过本地依赖或 SDK 时，请省略此参数重新执行。
 
+## 赤道仪协议联调
+
+修改赤道仪通信或 GOTO 停稳判断时，可在专用 Android 模拟器上运行 [OnStepX 本地联调](../tools/mount_lab/README.md)。29 个场景覆盖真实 TCP 收发、丢包、断连、导星脉冲和限位回读。它需要 Linux 或 WSL 的虚拟串口，独立于上面的验证命令。
+
 ## 自动生成的导星与观测数据
 
 App 单测覆盖校准、拥挤星场回捕、预测 PEC、抖动稳定、三点极轴、GOTO 居中和单反连拍。自动曝光还会模拟相机忙碌、拒绝设置和主星过曝，暗场会检查校正后暗星能否保留，主镜会检查 HFR、饱和与无星状态。见 [PHD2 与 N.I.N.A. 源码对照和复验方法](ALGORITHM_REVIEW.md)。本机可选跑 C++ 数值比对，常规 CI 不下载上游源码。

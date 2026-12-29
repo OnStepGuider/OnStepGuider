@@ -4,10 +4,11 @@
 
 # 地平线上 · OnStepGuider
 
-**一台手机、一个扩展坞、几根数据线**，连上 OnStep / OnStepX 赤道仪、导星相机和主相机，就能边导星边拍摄。<br>
+开源安卓手机导星软件，支持 OnStep / OnStepX 赤道仪控制和深空摄影。<br>
+**一台手机、一个扩展坞、几根数据线**，连上导星相机和主相机，就能边导星边拍摄。<br>
 三点极轴对准 · 离线星图与 GOTO · 多星导星 · 长曝光连拍
 
-**[下载测试版 APK · 国内 CNB](https://cnb.cool/OnStepGuider/beta/-/releases)** · **[GitHub 下载](https://github.com/OnStepGuider/OnStepGuider/releases)** · [版本记录](https://github.com/OnStepGuider/OnStepGuider/wiki/Changelog)
+**[下载测试版 APK · 国内 CNB](https://cnb.cool/OnStepGuider/beta/-/releases)** · **[GitHub 下载](https://github.com/OnStepGuider/OnStepGuider/releases)** · [官网与设备查询](https://onstepguider.github.io/#devices) · [版本记录](https://github.com/OnStepGuider/OnStepGuider/wiki/Changelog)
 
 支持大部分符合以下要求的旧安卓设备。<br>
 Android 7.0 及以上 · 64 位 ARM 系统（`arm64-v8a`）· 连接 USB 设备需要 OTG
@@ -26,7 +27,8 @@ Android 7.0 及以上 · 64 位 ARM 系统（`arm64-v8a`）· 连接 USB 设备�
 
 | 导星相机 | 主相机 | 实测功能 | 测试者 |
 | --- | --- | --- | --- |
-| 1200KPF | 尼康 D5100 单反 | 三点极轴对准、单反遥控拍摄、导星 | **0426** |
+| 图谱 1200KPF | 尼康 D5100 单反 | 三点极轴对准、单反遥控拍摄、导星 | **0426** |
+| — | 佳能 EOS R10 微单 | 用户反馈测试通过，尚无分项记录 | 星友反馈 |
 
 感谢群友 **0426** 的实机测试和现场返图！点击图片可查看原图。
 
@@ -86,16 +88,16 @@ App 查询赤道仪的转动状态时没有收到应答，已请求停止转向�
 ## 设备支持
 
 - **双相机**　手机通过 OTG 连接扩展坞，导星相机和主相机各接一根 USB 数据线。建议选带独立供电、至少有两个 USB 数据口的扩展坞。
-- **赤道仪**　可通过 Wi-Fi、经典蓝牙 SPP 或 BLE 连接手机。若用 USB 串口，再留一个数据口和一根数据线。
+- **赤道仪**　OnStep / OnStepX 支持 Wi-Fi TCP、经典蓝牙 SPP、BLE 透传和 USB 串口。用串口时再留一个数据口。三点极轴自动转轴需要固定速率，使用自定义速率时请手动采点。
 - **单相机**　赤道仪用无线连接、相机供电充足时，手机可通过 OTG 直连相机，省去扩展坞。
 
 | 相机 | 导星 | 主相机拍摄 | 实机测试 |
 | --- | --- | --- | --- |
-| ZWO ASI | 支持 | FITS 单拍、连拍 | 待实测 |
-| Player One | 支持 | FITS 单拍、连拍 | 待实测 |
-| ToupTek 图谱及部分贴牌机型 | 支持 | FITS 单拍、连拍 | **1200KPF** 导星已实测，主相机拍摄待实测 |
+| ZWO 振旺 ASI | 支持 | FITS 单拍、连拍 | 待实测 |
+| Player One 玩家一号 | 支持 | FITS 单拍、连拍 | 待实测 |
+| ToupTek 图谱及部分贴牌机型 | 支持 | FITS 单拍、连拍 | **GPCMOS01200KPF** 导星已实测，主相机拍摄待实测 |
 | QHY5-II、QHY5L-II（实验性） | 8 位采集 | 8 位采集，保存 FITS | 待实测 |
-| UVC 免驱相机 | 支持多帧降噪 | JPEG 照片、无声 MP4 录像 | 待实测 |
+| UVC 免驱摄像头 | 支持多帧降噪 | JPEG 照片、无声 MP4 录像 | 已有导星试用反馈，具体型号及拍摄功能待核实 |
 | Android 系统相机（Camera2） | 支持 | — | 待实测 |
 | 尼康单反 | — | USB PTP，部分机型支持自动 B 门，D5100 支持 RAW14 | **D5100** 已实测三点极轴对准、遥控拍摄 |
 | [佳能 EOS 单反、EOS R 微单](docs/CANON_EOS.md)（实验性） | — | USB 遥控、存卡与 JPEG 回传。取景和 B 门取决于机身 | **EOS R10** 用户反馈实测通过，具体功能待逐项确认 |
@@ -106,7 +108,7 @@ App 查询赤道仪的转动状态时没有收到应答，已请求停止转向�
 
 **同一台相机一次只能承担一种用途。** 接入天文相机或支持双用途的 UVC 相机时，选「作为导星相机」或「作为主相机」。切换前请先停止当前任务，再点「工具中心 → 相机来源 → 高级 → 选择用途」。
 
-> **版本提示**　UVC 主相机和 D5100 RAW14 直读解算从 v0.1.5 测试版开始支持。使用旧版时，请先在「工具中心 → 应用更新」检查测试版更新。
+> **版本提示**　UVC 主相机与 D5100 RAW14 直读解算从 v0.1.5 起提供，佳能 EOS 和富士联机拍摄分别从 v0.1.6 和 v0.1.8 起试用。更新入口在「工具中心 → 应用更新 → 测试版」。
 
 <details>
 <summary>UVC · 后台导星、切换分辨率与录像保存位置</summary>

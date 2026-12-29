@@ -13,7 +13,7 @@ app/src/main/java/com/beichen/guider/
 ├── camera/    # ZWO / Player One / ToupTek / QHY5-II / UVC / Camera2 驱动、FrameHub 帧分发与降噪
 ├── guide/     # 星点检测（对齐 PHD2）、多星追踪、PHD2 导星算法、16 位天文相机导星及暗场、导星助手与 GuideServer
 ├── dslr/      # 尼康 D5100 FReLIT RAW14 桥接、去马赛克/自动色阶与 16 位 FITS 输出
-├── link/      # WiFi TCP / USB 串口 / 经典蓝牙 SPP / BLE 与单反 USB PTP / 索尼 PC Remote 链路
+├── link/      # Wi-Fi TCP / USB 串口 / 蓝牙 SPP / BLE，尼康 PTP、佳能 EOS、富士 USB 联机拍摄与索尼 PC Remote
 ├── onstep/    # OnStep LX200 协议指令集、历元岁差转换（Epoch）与客户端封装
 ├── polar/     # 三点极轴（TPPA）工作流、内置星表盲解与 ASTAP 调用封装
 ├── sim/       # 离线双镜观测仿真核心（被 :simulator JVM 模块直接复用）

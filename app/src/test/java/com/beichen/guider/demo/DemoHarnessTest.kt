@@ -45,6 +45,24 @@ class DemoHarnessTest {
     }
 
     @Test
+    fun mountLimitsReadBackAcceptedValuesAndResetBetweenDemoSessions() {
+        val reads = listOf(":Go", ":Gh", ":GXE9", ":GXEA")
+        for (cmd in listOf(":So78", ":Sh+05", ":SXE9,16", ":SXEA,23")) {
+            assertEquals("1", DemoHarness.handle(cmd))
+        }
+        for (cmd in listOf(":So100", ":Sh-33", ":SXE9,", ":SXEA,abc", ":SXE9,-1441", ":SXEA,1441")) {
+            assertEquals("0", DemoHarness.handle(cmd))
+        }
+        assertEquals(listOf("78*", "+05*", "16", "23"), reads.map(DemoHarness::handle))
+        assertEquals("1", DemoHarness.handle(":SXE9,-1440"))
+        assertEquals("1", DemoHarness.handle(":SXEA,1440"))
+        assertEquals("-1440", DemoHarness.handle(":GXE9"))
+        assertEquals("1440", DemoHarness.handle(":GXEA"))
+        DemoHarness.reset()
+        assertEquals(listOf("80*", "-20*", "15", "15"), reads.map(DemoHarness::handle))
+    }
+
+    @Test
     fun syntheticFrameIsDetectable() {
         val f = frameAt(0L)
         val stars = StarDetector().detect(f)

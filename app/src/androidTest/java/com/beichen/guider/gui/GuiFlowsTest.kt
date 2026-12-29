@@ -48,6 +48,8 @@ import com.beichen.guider.util.Prefs
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Each method runs in its own instrumentation process, including the two settings phases. */
@@ -224,6 +226,7 @@ class GuiFlowsTest {
         expect("站点与时间")
         click("限位")
         expect("子午线中天翻转")
+        uploadDemoLimits()
         click("停放/零位")
         expect("机械零位 (Home)")
         click("调焦/旋转")
@@ -234,6 +237,54 @@ class GuiFlowsTest {
         back()
         page(main, R.id.mainBody)
         step("连接帮助、赤道仪、指令日志及高级设置返回成功")
+    }
+
+    private fun GuiDriver.uploadDemoLimits() {
+        val client = Core.client
+        check(!client.connected && !client.isReady() && client.linkName == "未连接" && !DemoHarness.running)
+        // 先确保四项都与页面初值不同，避免只回显界面输入或返回固定值也能通过。
+        for (cmd in listOf(":So78", ":Sh+05", ":SXE9,16", ":SXEA,23")) {
+            check(DemoHarness.handle(cmd) == "1")
+        }
+        val commands = CopyOnWriteArrayList<String>()
+        val mismatch = AtomicBoolean(true)
+        val previous = client.onIo
+        client.onIo = { line ->
+            val command = line.substringBefore('\n').removePrefix("→ ")
+            commands.add(command)
+            // 仅在模拟器里让首轮天顶限位已应答、未生效。直接修改演示状态，不发送额外命令。
+            if (command == ":So80" && client.demoMode && !client.connected && mismatch.getAndSet(false)) {
+                check(DemoHarness.handle(":So78") == "1")
+            }
+            previous?.invoke(line)
+        }
+        client.demoMode = true
+        try {
+            check(client.demoMode && !client.connected)
+            click("上传限位")
+            expect("限位部分成功，已确认 3/4 项")
+            expect("天顶限位回读 78°，预期 80°")
+            check(!mismatch.get() && DemoHarness.handle(":Go") == "78*")
+            step("模拟天顶限位已应答但未生效，界面指出具体偏差")
+            commands.clear()
+            check(client.demoMode && !client.connected)
+            click("上传限位")
+            expect("限位上传成功，4 项均已回读确认")
+            gone("天顶限位回读 78°，预期 80°")
+            for ((write, read, value) in listOf(
+                Triple(":So80", ":Go", "80*"), Triple(":Sh-20", ":Gh", "-20*"),
+                Triple(":SXE9,15", ":GXE9", "15"), Triple(":SXEA,15", ":GXEA", "15")
+            )) {
+                val index = commands.indexOf(write)
+                check(index >= 0 && commands.lastIndexOf(read) > index) { "缺少限位写入 $write 或后续回读 $read" }
+                check(DemoHarness.handle(read) == value) { "限位 $read 回读值不符" }
+            }
+            step("重试保留输入值，模拟赤道仪已写入并回读四项限位，界面显示上传成功")
+        } finally {
+            client.demoMode = false
+            client.onIo = previous
+            DemoHarness.reset()
+        }
     }
 
     // Only the USB source is synthetic. Exercise the actual chooser, preview, stop and FITS storage.

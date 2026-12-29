@@ -142,6 +142,14 @@ class OnStepClient {
 
     fun isReady(): Boolean = demoMode || (link != null && connected)
 
+    /** 多条设置命令只允许在启动本次操作时的连接上执行，排队期间换机也要停止。 */
+    internal inner class CommandSession {
+        private val original = link
+        private val demo = demoMode
+        fun ready() = isReady() && link === original && demoMode == demo
+        suspend fun cmd(command: String, timeoutMs: Long) = exchange(command, timeoutMs, true, this)
+    }
+
     /** 松手、画面消失或按住超过 3 秒均发送 FQ。停止命令不得发给重连后的另一台设备。 */
     internal suspend fun holdFocuser(positive: Boolean) {
         if (!isReady()) return
@@ -201,7 +209,10 @@ class OnStepClient {
     /** 和 cmd 一样，但不在日志里刷屏（状态轮询用） */
     suspend fun quietCmd(command: String, timeoutMs: Long = 2000): String = exchange(command, timeoutMs, false)
 
-    private suspend fun exchange(command: String, timeoutMs: Long, logIt: Boolean): String = mutex.withLock {
+    private suspend fun exchange(
+        command: String, timeoutMs: Long, logIt: Boolean, session: CommandSession? = null,
+    ): String = mutex.withLock {
+        if (session != null && !session.ready()) throw IOException("赤道仪连接已变更")
         if (demoMode) {
             val simulated = com.beichen.guider.demo.DemoHarness.handle(command)
             if (simulated != null) {

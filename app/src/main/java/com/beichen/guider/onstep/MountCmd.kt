@@ -158,8 +158,8 @@ object MountCmd {
     const val GET_OVERHEAD = ":Go"
     const val GET_MERIDIAN_E = ":GXE9"
     const val GET_MERIDIAN_W = ":GXEA"
-    fun setHorizon(deg: Int) = ":Sh%+03d".format(deg)
-    fun setOverhead(deg: Int) = ":So%02d".format(deg)
+    fun setHorizon(deg: Int) = ":Sh%+03d".format(java.util.Locale.US, deg)
+    fun setOverhead(deg: Int) = ":So%02d".format(java.util.Locale.US, deg)
     fun setMeridianEast(minutes: Int) = ":SXE9,$minutes"
     fun setMeridianWest(minutes: Int) = ":SXEA,$minutes"
 

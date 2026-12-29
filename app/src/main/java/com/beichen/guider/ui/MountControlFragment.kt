@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -82,6 +83,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -105,6 +107,8 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.beichen.guider.link.TcpLink
 import com.beichen.guider.onstep.MountCmd
+import com.beichen.guider.onstep.MountLimits
+import com.beichen.guider.onstep.MountLimits.Field as LimitField
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
@@ -235,10 +239,14 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     private var autoFlip by mutableStateOf(false)
     private var autoFlipKnown by mutableStateOf(false)
     private var flipPause by mutableStateOf<Boolean?>(null)
-    private var overheadInput by mutableStateOf("80")
-    private var horizonInput by mutableStateOf("-20")
-    private var merEInput by mutableStateOf("3.8")
-    private var merWInput by mutableStateOf("3.8")
+    private val limitInputs = mutableStateMapOf(
+        LimitField.OVERHEAD to "80", LimitField.HORIZON to "-20",
+        LimitField.EAST to "3.75", LimitField.WEST to "3.75",
+    )
+    private var limitProgress by mutableStateOf("")
+    private var uploadingLimits by mutableStateOf(false)
+    private var limitResult by mutableStateOf<MountLimits.Result?>(null)
+    private val limitBusy get() = limitProgress.isNotEmpty()
 
     // 电调焦与电旋转
     private var focusPos by mutableStateOf("—")
@@ -1598,15 +1606,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                                 BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
                                     SectionHeader(title = "角度限位保护")
                                     Spacer(Modifier.height(10.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        KeypadValueField("天顶限位", overheadInput, { openKeypad("天顶限位 (60~90°)", overheadInput, allowSign = false, allowDecimal = false) { overheadInput = it } }, Modifier.weight(1f), unit = "°")
-                                        KeypadValueField("地平限位", horizonInput, { openKeypad("地平限位 (-30~+30°)", horizonInput, allowDecimal = false) { horizonInput = it } }, Modifier.weight(1f), unit = "°")
-                                    }
-                                    Spacer(Modifier.height(8.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        KeypadValueField("中天东限位", merEInput, { openKeypad("中天东限位（度）", merEInput) { merEInput = it } }, Modifier.weight(1f), unit = "°")
-                                        KeypadValueField("中天西限位", merWInput, { openKeypad("中天西限位（度）", merWInput) { merWInput = it } }, Modifier.weight(1f), unit = "°")
-                                    }
+                                    LimitFields()
                                 }
                             }
 
@@ -1721,29 +1721,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                         )
                     }
                 }
-                NavTab.MERIDIAN_LIMITS -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        BeichenButton(
-                            text = "读取当前值",
-                            icon = Icons.Rounded.Download,
-                            variant = BeichenButtonVariant.Tonal,
-                            height = 44.dp,
-                            modifier = Modifier.weight(1f),
-                            onClick = { lifecycleScope.launch { readLimits() } },
-                        )
-                        BeichenButton(
-                            text = "上传限位",
-                            icon = Icons.Rounded.CloudUpload,
-                            variant = BeichenButtonVariant.Primary,
-                            height = 44.dp,
-                            modifier = Modifier.weight(1.2f),
-                            onClick = { setLimits() },
-                        )
-                    }
-                }
+                NavTab.MERIDIAN_LIMITS -> LimitActions()
                 else -> Unit
             }
         }
@@ -2067,56 +2045,8 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                         subtitle = "防打腿与过低目标保护（:So / :Sh / :SXE9 / :SXEA）",
                     )
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        KeypadValueField(
-                            label = "天顶限位 (60~90)",
-                            value = overheadInput,
-                            unit = "°",
-                            modifier = Modifier.weight(1f),
-                            onClick = { openKeypad("天顶限位 (60~90°)", overheadInput, allowSign = false, allowDecimal = false) { overheadInput = it } },
-                        )
-                        KeypadValueField(
-                            label = "地平限位 (-30~+30)",
-                            value = horizonInput,
-                            unit = "°",
-                            modifier = Modifier.weight(1f),
-                            onClick = { openKeypad("地平限位 (-30~+30°)", horizonInput, allowDecimal = false) { horizonInput = it } },
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        KeypadValueField(
-                            label = "中天东限位",
-                            value = merEInput,
-                            unit = "°",
-                            modifier = Modifier.weight(1f),
-                            onClick = { openKeypad("中天东限位（度）", merEInput) { merEInput = it } },
-                        )
-                        KeypadValueField(
-                            label = "中天西限位",
-                            value = merWInput,
-                            unit = "°",
-                            modifier = Modifier.weight(1f),
-                            onClick = { openKeypad("中天西限位（度）", merWInput) { merWInput = it } },
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        BeichenButton(
-                            text = "读取当前值",
-                            icon = Icons.Rounded.Download,
-                            variant = BeichenButtonVariant.Tonal,
-                            modifier = Modifier.weight(1f),
-                            onClick = { lifecycleScope.launch { readLimits() } },
-                        )
-                        BeichenButton(
-                            text = "上传全部限位",
-                            icon = Icons.Rounded.CloudUpload,
-                            variant = BeichenButtonVariant.Primary,
-                            modifier = Modifier.weight(1f),
-                            onClick = { setLimits() },
-                        )
-                    }
+                    LimitFields()
+                    LimitActions()
                 }
             }
         }
@@ -2625,39 +2555,105 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    private fun setLimits() {
-        val oh = overheadInput.trim().toIntOrNull()
-        val ho = horizonInput.trim().toIntOrNull()
-        val e = merEInput.trim().toDoubleOrNull()
-        val w = merWInput.trim().toDoubleOrNull()
-        if (oh == null || oh < 60 || oh > 90) { toast("天顶限位范围 60~90"); return }
-        if (ho == null || ho < -30 || ho > 30) { toast("地平限位范围 −30~+30"); return }
-        if (e == null || w == null) { toast("中天东/西需填写数字（度）"); return }
-        if (abs(e) > 360.0 || abs(w) > 360.0) { toast("中天东西限位范围 ±360 度"); return }
-        if (!guard()) return
-        val eu = (e * 4.0).toInt()
-        val wu = (w * 4.0).toInt()
-        log("下发限位：天顶 $oh / 地平 $ho / 中天东 $e° / 西 $w°（固件值 $eu / $wu）")
-        lifecycleScope.launch {
-            val r1 = cmdOrNull(":So$oh")
-            val r2 = cmdOrNull(":Sh$ho")
-            val r3 = cmdOrNull(":SXE9,$eu")
-            val r4 = cmdOrNull(":SXEA,$wu")
-            log("限位下发完成：天顶($r1) 地平($r2) 中天东($r3) 西($r4)（1=成功）")
+    @Composable
+    private fun LimitFields() {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.alpha(if (limitBusy) 0.55f else 1f)) {
+            for (pair in LimitField.entries.chunked(2)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (field in pair) {
+                        val input = limitInputs.getValue(field)
+                        KeypadValueField(field.label, input, {
+                            if (!limitBusy) {
+                                val range = field.degrees
+                                openKeypad("${field.label} (${range.first}~${range.last}°)", input,
+                                    allowSign = range.first < 0, allowDecimal = field.scale > 1) {
+                                    limitInputs[field] = it
+                                    limitResult = null
+                                }
+                            }
+                        }, Modifier.weight(1f), unit = "°")
+                    }
+                }
+            }
+            Text("中天限位以 0.25° 为一档，上传后显示已确认的实际值。",
+                color = Beichen.colors.textMuted, fontSize = 11.sp)
         }
     }
 
-    private suspend fun readLimits() {
+    @Composable
+    private fun LimitActions() {
+        val colors = Beichen.colors
+        val result = limitResult
+        val busy = limitBusy
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (busy) {
+                Text(limitProgress, color = colors.accent, fontSize = 13.sp)
+            } else if (result != null) {
+                val color = when (result.confirmed) {
+                    4 -> colors.ok
+                    0 -> colors.danger
+                    else -> colors.warn
+                }
+                Text(result.summary, color = color, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                if (result.details.isNotEmpty()) {
+                    Text(result.details, color = colors.textSecondary, fontSize = 12.sp, lineHeight = 17.sp,
+                        modifier = Modifier.heightIn(max = 74.dp).verticalScroll(rememberScrollState()))
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                BeichenButton(
+                    text = if (busy && !uploadingLimits) "读取中…" else "读取当前值",
+                    icon = Icons.Rounded.Download,
+                    variant = BeichenButtonVariant.Tonal,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1f),
+                    enabled = !busy, loading = busy && !uploadingLimits,
+                    onClick = { runLimits(upload = false) },
+                )
+                BeichenButton(
+                    text = if (busy && uploadingLimits) "上传核对中…" else "上传限位",
+                    icon = Icons.Rounded.CloudUpload,
+                    variant = BeichenButtonVariant.Primary,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1.2f),
+                    enabled = !busy, loading = busy && uploadingLimits,
+                    onClick = { runLimits(upload = true) },
+                )
+            }
+        }
+    }
+
+    private fun runLimits(upload: Boolean) {
+        if (limitBusy) return
+        limitResult = null
         if (!guard()) return
-        val oh = cmdOrNull(":Go")
-        val ho = cmdOrNull(":Gh")
-        val me = cmdOrNull(":GXE9")
-        val mw = cmdOrNull(":GXEA")
-        oh?.trimEnd('*')?.toIntOrNull()?.let { overheadInput = it.toString() }
-        ho?.replace("+", "")?.trimEnd('*')?.toIntOrNull()?.let { horizonInput = it.toString() }
-        me?.toIntOrNull()?.let { merEInput = String.format(Locale.US, "%.1f", it / 4.0) }
-        mw?.toIntOrNull()?.let { merWInput = String.format(Locale.US, "%.1f", it / 4.0) }
-        log("限位读回：天顶 $oh / 地平 $ho / 中天东 ${me ?: "—"} / 西 ${mw ?: "—"}")
+        val target = if (upload) LimitField.entries.associateWith { field ->
+            field.encode(limitInputs.getValue(field)) ?: run {
+                val range = field.degrees
+                val unit = if (field.scale == 1) "，请输入整数" else ""
+                toast("${field.label}范围为 ${range.first}~${range.last}°$unit")
+                return
+            }
+        } else null
+        val session = Core.client.CommandSession()
+        uploadingLimits = upload
+        limitProgress = if (upload) "正在上传限位…" else "正在读取限位…"
+        lifecycleScope.launch {
+            try {
+                val result = MountLimits.run(target, session::ready, { limitProgress = it }) { cmd ->
+                    session.cmd(cmd, 1200)
+                }
+                // 失败项保留用户原输入，允许原样重试。单独读取时只更新成功读回的字段。
+                for (field in result.verified) {
+                    limitInputs[field] = field.display(result.values.getValue(field))
+                }
+                limitResult = result
+                log(result.summary + " · 目标 ${target ?: "仅读取"} · 回读 ${result.values} " + result.details)
+                toast(result.summary)
+            } finally {
+                limitProgress = ""
+            }
+        }
     }
 
     private fun guard(): Boolean {

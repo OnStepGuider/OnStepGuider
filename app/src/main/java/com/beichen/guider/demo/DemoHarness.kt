@@ -100,6 +100,10 @@ object DemoHarness {
     @Volatile
     private var simFocus = 0
 
+    /** 只在当前演示会话内保存。中天东/西的协议单位为分钟。 */
+    private data class Limits(val overhead: Int = 80, val horizon: Int = -20, val east: Int = 15, val west: Int = 15)
+    @Volatile private var limits = Limits()
+
     /** 演示里的 GOTO 速度档（1 最快 … 5 最慢）与基准步幅，用来让 :GX92/:GX93/:GX97 自洽 */
     @Volatile
     private var simPreset = 3
@@ -128,6 +132,7 @@ object DemoHarness {
     fun reset() {
         offX = 0.0
         offY = 0.0
+        limits = Limits()
     }
 
     /** 处理一条 OnStep 命令；返回 null 表示不归我管（会落到真实链路上去） */
@@ -187,12 +192,24 @@ object DemoHarness {
             if (c.startsWith(":SX95,")) simAutoFlip = c.endsWith("1")
             return "1"
         }
-        if (c == ":Go") return "80*"
-        if (c == ":Gh") return "-20*"
-        if (c.startsWith(":So") || c.startsWith(":Sh")) return "1"
-        if (c == ":GXE9") return "15"
-        if (c == ":GXEA") return "15"
-        if (c.startsWith(":SXE9,") || c.startsWith(":SXEA,")) return "1"
+        if (c == ":Go") return "${limits.overhead}*"
+        if (c == ":Gh") return "%+03d*".format(java.util.Locale.US, limits.horizon)
+        if (c == ":GXE9") return limits.east.toString()
+        if (c == ":GXEA") return limits.west.toString()
+        if (c.startsWith(":So") || c.startsWith(":Sh")) {
+            val degrees = c.drop(3).toIntOrNull() ?: return "0"
+            limits = when {
+                c.startsWith(":So") && degrees in 60..90 -> limits.copy(overhead = degrees)
+                c.startsWith(":Sh") && degrees in -30..30 -> limits.copy(horizon = degrees)
+                else -> return "0"
+            }
+            return "1"
+        }
+        if (c.startsWith(":SXE9,") || c.startsWith(":SXEA,")) {
+            val minutes = c.substringAfter(',').toIntOrNull()?.takeIf { it in -1440..1440 } ?: return "0"
+            limits = if (c.startsWith(":SXE9,")) limits.copy(east = minutes) else limits.copy(west = minutes)
+            return "1"
+        }
         // 站点：读回固定值，写入一律成功
         // 星图要用的恒星时（真固件 :GS# 由 OnStepX 自己算，这里按手机时间 + 演示站点经度现算）
         if (c == ":GS" || c == ":GSH") {

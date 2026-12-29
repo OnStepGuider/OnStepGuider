@@ -113,7 +113,10 @@ private fun ProjectLinks(channel: Channel, modifier: Modifier) {
         AboutRow(
             Icons.Rounded.Favorite, "致谢",
             "DIY谐波赤道仪的交流群群友",
-            "特别感谢 0426 反复实测并提供日志和录屏",
+            "0426 · 实测图谱 1200KPF、尼康 D5100 和佳能 EOS R10",
+            "╄→遺莣Dê · 实测富士 X-T3 并反馈手动对焦问题",
+            "tifisht · 实测索尼 A7M4",
+            "泡面不放辣就好了 · 实测索尼 610",
         )
     }
 }

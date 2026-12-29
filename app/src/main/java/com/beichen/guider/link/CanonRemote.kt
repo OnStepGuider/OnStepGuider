@@ -17,7 +17,7 @@ internal class CanonRemote(
     private val monitor: Any = Any(),
     private val now: () -> Long = { System.nanoTime() / 1_000_000L },
     private val pause: (Long) -> Unit = { Thread.sleep(it) },
-) {
+) : TetherRemote {
     companion object {
         const val VID = 0x04a9
         const val MODE_HINT = "请检查佳能机身是否支持 USB 遥控。选择照片导入/遥控，退出无线连接、录像和回放，再重新连接。"
@@ -93,27 +93,27 @@ internal class CanonRemote(
         var early: List<Codec.Event>? = emptyList()
     }
 
-    var sequence = 0L
+    override var sequence = 0L
         private set
-    @Volatile var error = ""
+    @Volatile override var error = ""
         private set
 
-    val description get() = if (paired) "佳能 EOS · USB 遥控" else "佳能 EOS · 单次触发"
-    val previewSupported get() = supportsPreview(ops)
-    val inBulb get() = props[AE] == 4 || Codec.isBulb(props[TV])
-    val seconds get() = if (inBulb) null else props[TV]?.let(Codec::seconds)
-    val iso get() = props[ISO]?.let(Codec::iso)
-    val isoAuto get() = props[ISO] == 0 || props[ISO] == 1
-    val battery get() = when (props[BATTERY]) { 1 -> 50; 2 -> 100; 4 -> 75; 5 -> 25; else -> 0 }
-    val isoValues get() = options[ISO].orEmpty().mapNotNull(Codec::iso).distinct().sorted()
-    val timedShutters get() = options[TV].orEmpty().mapNotNull(Codec::seconds).distinct().sorted()
-    val shutterRange: PtpCameraLink.ShutterRange get() {
+    override val description get() = if (paired) "佳能 EOS · USB 遥控" else "佳能 EOS · 单次触发"
+    override val previewSupported get() = supportsPreview(ops)
+    override val inBulb get() = props[AE] == 4 || Codec.isBulb(props[TV])
+    override val seconds get() = if (inBulb) null else props[TV]?.let(Codec::seconds)
+    override val iso get() = props[ISO]?.let(Codec::iso)
+    override val isoAuto get() = props[ISO] == 0 || props[ISO] == 1
+    override val battery get() = when (props[BATTERY]) { 1 -> 50; 2 -> 100; 4 -> 75; 5 -> 25; else -> 0 }
+    override val isoValues get() = options[ISO].orEmpty().mapNotNull(Codec::iso).distinct().sorted()
+    override val timedShutters get() = options[TV].orEmpty().mapNotNull(Codec::seconds).distinct().sorted()
+    override val shutterRange: PtpCameraLink.ShutterRange get() {
         val times = timedShutters
         val canSetBulb = SET in ops && options[TV].orEmpty().any(Codec::isBulb)
         return PtpCameraLink.ShutterRange(times.firstOrNull(), times.lastOrNull(), description,
             (dedicatedBulb || paired) && (inBulb || canSetBulb))
     }
-    val diagnostic get() = "$description · 取景 $previewSupported · B 门 ${shutterRange.supportsBulb} · " +
+    override val diagnostic get() = "$description · 取景 $previewSupported · B 门 ${shutterRange.supportsBulb} · " +
         "模式 ${props[AE]} · 驱动 ${props[DRIVE]} · 快门 ${props[TV]} (${timedShutters.size} 档) · ISO ${props[ISO]} (${isoValues.size} 档) · " +
         "D11C ${props[DEST]} · 分块读取 ${PtpCameraLink.OC_GET_PARTIAL_OBJECT in ops} · 已确认 ${photo?.format}"
 
@@ -154,7 +154,7 @@ internal class CanonRemote(
         return batch
     }
 
-    fun open(): String? {
+    override fun open(): String? {
         if (!supported(ops)) return MODE_HINT
         if (!send(REMOTE, 1).ok) return MODE_HINT
         remoteMode = true
@@ -173,7 +173,7 @@ internal class CanonRemote(
         return null // 老机型可能只上报部分参数，允许在机身上设置。
     }
 
-    fun refresh(): Boolean {
+    override fun refresh(): Boolean {
         if (!eventMode || poll() == null) return false
         if (KEEP_ON in ops && now() >= keepAt) {
             keepAt = now() + 10000
@@ -206,7 +206,7 @@ internal class CanonRemote(
         return false
     }
 
-    fun setIso(value: Int): Boolean {
+    override fun setIso(value: Int): Boolean {
         error = ""
         if (!refresh()) return false
         if (value > 0 && iso == value) return true
@@ -215,7 +215,7 @@ internal class CanonRemote(
 
     private fun matches(value: Double) = seconds?.let { abs(value - it) <= it * 0.01 } == true
 
-    fun setShutter(value: Double, bulb: Boolean): Boolean {
+    override fun setShutter(value: Double, bulb: Boolean): Boolean {
         error = ""
         if (!refresh()) return false
         if (bulb) {
@@ -232,7 +232,7 @@ internal class CanonRemote(
         return matches(value) || verified(TV, Codec.shutterCode(value, options[TV].orEmpty()), "快门")
     }
 
-    fun startView(): Response {
+    override fun startView(): Response {
         error = ""
         if (!previewSupported) return fail(PtpCameraLink.RC_OPERATION_NOT_SUPPORTED, "机身未声明 USB 实时取景")
         if (viewing) return result(PtpCameraLink.RC_OK)
@@ -253,7 +253,7 @@ internal class CanonRemote(
         return result(PtpCameraLink.RC_OK)
     }
 
-    fun endView(): Response {
+    override fun endView(): Response {
         viewing = false
         var status = result(PtpCameraLink.RC_OK)
         savedOutput?.let { val r = write(OUTPUT, it); if (r.ok) savedOutput = null else status = r }
@@ -261,7 +261,7 @@ internal class CanonRemote(
         return status
     }
 
-    fun liveFrame(): Response {
+    override fun liveFrame(): Response {
         if (!viewing) return result(PtpCameraLink.RC_OPERATION_NOT_SUPPORTED)
         val r = send(VIEW, 0x00200000, 0, 0)
         if (!r.ok) return if (r.code == 0xa102) result(PtpCameraLink.RC_DEVICE_BUSY) else r
@@ -390,7 +390,7 @@ internal class CanonRemote(
         return releasePending == 0 && !halfPending
     }
 
-    fun close() {
+    override fun close() {
         if (!remoteMode) return
         release()
         endView()
@@ -401,7 +401,7 @@ internal class CanonRemote(
         remoteMode = false
     }
 
-    fun capture(
+    override fun capture(
         seconds: Double, bulb: Boolean, jpeg: Boolean,
         progress: (Double, Double) -> Unit, closing: () -> Unit, cancelled: () -> Boolean,
     ): Response {
@@ -525,14 +525,14 @@ internal class CanonRemote(
         }
     }
 
-    fun jpeg(active: () -> Boolean): ByteArray? {
+    override fun jpeg(active: () -> Boolean): ByteArray? {
         val current = photo ?: return null
         return card.jpeg(current, active).also {
             if (it == null) error = "读取佳能新照片失败，请确认存卡完成、USB 连接正常且 JPEG 小于 32 MB"
         }
     }
 
-    fun thumbnail(): ByteArray? {
+    override fun thumbnail(): ByteArray? {
         val current = photo ?: return null
         if (PtpCameraLink.OC_GET_THUMB !in ops) return null
         val r = send(PtpCameraLink.OC_GET_THUMB, current.handle)

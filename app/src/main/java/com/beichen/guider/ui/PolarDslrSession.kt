@@ -42,7 +42,9 @@ internal sealed class PolarDslrSession {
     abstract val model: String
     open val sony get() = false
     open val canon get() = false
+    open val fuji get() = false
     open val directRaw get() = false
+    open val supportsLive get() = !directRaw
     open val connected get() = Core.polarDslr.value === this
     open val reading get() = false
     abstract val occupied: Boolean
@@ -50,7 +52,7 @@ internal sealed class PolarDslrSession {
     open val toggleView: () -> Unit = {}
 
     fun ready(liveView: Boolean) = connected && !occupied &&
-        (!liveView || (!directRaw && viewing() && live.value?.fresh() == true))
+        (!liveView || (supportsLive && viewing() && live.value?.fresh() == true))
 
     open fun release() { live.value = null }
     abstract suspend fun sample(
@@ -116,10 +118,28 @@ internal class FrelitPolarSession(
     }
 }
 
+/** 从调整快门到 JPEG 解码，只有一个解算请求能占用相机。读取期间机身本身仍可能空闲。 */
+internal class PtpSampleGate(private val busy: () -> Boolean) {
+    private val active = AtomicBoolean()
+    val reading get() = active.get()
+    val cameraBusy get() = busy()
+    val occupied get() = reading || cameraBusy
+
+    suspend fun <T> capture(block: suspend () -> T): T {
+        if (!active.compareAndSet(false, true)) throw PolarCaptureFailure("相机正在读取上一帧。")
+        try {
+            if (cameraBusy) throw PolarCaptureFailure("机身正忙，请等拍摄或定时任务结束。")
+            return block()
+        } finally {
+            active.set(false)
+        }
+    }
+}
+
 /** 取景模式订阅同一条 JPEG 流，拍照模式先结束取景。 */
 internal class PtpPolarSession(
     private val ptp: PtpCameraLink,
-    private val busy: () -> Boolean,
+    busy: () -> Boolean,
     override val viewing: () -> Boolean,
     override val toggleView: () -> Unit,
     private val beforeShot: suspend () -> Unit,
@@ -127,8 +147,13 @@ internal class PtpPolarSession(
     override val model get() = ptp.info?.model?.takeIf { it.isNotBlank() } ?: "PTP"
     override val sony get() = ptp.isSonyCamera
     override val canon get() = ptp.isCanonCamera
+    override val fuji get() = ptp.isFujiCamera
+    override val supportsLive get() = !ptp.isTetherCamera || ptp.tetherLiveViewSupported
     override val connected get() = super.connected && ptp.isConnected
-    override val occupied get() = busy() || ptp.isCaptureActive
+    private val gate = PtpSampleGate { busy() || ptp.isCaptureActive }
+    override val reading get() = gate.reading
+    override val occupied get() = gate.occupied
+    private val canShoot get() = connected && !gate.cameraBusy
     private var lastDigest: ByteArray? = null
 
     override suspend fun sample(
@@ -138,13 +163,14 @@ internal class PtpPolarSession(
         if (occupied) throw PolarCaptureFailure("机身正忙，请等拍摄或定时任务结束。")
         try {
             if (liveWidth != null) {
+                if (!supportsLive) throw PolarCaptureFailure("机身不支持 USB 取景，请改用拍照回传。")
                 val image = live.nextPolarImage(System.currentTimeMillis())
                     ?: throw PolarCaptureFailure("取景画面未更新，请检查 USB 连接和机身取景状态。")
                 if (!ready(true)) throw PolarCaptureFailure("实时取景已停止，请重新开启取景。")
                 decodeNew(image.jpeg, image.requestedAt, 0, liveWidth)
-            } else {
-                withContext(Dispatchers.Main) { if (connected && !occupied) beforeShot() }
-                if (!ready(false) || viewing()) throw PolarCaptureFailure("机身未就绪，请确认已退出实时取景且 USB 仍连接。")
+            } else gate.capture {
+                withContext(Dispatchers.Main) { if (canShoot) beforeShot() }
+                if (!canShoot || viewing()) throw PolarCaptureFailure("机身未就绪，请确认已退出实时取景且 USB 仍连接。")
                 val seconds = exposureMs / 1000.0
                 log("$model · 设置快门 ${seconds}s")
                 if (!ptp.setShutterSeconds(seconds)) {
@@ -165,17 +191,18 @@ internal class PtpPolarSession(
                 val previousSony = ptp.sonyLastPhoto
                 val baseline = if (ptp.isSonyCamera) null else ptp.captureBaseline()
                 task.ensureActive()
-                if (!ready(false)) throw PolarCaptureFailure("机身连接中断或正在拍摄，本次未触发快门。")
+                if (!canShoot) throw PolarCaptureFailure("机身连接中断或正在拍摄，本次未触发快门。")
                 log("单反拍摄中（${seconds}s）…")
                 val started = System.currentTimeMillis()
                 val resp = ptp.captureTo(PtpCameraLink.StorageTarget.PHONE,
                     exposureSec = seconds, isCancelled = { !task.isActive || !connected })
                 task.ensureActive()
                 if (!resp.ok) {
-                    val reason = ptp.lastError().takeIf { canon && it.isNotBlank() } ?: ptp.sonyTransferMessage ?: when (resp.code) {
-                        PtpCameraLink.RC_DEVICE_BUSY -> "机身正忙，请等写卡或对焦完成。"
+                    val reason = ptp.lastError().takeIf { ptp.isTetherCamera && it.isNotBlank() } ?: ptp.sonyTransferMessage ?: when (resp.code) {
+                        PtpCameraLink.RC_DEVICE_BUSY -> "机身正忙，请等拍摄或对焦完成。"
                         PtpCameraLink.RC_LOCAL_IO, PtpCameraLink.RC_SESSION_NOT_OPEN -> "USB 通信中断，请重新连接单反。"
-                        else -> "机身拒绝拍摄，请检查 M 档、手动对焦及存储卡。"
+                        else -> if (fuji) "请检查富士 USB 联机拍摄、M 档、单拍、手动对焦和 JPEG 画质。"
+                            else "机身拒绝拍摄，请检查 M 档、手动对焦及存储卡。"
                     }
                     throw PolarCaptureFailure("拍摄失败（0x%04X）".format(resp.code) + reason)
                 }
@@ -195,6 +222,7 @@ internal class PtpPolarSession(
                         throw PolarCaptureFailure(when {
                             !connected -> "读取照片时 USB 已断开。"
                             canon -> ptp.lastError().ifBlank { "未读到佳能本次拍摄的 JPEG，请检查写卡状态和画质。" }
+                            fuji -> ptp.lastError().ifBlank { "未收到富士本次拍摄的 JPEG，请检查 USB 联机模式和 JPEG 画质。" }
                             else -> baseline.lookup.failure()
                         })
                     }

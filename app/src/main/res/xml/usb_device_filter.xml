@@ -8,6 +8,7 @@
     class 6 / subclass 1 → Still Image Capture（PTP 单反）
     vendor-id 1193       → 佳能（0x04A9）仅匹配静态图像接口，不接管打印机等设备
     vendor-id 1200       → 尼康（0x04B0）PTP 单反
+    vendor-id 1227       → 富士（0x04CB）USB 联机拍摄
     vendor-id 1356       → 索尼（0x054C）PC Remote，标准 PTP 由 class 6 匹配
     vendor-id 963        → ZWO 振旺（0x03C3）ASI 导星相机
     vendor-id 41120      → Player One 玩家一号（0xA0A0）导星相机
@@ -20,6 +21,8 @@
     <usb-device class="239" subclass="2" protocol="0" />
     <usb-device class="6" subclass="1" />
     <usb-device vendor-id="1193" class="6" />
+    <usb-device vendor-id="1227" class="6" />
+    <usb-device vendor-id="1227" class="255" subclass="1" />
     <usb-device vendor-id="1200" />
     <usb-device vendor-id="1356" product-id="3495" />
     <usb-device vendor-id="1356" class="255" subclass="1" />

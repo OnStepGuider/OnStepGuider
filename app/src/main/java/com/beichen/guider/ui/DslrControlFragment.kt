@@ -169,22 +169,23 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** 机身只会报告 BULB，不会告诉手机应该曝光多久。B 门秒数必须由本次会话明确设置。 */
-internal data class CanonExposureUi(
+internal data class TetherExposureUi(
     val timedShutters: List<Double>,
     val maxTimed: Double,
     val supportsBulb: Boolean,
     val inBulb: Boolean,
     val bodySeconds: Double?,
     val bulbSeconds: Double?,
+    val allowUnknownShutter: Boolean,
 ) {
     val seconds = if (inBulb) bulbSeconds?.takeIf {
         supportsBulb && PtpCameraLink.needsBulbMode(it, maxTimed) && it <= PtpCameraLink.MAX_BULB_EXPOSURE_SEC
     } else bodySeconds
 
-    // 快门未知的 M 档允许按机身设置拍摄。驱动仍会复查模式并等待本次新照片。
+    // EOS 可以沿用机身 M 档。富士驱动会在拍摄前写入快门，不能用占位时长代替未知读数。
     fun ready(input: String): Boolean = when {
         seconds != null -> input.toDoubleOrNull() == seconds
-        else -> !inBulb && input.isBlank()
+        else -> allowUnknownShutter && !inBulb && input.isBlank()
     }
 
     fun dialSeconds(): List<Double> {
@@ -195,8 +196,23 @@ internal data class CanonExposureUi(
     }
 }
 
+/** 富士联机模式不保证机身留存副本，不能沿用其他机身的「仅存卡」偏好。 */
+internal enum class TetherStorage(val phone: Boolean, val label: String, val compact: String = label) {
+    EOS_CARD(false, "存储卡"),
+    EOS_BOTH(true, "卡+手机"),
+    FUJI_JPEG(true, "手机 JPEG", "手机");
+
+    companion object {
+        fun resolve(fuji: Boolean, saveToPhone: Boolean) = when {
+            fuji -> FUJI_JPEG
+            saveToPhone -> EOS_BOTH
+            else -> EOS_CARD
+        }
+    }
+}
+
 /**
- * 单反 / 微单相机控制工作台（USB OTG + PTP，包括尼康、佳能 EOS 与索尼 PC Remote）。
+ * 单反 / 微单相机控制工作台（USB OTG + PTP，包括尼康、佳能 EOS、富士与索尼 PC Remote）。
  *
  * 嵌入 MainActivity 共享舞台后，切页时 PtpCameraLink 连接、定时/连拍任务和 USB 授权广播全程保活不断开。
  */
@@ -281,13 +297,19 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         Core.polarDslr.compareAndSet(session, null)
         session.release()
         polarSession = null
-        beforeCanon?.let { (previousShutter, previousIso) ->
+        // 拔线时打开的输入框、写入确认和照片都属于旧机身。
+        keypadReq = null
+        shutterWarnSec = null
+        isoWarnVal = null
+        photoDialogOpen = false
+        photoDialogBitmap = null
+        beforeTether?.let { (previousShutter, previousIso) ->
             shutterInput = previousShutter
             ptpIso = previousIso
-            beforeCanon = null
-            canonExposure = null
-            canonBulbSeconds = null
-            canonSettingsBusy = false
+            beforeTether = null
+            tetherExposure = null
+            tetherBulbSeconds = null
+            tetherSettingsBusy = false
         }
     }
     private var pendingDevice: UsbDevice? = null
@@ -339,14 +361,16 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     private var saveToPhone by mutableStateOf(false)
     private val sonyConnected get() = connected && frelit == null && ptp.isSonyCamera
-    private val canonConnected get() = connected && frelit == null && ptp.isCanonCamera
-    // EOS 的机身读数与 B 门时长只属于本次连接，不能覆盖其他相机的曝光偏好。
-    private var beforeCanon: Pair<String, String>? = null
-    @Volatile private var canonSettingsBusy = false
-    private var canonExposure by mutableStateOf<CanonExposureUi?>(null)
-    private var canonBulbSeconds: Double? = null
-    private val canPreview get() = !canonConnected || liveRunning || ptp.canonLiveViewSupported
-    private val isoLabel get() = if (canonConnected && isoInput.isBlank()) {
+    private val tetherConnected get() = connected && frelit == null && ptp.isTetherCamera
+    private val tetherStorage get() = if (tetherConnected) TetherStorage.resolve(ptp.isFujiCamera, saveToPhone) else null
+    private val fujiConnected get() = tetherStorage == TetherStorage.FUJI_JPEG
+    // 联机机身读数与 B 门时长只属于本次连接，不能覆盖其他相机的曝光偏好。
+    private var beforeTether: Pair<String, String>? = null
+    @Volatile private var tetherSettingsBusy = false
+    private var tetherExposure by mutableStateOf<TetherExposureUi?>(null)
+    private var tetherBulbSeconds: Double? = null
+    private val canPreview get() = !tetherConnected || liveRunning || ptp.tetherLiveViewSupported
+    private val isoLabel get() = if (tetherConnected && isoInput.isBlank()) {
         if (isoReadout == "自动") "自动" else "机身"
     } else isoInput
     private val d5100Ptp get() = frelit == null && ptp.connectedDevice?.let { FrelitD5100Camera.matches(it) } == true
@@ -354,11 +378,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private val phoneTarget get() = when {
         frelit != null -> true
         sonyConnected -> sonyStorage == SonyRemote.Destination.PHONE || sonyStorage == SonyRemote.Destination.BOTH
-        else -> saveToPhone
+        else -> tetherStorage?.phone ?: saveToPhone
     }
-    private fun storageLabel(short: Boolean) = when {
+    private fun storageLabel(short: Boolean) = tetherStorage?.let { if (short) it.compact else it.label } ?: when {
         sonyConnected -> sonyStorage.label
-        canonConnected -> if (phoneTarget) "卡+手机" else "存储卡"
         phoneTarget -> if (short) "手机" else "下载到手机"
         else -> if (short) "SD" else "保存到相机"
     }
@@ -366,13 +389,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         connecting -> "正在连接相机…"
         frelit != null && connected -> "D5100 · RAW14 直读\n开启相机预览"
         connected && d5100Ptp -> "D5100 · 普通 PTP\n开启相机预览"
-        canonConnected && canonExposure?.inBulb == true && canonExposure?.supportsBulb != true -> "佳能 EOS · USB B 门不可用\n请切换至 M 档后刷新"
-        canonConnected && canonExposure?.inBulb == true && canonExposure?.seconds == null -> "佳能 EOS · B 门\n请先指定曝光时长"
+        tetherConnected && tetherExposure?.inBulb == true && tetherExposure?.supportsBulb != true -> "${ptp.tetherBrand} · USB B 门不可用\n请切换至 M 档后刷新"
+        tetherConnected && tetherExposure?.inBulb == true && tetherExposure?.seconds == null -> "${ptp.tetherBrand} · B 门\n请先指定曝光时长"
         sonyConnected -> "${ptp.info?.model ?: "索尼"} · 开启取景"
-        canonConnected && !canPreview -> "佳能 EOS · 无 USB 取景\n请在机身取景或试拍"
-        canonConnected -> "佳能 EOS · 开启取景\n插卡 · 照片模式 · 手动对焦"
+        tetherConnected && !canPreview -> "${ptp.tetherBrand} · 无 USB 取景\n请在机身取景或试拍"
+        fujiConnected -> "富士 · 开启取景\n照片 M 档 · 单拍 · MF · JPEG"
+        tetherConnected -> "佳能 EOS · 开启取景\n插卡 · 照片模式 · 手动对焦"
         connected -> "开启相机预览"
-        else -> if (previewHint == "未开启预览") "USB 连接 · 佳能 EOS 选照片模式\n索尼选「电脑遥控」或「遥控拍摄」" else previewHint
+        else -> if (previewHint == "未开启预览") "USB 连接 · 佳能 EOS 选照片模式\n富士选「USB 联机拍摄」\n索尼选「电脑遥控」或「遥控拍摄」" else previewHint
     }
     private var delayClockInput by mutableStateOf("")
     private var burstEnabled by mutableStateOf(false)
@@ -535,7 +559,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun handleLinkLostUi(reason: String) {
-        val checkShutter = beforeCanon != null && (shooting || polarSession?.reading == true)
+        val checkShutter = beforeTether != null && (shooting || polarSession?.reading == true)
         closeFocus()
         panel = PreviewPanel.FULL
         previewFault = "相机已断开，请重新连接"
@@ -565,7 +589,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         previewHint = "连接已断开，请重新连接相机"
         log("单反断联：$reason")
         if (wasConnected) {
-            toast(if (checkShutter) "佳能相机已断开，请立即检查机身快门和写卡状态" else "单反已断联：$reason")
+            toast(if (checkShutter) "相机已断开，请立即检查机身快门和照片保存情况" else "单反已断联：$reason")
         }
     }
 
@@ -582,7 +606,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 if (!connected || !ptp.isConnected) break
                 // 总线空闲时由对应驱动清理事件队列并保活会话。
                 if (liveRunning || captureInFlight || ptp.isCaptureActive || connecting) continue
-                if (canonSettingsBusy || polarSession?.reading == true) continue
+                if (tetherSettingsBusy || polarSession?.reading == true) continue
                 val alive = withContext(Dispatchers.IO) {
                     runCatching { ptp.keepAliveTick() }.getOrDefault(false)
                 }
@@ -781,7 +805,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         val height = maxHeight
                         if (focusOpen) FocusPanel(
                             zoom = focusZoom, position = focusPosition,
-                            canAf = connected && !canonConnected && (ptp.isNikonCamera || sonyConnected) && !focusBusy,
+                            canAf = connected && !tetherConnected && (ptp.isNikonCamera || sonyConnected) && !focusBusy,
                             canMove = !focusBusy, live = liveRunning, connected = connected, hasFrame = previewBitmap != null,
                             canPreview = canPreview,
                             onZoom = { focusZoom = it }, onClose = ::closeFocus,
@@ -837,6 +861,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     val brand = when (d.vendorId) {
                         PtpCameraLink.VID_SONY -> "索尼 "
                         PtpCameraLink.VID_CANON -> "佳能 "
+                        PtpCameraLink.VID_FUJI -> "富士 "
                         PtpCameraLink.VID_NIKON -> "尼康 "
                         else -> ""
                     }
@@ -891,9 +916,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    private fun shutterDialOptions(): List<CameraDialOption> = if (canonConnected) {
-        canonExposure?.dialSeconds().orEmpty().map { sec ->
-            val (value, unit) = canonShutterParts(sec)
+    private fun shutterDialOptions(): List<CameraDialOption> = if (tetherConnected) {
+        tetherExposure?.dialSeconds().orEmpty().map { sec ->
+            val (value, unit) = tetherShutterParts(sec)
             CameraDialOption(sec.toString(), value, value, unit)
         }
     } else listOf(
@@ -917,7 +942,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             (FrelitD5100Camera.MIN_GAIN..FrelitD5100Camera.MAX_GAIN step 10).toList()
         } else if (isoSupported.isNotEmpty()) {
             isoSupported
-        } else if (canonConnected) {
+        } else if (tetherConnected) {
             listOfNotNull(isoReadout.toIntOrNull()?.takeIf { it > 0 })
         } else {
             listOf(100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 6400, 12800)
@@ -925,16 +950,16 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         return values.map { v -> CameraDialOption(v.toString(), v.toString(), v.toString(), "") }
     }
 
-    private fun canonShutterParts(sec: Double): Pair<String, String> {
+    private fun tetherShutterParts(sec: Double): Pair<String, String> {
         // 佳能有 0.6、0.8 秒等档位，不能四舍五入成 1/2、1/1 秒。
         return if (sec < 0.3) "1/${kotlin.math.round(1.0 / sec).toInt()}" to ""
         else sec.toString().removeSuffix(".0") to "s"
     }
 
     private fun formatShutterMainParts(): Pair<String, String> {
-        if (canonConnected) {
-            shutterInput.toDoubleOrNull()?.takeIf { it > 0 }?.let { return canonShutterParts(it) }
-            return (if (canonExposure?.inBulb == true) "待设 B 门" else "机身") to ""
+        if (tetherConnected) {
+            shutterInput.toDoubleOrNull()?.takeIf { it > 0 }?.let { return tetherShutterParts(it) }
+            return (if (tetherExposure?.inBulb == true) "待设 B 门" else "机身") to ""
         }
         val sec = shutterInput.trim().toDoubleOrNull()
             ?: return shutterInput.trim().ifEmpty { "—" } to ""
@@ -955,11 +980,12 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private fun openShutterKeypad() {
         val title = when {
             frelit != null -> "快门时间（FReLIT：0.000232–3600 秒）"
-            canonConnected && canonExposure?.supportsBulb != true -> "佳能快门（秒，B 门需切换机身模式后刷新）"
-            canonConnected -> "佳能快门（秒，>${fmtSec(shutterMaxSec)} 使用 B 门）"
+            fujiConnected && tetherExposure?.supportsBulb != true -> "富士定时快门（秒，B 门需切到 B 档后重连）"
+            tetherConnected && tetherExposure?.supportsBulb != true -> "${ptp.tetherBrand}快门（秒，B 门需切换机身模式后刷新）"
+            tetherConnected -> "${ptp.tetherBrand}快门（秒，>${fmtSec(shutterMaxSec)} 使用 B 门）"
             else -> "快门时间（秒，>30s 自动 B 门）"
         }
-        val initial = if (canonConnected) shutterInput.toBigDecimalOrNull()?.stripTrailingZeros()?.toPlainString().orEmpty()
+        val initial = if (tetherConnected) shutterInput.toBigDecimalOrNull()?.stripTrailingZeros()?.toPlainString().orEmpty()
             else shutterInput
         keypadReq = KeypadReq(title, initial) { v ->
             shutterInput = v
@@ -1005,7 +1031,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     if (level == PreviewPanel.QUICK && !busy && !timerRunning) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            val shutter = if (canonConnected) formatShutterMainParts().let { it.first + it.second } else "${shutterInput}s"
+                            val shutter = if (tetherConnected) formatShutterMainParts().let { it.first + it.second } else "${shutterInput}s"
                             Text("快门 $shutter", color = c.accent, fontSize = 12.sp,
                                 modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(glass)
                                     .clickable { openShutterKeypad() }.padding(10.dp))
@@ -1497,7 +1523,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     value = when {
                         connected && frelit != null -> "RAW14"
                         connected && d5100Ptp -> "PTP"
-                        canonConnected -> "EOS"
+                        fujiConnected -> "FUJI"
+                        tetherConnected -> "EOS"
                         connected -> "在线"
                         else -> "日志"
                     },
@@ -1928,8 +1955,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 Text(
                     text = when {
                         frelit != null -> "RAW14 直读"
-                        canonConnected && canonExposure?.inBulb == true -> "佳能 B 门"
-                        canonConnected && canonExposure?.supportsBulb != true -> "佳能 · 机身快门"
+                        tetherConnected && tetherExposure?.inBulb == true -> "${ptp.tetherBrand} B 门"
+                        tetherConnected && tetherExposure?.supportsBulb != true -> "${ptp.tetherBrand} · 机身快门"
                         willUseBulb -> "自动 B 门"
                         else -> "M 档快门"
                     },
@@ -2098,7 +2125,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                         )
-                        Icon(
+                        if (!fujiConnected) Icon(
                             imageVector = Icons.Rounded.KeyboardArrowDown,
                             contentDescription = null,
                             tint = c.textMuted,
@@ -2108,8 +2135,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
                     Text(
                         text = when {
-                            canonConnected && isBulbTarget -> "有 B 档时请选 B 档"
-                            canonConnected && phoneTarget -> "机身选大尺寸 JPEG"
+                            tetherConnected && isBulbTarget -> "有 B 档时请选 B 档"
+                            fujiConnected -> "JPEG 需小于 32 MiB"
+                            tetherConnected && phoneTarget -> "机身选大尺寸 JPEG"
                             isBulbTarget -> "机身需设为 M 档"
                             else -> "再点选中数字可自定义"
                         },
@@ -2279,7 +2307,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                                     burstRunning && bulbExposing -> "连拍 · 曝光中"
                                     burstRunning -> "连拍运行中"
                                     bulbExposing -> "曝光中"
-                                    singleCapturing -> "写卡中"
+                                    singleCapturing -> if (fujiConnected) "回传中" else "写卡中"
                                     burstEnabled -> "连续拍摄"
                                     else -> "单张拍摄"
                                 },
@@ -2480,12 +2508,17 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 )
             }
 
-            if (canonConnected) {
-                SectionHeader(title = "佳能 EOS · USB 遥控", subtitle = shutterCapText)
+            if (tetherConnected) {
+                SectionHeader(title = "${ptp.tetherBrand} · USB 遥控", subtitle = shutterCapText)
+                val instructions = if (fujiConnected) {
+                    "机身选择 USB 联机拍摄 AUTO 或 FIXED，照片模式、M 档、单拍、手动对焦（MF），单张 JPEG 小于 32 MiB。\n" +
+                        "仅回传 JPEG 到手机，机身可能不留副本。定时曝光用 M/T 档，B 门需在机身切到 B 档并重连，支持时再设置时长。"
+                } else {
+                    "插好存储卡，选择静态照片、M 档和手动对焦。回传手机或解算时，请用大尺寸 JPEG 或 RAW+JPEG。\n" +
+                        "长曝光如需独立 B 档，请先拨到 B 档，刷新后再选时长。改回 M 档也要刷新。"
+                }
                 Text(
-                    "机身读数　快门 $shutterReadout · ISO $isoReadout\n" +
-                        "插好存储卡，选择静态照片、M 档和手动对焦。回传手机或解算时，请用大尺寸 JPEG 或 RAW+JPEG。\n" +
-                        "长曝光如需独立 B 档，请先拨到 B 档，刷新后再选时长。改回 M 档也要刷新。",
+                    "机身读数　快门 $shutterReadout · ISO $isoReadout\n$instructions",
                     color = c.textSecondary, fontSize = 11.sp, lineHeight = 16.sp,
                 )
             } else {
@@ -3052,8 +3085,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         if (!::appCtx.isInitialized) return
         runCatching {
             appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-                .putString(KEY_SHUTTER, beforeCanon?.first ?: shutterInput)
-                .putString(KEY_ISO, beforeCanon?.second ?: ptpIso)
+                .putString(KEY_SHUTTER, beforeTether?.first ?: shutterInput)
+                .putString(KEY_ISO, beforeTether?.second ?: ptpIso)
                 .putInt(KEY_FRELIT_GAIN, frelitGain.toIntOrNull() ?: FrelitD5100Camera.DEFAULT_GAIN)
                 .putBoolean(KEY_SAVE_PHONE, saveToPhone)
                 .putBoolean(KEY_D5100_FRELIT, d5100Frelit)
@@ -3069,7 +3102,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun toggleStorage() {
-        if (canonConnected && (focusBusy || timerRunning)) {
+        if (fujiConnected) {
+            toast("富士联机拍摄固定回传 JPEG 到手机，机身可能不留副本")
+            return
+        }
+        if (tetherConnected && (focusBusy || timerRunning)) {
             toast("请先停止拍摄或定时任务再切换保存方式")
             return
         }
@@ -3085,8 +3122,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         saveToPhone = !saveToPhone
         savePrefs()
         toast(when {
-            canonConnected && saveToPhone -> "机身存卡，再把本次 JPEG 下载到手机。请在机身开启 JPEG"
-            canonConnected -> "仅保存到机身存储卡"
+            tetherConnected && saveToPhone -> "机身存卡，再把本次 JPEG 下载到手机。请在机身开启 JPEG"
+            tetherConnected -> "仅保存到机身存储卡"
             saveToPhone -> "拍摄后自动下载到手机"
             else -> "拍摄后保存到相机 SD 卡"
         })
@@ -3109,8 +3146,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             return
         }
         if (connected || ptp.isConnected || frelit != null) {
-            if (canonConnected && (captureInFlight || ptp.isCaptureActive)) {
-                toast("正在断开佳能连接，请确认机身快门和写卡状态")
+            if (tetherConnected && (captureInFlight || ptp.isCaptureActive || polarSession?.reading == true)) {
+                toast("正在断开${ptp.tetherBrand}连接，请确认机身快门和照片保存情况")
             }
             keepAliveJob?.cancel(); timerJob?.cancel(); burstJob?.cancel(); singleCaptureJob?.cancel(); previewLoadJob?.cancel()
             keepAliveJob = null; timerJob = null; burstJob = null; singleCaptureJob = null; previewLoadJob = null
@@ -3143,8 +3180,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         lifecycleScope.launch {
             val devices = withContext(Dispatchers.IO) { ptp.scan() }
             if (devices.isEmpty()) {
-                toast("请检查 OTG 数据线。佳能选照片导入或遥控，索尼选电脑遥控")
-                log("未找到 USB 相机。佳能 EOS 请退出网络摄像头模式，关闭无线连接，使用照片导入或遥控。索尼请使用遥控拍摄模式。")
+                toast("请检查 OTG 数据线。富士选 USB 联机拍摄，佳能选照片导入或遥控，索尼选电脑遥控")
+                log("未找到 USB 相机。富士请选择 USB 联机拍摄 AUTO 或 FIXED。佳能 EOS 请退出网络摄像头模式，关闭无线连接，使用照片导入或遥控。索尼请使用遥控拍摄模式。")
                 return@launch
             }
             if (devices.size == 1) {
@@ -3296,22 +3333,24 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 lastPhotoPath = null
                 lastPhotoBytes = null
                 connected = true
-                canonExposure = null
-                canonBulbSeconds = null
-                if (canonConnected) {
+                tetherExposure = null
+                tetherBulbSeconds = null
+                if (tetherConnected) {
                     // 不继承上台相机的定时曝光，也不把上台设备的 ISO 当作新机身读数。
-                    beforeCanon = shutterInput to ptpIso
+                    beforeTether = shutterInput to ptpIso
                     shutterInput = ""
                     isoInput = ""
                     shutterReadout = "—"
                     isoReadout = "—"
                     isoSupported = emptyList()
                     shutterCapText = "正在读取快门档位…"
-                    log("佳能 EOS 实验性支持 · 机身存卡，回传手机和解算需 JPEG")
+                    log(if (fujiConnected) "富士 USB 联机试用 · 单拍、手动对焦，JPEG 回传手机，机身可能不留副本"
+                        else "佳能 EOS 实验性支持 · 机身存卡，回传手机和解算需 JPEG")
                 }
                 polarSession = PtpPolarSession(
                     ptp,
-                    busy = { !connected || connecting || focusBusy || timerRunning || canonSettingsBusy },
+                    // 会话自行锁定解算采样。这里仅检查来自主相机页的任务，避免把自身判为忙。
+                    busy = { !connected || connecting || shooting || timerRunning || tetherSettingsBusy },
                     viewing = { liveRunning },
                     toggleView = ::toggleLive,
                     beforeShot = {
@@ -3331,7 +3370,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     buildString {
                         appendLine("${info.manufacturer} ${info.model}".trim())
                         appendLine("固件 ${info.deviceVersion}  序列号 ${info.serialNumber}")
-                        append("VendorExt ${info.vendorExtensionId} · ${ptp.canonDescription ?: ptp.sonyDescription ?: if (info.isNikon) "尼康" else "其他厂商"}")
+                        append("VendorExt ${info.vendorExtensionId} · ${ptp.tetherDescription ?: ptp.sonyDescription ?: if (info.isNikon) "尼康" else "其他厂商"}")
                     }
                 } else {
                     buildString {
@@ -3353,8 +3392,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun refreshAll() {
-        if (canonConnected && (focusBusy || canonSettingsBusy || timerRunning)) {
-            toast("请等待佳能相机空闲后再刷新")
+        if (tetherConnected && (focusBusy || tetherSettingsBusy || timerRunning)) {
+            toast("请等待相机空闲后再刷新")
             return
         }
         lifecycleScope.launch {
@@ -3366,10 +3405,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             if (!connected || !ptp.isConnected) return@launch
             statusText = "读取参数…"
             val owner = polarSession
-            if (canonConnected) canonSettingsBusy = true
+            if (tetherConnected) tetherSettingsBusy = true
             val snap = withContext(Dispatchers.IO) { ptp.snapshot() }
             if (!connected || !ptp.isConnected || owner !== polarSession) return@launch
-            canonSettingsBusy = false
+            tetherSettingsBusy = false
             statusText = "已连接"
             val s = snap.status
             if (sonyConnected) {
@@ -3391,25 +3430,28 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             isoSupported = snap.isoValues
             shutterCapText = "常规快门 ${fmtSec(shutterMinSec)}~${fmtSec(shutterMaxSec)} · >${fmtSec(shutterMaxSec)} 自动 B 门"
             if (sonyConnected && !range.supportsBulb) shutterCapText = "索尼 · B 门未声明，请检查机身 M 档"
-            if (canonConnected) {
-                val inBulb = ptp.canonInBulb
-                if (!inBulb || !range.supportsBulb) canonBulbSeconds = null
-                val exposure = CanonExposureUi(
-                    ptp.canonTimedShutters, shutterMaxSec, range.supportsBulb,
-                    inBulb, ptp.canonShutterSeconds, canonBulbSeconds,
+            if (tetherConnected) {
+                val inBulb = ptp.tetherInBulb
+                if (!inBulb || !range.supportsBulb) tetherBulbSeconds = null
+                val exposure = TetherExposureUi(
+                    ptp.tetherTimedShutters, shutterMaxSec, range.supportsBulb,
+                    inBulb, ptp.tetherShutterSeconds, tetherBulbSeconds,
+                    allowUnknownShutter = !fujiConnected,
                 )
-                canonExposure = exposure
+                tetherExposure = exposure
                 shutterInput = exposure.seconds?.toString().orEmpty()
                 isoInput = s.iso.takeIf { (it.toIntOrNull() ?: 0) > 0 }.orEmpty()
                 shutterCapText = when {
-                    inBulb && !range.supportsBulb -> "机身在 B 档，未确认 USB 长曝光能力"
-                    inBulb && exposure.seconds == null -> "机身在 B 档，请指定曝光时长"
+                    inBulb && !range.supportsBulb -> "USB B 门不可用，请切回 M 档后刷新"
+                    inBulb && exposure.seconds == null -> "B 档，请指定超过 ${fmtSec(shutterMaxSec)} 的时长"
                     inBulb -> "B 门计时 ${fmtSec(requireNotNull(exposure.seconds))}"
+                    exposure.seconds == null && fujiConnected -> "快门未知，请切到 M/T 档后刷新"
                     exposure.seconds == null -> "使用机身快门，调节后点刷新"
+                    fujiConnected && !range.supportsBulb -> "机身定时曝光，使用 B 门请切到 B 档后重连"
                     !range.supportsBulb -> "未检测到 B 门，请检查机身模式"
                     else -> "超过 ${fmtSec(shutterMaxSec)} 使用 B 门"
                 }
-                log("佳能 EOS · $shutterCapText · ${storageLabel(false)}")
+                log("${ptp.tetherBrand} · $shutterCapText · ${storageLabel(false)}")
             }
             log("参数：快门 ${s.shutter} / ISO ${s.iso} / 电量 ${s.battery}%")
             log("能力：常规快门 ${fmtSec(shutterMinSec)}~${fmtSec(shutterMaxSec)}（$shutterCapSource），B门=${if (range.supportsBulb) "支持" else "未声明"}，ISO ${isoSupported.size} 档")
@@ -3433,7 +3475,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             return
         }
         savePrefs()
-        if (sec < shutterMinSec && !canonConnected) {
+        if (sec < shutterMinSec && !tetherConnected) {
             shutterWarnSec = sec
         } else {
             writeShutter(sec)
@@ -3459,16 +3501,21 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
         val useBulb = PtpCameraLink.needsBulbMode(sec, shutterMaxSec)
         val owner = polarSession
-        val eos = canonConnected
-        if (eos) {
-            if (focusBusy || timerRunning || canonSettingsBusy || canonExposure == null) {
-                shutterInput = canonExposure?.seconds?.toString().orEmpty()
-                toast("请等待佳能相机空闲后再设置快门")
+        val tethered = tetherConnected
+        if (tethered) {
+            if (focusBusy || timerRunning || tetherSettingsBusy || tetherExposure == null) {
+                shutterInput = tetherExposure?.seconds?.toString().orEmpty()
+                toast("请等待相机空闲后再设置快门")
+                return
+            }
+            if (fujiConnected && useBulb && tetherExposure?.supportsBulb != true) {
+                shutterInput = tetherExposure?.seconds?.toString().orEmpty()
+                toast("机身未提供该档位，请在 M/T 档调整后刷新，或切到 B 档后重连")
                 return
             }
             // 新设置经机身确认前，不能沿用上次 B 门计时拍摄。
-            canonBulbSeconds = null
-            canonSettingsBusy = true
+            tetherBulbSeconds = null
+            tetherSettingsBusy = true
         }
         lifecycleScope.launch {
             statusText = if (useBulb) "切换 B 门…" else "写入快门…"
@@ -3477,16 +3524,16 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             }
             if (owner !== polarSession || !connected) return@launch
             statusText = "已连接"
-            if (eos) {
-                canonSettingsBusy = false
-                if (ok && useBulb) canonBulbSeconds = sec
+            if (tethered) {
+                tetherSettingsBusy = false
+                if (ok && useBulb) tetherBulbSeconds = sec
                 val message = when {
                     !ok -> ptp.lastError().ifBlank {
                         if (useBulb) "请切到机身 B 档后刷新，再指定时长"
                         else "请在机身 M 档调整快门后刷新"
                     }
-                    useBulb -> "佳能 B 门计时 ${fmtSec(sec)}"
-                    else -> "已请求佳能快门调整，以机身读数为准"
+                    useBulb -> "${ptp.tetherBrand} B 门计时 ${fmtSec(sec)}"
+                    else -> "已请求调整快门，以机身读数为准"
                 }
                 log(message)
                 toast(message)
@@ -3535,9 +3582,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             refreshAll()
             return
         }
-        if (canonConnected && (focusBusy || timerRunning || canonSettingsBusy || canonExposure == null || iso !in isoSupported)) {
+        if (tetherConnected && (focusBusy || timerRunning || tetherSettingsBusy || tetherExposure == null || iso !in isoSupported)) {
             isoInput = isoReadout.takeIf { (it.toIntOrNull() ?: 0) > 0 }.orEmpty()
-            toast(if (iso !in isoSupported) "机身未报告此 ISO 档位，请在机身调整后刷新" else "请等待佳能相机空闲后再设置 ISO")
+            toast(if (iso !in isoSupported) "机身未报告此 ISO 档位，请在机身调整后刷新" else "请等待相机空闲后再设置 ISO")
         } else if (isoSupported.isNotEmpty() && iso !in isoSupported) {
             isoWarnVal = iso
         } else {
@@ -3547,17 +3594,17 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private fun writeIso(iso: Int) {
         val owner = polarSession
-        val eos = canonConnected
-        if (eos) canonSettingsBusy = true
+        val tethered = tetherConnected
+        if (tethered) tetherSettingsBusy = true
         lifecycleScope.launch {
             statusText = "写入 ISO…"
             val ok = withContext(Dispatchers.IO) { ptp.setIso(iso) }
             if (owner !== polarSession || !connected) return@launch
             statusText = "已连接"
-            if (eos) {
-                canonSettingsBusy = false
+            if (tethered) {
+                tetherSettingsBusy = false
                 val message = if (ok) "已请求 ISO $iso，以机身读数为准"
-                    else ptp.lastError().ifBlank { "请在佳能机身调整 ISO 后刷新" }
+                    else ptp.lastError().ifBlank { "请在机身调整 ISO 后刷新" }
                 log(message)
                 toast(message)
                 refreshAll()
@@ -3597,7 +3644,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             timerHintText = "输入 24 小时制时刻（如 22:30），到点自动触发拍摄；已过则顺延到明天。"
             log("定时已取消"); return
         }
-        if (!checkCanonExposure()) return
+        if (polarSession?.reading == true) {
+            toast("相机正在为解算拍摄，请等待完成")
+            return
+        }
+        if (!checkTetherExposure()) return
         val clock = parseClock(delayClockInput.ifEmpty { "22:00" })
         if (clock == null) {
             toast("请输入具体时刻，如 22:30"); return
@@ -3668,11 +3719,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             return
         }
         if (!canPreview) {
-            toast("佳能机身未报告 USB 实时取景支持，请在机身取景或试拍")
+            toast("机身未报告 USB 实时取景支持，请在机身取景或试拍")
             return
         }
-        if (captureInFlight || (canonConnected && (focusBusy || ptp.isCaptureActive))) {
-            toast("正在曝光/写卡中，请稍候再开预览")
+        if (captureInFlight || (tetherConnected && (focusBusy || ptp.isCaptureActive))) {
+            toast("拍摄尚未完成，请稍候再开预览")
             return
         }
         previewLoadJob?.cancel()
@@ -3689,10 +3740,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     runCatching { ptp.startLiveView() }.getOrNull().also { opened = it?.ok == true }
                 }
                 if (!opened) {
-                    previewHint = if (canonConnected) ptp.lastError().ifBlank { "未能开启佳能取景，请检查机身照片模式" }
+                    previewHint = if (tetherConnected) ptp.lastError().ifBlank { "未能开启取景，请检查机身照片模式" }
                         else "开启失败：机身可能不支持实时取景（0x%04X）".format(started?.code ?: 0)
                     previewFault = previewHint
-                    toast(if (canonConnected) previewHint else "实时预览开启失败")
+                    toast(if (tetherConnected) previewHint else "实时预览开启失败")
                     return@launch
                 }
                 var frames = 0
@@ -3709,9 +3760,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     }
                     val requestedAt = System.currentTimeMillis()
                     val frameRes = withContext(Dispatchers.IO) { ptp.getLiveViewFrameResult() }
-                    if ((sonyConnected || canonConnected) && !frameRes.isTransportError) missingFrames++
+                    if ((sonyConnected || tetherConnected) && !frameRes.isTransportError) missingFrames++
                     if (missingFrames > 25) {
-                        val message = if (canonConnected) ptp.lastError().ifBlank { "佳能未返回取景画面，请检查机身照片模式或改用试拍" }
+                        val message = if (tetherConnected) ptp.lastError().ifBlank { "未返回取景画面，请检查机身照片模式或改用试拍" }
                             else "索尼未返回 JPEG 取景画面，请检查机身模式和实时取景设置"
                         previewFault = message
                         log(message)
@@ -3858,8 +3909,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun showLastPhoto() {
-        if (canonConnected && (focusBusy || canonSettingsBusy)) {
-            toast("请等待佳能相机空闲后再读取照片")
+        if (tetherConnected && (focusBusy || tetherSettingsBusy)) {
+            toast("请等待相机空闲后再读取照片")
             return
         }
         if (frelit != null) {
@@ -3919,15 +3970,17 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
         photoDialogOpen = true
         photoDialogBitmap = previewBitmap
-        val eos = canonConnected
-        photoDialogState = if (eos) "正在读取本次连接拍摄的照片…" else "正在读取相机最新照片…"
+        val tethered = tetherConnected
+        val owner = polarSession
+        photoDialogState = if (tethered) "正在读取本次连接拍摄的照片…" else "正在读取相机最新照片…"
         lifecycleScope.launch {
             val local = lastPhotoPath?.let { File(it) }?.takeIf { it.exists() }
             if (local != null) {
                 val pair = withContext(Dispatchers.IO) {
-                    val b = BitmapFactory.decodeFile(local.absolutePath, BitmapFactory.Options().apply { inSampleSize = if (eos) 2 else 1 })
+                    val b = BitmapFactory.decodeFile(local.absolutePath, BitmapFactory.Options().apply { inSampleSize = if (tethered) 2 else 1 })
                     if (b == null) null else Pair(b, local.readBytes())
                 }
+                if (owner !== polarSession || !photoDialogOpen) return@launch
                 if (pair != null) {
                     lastPhotoBytes = pair.second
                     photoDialogBitmap = pair.first
@@ -3939,6 +3992,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 val t = runCatching { ptp.latestThumbBytes() }.getOrNull()
                 t?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
             }
+            if (owner !== polarSession || !photoDialogOpen) return@launch
             if (small != null) {
                 photoDialogBitmap = small
                 photoDialogState = "缩略图 · 正在加载大图…"
@@ -3951,6 +4005,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     if (b == null) null else Pair(b, full)
                 }
             }
+            if (owner !== polarSession || !photoDialogOpen) return@launch
             if (pair != null) {
                 val (big, full) = pair
                 lastPhotoBytes = full
@@ -3961,8 +4016,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             } else {
                 photoDialogState = if (small != null) "仅取到缩略图（机身拒绝全图下载）" else "未取到照片"
                 if (small == null) {
-                    if (eos) photoDialogState = "未收到本次连接拍摄的照片，请启用 JPEG 后试拍"
-                    toast(if (eos) photoDialogState else "未取到照片，相机可能不支持对象下载")
+                    if (tethered) photoDialogState = "未收到本次连接拍摄的照片，请启用 JPEG 后试拍"
+                    toast(if (tethered) photoDialogState else "未取到照片，相机可能不支持对象下载")
                 }
             }
         }
@@ -4012,7 +4067,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             if (!connected || !ptp.isConnected || liveRunning || captureInFlight) return@launch
             val local = lastPhotoPath?.let { File(it) }?.takeIf { it.exists() }
             if (local != null) {
-                val sample = if (canonConnected) 4 else 1
+                val sample = if (tetherConnected) 4 else 1
                 val b = withContext(Dispatchers.IO) {
                     BitmapFactory.decodeFile(local.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
                 }
@@ -4036,7 +4091,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     }
 
     private fun onCaptureClick() {
-        if (polarSession?.reading == true || (canonConnected && !shooting && ptp.isCaptureActive)) {
+        if (polarSession?.reading == true || (tetherConnected && !shooting && ptp.isCaptureActive)) {
             toast(if (frelit != null) "D5100 正在为解算读取 RAW14" else "相机正在为解算拍摄，请等待完成")
             return
         }
@@ -4045,7 +4100,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             frelitShotCancel?.set(true)
             burstJob?.cancel()
             log("已请求停止连拍")
-            if (canonConnected && captureInFlight) toast("已请求停止，请检查佳能机身快门和写卡状态")
+            if (tetherConnected && captureInFlight) toast("已请求停止，请检查机身快门和照片保存情况")
             return
         }
         if (singleCaptureJob?.isActive == true) {
@@ -4054,9 +4109,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             if (frelit != null) {
                 log("正在取消 FReLIT 曝光（机身约 0.5–0.8 秒内回到空闲并丢弃该帧）…")
                 statusText = "正在取消 FReLIT 曝光…"
-            } else if (canonConnected) {
-                log("已请求停止佳能拍摄，请在机身确认快门与写卡状态")
-                statusText = "正在停止佳能拍摄…"
+            } else if (tetherConnected) {
+                log("已请求停止拍摄，请确认机身快门和照片保存情况")
+                statusText = "正在停止${ptp.tetherBrand}拍摄…"
             } else {
                 log("正在手动提前结束曝光，发送关快门指令…")
                 statusText = "正在关闭快门…"
@@ -4139,7 +4194,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
     private fun captureOnce() {
         if (captureInFlight || singleCaptureJob?.isActive == true) {
-            toast("上一张仍在曝光/写卡中…")
+            toast("上一张尚未完成拍摄…")
             return
         }
         singleCapturing = true
@@ -4277,15 +4332,17 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    private fun checkCanonExposure(): Boolean {
-        if (!canonConnected) return true
-        val exposure = canonExposure
-        if (!canonSettingsBusy && exposure != null && exposure.inBulb == ptp.canonInBulb && exposure.ready(shutterInput)) return true
+    private fun checkTetherExposure(): Boolean {
+        if (!tetherConnected) return true
+        val exposure = tetherExposure
+        if (!tetherSettingsBusy && exposure != null && exposure.inBulb == ptp.tetherInBulb && exposure.ready(shutterInput)) return true
         val message = when {
-            exposure?.inBulb == true && !exposure.supportsBulb -> "未确认佳能 USB B 门支持，请切换至 M 档后刷新"
+            exposure?.inBulb == true && !exposure.supportsBulb -> "未确认${ptp.tetherBrand} USB B 门支持，请切换至 M 档后刷新"
             exposure?.inBulb == true && exposure.seconds == null && exposure.supportsBulb ->
                 "请先设置超过 ${fmtSec(shutterMaxSec)} 的 B 门曝光时间"
-            else -> "请先刷新并确认佳能机身模式和快门设置"
+            fujiConnected && exposure?.inBulb == false && exposure.seconds == null ->
+                "未读取到富士快门，请在机身切到 M/T 档后刷新"
+            else -> "请先刷新并确认机身模式和快门设置"
         }
         log(message)
         toast(message)
@@ -4296,12 +4353,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         loadPreview: Boolean, dither: CaptureDither? = null, confirmClosed: Boolean = false,
     ): DslrShot {
         if (frelit != null) return DslrShot.from(doFrelitCapture(dither))
-        if (!checkCanonExposure()) return DslrShot.FAILED
+        if (!checkTetherExposure()) return DslrShot.FAILED
         closeFocus()
         val sonyShot = sonyConnected
-        val canonShot = canonConnected
+        val storage = tetherStorage
+        val tetherShot = storage != null
+        val fujiShot = storage == TetherStorage.FUJI_JPEG
         val owner = polarSession
-        val canonSec = canonExposure?.seconds
+        val tetherSec = tetherExposure?.seconds
         captureCancelRequested = false
         previewLoadJob?.cancel()
         previewLoadJob = null
@@ -4312,31 +4371,31 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             // 用户可能在取景切换到拍摄的准备期点了停止。
             if (captureCancelRequested) return DslrShot.FAILED
         }
-        val phone = phoneTarget
-        if (canonShot || (phone && d5100Ptp)) {
+        val phone = storage?.phone ?: phoneTarget
+        if (tetherShot || (phone && d5100Ptp)) {
             previewBitmap = null
             previewFault = null
             lastPhotoPath = null
             lastPhotoBytes = null
         }
         val target = if (phone) PtpCameraLink.StorageTarget.PHONE else PtpCameraLink.StorageTarget.CAMERA_SD
-        // 未读到快门的 EOS 仅使用机身 M 档；驱动按新照片事件确认完成，1 秒是等待提示的占位值。
-        val expSec = if (canonShot) canonSec ?: 1.0
+        // 仅 EOS 允许未知快门，使用机身 M 档，1 秒是等待提示的占位值。
+        val expSec = if (tetherShot) tetherSec ?: 1.0
             else shutterInput.trim().toDoubleOrNull()?.coerceIn(0.0, PtpCameraLink.MAX_BULB_EXPOSURE_SEC) ?: 1.0
         val willUseBulb = PtpCameraLink.needsBulbMode(expSec, shutterMaxSec)
         // 存手机时先建立基线并清掉 SDRAM 残留旧图，拍完按事件/新增句柄/SDRAM 探测统一取图
         val baseline = if (phone && !sonyShot) withContext(Dispatchers.IO) {
             runCatching { ptp.captureBaseline() }.getOrNull()
         } else null
-        if (canonShot && phone && baseline == null) {
-            val message = ptp.lastError().ifBlank { "未能确认佳能存储卡状态，本次未触发快门" }
+        if (tetherShot && phone && baseline == null) {
+            val message = ptp.lastError().ifBlank { "未能建立照片回传基线，本次未触发快门" }
             log(message)
             toast(message)
             return DslrShot.FAILED
         }
-        // EOS 驱动已核对本次新照片，索尼按机身读回的快门时间等待并确认释放。普通 PTP 存卡只有触发应答，
+        // 联机驱动已核对本次新照片，索尼按机身读回的快门时间等待并确认释放。普通 PTP 存卡只有触发应答，
         // 仅在即将抖动时读取对象基线，避免给不抖动的连拍增加遍历整卡的开销。
-        val verifyCard = confirmClosed && !phone && !sonyShot && !canonShot
+        val verifyCard = confirmClosed && !phone && !sonyShot && !tetherShot
         val previousHandles = if (verifyCard && !ptp.isNikonCamera) {
             withContext(Dispatchers.IO) { ptp.captureHandles()?.toHashSet() }
                 ?: return DslrShot.SHUTTER_UNCONFIRMED
@@ -4396,8 +4455,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     onBulbClosing = {
                         lifecycleScope.launch(Dispatchers.Main) {
                             if (captureInFlight) {
-                                bulbProgressText = "正在关闭快门并写卡…"
-                                statusText = "B门收尾/写卡…"
+                                bulbProgressText = if (fujiShot) "正在关闭快门并回传…" else "正在关闭快门并写卡…"
+                                statusText = if (fujiShot) "B 门收尾/回传…" else "B门收尾/写卡…"
                             }
                         }
                     },
@@ -4427,21 +4486,23 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             if (!r.ok || (phoneTarget && !burstRunning)) toast(message)
             return DslrShot.from(r.ok)
         }
-        if (canonShot && !r.ok) {
+        if (tetherShot && !r.ok) {
             val message = ptp.lastError().ifBlank {
-                if (r.code == PtpCameraLink.RC_TRANSACTION_CANCELLED) "已请求停止，请确认机身快门和写卡状态"
+                if (r.code == PtpCameraLink.RC_TRANSACTION_CANCELLED) "已请求停止，请确认机身快门和照片保存情况"
+                else if (fujiShot) "富士拍摄未确认，请检查 USB 联机拍摄、单拍、手动对焦和 JPEG 画质"
                 else "佳能拍摄未确认，请检查存储卡、手动对焦和机身 M/B 档"
             }
-            log("佳能拍摄返回 0x%04X · ".format(r.code) + message)
+            log("拍摄返回 0x%04X · ".format(r.code) + message)
             previewFault = message
             toast(message)
             return DslrShot.FAILED
         }
         if (r.ok) {
             if (verifyCard && !confirmCardExposure(previousHandles)) return DslrShot.SHUTTER_UNCONFIRMED
-            if (canonShot) log("佳能 EOS 已确认机身存卡新照片")
+            if (fujiShot) log("富士已回传本次 JPEG，正在保存到手机")
+            else if (tetherShot) log("佳能 EOS 已确认机身存卡新照片")
             else log("快门完成（目标：${if (phone) "手机" else "相机 SD 卡"}）")
-            val shot = if (phone) downloadToPhone(baseline, shotStarted, expSec, canonShot) else DslrShot.SUCCESS
+            val shot = if (phone) downloadToPhone(baseline, shotStarted, expSec, storage) else DslrShot.SUCCESS
             if (loadPreview && shot == DslrShot.SUCCESS) loadLatestPreview()
             return shot
         } else if (r.code == PtpCameraLink.RC_TRANSACTION_CANCELLED) {
@@ -4492,7 +4553,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         baseline: PtpCameraLink.CaptureBaseline?,
         startedAt: Long,
         exposureSec: Double,
-        canonShot: Boolean = false,
+        storage: TetherStorage? = null,
     ): DslrShot {
         val dir = File(appCtx.getExternalFilesDir(Environment.DIRECTORY_DCIM), "单反照片")
         val jpeg = if (baseline != null) {
@@ -4511,16 +4572,19 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     listOf(f.absolutePath)
                 }.getOrDefault(emptyList())
             }
-        } else if (canonShot || d5100Ptp) {
-            // EOS 和 D5100 的“最近一张”可能仍是上次曝光，不能当作本次回传。
+        } else if (storage != null || d5100Ptp) {
+            // 联机相机和 D5100 的“最近一张”可能仍是上次曝光，不能当作本次回传。
             emptyList()
         } else {
             withContext(Dispatchers.IO) { ptp.downloadNewObjects(dir, 1) }
         }
         if (saved.isEmpty()) {
-            if (canonShot) {
-                val message = if (jpeg != null) "佳能照片已存卡，写入手机失败，请检查存储空间"
-                    else ptp.lastError().ifBlank { "佳能照片已存卡，手机未收到本次 JPEG，请在机身启用大尺寸 JPEG" }
+            if (storage != null) {
+                val message = when {
+                    jpeg != null -> "JPEG 写入手机失败，请检查存储空间"
+                    storage == TetherStorage.FUJI_JPEG -> ptp.lastError().ifBlank { "富士未回传本次 JPEG，请检查 USB 联机模式和 JPEG 画质" }
+                    else -> ptp.lastError().ifBlank { "佳能照片已存卡，手机未收到本次 JPEG，请在机身启用大尺寸 JPEG" }
+                }
                 previewFault = message
                 log(message)
                 toast(message)

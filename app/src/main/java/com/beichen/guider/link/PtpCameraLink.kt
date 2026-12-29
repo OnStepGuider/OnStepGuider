@@ -154,10 +154,10 @@ class PtpCameraLink(private val ctx: Context) {
 
         const val VID_NIKON = 0x04B0
         const val VID_CANON = CanonRemote.VID
+        const val VID_FUJI = FujiRemote.VID
         const val VID_SONY = SonyRemote.VID
         private val KNOWN_CAMERA_VIDS = setOf(
             0x04B0, // Nikon
-            0x04CB, // Fujifilm
             0x07B4, // Olympus / OM System
             0x04DA, // Panasonic
             0x25FB, // Pentax / Ricoh
@@ -514,17 +514,49 @@ class PtpCameraLink(private val ctx: Context) {
                     }
                 }
                 if (hasBulkIn && hasBulkOut && hasIntIn) {
-                    if (dev.vendorId == VID_SONY && intf.interfaceClass == 255) return true
+                    if ((dev.vendorId == VID_SONY || dev.vendorId == VID_FUJI) && intf.interfaceClass == 255) return true
                     if (dev.vendorId == VID_CANON && intf.interfaceClass == 255 &&
                         runCatching { dev.productName?.contains("EOS", true) }.getOrNull() == true) return true
                     hasPtpTriplet = true
                 }
             }
             if (hasStillImage) return true
-            if (dev.vendorId == VID_CANON) return false // 共享 VID 的打印机、扫描仪和网络摄像头
+            if (dev.vendorId == VID_CANON || dev.vendorId == VID_FUJI) return false // 共享 VID 的打印机、扫描仪和网络摄像头
             if (hasNonCamera) return false
             if (dev.vendorId in KNOWN_CAMERA_VIDS) return true
             return hasPtpTriplet
+        }
+
+        // 明确的 USB 厂商优先，避免相同的扩展操作码被另一品牌的驱动解释。
+        internal fun useFujiProtocol(vid: Int, info: DeviceInfo?): Boolean = when (vid) {
+            VID_FUJI -> true
+            VID_CANON, VID_NIKON, VID_SONY -> false
+            else -> info?.isFuji == true
+        }
+
+        // 富士取景读完一帧需要释放虚拟缓冲区，绝不允许删除照片或使用通配符。
+        internal fun allowFujiCommand(op: Int, args: IntArray): Boolean =
+            op != OC_DELETE_OBJECT || (args.size == 2 && args[0] == 0x80000001.toInt() && args[1] == 0)
+
+        // 大尺寸 JPEG 只分配一个完整载荷，避免扩容和重复复制。尾部可能紧跟下一条响应。
+        internal fun readPayload(head: ByteArray, length: Int, next: () -> ByteArray?): Pair<ByteArray, ByteArray>? {
+            if (head.size < 12 || length !in 12..(32 * 1024 * 1024)) return null
+            val payload = ByteArray(length - 12)
+            var packet = head
+            var offset = 12
+            var written = 0
+            var empty = 0
+            while (true) {
+                val count = minOf(payload.size - written, packet.size - offset)
+                packet.copyInto(payload, written, offset, offset + count)
+                written += count
+                if (written == payload.size) return payload to packet.copyOfRange(offset + count, packet.size)
+                packet = next() ?: return null
+                if (packet.isEmpty()) {
+                    if (++empty > 3) return null
+                } else empty = 0
+                offset = 0
+            }
         }
     }
 
@@ -538,15 +570,19 @@ class PtpCameraLink(private val ctx: Context) {
         val vendorExtensionId: Long = 0,
         val operations: Set<Int> = emptySet(),
         val events: Set<Int> = emptySet(),
+        val properties: Set<Int> = emptySet(),
     ) {
         val isSony: Boolean get() = vendorExtensionId == 0x11L ||
             manufacturer.contains("SONY", ignoreCase = true)
         val isCanon: Boolean get() = !isSony && (vendorExtensionId == 0x0bL ||
             manufacturer.contains("Canon", true) || model.startsWith("Canon EOS", true))
-        val isNikon: Boolean get() = !isSony && !isCanon && (vendorExtensionId == 6L ||
+        val isFuji: Boolean get() = !isSony && !isCanon && (vendorExtensionId == 0x0eL ||
+            manufacturer.contains("FUJIFILM", true) || model.startsWith("FUJIFILM ", true))
+        val isNikon: Boolean get() = !isSony && !isCanon && !isFuji && (vendorExtensionId == 6L ||
             manufacturer.contains("NIKON", ignoreCase = true))
         val supportLiveView: Boolean get() = when {
             isCanon -> CanonRemote.supportsPreview(operations)
+            isFuji -> FujiRemote.supportsPreview(operations)
             isSony -> SonyRemote.supported(operations) && OC_GET_OBJECT in operations
             else -> isNikon && OC_NIKON_START_LIVE_VIEW in operations
         }
@@ -555,6 +591,53 @@ class PtpCameraLink(private val ctx: Context) {
             OC_NIKON_CAPTURE_REC_MEDIA in operations)
         val supportNikonBulbTerminate: Boolean get() = isNikon && OC_NIKON_TERMINATE_CAPTURE in operations
         val supportOpenCaptureTerminate: Boolean get() = OC_TERMINATE_OPEN_CAPTURE in operations
+
+        companion object {
+            internal fun parse(raw: ByteArray): DeviceInfo {
+                val u16Parsed = parseDeviceInfoWith(raw, sixteenBitItems = true)
+                if (looksLikeText(u16Parsed.manufacturer) || looksLikeText(u16Parsed.model)) return u16Parsed
+                val u32Parsed = parseDeviceInfoWith(raw, sixteenBitItems = false)
+                if (looksLikeText(u32Parsed.manufacturer) || looksLikeText(u32Parsed.model)) return u32Parsed
+                return u16Parsed
+            }
+
+            private fun looksLikeText(s: String): Boolean {
+                if (s.isBlank()) return false
+                val weird = s.count { c ->
+                    val v = c.code
+                    v in 0x0600..0x1FFF || v in 0xE000..0xF8FF || v > 0xFFFD
+                }
+                return weird * 2 < s.length
+            }
+
+            private fun parseDeviceInfoWith(raw: ByteArray, sixteenBitItems: Boolean): DeviceInfo {
+                val cur = Cursor(raw)
+                cur.u16() // standardVersion
+                val vendorExt = cur.u32()
+                cur.u16() // vendorExtVer
+                cur.string() // vendorDesc
+                cur.u16() // functionalMode
+                val ops = cur.array(sixteenBitItems)
+                val events = cur.array(sixteenBitItems)
+                val props = cur.array(sixteenBitItems)
+                cur.array(sixteenBitItems) // captureFormats
+                cur.array(sixteenBitItems) // imageFormats
+                val manufacturer = cur.string()
+                val model = cur.string()
+                val deviceVersion = cur.string()
+                val serial = cur.string()
+                return DeviceInfo(
+                    manufacturer = manufacturer,
+                    model = model,
+                    deviceVersion = deviceVersion,
+                    serialNumber = serial,
+                    vendorExtensionId = vendorExt,
+                    operations = ops.map { it and 0xFFFF }.toSet(),
+                    events = events.map { it and 0xFFFF }.toSet(),
+                    properties = props.map { it and 0xFFFF }.toSet(),
+                )
+            }
+        }
     }
 
     /** 一次 PTP 事务的结果 */
@@ -641,13 +724,16 @@ class PtpCameraLink(private val ctx: Context) {
     private val transactionId = AtomicInteger(1)
     private var deviceInfo: DeviceInfo? = null
     @Volatile private var sony: SonyRemote? = null
-    @Volatile private var canon: CanonRemote? = null
-    val isCanonCamera: Boolean get() = canon != null
-    val canonDescription: String? get() = canon?.description
-    val canonShutterSeconds: Double? get() = canon?.seconds
-    val canonTimedShutters: List<Double> get() = canon?.timedShutters.orEmpty()
-    val canonInBulb: Boolean get() = canon?.inBulb == true
-    val canonLiveViewSupported: Boolean get() = canon?.previewSupported == true
+    @Volatile private var tether: TetherRemote? = null
+    val isCanonCamera: Boolean get() = tether is CanonRemote
+    val isFujiCamera: Boolean get() = tether is FujiRemote
+    val isTetherCamera: Boolean get() = tether != null
+    val tetherBrand: String get() = if (isFujiCamera) "富士" else "佳能 EOS"
+    val tetherDescription: String? get() = tether?.description
+    val tetherShutterSeconds: Double? get() = tether?.seconds
+    val tetherTimedShutters: List<Double> get() = tether?.timedShutters.orEmpty()
+    val tetherInBulb: Boolean get() = tether?.inBulb == true
+    val tetherLiveViewSupported: Boolean get() = tether?.previewSupported == true
     val isSonyCamera: Boolean get() = sony != null
     val sonyDescription: String? get() = sony?.description
     internal val sonyDestination get() = sony?.destination ?: SonyRemote.Destination.UNKNOWN
@@ -707,9 +793,10 @@ class PtpCameraLink(private val ctx: Context) {
     val info: DeviceInfo? get() = deviceInfo
     val connectedDevice: UsbDevice? get() = device
     val isNikonCamera: Boolean get() = device?.vendorId != VID_SONY && device?.vendorId != VID_CANON &&
+        device?.vendorId != VID_FUJI &&
         (device?.vendorId == VID_NIKON || deviceInfo?.isNikon == true)
     val isCaptureActive: Boolean get() = captureActive.get()
-    fun lastError(): String = canon?.error?.takeIf { it.isNotBlank() } ?: lastError
+    fun lastError(): String = tether?.error?.takeIf { it.isNotBlank() } ?: lastError
     fun lastWriteInfo(): String = lastWriteInfo
 
     // ---- USB 枚举 ----
@@ -778,7 +865,7 @@ class PtpCameraLink(private val ctx: Context) {
                 }
             }
             val ptpClass = intf.interfaceClass == USB_CLASS_STILL_IMAGE
-            if ((dev.vendorId == VID_SONY || dev.vendorId == VID_CANON) &&
+            if ((dev.vendorId == VID_SONY || dev.vendorId == VID_CANON || dev.vendorId == VID_FUJI) &&
                 !ptpClass && (intf.interfaceClass != 255 || it == null)) continue
             if ((ptpClass || picked == null) && o != null && inEp != null) {
                 picked = intf; out = o; input = inEp; intr = it
@@ -840,7 +927,30 @@ class PtpCameraLink(private val ctx: Context) {
             deviceInfo = infoResult?.let { parseDeviceInfo(it) }
             infoReadOk = deviceInfo != null
 
-            if (dev.vendorId == VID_CANON ||
+            if (useFujiProtocol(dev.vendorId, deviceInfo)) {
+                val remote = FujiRemote(deviceInfo?.operations.orEmpty(), deviceInfo?.properties.orEmpty(),
+                    exchange = { op, args, payload ->
+                        synchronized(this) {
+                            when {
+                                connection !== conn -> Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+                                !allowFujiCommand(op, args) -> Response(RC_ACCESS_DENIED, intArrayOf(), null)
+                                else -> transaction(op, args, dataOut = payload, expectDataIn = FujiRemote.readsData(op),
+                                    timeoutMs = if (op == OC_GET_OBJECT) 25000 else 3500).also {
+                                    if (payload != null || op == OC_INITIATE_CAPTURE || op == OC_INITIATE_OPEN_CAPTURE ||
+                                        op == OC_TERMINATE_OPEN_CAPTURE || !it.ok && it.code != RC_DEVICE_BUSY)
+                                        note("Fuji ${codeHex(op)}", it)
+                                }
+                            }
+                        }
+                    }, monitor = this)
+                tether = remote
+                val failure = remote.open()
+                if (failure != null || !isConnected) {
+                    ConnectionDiagnostics.ptp(CameraState.SESSION_FAILED)
+                    disconnect(graceful = true)
+                    return (failure ?: "富士 USB 连接已断开").also { lastError = it }
+                }
+            } else if (dev.vendorId == VID_CANON ||
                 (dev.vendorId != VID_SONY && dev.vendorId != VID_NIKON && deviceInfo?.isCanon == true)) {
                 val ops = deviceInfo?.operations.orEmpty()
                 val remote = CanonRemote(ops, exchange = { op, args, payload ->
@@ -859,7 +969,7 @@ class PtpCameraLink(private val ctx: Context) {
                 }, listHandles = {
                     synchronized(this) { if (connection === conn) captureHandles() else null }
                 }, monitor = this)
-                canon = remote
+                tether = remote
                 val failure = if (CanonRemote.isOtherFamily(deviceInfo?.model.orEmpty()))
                     "当前仅支持 EOS 单反和 EOS R 系列 USB 遥控" else remote.open()
                 if (failure != null || !isConnected) {
@@ -926,7 +1036,7 @@ class PtpCameraLink(private val ctx: Context) {
         } catch (t: Throwable) {
             ConnectionDiagnostics.ptp(CameraState.OPEN_FAILED, error = t)
             Log.e(TAG, "connect failed", t)
-            disconnect(graceful = isCanonCamera)
+            disconnect(graceful = isTetherCamera)
             "连接异常：${t.message ?: t.javaClass.simpleName}".also { lastError = it }
         }
     }
@@ -984,7 +1094,7 @@ class PtpCameraLink(private val ctx: Context) {
     /** 断开连接；[graceful]=false 时直接关闭本地句柄，避免在死连接上卡住 10 秒。 */
     @Synchronized
     fun disconnect(graceful: Boolean = true) {
-        if (graceful) runCatching { canon?.close() }
+        if (graceful) runCatching { tether?.close() }
         if (graceful) runCatching { sony?.releaseIfHeld() }
         if (graceful && sessionId != 0 && connection != null && consecutiveIoErrors == 0) {
             if (recordingMediaSwitchedToSdram && isNikonCamera) {
@@ -1006,7 +1116,7 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     private fun closeLocalResources() {
-        canon = null
+        tether = null
         sony = null
         sessionId = 0
         nikonControlMode = 0
@@ -1310,28 +1420,13 @@ class PtpCameraLink(private val ctx: Context) {
             ptpCancelTransaction(tidForCancel)
             return null
         }
-        while (acc.size() < length) {
-            val p = readPacket(timeout)
-            if (p == null) {
-                // 读大帧中途失败：若设备仍在线，取消事务并排空残留字节，避免污染下一次读头
-                if (connection != null) ptpCancelTransaction(tidForCancel)
-                return null
-            }
-            if (p.isEmpty()) {
-                if (++zeros > 3) {
-                    lastBulkError = "IN: 连续空包，容器长度=$length 已收=${acc.size()}"
-                    if (connection != null) ptpCancelTransaction(tidForCancel)
-                    return null
-                }
-                continue
-            }
-            zeros = 0
-            acc.write(p)
+        val (rest, leftover) = readPayload(head, length) { readPacket(timeout) } ?: run {
+            lastBulkError = "IN: 容器读取中断，长度=$length $lastBulkError"
+            if (connection != null) ptpCancelTransaction(tidForCancel)
+            return null
         }
-        val all = acc.toByteArray()
-        val rest = all.copyOfRange(12, length)
-        pendingIn = if (all.size > length) all.copyOfRange(length, all.size) else ByteArray(0)
-        lastReadInfo = "len=$length type=$type code=0x%04X tid=$tid got=${all.size} leftover=${pendingIn.size} pkt=$packetInSize".format(code)
+        pendingIn = leftover
+        lastReadInfo = "len=$length type=$type code=0x%04X tid=$tid got=${length + leftover.size} leftover=${pendingIn.size} pkt=$packetInSize".format(code)
         val data = if (type == CT_DATA) rest else null
         // DATA 的载荷是图像或协议数据，只有响应和事件带有 32 位参数。
         val count = if (type == CT_DATA) 0 else rest.size / 4
@@ -1403,6 +1498,7 @@ class PtpCameraLink(private val ctx: Context) {
                     Log.w(TAG, "跳过旧数据容器 tid=${c.tid} 期望=$tid")
                     continue
                 }
+                if (isFujiCamera && (c.type == CT_EVENT || c.type == CT_DATA && c.code != opCode)) continue
                 if (c.type == CT_RESPONSE || c.type == CT_EVENT) {
                     consecutiveIoErrors = 0
                     return c.copy(tid = tid)
@@ -1423,6 +1519,7 @@ class PtpCameraLink(private val ctx: Context) {
                 if (connection != null) recordIoFailure("读响应阶段失败：$lastBulkError", deviceGone = false)
                 return Response(RC_LOCAL_IO, intArrayOf(), null, tid)
             }
+            if (isFujiCamera && c.type != CT_RESPONSE) continue
             if (c.tid == tid || c.tid == 0) {
                 response = c
                 break
@@ -1456,49 +1553,9 @@ class PtpCameraLink(private val ctx: Context) {
 
     // ---- 设备信息解析 ----
 
-    private fun parseDeviceInfo(raw: ByteArray): DeviceInfo {
-        val u16Parsed = parseDeviceInfoWith(raw, sixteenBitItems = true)
-        if (looksLikeText(u16Parsed.manufacturer) || looksLikeText(u16Parsed.model)) return u16Parsed
-        val u32Parsed = parseDeviceInfoWith(raw, sixteenBitItems = false)
-        if (looksLikeText(u32Parsed.manufacturer) || looksLikeText(u32Parsed.model)) return u32Parsed
-        return u16Parsed
-    }
-
-    private fun looksLikeText(s: String): Boolean {
-        if (s.isBlank()) return false
-        val weird = s.count { c ->
-            val v = c.code
-            v in 0x0600..0x1FFF || v in 0xE000..0xF8FF || v > 0xFFFD
-        }
-        return weird * 2 < s.length
-    }
-
-    private fun parseDeviceInfoWith(raw: ByteArray, sixteenBitItems: Boolean): DeviceInfo {
-        val cur = Cursor(raw)
-        val standardVersion = cur.u16()
-        val vendorExt = cur.u32()
-        val vendorExtVer = cur.u16()
-        val vendorDesc = cur.string()
-        val functionalMode = cur.u16()
-        val ops = cur.array(sixteenBitItems)
-        val events = cur.array(sixteenBitItems)
-        val props = cur.array(sixteenBitItems)
-        val captureFormats = cur.array(sixteenBitItems)
-        val imageFormats = cur.array(sixteenBitItems)
-        val manufacturer = cur.string()
-        val model = cur.string()
-        val deviceVersion = cur.string()
-        val serial = cur.string()
-        Log.i(TAG, "DeviceInfo std=$standardVersion vendorExt=$vendorExt desc=$vendorDesc model=$model ops=${ops.size} events=${events.size}")
-        return DeviceInfo(
-            manufacturer = manufacturer,
-            model = model,
-            deviceVersion = deviceVersion,
-            serialNumber = serial,
-            vendorExtensionId = vendorExt,
-            operations = ops.map { it and 0xFFFF }.toSet(),
-            events = events.map { it and 0xFFFF }.toSet(),
-        )
+    private fun parseDeviceInfo(raw: ByteArray): DeviceInfo = DeviceInfo.parse(raw).also {
+        Log.i(TAG, "DeviceInfo vendorExt=${it.vendorExtensionId} model=${it.model} " +
+            "ops=${it.operations.size} events=${it.events.size} props=${it.properties.size}")
     }
 
     fun extractJpeg(payload: ByteArray?): ByteArray? = extractJpegStatic(payload)
@@ -1689,7 +1746,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun shutterRangeSeconds(): ShutterRange {
-        canon?.let { return it.shutterRange }
+        tether?.let { return it.shutterRange }
         sony?.let { return it.shutterRange }
         cachedShutterRange?.let { return it }
         val candidates = ArrayList<Double>()
@@ -1736,7 +1793,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun isoValues(): List<Int> {
-        canon?.let { return it.isoValues }
+        tether?.let { return it.isoValues }
         sony?.let { return it.isoValues }
         cachedIsoValues?.let { return it }
         val out = LinkedHashSet<Int>()
@@ -1801,7 +1858,7 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     private fun maxTimedShutterSec(): Double =
-        (canon?.shutterRange ?: sony?.shutterRange ?: cachedShutterRange)?.maxSec?.takeIf { it > 0 } ?: DEFAULT_MAX_TIMED_SHUTTER_SEC
+        (tether?.shutterRange ?: sony?.shutterRange ?: cachedShutterRange)?.maxSec?.takeIf { it > 0 } ?: DEFAULT_MAX_TIMED_SHUTTER_SEC
 
     /**
      * 安全写属性：
@@ -1839,7 +1896,7 @@ class PtpCameraLink(private val ctx: Context) {
     /** 查询机身当前快门是否已处于 Bulb (0xFFFFFFFF) */
     @Synchronized
     fun isCurrentShutterBulb(): Boolean {
-        canon?.let { return !isCaptureActive && it.refresh() && it.inBulb }
+        tether?.let { return !isCaptureActive && it.refresh() && it.inBulb }
         sony?.let { return it.refresh() && it.shutter?.value == 0 }
         if (!isConnected) return false
         if (isNikonCamera) {
@@ -1879,7 +1936,7 @@ class PtpCameraLink(private val ctx: Context) {
      */
     @Synchronized
     fun setBulbShutter(): Boolean {
-        canon?.let { return writeCanon(it) { setShutter(0.0, bulb = true) } }
+        tether?.let { return writeTether(it) { setShutter(0.0, bulb = true) } }
         sony?.let { return !isCaptureActive && it.setShutter(0.0, bulb = true) }
         if (!isConnected) return false
         ensureNikonPc()
@@ -1889,7 +1946,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun setShutterSeconds(sec: Double): Boolean {
-        canon?.let { return writeCanon(it) { setShutter(sec, needsBulbMode(sec, maxTimedShutterSec())) } }
+        tether?.let { return writeTether(it) { setShutter(sec, needsBulbMode(sec, maxTimedShutterSec())) } }
         sony?.let { return !isCaptureActive && it.setShutter(sec, needsBulbMode(sec, maxTimedShutterSec())) }
         if (!isConnected) return false
         ensureNikonPc()
@@ -1913,7 +1970,7 @@ class PtpCameraLink(private val ctx: Context) {
     internal fun currentTimedShutterSeconds(): Double? {
         if (!isConnected) return null
         sony?.let { return if (it.refresh()) sonyShutterSeconds else null }
-        canon?.let { return if (!isCaptureActive && it.refresh()) it.seconds else null }
+        tether?.let { return if (!isCaptureActive && it.refresh()) it.seconds else null }
         if (isNikonCamera) {
             val raw = getDevicePropValue(DP_NIKON_SHUTTER)
             if (raw != null && raw.size == 4) return shutterRawToSeconds(raw, DP_NIKON_SHUTTER, DT_UINT32)
@@ -1925,7 +1982,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     private fun apertureBlocked(): String? = when {
         !isConnected -> "请先连接相机"
-        isCanonCamera -> "请在佳能机身调节光圈"
+        isTetherCamera -> "请在${tetherBrand}机身调节光圈"
         isCaptureActive -> "曝光中，请结束后再调光圈"
         else -> null
     }
@@ -1953,7 +2010,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun setIso(iso: Int): Boolean {
-        canon?.let { return writeCanon(it) { setIso(iso) } }
+        tether?.let { return writeTether(it) { setIso(iso) } }
         sony?.let { return !isCaptureActive && it.setIso(iso) }
         ensureNikonPc()
         if (writePropSmart(DPC_EXPOSURE_INDEX, iso) { v -> abs(v - iso).toDouble() }) return true
@@ -1994,8 +2051,8 @@ class PtpCameraLink(private val ctx: Context) {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
         val needBulb = needsBulbMode(exposureSec, maxTimedShutterSec()) ||
             (isNikonCamera && isCurrentShutterBulb())
-        canon?.let {
-            return captureCanon(it, target, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
+        tether?.let {
+            return captureTether(it, target, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
         }
         sony?.let {
             return captureSony(it, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
@@ -2023,24 +2080,28 @@ class PtpCameraLink(private val ctx: Context) {
         }
     }
 
-    private inline fun writeCanon(remote: CanonRemote, change: CanonRemote.() -> Boolean): Boolean {
+    private inline fun writeTether(remote: TetherRemote, change: TetherRemote.() -> Boolean): Boolean {
         if (isCaptureActive) return false
         val ok = remote.change()
         lastWriteInfo = if (ok) remote.diagnostic else remote.error
         return ok
     }
 
-    private fun captureCanon(
-        remote: CanonRemote, target: StorageTarget, duration: Double, bulb: Boolean,
+    private fun captureTether(
+        remote: TetherRemote, target: StorageTarget, duration: Double, bulb: Boolean,
         progress: (Double, Double) -> Unit, closing: () -> Unit, cancelled: () -> Boolean,
     ): Response {
         if (!captureActive.compareAndSet(false, true)) return Response(RC_DEVICE_BUSY, intArrayOf(), null)
         return try {
             val r = remote.capture(duration, bulb, target == StorageTarget.PHONE, progress, closing) {
-                canon !== remote || cancelled()
+                tether !== remote || cancelled()
             }
             if (!r.ok) lastError = remote.error
-            transferNote(if (r.ok) "佳能已确认新照片存卡" else remote.error.ifBlank { rcName(r.code) })
+            transferNote(when {
+                !r.ok -> remote.error.ifBlank { rcName(r.code) }
+                remote is FujiRemote -> "富士已收到本次拍摄的 JPEG"
+                else -> "佳能已确认新照片存卡"
+            })
             r
         } finally {
             captureActive.set(false)
@@ -2169,7 +2230,7 @@ class PtpCameraLink(private val ctx: Context) {
         isCancelled: () -> Boolean = { false },
     ): Response {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
-        canon?.let { return captureCanon(it, target, durationSec, true, onProgress, onClosing, isCancelled) }
+        tether?.let { return captureTether(it, target, durationSec, true, onProgress, onClosing, isCancelled) }
         sony?.let { return captureSony(it, durationSec, true, onProgress, onClosing, isCancelled) }
         if (!captureActive.compareAndSet(false, true)) {
             return Response(RC_DEVICE_BUSY, intArrayOf(), null)
@@ -2438,7 +2499,7 @@ class PtpCameraLink(private val ctx: Context) {
     @Synchronized
     fun keepAliveTick(): Boolean {
         if (!isConnected) return false
-        canon?.let {
+        tether?.let {
             if (!isCaptureActive) it.refresh()
             return isConnected
         }
@@ -2554,7 +2615,7 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     /** 拍摄前建立基线。尼康 SDRAM 可能反复使用同一对象句柄，因此还要记录新增事件。 */
-    internal class CaptureBaseline(val lookup: PtpJpegLookup, var eventCount: Long, val canon: CanonRemote? = null)
+    internal class CaptureBaseline(val lookup: PtpJpegLookup, var eventCount: Long, val tether: TetherRemote? = null)
 
     /**
      * 释放尼康 SDRAM 中的对象（对齐 libgphoto2）：取走后必须删除，否则残留图像会阻塞
@@ -2599,7 +2660,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     internal fun captureBaseline(): CaptureBaseline {
-        canon?.let { return CaptureBaseline(PtpJpegLookup(null), it.sequence, it) }
+        tether?.let { return CaptureBaseline(PtpJpegLookup(null), it.sequence, it) }
         val handles = captureHandles()
         pollNewObjectHandles()
         // 先清掉上一次遗留在 SDRAM 的旧图：既避免阻塞实时取景/下一次拍摄，也防止旧片被当成本次新片
@@ -2651,18 +2712,18 @@ class PtpCameraLink(private val ctx: Context) {
     /** 机身返回就绪时文件可能仍在写入。只等待同一次曝光，释放 USB 锁后再延迟。 */
     internal suspend fun capturedJpegAfter(before: CaptureBaseline, waitMs: Long, connected: () -> Boolean): ByteArray? {
         val task = currentCoroutineContext()
-        // EOS 在 capture() 内完成写卡确认。只取同一次连接、同一次曝光绑定的文件。
-        before.canon?.let { remote ->
+        // 只读取驱动确认过的同一次连接、同一次曝光绑定的照片。
+        before.tether?.let { remote ->
             return synchronized(this) {
-                val active = { task.isActive && connected() && canon === remote &&
+                val active = { task.isActive && connected() && tether === remote &&
                     !isCaptureActive && remote.sequence == before.eventCount + 1 }
                 if (!active()) return null
                 remote.jpeg(active).also {
-                    transferNote(if (it != null) "佳能已读取本次 JPEG (${it.size} B)" else remote.error)
+                    transferNote(if (it != null) "${tetherBrand}已读取本次 JPEG (${it.size} B)" else remote.error)
                 }
             }
         }
-        if (isCanonCamera) return null
+        if (isTetherCamera) return null
         val deadline = System.nanoTime() + waitMs * 1_000_000L
         do {
             task.ensureActive()
@@ -2677,7 +2738,7 @@ class PtpCameraLink(private val ctx: Context) {
     }
     @Synchronized
     fun latestPhotoBytes(): ByteArray? {
-        canon?.let { remote -> return remote.jpeg { canon === remote && !isCaptureActive } }
+        tether?.let { remote -> return remote.jpeg { tether === remote && !isCaptureActive } }
         for (h in candidateHandles().take(8)) {
             val b = bytesForHandle(h, full = true)
             if (b != null && b.size > 1024) {
@@ -2703,7 +2764,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun latestThumbBytes(): ByteArray? {
-        canon?.let { return if (isCaptureActive) null else it.thumbnail() }
+        tether?.let { return if (isCaptureActive) null else it.thumbnail() }
         for (h in candidateHandles().take(8)) {
             val b = bytesForHandle(h, full = false)
             if (b != null && b.size > 256) return b
@@ -2713,7 +2774,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun downloadNewObjects(dir: java.io.File, newestCount: Int): List<String> {
-        if (isCanonCamera) return emptyList() // EOS 只允许通过本次拍摄的句柄读取
+        if (isTetherCamera) return emptyList() // 只允许通过本次拍摄的句柄读取
         val handles = candidateHandles()
         if (handles.isEmpty()) return emptyList()
         val take = handles.take(newestCount.coerceAtLeast(1).coerceAtMost(handles.size))
@@ -2784,7 +2845,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun startLiveView(): Response {
-        canon?.let { return if (isCaptureActive) Response(RC_DEVICE_BUSY, intArrayOf(), null) else it.startView() }
+        tether?.let { return if (isCaptureActive) Response(RC_DEVICE_BUSY, intArrayOf(), null) else it.startView() }
         sony?.let { return SonyRemote.result(if (it.previewSupported) RC_OK else RC_OPERATION_NOT_SUPPORTED) }
         ensureNikonPc()
         var r = transaction(OC_NIKON_START_LIVE_VIEW, timeoutMs = 5000)
@@ -2803,7 +2864,7 @@ class PtpCameraLink(private val ctx: Context) {
     @Synchronized
     fun endLiveView(): Response {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
-        canon?.let { return if (isCaptureActive) Response(RC_DEVICE_BUSY, intArrayOf(), null) else it.endView() }
+        tether?.let { return if (isCaptureActive) Response(RC_DEVICE_BUSY, intArrayOf(), null) else it.endView() }
         if (isSonyCamera) return SonyRemote.result(RC_OK)
         val r = transaction(OC_NIKON_END_LIVE_VIEW, timeoutMs = 3000)
         if (r.ok && isNikonCamera) waitDeviceReady(2000L)
@@ -2813,7 +2874,7 @@ class PtpCameraLink(private val ctx: Context) {
     /** 取一帧实时取景数据，保留响应码供上层区分 DeviceBusy/NotReady 与 USB 掉线 */
     @Synchronized
     fun getLiveViewFrameResult(): LiveViewFrameResult {
-        canon?.let {
+        tether?.let {
             if (isCaptureActive) return LiveViewFrameResult(RC_DEVICE_BUSY, null)
             val r = it.liveFrame()
             return LiveViewFrameResult(r.code, if (r.ok) r.data else null)
@@ -2832,7 +2893,7 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     fun pollEvents(): ByteArray? {
-        canon?.let {
+        tether?.let {
             if (!isCaptureActive) it.refresh()
             return null
         }
@@ -2846,7 +2907,7 @@ class PtpCameraLink(private val ctx: Context) {
         if (!isConnected) {
             return CameraStatus(false, "", info, 0, "—", "—", "—", lastError.ifBlank { "未连接" })
         }
-        canon?.let { remote ->
+        tether?.let { remote ->
             val ok = isCaptureActive || remote.refresh()
             return CameraStatus(isConnected, info?.model.orEmpty(), info, remote.battery,
                 if (remote.inBulb) "Bulb" else remote.seconds?.let(::formatShutterSeconds) ?: "—", "—",
@@ -2932,9 +2993,9 @@ class PtpCameraLink(private val ctx: Context) {
                 label, r.code and 0xFFFF, rcName(r.code), r.data?.size ?: 0
             ))
         }
-        if (isCanonCamera && isCaptureActive) return listOf("佳能拍摄中，完成后再探测")
+        if (isTetherCamera && isCaptureActive) return listOf("${tetherBrand}拍摄中，完成后再探测")
         run("1001-deviceinfo") { transaction(OC_GET_DEVICE_INFO, expectDataIn = true, timeoutMs = 2000) }
-        canon?.let { remote ->
+        tether?.let { remote ->
             if (!remote.refresh()) out.add(remote.error)
             out.add(remote.diagnostic)
             return out
@@ -2995,10 +3056,10 @@ class PtpCameraLink(private val ctx: Context) {
             appendLine("型号：${it.model}")
             appendLine("固件：${it.deviceVersion}")
             appendLine("序列号：${it.serialNumber}")
-            appendLine("VendorExtensionID：${it.vendorExtensionId}  (${canonDescription ?: sonyDescription ?: if (it.isNikon) "尼康" else "其他"})")
+            appendLine("VendorExtensionID：${it.vendorExtensionId}  (${tetherDescription ?: sonyDescription ?: if (it.isNikon) "尼康" else "其他"})")
             sony?.let { appendLine("索尼存储：${it.storageSummary} · ${it.transferMessage.orEmpty()}") }
             sony?.let { appendLine("索尼光圈：${it.apertureSummary}") }
-            if (isCanonCamera) appendLine(canon?.diagnostic)
+            if (isTetherCamera) appendLine(tether?.diagnostic)
             else if (isSonyCamera) appendLine("索尼实时取景：${sony?.previewSupported} · 快门控制：${sony?.canTrigger}")
             else appendLine(
                 "支持操作：${it.operations.size} 项，实时取景：${if (it.supportLiveView) "支持" else "不支持"}，" +

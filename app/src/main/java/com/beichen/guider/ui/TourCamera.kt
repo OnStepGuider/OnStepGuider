@@ -24,7 +24,7 @@ internal val uvcCameraTour = listOf(
 
 internal val cameraTour = listOf(
     TourStop("camera.connect", "连接主相机",
-        "用 USB 连接并授权。佳能 EOS 选照片模式，插存储卡，设 M 档和手动对焦。索尼选电脑遥控。天文相机接入时选「作为主相机」。"),
+        "用 USB 连接并授权。富士选「USB 联机拍摄」，佳能 EOS 插卡选照片模式，索尼选电脑遥控。用 M 档和手动对焦。天文相机选「作为主相机」。"),
     TourStop("camera.preview", "实时取景",
         "点摄像机图标开始或停止取景。机身不支持 USB 取景时，先试拍检查构图。点空白处隐藏控件，再点空白处或「参数」恢复。"),
     TourStop("camera.focus", "放大星点调焦",
@@ -32,7 +32,7 @@ internal val cameraTour = listOf(
     TourStop("camera.exposure", "设置快门和 ISO",
         "点快门或 ISO 后滑动刻度尺。长曝光需要机身支持 B 门。佳能有独立 B 档时，先转到 B 档，点刷新再选时长。"),
     TourStop("camera.format", "选择保存位置",
-        "佳能 EOS 存卡，选「卡+手机」还可下载本次 JPEG，机身请选大尺寸 JPEG 或 RAW+JPEG。索尼按机身遥控设置保存。"),
+        "富士请用 JPEG 单拍，照片回传手机，机身可能不留副本。佳能 EOS 默认存卡，选「卡+手机」可下载本次 JPEG。索尼按机身遥控设置保存。"),
     TourStop("camera.capture", "试拍一张",
         "单张模式点圆形快门，写入后点「照片」或缩略图检查星点。长曝光中点方块可请求停止。"),
     TourStop("camera.mode", "设置连拍",

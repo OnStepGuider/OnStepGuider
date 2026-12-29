@@ -255,7 +255,9 @@ private fun PolarAlignScreen(
     var mainCamera by remember { mutableStateOf(!isDemo && settings.getBoolean("use_dslr", dslr != null)) }
     var preferLive by remember { mutableStateOf(settings.getBoolean("dslr_live", false)) }
     val directRaw = mainCamera && dslr?.directRaw == true
-    val liveView = mainCamera && preferLive && !directRaw
+    // 更换机身后保留用户取景偏好，当前机身未提供取景时走拍照回传。
+    val supportsLive = dslr?.supportsLive != false
+    val liveView = mainCamera && preferLive && supportsLive
     val refreshKey = if (mainCamera && !liveView) "auto_refresh_dslr" else "auto_refresh"
     var automaticRefresh by remember(refreshKey) {
         mutableStateOf(settings.getBoolean(refreshKey, !mainCamera || liveView))
@@ -506,8 +508,11 @@ private fun PolarAlignScreen(
             { camera.ready(liveView) }
         } else FrameHub::isCameraFresh
         controller.frameProviderName = sourceName
-        controller.cameraFailureHint = if (liveView) "请检查 USB 连接及实时取景是否仍在更新"
-            else "请检查 USB 连接，确认机身没有其他拍摄任务"
+        controller.cameraFailureHint = when {
+            liveView -> "请检查 USB 连接及实时取景是否仍在更新"
+            camera?.fuji == true -> "请检查富士 USB 联机模式、单拍、手动对焦及 JPEG 画质"
+            else -> "请检查 USB 连接，确认机身没有其他拍摄任务"
+        }
         controller.focalMm = focalMm
         controller.pixelUm = pixelUm
         controller.pointSpacingDeg = spacing
@@ -642,9 +647,11 @@ private fun PolarAlignScreen(
                         settings.edit().putBoolean("use_dslr", it).apply()
                     }
                     if (mainCamera) {
-                        if (!directRaw) choice("拍照回传", "实时取景", liveView) {
+                        if (supportsLive) choice("拍照回传", "实时取景", liveView) {
                             preferLive = it
                             settings.edit().putBoolean("dslr_live", it).apply()
+                        } else if (!directRaw) {
+                            Text("机身未提供 USB 取景，使用拍照回传。", color = c.textSecondary, fontSize = 12.sp)
                         }
                         if (dslr == null) {
                             BeichenButton("前往主相机连接单反", onClick = onOpenDslr,
@@ -878,6 +885,7 @@ private fun PolarAlignScreen(
             title = { Text("JPEG 怎么设置？", color = c.textPrimary) },
             text = {
                 val instructions = when {
+                    dslr?.fuji == true -> "富士请选择 USB 联机拍摄 AUTO 或 FIXED，切到照片模式、M 档、单拍和手动对焦（MF）。使用全幅面 JPEG，单张需小于 32 MiB。测量仅读取本次回传的照片，机身可能不留副本。"
                     dslr?.canon == true -> "佳能 EOS 请插入可写存储卡，使用 M 档、单拍和手动对焦。画质选择 JPEG 大（L）或 RAW + JPEG 大（L）。手机会从卡中读取本次拍摄的 JPEG。"
                     dslr?.sony == true -> "在机身选择全尺寸 JPEG。将电脑遥控的保存目的地设为「电脑+拍摄装置」或「仅电脑」，确保传输格式包含 JPEG。"
                     dslr == null || dslr.model.contains("D5100", ignoreCase = true) ->

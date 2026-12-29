@@ -23,6 +23,7 @@ import com.beichen.guider.ui.theme.Beichen
 @Composable
 internal fun FocusPanel(
     zoom: Int, position: String, canAf: Boolean, canMove: Boolean, live: Boolean, connected: Boolean, hasFrame: Boolean,
+    canPreview: Boolean,
     onZoom: (Int) -> Unit, onClose: () -> Unit, onLive: () -> Unit, onAf: () -> Unit,
     onRead: () -> Unit, onMove: (Boolean) -> Unit, onRelease: () -> Unit, onStop: () -> Unit,
 ) {
@@ -62,7 +63,7 @@ internal fun FocusPanel(
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(gap),
         ) {
             BeichenButton("完成", onClose, Modifier.fillMaxWidth(), BeichenButtonVariant.Primary)
-            BeichenButton(if (live) "停止取景" else "开启取景", onLive, Modifier.fillMaxWidth(), enabled = connected)
+            BeichenButton(if (live) "停止取景" else "开启取景", onLive, Modifier.fillMaxWidth(), enabled = connected && canPreview)
             BeichenButton("镜头 AF", onAf, Modifier.fillMaxWidth(), enabled = canAf)
             BeichenButton("放大 ${zoom}×", { onZoom(if (zoom == 4) 1 else zoom * 2) },
                 Modifier.fillMaxWidth(), enabled = hasFrame, horizontalPadding = 4.dp)
@@ -70,6 +71,7 @@ internal fun FocusPanel(
         if (!small) Text(when {
             live && hasFrame -> "手动调焦时可放大中心画面"
             live -> "等待实时画面"
+            !canPreview -> "机身未提供 USB 取景，可试拍检查焦点"
             hasFrame -> "当前为静态画面，请开启取景"
             connected -> "请开启取景查看焦点"
             else -> "无需连接相机也可使用 OnStep 调焦"

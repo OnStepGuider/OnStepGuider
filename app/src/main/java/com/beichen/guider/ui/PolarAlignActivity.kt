@@ -878,6 +878,7 @@ private fun PolarAlignScreen(
             title = { Text("JPEG 怎么设置？", color = c.textPrimary) },
             text = {
                 val instructions = when {
+                    dslr?.canon == true -> "佳能 EOS 请插入可写存储卡，使用 M 档、单拍和手动对焦。画质选择 JPEG 大（L）或 RAW + JPEG 大（L）。手机会从卡中读取本次拍摄的 JPEG。"
                     dslr?.sony == true -> "在机身选择全尺寸 JPEG。将电脑遥控的保存目的地设为「电脑+拍摄装置」或「仅电脑」，确保传输格式包含 JPEG。"
                     dslr == null || dslr.model.contains("D5100", ignoreCase = true) ->
                         "尼康 D5100 · 普通 PTP\n按 MENU → 拍摄菜单（相机图标）\n① 图像品质 → JPEG 精细\n② 图像尺寸 → 大（L，4928 × 3264）" +

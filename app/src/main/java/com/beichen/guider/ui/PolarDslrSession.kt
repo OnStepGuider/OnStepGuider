@@ -41,6 +41,7 @@ internal sealed class PolarDslrSession {
     val live = MutableStateFlow<PolarLiveImage?>(null)
     abstract val model: String
     open val sony get() = false
+    open val canon get() = false
     open val directRaw get() = false
     open val connected get() = Core.polarDslr.value === this
     open val reading get() = false
@@ -125,6 +126,7 @@ internal class PtpPolarSession(
 ) : PolarDslrSession() {
     override val model get() = ptp.info?.model?.takeIf { it.isNotBlank() } ?: "PTP"
     override val sony get() = ptp.isSonyCamera
+    override val canon get() = ptp.isCanonCamera
     override val connected get() = super.connected && ptp.isConnected
     override val occupied get() = busy() || ptp.isCaptureActive
     private var lastDigest: ByteArray? = null
@@ -170,7 +172,7 @@ internal class PtpPolarSession(
                     exposureSec = seconds, isCancelled = { !task.isActive || !connected })
                 task.ensureActive()
                 if (!resp.ok) {
-                    val reason = ptp.sonyTransferMessage ?: when (resp.code) {
+                    val reason = ptp.lastError().takeIf { canon && it.isNotBlank() } ?: ptp.sonyTransferMessage ?: when (resp.code) {
                         PtpCameraLink.RC_DEVICE_BUSY -> "机身正忙，请等写卡或对焦完成。"
                         PtpCameraLink.RC_LOCAL_IO, PtpCameraLink.RC_SESSION_NOT_OPEN -> "USB 通信中断，请重新连接单反。"
                         else -> "机身拒绝拍摄，请检查 M 档、手动对焦及存储卡。"
@@ -190,7 +192,11 @@ internal class PtpPolarSession(
                     val got = ptp.capturedJpegAfter(baseline, remaining + 10000) { connected }
                     if (got == null) {
                         ptp.lastTransferSummary().takeIf { it.isNotBlank() }?.let { log("取图诊断：$it") }
-                        throw PolarCaptureFailure(if (connected) baseline.lookup.failure() else "读取照片时 USB 已断开。")
+                        throw PolarCaptureFailure(when {
+                            !connected -> "读取照片时 USB 已断开。"
+                            canon -> ptp.lastError().ifBlank { "未读到佳能本次拍摄的 JPEG，请检查写卡状态和画质。" }
+                            else -> baseline.lookup.failure()
+                        })
                     }
                     got
                 }

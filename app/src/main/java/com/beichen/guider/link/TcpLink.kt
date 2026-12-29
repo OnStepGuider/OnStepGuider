@@ -5,10 +5,10 @@ import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import java.io.InputStream
-import java.io.OutputStream
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
@@ -29,45 +29,37 @@ class TcpLink(
     override val displayName: String get() = "WiFi $host:$port"
     override var callback: OnStepLink.Callback? = null
 
-    @Volatile
-    private var socket: Socket? = null
-    @Volatile
-    private var input: InputStream? = null
-    @Volatile
-    private var output: OutputStream? = null
-    private var reader: Thread? = null
-
-    @Volatile
-    private var running = false
+    private val socket = AtomicReference<Socket?>()
 
     override fun open() = ConnectionDiagnostics.opening(this) {
         val s = Socket()
-        s.tcpNoDelay = true
-        bindToWifi(s)
-        s.connect(InetSocketAddress(host, port), 6000)
+        val input = try {
+            s.tcpNoDelay = true
+            bindToWifi(s)
+            s.connect(InetSocketAddress(host, port), 6000)
+            s.getInputStream()
+        } catch (e: Exception) {
+            runCatching { s.close() }
+            throw e
+        }
         android.util.Log.i("OnStep", "TCP 已连上 $host:$port")
-        socket = s
-        input = s.getInputStream()
-        output = s.getOutputStream()
-        running = true
+        val previous = socket.getAndSet(s)
+        runCatching { previous?.close() }
         callback?.onState(true, "TCP 已连接")
 
-        reader = thread(name = "tcp-reader", isDaemon = true) {
+        thread(name = "tcp-reader", isDaemon = true) {
             val buf = ByteArray(512)
             try {
-                while (running) {
-                    val n = input!!.read(buf)
-                    if (n <= 0) break
+                while (socket.get() === s) {
+                    val n = input.read(buf)
+                    if (n <= 0 || socket.get() !== s) break
                     android.util.Log.i("OnStep", "TCP 收到 $n 字节：${String(buf, 0, n, Charsets.US_ASCII)}")
                     callback?.onData(buf.copyOf(n))
                 }
             } catch (e: Exception) {
                 // 对端关闭或网络中断，统一走断开流程
             } finally {
-                if (running) {
-                    running = false
-                    callback?.onState(false, "连接已断开")
-                }
+                disconnect(s, "连接已断开")
             }
         }
     }
@@ -123,30 +115,28 @@ class TcpLink(
     }
 
     override fun write(data: ByteArray) {
-        val out = output
-        if (out == null) {
-            android.util.Log.i("OnStep", "TCP 写失败：输出流还没就绪")
-            return
-        }
+        val s = socket.get() ?: throw IOException("TCP 未连接")
         try {
+            val out = s.getOutputStream()
             android.util.Log.i("OnStep", "TCP 发送：${String(data, Charsets.US_ASCII)}")
             out.write(data)
             out.flush()
+            if (socket.get() !== s) throw IOException("TCP 连接已变更")
         } catch (e: Exception) {
             android.util.Log.i("OnStep", "TCP 写失败：${e.javaClass.name} ${e.message}", e)
-            callback?.onState(false, "写入失败：${e.message ?: e.javaClass.simpleName}")
+            disconnect(s, "写入失败：${e.message ?: e.javaClass.simpleName}")
+            throw e
         }
     }
 
+    // 读到 EOF、写入失败和主动断开可能同时发生。仅当前连接的首次断开通知上层。
+    private fun disconnect(s: Socket, message: String?) {
+        if (!socket.compareAndSet(s, null)) return
+        runCatching { s.close() }
+        callback?.onState(false, message)
+    }
+
     override fun close() {
-        running = false
-        try {
-            socket?.close()
-        } catch (_: Exception) {
-        }
-        socket = null
-        input = null
-        output = null
-        callback?.onState(false, null)
+        socket.get()?.let { disconnect(it, null) }
     }
 }

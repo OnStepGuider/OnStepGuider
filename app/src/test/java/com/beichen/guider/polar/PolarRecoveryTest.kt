@@ -75,6 +75,18 @@ class PolarRecoveryTest {
         assertTrue(rig.now - rig.stopAt >= 3900)
     }
 
+    @Test fun customSpeedCanReadStatusButCannotBeOverwrittenByAutomaticSweep() = runBlocking {
+        val commands = mutableListOf<String>()
+        val sweep = PolarSweep(
+            read = { assertEquals(":GU", it); "NpEW1:0#" },
+            send = { commands.add(it); true },
+        )
+        sweep.ensureTracking()
+        val failure = runCatching { sweep.move(SweepDirection.EAST, 15.0, 8) {} }.exceptionOrNull()
+        assertTrue(failure?.message, failure?.message?.contains("自定义移动速率") == true)
+        assertTrue(commands.isEmpty())
+    }
+
     @Test fun trackingIsEnabledOnlyAtStartAndVerifiedBeforeProceeding() = runBlocking {
         val commands = mutableListOf<String>()
         var reply = "nNpET040"

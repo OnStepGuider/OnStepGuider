@@ -36,7 +36,7 @@ internal class PolarSweep(
         if (raw.isNullOrBlank()) return null
         return OnStepCmd.parseStatus(raw).takeIf {
             it.mountType != null && it.errorCode != null &&
-                it.pulseRateSelect in 0..9 && it.guideRateSelect in 0..9
+                it.pulseRateSelect in 0..9 && it.guideRateSelect in 0..10
         }
     }
 
@@ -109,6 +109,8 @@ internal class PolarSweep(
         val original = status()
         check(!original.guideActive) { "赤道仪正在移动或导星，请先停止" }
         val previous = original.guideRateSelect
+        // :R0 至 :R9 无法恢复 OnStepX 的自定义速率，自动转轴前先拦截。
+        check(previous != 10) { "当前为自定义移动速率，请改用手动采点或先选择固定档位" }
         check(previous != null && previous in 0..9) { "无法读取移动档位，请改用手动采点" }
         val start = ra()
         val axis = direction.command

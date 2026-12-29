@@ -97,6 +97,36 @@ class GotoMotionDeviceTest {
         exercise(Mount(silent = false))
     }
 
+    @Test fun oneUsbReadCanContainEchoAndAckForEachGotoCommand() = runBlocking {
+        val link = object : OnStepLink {
+            override val displayName = "Echo"
+            override var callback: OnStepLink.Callback? = null
+            override fun open() { callback?.onState(true, null) }
+            override fun close() = Unit
+            override fun write(data: ByteArray) {
+                val ack = when (String(data, Charsets.US_ASCII)) {
+                    ":Sr03:38:17#", ":Sd+00*29:00#" -> "1"
+                    ":MS#" -> "0"
+                    ":D#" -> "#"
+                    else -> error("Unexpected command")
+                }
+                callback?.onData(data + ack.toByteArray(Charsets.US_ASCII))
+            }
+        }
+        val client = OnStepClient()
+        client.attach(link)
+        try {
+            link.open()
+            assertEquals("1", client.cmd(":Sr03:38:17", 500))
+            assertEquals("1", client.cmd(":Sd+00*29:00", 500))
+            assertEquals("0", client.cmd(MountCmd.GOTO, 500))
+            assertEquals("#", client.cmd(MountCmd.IS_MOVING, 500))
+            assertEquals(0L, client.timeoutCount)
+        } finally {
+            client.detach()
+        }
+    }
+
     @Test fun silentLinkNeverAllowsCaptureOrCorrection() = runBlocking {
         exercise(Mount(silent = true))
     }

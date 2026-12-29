@@ -1,6 +1,7 @@
 package com.beichen.guider.onstep
 
 import com.beichen.guider.polar.NinaAstro.Vec3
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.atan2
 
 /**
@@ -186,7 +187,7 @@ class GotoCenter(
      * 等本次 GOTO 停稳，并区分「已停稳 / 一直转到超时 / 无法确认是否停稳」。
      * - 连续两次静止才允许进入消振等待。没看到移动时还需等满 [startGraceMs]。
      * - 消振等待后再查一次。运动或读数中断都必须重新累计，不能拿等待前的读数曝光。
-     * - 无应答（null）**不算静止**：一直没收到有效应答、或转动中作答中断超过 [noReplyTimeoutMs]，
+     * - 无应答（null）**不算静止**：一直没收到有效应答、或转动中作答中断达到 [noReplyTimeoutMs]，
      *   返回 [AwaitOutcome.UNCONFIRMED]，由调用方停止 GOTO 并提示，绝不当作已到位去拍照；
      * - 持续有效报告在转动、超过 [maxSlewMs] 返回 [AwaitOutcome.TIMEOUT]。
      */
@@ -197,17 +198,20 @@ class GotoCenter(
         var checkingAfterSettle = false
         var lastValidAt = start
         while (true) {
-            val m = moving()
+            // 轮询间隔和查询都占用同一段超时预算。截止后不再查询，也不让迟到的结果刷新计时。
+            val remainingMs = noReplyTimeoutMs - (nowMs() - lastValidAt)
+            if (remainingMs <= 0) return AwaitOutcome.UNCONFIRMED
+            val m = withTimeoutOrNull(remainingMs) { moving() }
             val t = nowMs()
-            if (m != null) lastValidAt = t
             if (t - lastValidAt >= noReplyTimeoutMs) return AwaitOutcome.UNCONFIRMED
             if (t - start >= maxSlewMs) return AwaitOutcome.TIMEOUT
+            if (m != null) lastValidAt = t
             if (m == false) {
                 still++
                 if (still >= 2 && (sawMoving || t - start >= startGraceMs)) {
                     if (checkingAfterSettle || settle <= 0) return AwaitOutcome.STOPPED
                     checkingAfterSettle = true
-                    pause(settle)
+                    pause(minOf(settle, noReplyTimeoutMs))
                     continue
                 }
             } else {
@@ -215,7 +219,7 @@ class GotoCenter(
                 still = 0
                 checkingAfterSettle = false
             }
-            pause(pollMs)
+            pause(minOf(pollMs, noReplyTimeoutMs - (t - lastValidAt)))
         }
     }
 

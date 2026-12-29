@@ -59,6 +59,7 @@ class OnStepClient {
         return c.length == 3 && c[0] == ':' && c[1] == 'A' && c[2] in '1'..'9'
     }
 
+    @Volatile
     private var link: OnStepLink? = null
     private val rx = StringBuilder()
     // 应答在 reader 线程上派发，等待者由命令线程写入：必须 volatile，否则 reader 可能读到旧的 null，
@@ -118,8 +119,11 @@ class OnStepClient {
         val attachedAt = System.nanoTime()
         ConnectionDiagnostics.mountLink(newLink, MountState.ATTACH)
         newLink.callback = object : OnStepLink.Callback {
-            override fun onData(data: ByteArray) = handleBytes(data)
+            override fun onData(data: ByteArray) {
+                if (link === newLink) handleBytes(data)
+            }
             override fun onState(connected: Boolean, message: String?) {
+                if (link !== newLink) return
                 this@OnStepClient.connected = connected
                 ConnectionDiagnostics.mountLink(newLink, if (connected) MountState.CONNECTED else MountState.DISCONNECTED, attachedAt)
                 onConnectionChanged?.invoke(connected, message)
@@ -170,24 +174,19 @@ class OnStepClient {
             // 蓝牙/USB 串口常常夹带 CR/LF，OnStep 明确忽略它们；先剔掉，别把 "1\r\n" 当半截回包
             rx.append(String(data, Charsets.US_ASCII).filter { it != '\r' && it != '\n' })
 
-            // 裸数字应答：第一个字符就是完整应答，后面没有 '#'。
-            // 若固件仍按 '#' 组帧（部分 OnStepX 版本），取走首字符后剩下的 "#" 会被下面的
-            // 空 token 分支跳过，两种固件都能正确工作。
-            val bare = pending
-            if (bare != null && bare.bareNumeric && rx.isNotEmpty() && rx[0] in '0'..'9') {
-                val token = rx[0].toString()
-                rx.deleteCharAt(0)
-                if (!bare.deferred.isCompleted) {
-                    bare.deferred.complete(token)
-                } else {
-                    synchronized(orphan) { orphan.add(token) }
-                }
-            }
-
-            while (true) {
+            // 先逐帧剥离回显和空分隔符。一次读取可能同时收到 ":MS#0"。
+            // 只把单独剩下的一位数字当作裸应答，不能从迟到的坐标中截取首位。
+            val w = pending
+            while (rx.isNotEmpty()) {
                 val idx = rx.indexOf("#")
-                if (idx < 0) break
-                val w = pending
+                if (idx < 0) {
+                    if (w?.bareNumeric == true && !w.deferred.isCompleted && rx.length == 1 && rx[0] in '0'..'9') {
+                        val digit = rx.toString()
+                        rx.setLength(0)
+                        w.deferred.complete(digit)
+                    }
+                    break
+                }
                 // OnStep / OnStepX 的 :D 是例外：单独的 '#' 表示 GOTO 结束。
                 // 只承认实际收到的空帧；空白、超时、其它指令的可选尾 '#' 仍不能算应答。
                 val token = if (idx == 0 && rx.length == 1 && w?.command == MountCmd.IS_MOVING && !w.deferred.isCompleted) {
@@ -301,11 +300,15 @@ class OnStepClient {
             return true
         }
         val l = link
-        if (l == null) {
-            ConnectionDiagnostics.mountIo(this, null, command, IoResult.OFFLINE)
+        if (l == null || !connected) {
+            ConnectionDiagnostics.mountIo(this, l, command, IoResult.OFFLINE)
             onLog?.invoke("! 未连接赤道仪，忽略 $command")
             onIo?.invoke("✖ $command    未连接，没发出去")
             return false
+        }
+        // 排队、切换 IO 线程或写入途中都可能断开。部分链路只通过 onState 报错。
+        fun ensureConnected() {
+            if (link !== l || !connected || demoMode) throw IOException("赤道仪已断开或连接已变更")
         }
         return mutex.withLock {
             onLog?.invoke("→ $command")
@@ -314,8 +317,10 @@ class OnStepClient {
             val t0 = System.nanoTime()
             try {
                 withContext(Dispatchers.IO) {
+                    ensureConnected()
                     l.write((command + "#").toByteArray(Charsets.US_ASCII))
                 }
+                ensureConnected()
                 onIo?.invoke("✔ $command    已写出到链路（这类命令固件不回应答）")
                 ConnectionDiagnostics.mountIo(this, l, command, IoResult.WRITTEN, (System.nanoTime() - t0) / 1_000_000)
                 true

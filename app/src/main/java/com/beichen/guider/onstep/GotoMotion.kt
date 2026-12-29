@@ -68,8 +68,9 @@ internal class GotoMotion(private val read: suspend (String) -> String?) {
             raw?.trim()?.removeSuffix("#")?.takeIf(STATUS::matches)?.let(OnStepCmd::parseStatus)
 
         private const val STABLE_DEG = 0.01
-        // OnStep / OnStepX：跟踪、回转、停泊、可选状态、架台类型、镜侧、两档速率和错误码。
-        private val STATUS = Regex("""n?N?[pIPF][ReHhBSGgrst(Okwvuza/,~;^]*[EKAL][TWo][0-9]{2}[0-?]""")
+        // 末三位为脉冲档、移动档、错误码。OnStepX 将自定义移动档写为 '0' + 10，即 ':'。
+        // 只有倒数第二位的 ':' 表示自定义速率，末位的 ':' 仍是错误码 10。
+        private val STATUS = Regex("""n?N?[pIPF][ReHhBSGgrst(Okwvuza/,~;^]*[EKAL][TWo][0-9][0-9:][0-?]""")
         private val RA = Regex("""\d{1,2}:[0-5]\d(?::[0-5]\d)?(?:\.\d+)?""")
         private val DEC = Regex("""[+-]?\d{1,2}\*[0-5]\d(?::[0-5]\d)?(?:\.\d+)?""")
     }

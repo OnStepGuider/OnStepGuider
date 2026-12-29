@@ -30,10 +30,15 @@ class ConnectionDiagnosticsTest {
         override val displayName = "private host 192.168.1.10"
         override var callback: OnStepLink.Callback? = null
         var failure: IOException? = null
+        var disconnectOnWrite = false
         var written = ""
         override fun open() { callback?.onState(true, displayName) }
         override fun write(data: ByteArray) {
             failure?.let { throw it }
+            if (disconnectOnWrite) {
+                callback?.onState(false, "写入失败")
+                return
+            }
             written = String(data)
         }
         override fun close() = Unit
@@ -63,6 +68,29 @@ class ConnectionDiagnosticsTest {
         assertTrue(text.contains("error=IOException"))
         assertTrue(text.contains("group=other\tresult=OFFLINE"))
         for (s in listOf("private", "192.168", ":Sr", "22:03", ":MG", "secret")) assertFalse(text.contains(s))
+    }
+
+    @Test fun stopAfterDisconnectIsNotWrittenEvenWhenStillAttached() = runBlocking {
+        val client = OnStepClient()
+        client.attach(link)
+        link.open()
+        link.callback!!.onState(false, "TCP EOF")
+        assertFalse(client.fire(":Q"))
+        assertEquals("", link.written)
+        assertEquals(0L, client.txCount)
+        assertTrue(rows.any { "result=OFFLINE" in it })
+        assertFalse(rows.any { "result=WRITTEN" in it })
+    }
+
+    @Test fun disconnectDuringWriteCannotReportSuccess() = runBlocking {
+        val client = OnStepClient()
+        client.attach(link)
+        link.open()
+        link.disconnectOnWrite = true
+        assertFalse(client.fire(":Q"))
+        assertFalse(client.isReady())
+        assertTrue(rows.any { "result=FAILED" in it })
+        assertFalse(rows.any { "result=WRITTEN" in it })
     }
 
     @Test fun samplingKeepsErrorsSeparateAndResetsBetweenRecordings() {

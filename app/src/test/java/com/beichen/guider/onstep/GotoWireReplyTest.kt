@@ -103,4 +103,40 @@ class GotoWireReplyTest {
         receive("pEW180#")
         status.assertReply("pEW180")
     }
+
+    @Test fun echoAndBareAcknowledgementWorkAtEveryPacketBoundary() {
+        for ((command, value) in listOf(":MS" to "0", ":MS" to "4", ":Sr03:38:17" to "1", ":Sd+00*29:00" to "1")) {
+            for (frame in listOf("$command#$value", "#$command#\r\n$value", "$command#$value#")) {
+                for (split in 0..frame.length) {
+                    val reply = waitFor(command)
+                    receive(frame.take(split))
+                    receive(frame.drop(split))
+                    reply.assertReply(value)
+                }
+            }
+        }
+    }
+
+    @Test fun echoAloneAndEmptyFramesDoNotAcknowledgeGoto() {
+        val reply = waitFor(":MS")
+        receive("#:MS#\r\n##")
+        assertFalse(reply.isCompleted)
+        receive("0")
+        reply.assertReply("0")
+    }
+
+    @Test fun coordinateAfterEchoMustNotTurnIntoBareGotoSuccess() {
+        val reply = waitFor(":MS")
+        receive(":MS#03:38:17#")
+        reply.assertReply("03:38:17")
+        assertEquals(null, MountCmd.gotoResult(runBlocking { reply.await() }))
+    }
+
+    @Test fun queryAfterEchoStillRequiresItsDelimiter() {
+        val reply = waitFor(":GR")
+        receive(":GR#0")
+        assertFalse(reply.isCompleted)
+        receive("3:38:17#")
+        reply.assertReply("03:38:17")
+    }
 }

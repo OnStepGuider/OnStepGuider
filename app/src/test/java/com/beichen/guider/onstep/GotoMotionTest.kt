@@ -43,6 +43,33 @@ class GotoMotionTest {
         }
     }
 
+    @Test fun customGuideRateIsValidOnlyInTheGuideRateField() = runBlocking {
+        val rig = Rig()
+        rig.gu = "NpEW1:0#"
+        val status = checkNotNull(GotoMotion.parseStatus(rig.gu))
+        assertEquals(1, status.pulseRateSelect)
+        assertEquals(10, status.guideRateSelect)
+        assertEquals(0, status.errorCode)
+        assertEquals(false, rig.probe.poll())
+        assertEquals(listOf(":D", ":GU", ":GR", ":GD"), rig.queries)
+
+        for (raw in listOf("pEW1:0", "NpGEW1:0")) {
+            rig.gu = raw
+            assertEquals(raw, true, rig.probe.poll())
+            assertEquals(GotoMotion.Sample.ACTIVE, rig.probe.last)
+        }
+        for (raw in listOf("NpEW18:", "NpEW1::", "NpEW1:?", "NPEW1:0")) {
+            rig.gu = raw
+            assertNull(raw, rig.probe.poll())
+            assertEquals(GotoMotion.Sample.BLOCKED, rig.probe.last)
+        }
+        for (raw in listOf("NpEW:10", "NpEW1;0", "NpEW1:", "NpEW1:00", "NpEW1:@")) {
+            rig.gu = raw
+            assertNull(raw, rig.probe.poll())
+            assertEquals(GotoMotion.Sample.NO_STATUS, rig.probe.last)
+        }
+    }
+
     @Test fun missingOrMalformedDistanceNeverBecomesAnIdleReading() = runBlocking {
         val rig = Rig()
         for (d in listOf(null, "", " ", ":D", "?", "03:38:17", "NpEW180", "##", "00")) {

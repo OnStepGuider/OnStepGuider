@@ -340,6 +340,62 @@ class GotoCenterTest {
     }
 
     @Test
+    fun recoveredReplyMustFinishBeforeSilenceDeadline() = runBlocking {
+        for (gap in listOf(5999L, 6000L, 6001L)) {
+            val rig = Rig()
+            var polls = 0
+            val result = engine(rig).run(150.0, 20.0, goto = rig::goto, moving = {
+                when (polls++) {
+                    0 -> true
+                    // 4 次查询未收到应答，加上 5 次轮询间隔，第 6 次查询在 5900 ms 发出。
+                    in 1..4 -> { rig.clock.now += 975; null }
+                    5 -> { rig.clock.now = gap; false }
+                    else -> false
+                }
+            }, capture = rig::capture)
+            assertEquals(1, rig.gotoCount)
+            if (gap < 6000) {
+                assertTrue(result is GotoCenter.Result.Centered)
+                assertEquals(8, polls) // 恢复后仍须连续两次静止和消振后复查。
+                assertEquals(1, rig.captureCount)
+            } else {
+                assertEquals(GotoCenter.Result.StopUnconfirmed(1, gap), result)
+                assertEquals(6, polls)
+                assertEquals(0, rig.captureCount)
+            }
+        }
+    }
+
+    @Test
+    fun fourLostRepliesReachDeadlineBeforeNextPoll() = runBlocking {
+        val rig = Rig()
+        var polls = 0
+        val result = engine(rig).run(150.0, 20.0, goto = rig::goto, moving = {
+            when (polls++) {
+                0 -> true
+                in 1..4 -> { rig.clock.now += 1000; null }
+                else -> error("到达无应答时限后仍在查询")
+            }
+        }, capture = rig::capture)
+        assertEquals(GotoCenter.Result.StopUnconfirmed(1, 6000), result)
+        assertEquals(0, rig.captureCount)
+    }
+
+    @Test
+    fun lateFinalConfirmationCannotReleaseShutter() = runBlocking {
+        val rig = Rig()
+        var polls = 0
+        val result = engine(rig).run(150.0, 20.0, goto = rig::goto, moving = {
+            // 最后一次静止在 800 ms。消振 1200 ms 后，复查又耗时 4800 ms。
+            if (++polls == 4) rig.clock.now += 4800
+            polls == 1
+        }, capture = rig::capture)
+        assertEquals(GotoCenter.Result.StopUnconfirmed(1, 6800), result)
+        assertEquals(1, rig.gotoCount)
+        assertEquals(0, rig.captureCount)
+    }
+
+    @Test
     fun correctionUsesCurrentCommandAsApproxAndDecUpdate() = runBlocking {
         val rig = Rig(biasRaDeg = -0.006, biasDecDeg = 0.01) // 西 21.6"、北 36" → 首帧误差 ~42"
         val result = engine(rig).run(

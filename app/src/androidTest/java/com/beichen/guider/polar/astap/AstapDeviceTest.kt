@@ -27,7 +27,12 @@ class AstapDeviceTest {
         assertTrue("需要 ARM64 APK", binary.canExecute())
         val root = File(context.cacheDir, "astap-instrumentation")
         try {
-            AstapInstaller(root).install(db, { archive.inputStream() }) {}
+            val installer = AstapInstaller(root)
+            installer.install(db, { archive.inputStream() }) {}
+            // 模拟旧版本只丢了空标记，必须用本地分区恢复并能实际解算。
+            assertTrue(File(db.directory(root), db.sha256).delete())
+            assertEquals(LibraryState.RECOVERED, installer.inspect(db))
+            assertEquals(LibraryState.READY, installer.inspect(db))
             assertTrue(db.installed(root))
             val engine = AstapSolver(binary, root, context.cacheDir, db, true)
             val w = 1536

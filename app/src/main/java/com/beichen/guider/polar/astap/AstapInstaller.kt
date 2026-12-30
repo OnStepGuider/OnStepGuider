@@ -26,11 +26,30 @@ class AstapInstaller(private val root: File) {
     }
 
     private fun part(db: AstapDatabase) = File(root, db.zipName + ".part")
+    private fun previous(db: AstapDatabase) = File(root, db.name + ".previous")
     fun downloaded(db: AstapDatabase) = part(db).length()
+
+    internal suspend fun inspect(
+        db: AstapDatabase, full: Boolean = false, progress: (String) -> Unit = {},
+    ) = withContext(Dispatchers.IO) {
+        mutex.withLock { inspectLocked(db, full, progress) }
+    }
+
+    private suspend fun inspectLocked(
+        db: AstapDatabase, full: Boolean, progress: (String) -> Unit,
+    ): LibraryState {
+        val target = db.directory(root)
+        val old = previous(db)
+        // 若应用在替换目录的两次重命名之间退出，先找回旧目录。
+        if (!target.exists() && old.isDirectory && !old.renameTo(target)) {
+            throw IOException("无法恢复 ${db.name} 旧目录，请检查存储空间")
+        }
+        return db.integrity.check(db, target, full, progress)
+    }
 
     suspend fun remove(db: AstapDatabase) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            check(db.directory(root).deleteRecursively()) { "无法移除星库" }
+            check(previous(db).deleteRecursively() && db.directory(root).deleteRecursively()) { "无法移除星库" }
             val f = part(db)
             check(!f.exists() || f.delete()) { "无法清除暂存文件" }
         }
@@ -43,7 +62,7 @@ class AstapInstaller(private val root: File) {
     ) = withContext(Dispatchers.IO) {
         mutex.withLock {
             check(root.mkdirs() || root.isDirectory) { "无法创建星库目录" }
-            if (db.installed(root)) return@withLock
+            if (inspectLocked(db, false, progress).usable) return@withLock
             val manual = openZip != null
             val archive = if (manual) File(root, "import.tmp") else part(db)
             val staging = File(root, "unpacking")
@@ -67,8 +86,16 @@ class AstapInstaller(private val root: File) {
                 unpack(archive, staging, db, progress)
                 currentCoroutineContext().ensureActive()
                 val target = db.directory(root)
-                check(File(staging, db.sha256).createNewFile() && target.deleteRecursively() &&
-                    staging.renameTo(target)) { "星库安装失败，请检查可用空间" }
+                val old = previous(db)
+                check(File(staging, db.sha256).createNewFile()) { "无法写入星库标记" }
+                check(old.deleteRecursively() && (!target.exists() || target.renameTo(old))) {
+                    "无法替换旧星库，已保留原文件"
+                }
+                if (!staging.renameTo(target)) {
+                    if (old.exists()) old.renameTo(target)
+                    error("星库安装失败，请检查可用空间")
+                }
+                old.deleteRecursively()
                 part(db).delete()
             } finally {
                 if (manual) archive.delete()

@@ -75,6 +75,8 @@ import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.sky.SkyMath
 import com.beichen.guider.polar.CatalogPlateSolver
 import com.beichen.guider.polar.astap.AstapDatabase
+import com.beichen.guider.polar.astap.AstapInstaller
+import com.beichen.guider.polar.astap.LibraryState
 import com.beichen.guider.polar.astap.AstapSolver
 import java.io.File
 import com.beichen.guider.polar.DemoPlateSolver
@@ -399,10 +401,29 @@ private fun PolarAlignScreen(
     val root = remember { File(context.noBackupFilesDir, "astap") }
     val binary = remember { File(context.applicationInfo.nativeLibraryDir, "libastap_cli.so") }
     val available = remember { android.os.Build.VERSION.SDK_INT >= 26 && binary.canExecute() }
-    var database by remember {
-        mutableStateOf(AstapDatabase.values().firstOrNull {
-            available && it.name == settings.getString("database", "") && it.installed(root)
-        })
+    var savedDatabase by remember {
+        val name = settings.getString("database", "")
+        mutableStateOf(AstapDatabase.values().firstOrNull { it.name == name })
+    }
+    var database by remember { mutableStateOf<AstapDatabase?>(null) }
+    var checking by remember { mutableStateOf(!isDemo && available && savedDatabase != null) }
+    var checkMessage by remember { mutableStateOf("正在检查本地星库…") }
+    var libraryWarning by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        val db = savedDatabase
+        if (checking && db != null) {
+            try {
+                when (AstapInstaller(root).inspect(db) { checkMessage = it }) {
+                    LibraryState.READY, LibraryState.RECOVERED -> database = db
+                    LibraryState.ABSENT -> libraryWarning = "未找到上次使用的 $db，请在管理星库中检查"
+                    LibraryState.DAMAGED -> libraryWarning = "$db 文件不完整，请在管理星库中重新导入或下载"
+                }
+            } catch (e: java.io.IOException) {
+                libraryWarning = "$db 读取失败，请检查存储空间"
+            } finally {
+                checking = false
+            }
+        }
     }
     var blind by remember { mutableStateOf(settings.getBoolean("blind", false)) }
     var showLibrary by remember { mutableStateOf(false) }
@@ -411,14 +432,14 @@ private fun PolarAlignScreen(
     var catalog by remember(database, builtinOnly, catalogRevision) {
         mutableStateOf<CatalogPlateSolver.CatalogStatus?>(null)
     }
-    LaunchedEffect(database, builtinOnly, catalogRevision) {
-        if (!isDemo && database == null) {
+    LaunchedEffect(checking, database, builtinOnly, catalogRevision) {
+        if (!isDemo && !checking && database == null) {
             catalog = CatalogPlateSolver.prepare(context, useCustom = !builtinOnly, reload = catalogRevision > 0)
         }
     }
     val solverReady = isDemo || database != null || catalog?.ready == true
     val solverLabel = if (isDemo) null else database?.let { "ASTAP ${it.name}" } ?: catalog?.name
-    val solverStatus = database?.let { "已启用 ASTAP ${it.name}" } ?: catalog?.note ?: "正在加载星表…"
+    val solverStatus = if (checking) checkMessage else database?.let { "已启用 ASTAP ${it.name}" } ?: catalog?.note ?: "正在加载星表…"
     val blindStart = database != null && !isDemo && blind
     fun beginMeasurement() {
         if (busy || !solverReady || !equipmentFree()) return
@@ -550,7 +571,7 @@ private fun PolarAlignScreen(
             }
             if (busy) {
                 BeichenButton("STOP 停止", onClick = { controller.stop() }, variant = BeichenButtonVariant.Danger)
-            } else if (!isDemo && state.resumePlan == null) IconButton(onClick = {
+            } else if (!isDemo && state.resumePlan == null) IconButton(enabled = !checking, onClick = {
                 showLibrary = true
             }) {
                 Icon(
@@ -681,7 +702,8 @@ private fun PolarAlignScreen(
                                 fontSize = 12.sp, color = c.textSecondary)
                         }
                     }
-                    TextButton(onClick = { showLibrary = true }, modifier = Modifier.fillMaxWidth()) {
+                    libraryWarning?.let { Text(it, color = c.warn, fontSize = 12.sp) }
+                    TextButton(enabled = !checking, onClick = { showLibrary = true }, modifier = Modifier.fillMaxWidth()) {
                         Text(solverStatus, color = if (solverReady) c.ok else c.warn,
                             modifier = Modifier.weight(1f), fontSize = 13.sp)
                         Text("管理星库")
@@ -1018,13 +1040,22 @@ private fun PolarAlignScreen(
             else frame?.let { (it.height * it.pixelScaleFactor).toInt() } ?: 0,
             focal.toDoubleOrNull() ?: 0.0, pixel.toDoubleOrNull() ?: 0.0, if (liveView || directRaw) 1 else binText.toIntOrNull() ?: 0,
             solverStatus = solverStatus, solverReady = solverReady, hasCustom = catalogState.installed,
+            previous = savedDatabase,
+            onInvalid = {
+                libraryWarning = "$it 文件异常，请重新导入或下载"
+                database = null
+            },
             onUseCsv = { useBuiltin ->
+                libraryWarning = null
+                savedDatabase = null
                 database = null
                 builtinOnly = useBuiltin
                 settings.edit().remove("database").putBoolean("builtin_only", useBuiltin).apply()
                 showLibrary = false
             },
             onSelect = {
+                libraryWarning = null
+                savedDatabase = it
                 database = it
                 settings.edit().putString("database", it?.name).apply()
             },

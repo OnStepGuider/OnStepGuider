@@ -27,6 +27,9 @@
 | 固定亮点影响锁星 | 检查暗场状态里的缺陷图匹配和冷热像素数。对比抓帧里的原始亮度和检星输入。缺陷图启用时，坏点位置的检星峰值也会替换，健康像素仍使用原峰。重新拍暗场时绕过此校正 |
 | 相机断流 | 查 `usb`、`uvc_link`、`astro_link`、`astro_settings`、`astro_frame`、`camera2`、`ptp_link`。对比到帧统计、最新发布帧年龄、暂停送帧和采集恢复状态。有效位深未知时不把推测值当作实测值 |
 | 赤道仪连接或校准失败 | 看 `mount_link`、`mount_status`、`mount_io`、`calibration` 和 `cal_step`，区分未连接、写失败、回复超时与星点位移不足。状态复用已有查询，未轮询时可能没有状态行 |
+| 星图 GOTO 转完没有居中 | 在点 GOTO 前开始记录，等最终提示出现后导出。按 `goto_center` 的 `attempt` 分轮查看。`OPTICS_MISSING` 表示未填主镜参数，未发出转动指令。`SETUP` 记录实际曝光、容差、焦距和像元。`SETTLED` 表示通过停稳复核，`CAPTURE` 表示开始取帧，`FRAME` 表示拿到图像并记录所用星库。无需额外抓导星帧，事件不含目标名称、绝对坐标或照片 |
+| 居中解算结果不可靠 | 对照 `SOLVED` 和 `CHECK`。亮星表的 `detected` 为候选星数（最多 16），取前 10 颗匹配，`matched` 为匹配星数。ASTAP 的 `references` 只代表图像参考星数。`blind=true` 表示全天盲解。`CONFLICT` 表示附近解和盲解冲突，`difference_arcsec` 为两解的角距。`UNVERIFIED` 表示未能复核，`WEAK` 表示盲解证据不足。三者都会阻止进一步修正 |
+| 居中偏差异常 | `POSITION_UNCONFIRMED` 表示解算后未能确认架台仍在拍摄位置，本轮不会发送修正指令。`MEASURED` 的 `error_arcsec` 是距目标的角秒数，`command_offset_arcsec` 是距本轮指令的角秒数，`rejected=true` 表示异常偏差保护阻止了修正。检查最后的 `CENTERED`、`OFF_TARGET` 或失败阶段。星图的望远镜图标显示架台报告的指向，实拍偏差以目标卡片为准 |
 | 三点极轴卡在采点 | 按 `polar_point` 的 `point` 和 `stage` 查看停稳、拍摄、解算、原图复核及三点几何判定。`target_deg` 是目标间距，`mount_delta_deg` 是相邻采点的架台行程，`solved_ra_delta_deg` 是照片解算赤经差，后两项沿所选方向为正。`sky_sep_deg` 是两个视场中心的球面角距。未连接架台时不记录架台行程。近天极时三者可差别很大，不能把照片赤经差直接当作极轴误差 |
 
 - `summary.txt` 记录首尾配置、最后一次状态、保留条数、滚动丢弃数和图像序号。

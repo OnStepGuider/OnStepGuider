@@ -40,6 +40,10 @@ internal class GotoMotion(private val read: suspend (String) -> String?) {
         return sample.moving
     }
 
+    /** 解算期间可能经过几十秒，不能把重新停稳后的另一处指向作为旧帧的基准。 */
+    suspend fun stillAtCapturePosition(): Boolean =
+        anchor != null && last == Sample.IDLE && poll() == false
+
     private suspend fun sample(): Sample {
         when (MountCmd.parseGotoMoving(read(MountCmd.IS_MOVING))) {
             true -> return Sample.SLEWING

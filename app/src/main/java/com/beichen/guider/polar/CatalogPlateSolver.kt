@@ -30,9 +30,14 @@ class CatalogPlateSolver : PlateSolver {
         private set
     internal var canRetryBlind = false
         private set
+    internal var detectedCount: Int? = null
+        private set
+    internal var usedBlind = false
+        private set
 
     data class CatalogStatus(val name: String, val count: Int, val note: String) {
         val ready get() = count >= 10
+        internal val custom get() = name == CUSTOM
     }
 
     companion object {
@@ -142,6 +147,8 @@ class CatalogPlateSolver : PlateSolver {
         blind: Boolean,
     ): SolveResult? {
         canRetryBlind = false
+        detectedCount = null
+        usedBlind = false
         val t0 = System.currentTimeMillis()
         val (cat, status) = cached
         val catalogName = status.name
@@ -160,6 +167,7 @@ class CatalogPlateSolver : PlateSolver {
             lastNote = "星点提取出错：${e.message}"
             return null
         }
+        detectedCount = stars.size
         if (stars.size < 4) {
             lastNote = "仅检出 ${stars.size} 颗星（需≥4）：检查对焦/曝光/星野"
             return null
@@ -179,8 +187,8 @@ class CatalogPlateSolver : PlateSolver {
 
         // 起点未知时（盲解或赤道仪回报 +90° 占位/无效），先全天找出大致中心，再做局部精解。
         // 对齐 NINA TPPA：起点不应该依赖赤道仪 :GR/:GD，画面里解出的才是真实指向。
-        val needBlind = blind || !approxRaDeg.isFinite() || !approxDecDeg.isFinite() || abs(approxDecDeg) > 89.0
-        if (!needBlind) {
+        usedBlind = blind || !approxRaDeg.isFinite() || !approxDecDeg.isFinite() || abs(approxDecDeg) > 89.0
+        if (!usedBlind) {
             val approx = PlateSolveMath.RaDec(approxRaDeg, approxDecDeg)
             val local = solveLocal(cat, catalogName, imgPts, approx, plateScale, width, height, fovDiag, searchR)
             if (local == null || local.second < 4) {

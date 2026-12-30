@@ -2,6 +2,7 @@ package com.beichen.guider.polar.astap
 
 import androidx.test.platform.app.InstrumentationRegistry
 import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.polar.GotoPlateSolver
 import com.beichen.guider.polar.PlateSolveMath
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -33,6 +34,9 @@ class AstapDeviceTest {
             assertTrue(File(db.directory(root), db.sha256).delete())
             assertEquals(LibraryState.RECOVERED, installer.inspect(db))
             assertEquals(LibraryState.READY, installer.inspect(db))
+            assertTrue(db.installed(root))
+            assertTrue(File(db.directory(root), db.sha256).delete())
+            assertEquals(db, GotoPlateSolver.selectedDatabase(db.name, root, binary.canExecute()))
             assertTrue(db.installed(root))
             val engine = AstapSolver(binary, root, context.cacheDir, db, true)
             val w = 1536

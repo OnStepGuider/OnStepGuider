@@ -88,6 +88,7 @@ class GotoCenter(
      * @param capture 用当前指令坐标作为附近解析起点，拍一帧并返回解析出的实际中心（与目标同坐标系）
      * @param toCommandEpoch 把修正后的星表坐标转换到指令历元，输入输出均为度。
      *   仅知道目标与首次指令的对应关系时，默认沿用二者之间的最短旋转。
+     * @param onMeasurement 仅报告轮次、目标角距及指令角距（角秒）和误配保护判定，不含绝对指向。
      * @param onEvent 过程日志（每一步 GOTO/到位/解析偏差），调用方可写入 App 日志
      */
     suspend fun run(
@@ -99,6 +100,7 @@ class GotoCenter(
         moving: suspend () -> Boolean?,
         capture: suspend (approxRaDeg: Double, approxDecDeg: Double) -> Solved,
         toCommandEpoch: ((raDeg: Double, decDeg: Double) -> Pair<Double, Double>)? = null,
+        onMeasurement: (Int, Double, Double, Boolean) -> Unit = { _, _, _, _ -> },
         onEvent: (String) -> Unit = {},
     ): Result {
         if (!valid(targetRaDeg, targetDecDeg) || !valid(initialRaDeg, initialDecDeg)) {
@@ -149,7 +151,9 @@ class GotoCenter(
             // 解析结果与本次指令指向相差太远：星表误配或赤道仪没指向该天区，
             // 此时按偏差反推的修正量可能是几十度，绝不能据此继续转动赤道仪。
             val offFromCmdArcsec = commandInCatalog.separationArcsec(measured)
-            if (offFromCmdArcsec > maxSolveOffsetArcsec) {
+            val rejected = offFromCmdArcsec > maxSolveOffsetArcsec
+            onMeasurement(iteration, errArcsec, offFromCmdArcsec, rejected)
+            if (rejected) {
                 onEvent("居中第 $iteration 次解析结果与指令指向相差 %.1f°，超过上限 %.0f°，判定异常，不发送修正 GOTO".format(
                     offFromCmdArcsec / 3600.0, maxSolveOffsetArcsec / 3600.0))
                 return Result.SolveFailed(

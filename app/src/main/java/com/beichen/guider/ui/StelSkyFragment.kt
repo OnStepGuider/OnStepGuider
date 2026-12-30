@@ -99,13 +99,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.CenterStage
 import com.beichen.guider.onstep.Epoch
 import com.beichen.guider.onstep.GotoCenter
 import com.beichen.guider.onstep.GotoMotion
 import com.beichen.guider.onstep.MountCmd
 import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.onstep.OnStepCmd
-import com.beichen.guider.polar.CatalogPlateSolver
+import com.beichen.guider.polar.GotoFieldCheck
+import com.beichen.guider.polar.GotoPlateSolver
 import com.beichen.guider.polar.PolarCaptureFailure
 import com.beichen.guider.sky.HipsTileCache
 import com.beichen.guider.sky.SkyMath
@@ -117,7 +119,6 @@ import com.beichen.guider.ui.components.KeypadInput
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
-import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -227,6 +228,11 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private var gotoBusy = false
     // 单反主相机拍照解析闭环居中执行中（GOTO 到位后拍图→解析→修正，可能持续数秒）
     private var centering by mutableStateOf(false)
+    private data class CenterCard(
+        val target: SkyHit, val status: String, val detail: String,
+        val thumbnail: android.graphics.Bitmap? = null, val warning: Boolean = false,
+    )
+    private var centerCard by mutableStateOf<CenterCard?>(null)
     // GOTO 后是否自动用单反主相机解析并修正居中（设置面板可关闭，默认开）
     private var gotoCenter by mutableStateOf(true)
     // 赤道仪物理转动中（:D 查询）。gotoBusy 只在发命令那一瞬为 true，
@@ -716,6 +722,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 val ra = j.optDouble("raHours", Double.NaN)
                 val dec = j.optDouble("decDegrees", Double.NaN)
                 requireActivity().runOnUiThread {
+                    if (!centering) centerCard = null
                     selected = SkyHit(name, ra, dec)
                 }
             } catch (_: Exception) { }
@@ -727,6 +734,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                 if (source == "tap" && !settingsOpen && !searchOpen && !siteSetupOpen && pendingDangerousGoto == null) {
                     skyQuiet = selected != null || !skyQuiet
                 }
+                if (!centering) centerCard = null
                 selected = null
             }
         }
@@ -945,6 +953,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     private fun clearSkySelection() {
+        if (!centering) centerCard = null
         selected = null
         evalSky("BeichenSky.clearSelection();")
     }
@@ -986,9 +995,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     }
 
     private var gotoJob: Job? = null
+    private var centerMount: OnStepClient.CommandSession? = null
     internal val observationActive get() = gotoBusy || centering || slewing || gotoJob?.isActive == true
-    /** 自动解析居中的单次拍照曝光（毫秒） */
-    private val centerExposureMs = 2000
     /** 目标居中容差（角秒）与最多 GOTO 次数（含首次） */
     private val centerToleranceArcsec = 40.0
     private val centerMaxIterations = 4
@@ -1024,14 +1032,6 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    /** 勾选了「GOTO 后解析居中」但当前无法自动居中时返回原因；null 表示单反可用。 */
-    private fun centerSkipReason(): String? {
-        val s = Core.polarDslr.value
-        if (s == null || !s.connected) return "单反未连接"
-        if (s.occupied) return "单反正忙"
-        return null
-    }
-
     /**
      * 真正下发 GOTO。
      * - 未勾选「GOTO 后解析居中」、或单反不可用时：保持原来的单次 GOTO；
@@ -1042,34 +1042,59 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private fun executeGoto(hit: SkyHit) {
         if (gotoJob?.isActive == true) return
         gotoJob = lifecycleScope.launch {
-            val wantCenter = gotoCenter && !isDangerousSun(hit.name)
-            val skipReason = if (wantCenter) centerSkipReason() else null
-            if (!wantCenter || skipReason != null) {
+            centerCard = null
+            val camera = Core.polarDslr.value
+            val skip = when {
+                !gotoCenter -> CenterStage.DISABLED
+                isDangerousSun(hit.name) -> CenterStage.SUN
+                camera == null || !camera.connected -> CenterStage.NO_CAMERA
+                camera.occupied -> CenterStage.BUSY
+                else -> null
+            }
+            if (skip != null) {
+                ConnectionDiagnostics.centerStage(0, skip)
                 val ok = executeGotoPlain(hit)
-                if (wantCenter && ok && skipReason != null) {
+                val skipReason = when (skip) {
+                    CenterStage.NO_CAMERA -> "单反未连接"
+                    CenterStage.BUSY -> "单反正忙"
+                    else -> null
+                }
+                if (ok && skipReason != null) {
                     showToast("GOTO ${hit.name}：成功（$skipReason，未自动解析居中）", 3200)
                 }
                 return@launch
             }
             val ctx = context?.applicationContext
             if (ctx == null) { executeGotoPlain(hit); return@launch }
+            val session = camera ?: return@launch
+            val optics = GotoOptics.read(ctx, session.directRaw)
+            if (optics == null) {
+                ConnectionDiagnostics.centerStage(0, CenterStage.OPTICS_MISSING)
+                settingsOpen = true
+                showToast("未转动。请填写主镜焦距和原始像元，或关闭解析居中后再 GOTO", 4800)
+                return@launch
+            }
             centering = true
+            centerCard = CenterCard(hit, "准备解析居中", "正在加载星库…")
+            var attempt = 0
             try {
-                // 复用三点极轴页保存的主镜焦距 / 像元 / 合并倍率；没填过才退回导星参数或默认值
-                val settings = ctx.getSharedPreferences("polar_solver", Context.MODE_PRIVATE)
-                val fallback = Prefs(ctx)
-                val focalMm = settings.getString("dslr_focal", "")?.toDoubleOrNull()?.takeIf { it in 1.0..30000.0 }
-                    ?: fallback.focalMm.takeIf { it > 0 } ?: 400.0
-                val pixelUm = settings.getString("dslr_pixel", "")?.toDoubleOrNull()?.takeIf { it in 0.1..100.0 }
-                    ?: fallback.pixelUm.takeIf { it > 0 } ?: 3.75
-                val bin = settings.getString("dslr_bin", "")?.toIntOrNull()?.takeIf { it in listOf(1, 2, 4) } ?: 1
-                val builtinOnly = settings.getBoolean("builtin_only", false)
-                Log.i(TAG, "解析居中参数：focal=${focalMm}mm，pixel=${pixelUm}µm，bin=$bin，builtinOnly=$builtinOnly")
+                val mount = Core.client.CommandSession()
+                centerMount = mount
+                ConnectionDiagnostics.centerSetup(optics.exposureMs, centerToleranceArcsec, optics.focalMm, optics.pixelUm)
+                val solver = try {
+                    GotoPlateSolver.prepare(ctx)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    ConnectionDiagnostics.centerStage(0, CenterStage.CATALOG_FAILED)
+                    centerCard = CenterCard(hit, "未发送 GOTO", "星库加载失败", warning = true)
+                    showToast("星库加载失败，请在三点极轴中检查星库。未发送 GOTO", 4500)
+                    return@launch
+                }
                 val engine = GotoCenter(
                     toleranceArcsec = centerToleranceArcsec,
                     maxIterations = centerMaxIterations,
                 )
-                val mount = Core.client.CommandSession()
                 val motion = GotoMotion { command -> safeCmd(command, 1000, mount) }
                 // 星图搜索给的是 JNOW（当前历元）坐标，星表解析出的中心是 J2000：
                 // 目标先岁差回 J2000 再比较；首次 GOTO 仍发星图原坐标（JNOW），与普通 GOTO 一致。
@@ -1081,8 +1106,11 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                     initialRaDeg = hit.ra * 15.0,
                     initialDecDeg = hit.dec,
                     goto = { ra, dec ->
+                        attempt++
+                        centerCard = if (attempt == 1) CenterCard(hit, "第 1 次 · GOTO", solver.label)
+                            else centerCard?.copy(status = "第 ${attempt - 1} 帧 · 正在修正")
                         motion.reset()
-                        sendGotoForCenter(hit, ra, dec, mount)
+                        sendGotoForCenter(hit, ra, dec, mount, session, attempt)
                     },
                     moving = {
                         if (!mount.ready()) null
@@ -1090,30 +1118,58 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         else motion.poll().also { motion.last?.let(ConnectionDiagnostics::gotoMotion) }
                     },
                     capture = { approxRa, approxDec ->
-                        if (!mount.ready()) return@run GotoCenter.Solved.Fail("赤道仪连接已变更，已取消拍照")
+                        ConnectionDiagnostics.centerStage(attempt, CenterStage.SETTLED)
+                        if (!mount.ready()) {
+                            ConnectionDiagnostics.centerStage(attempt, CenterStage.MOUNT_CHANGED)
+                            return@run GotoCenter.Solved.Fail("赤道仪连接已变更，已取消拍照")
+                        }
                         gotoCmdAtMs = 0L
                         slewing = false
                         // 指令坐标是 JNOW，星表附近解析起点要 J2000
                         val approx = Epoch.precess(approxRa / 15.0, approxDec, commandYear, Epoch.J2000)
-                        captureAndSolveForCenter(ctx, mount, approx.first * 15.0, approx.second,
-                            focalMm, pixelUm, bin, builtinOnly)
+                        captureAndSolveForCenter(ctx, mount, motion, session, optics, solver, attempt,
+                            approx.first * 15.0, approx.second)
                     },
                     toCommandEpoch = { ra, dec ->
                         val jnow = Epoch.precess(ra / 15.0, dec, Epoch.J2000, commandYear)
                         jnow.first * 15.0 to jnow.second
                     },
+                    onMeasurement = { step, error, offset, rejected ->
+                        ConnectionDiagnostics.centerMeasurement(step, error, offset, rejected)
+                        centerCard = centerCard?.let {
+                            it.copy(detail = if (rejected) "指向异常，停止修正"
+                                else "${it.detail} · 偏差 %.1f″".format(error), warning = rejected)
+                        }
+                    },
                     onEvent = { msg -> Log.i(TAG, msg) },
                 )
+                ConnectionDiagnostics.centerFinish(result)
                 val text = finishCenter(hit, result, mount, motion.last)
+                val finalStatus = when (result) {
+                    is GotoCenter.Result.Centered -> "已居中"
+                    is GotoCenter.Result.OffTarget -> "未达标"
+                    is GotoCenter.Result.GotoRejected -> "指令未执行"
+                    is GotoCenter.Result.SlewTimeout -> "转动超时"
+                    is GotoCenter.Result.StopUnconfirmed -> "停稳未确认"
+                    is GotoCenter.Result.SolveFailed -> "未修正"
+                }
+                centerCard = centerCard?.copy(status = "$finalStatus · ${solver.label}",
+                    warning = result !is GotoCenter.Result.Centered)
                 Log.i(TAG, "解析居中结果：$text")
                 showToast(text, 4500)
             } catch (e: CancellationException) {
+                ConnectionDiagnostics.centerStage(attempt, CenterStage.CANCELLED)
                 throw e
             } catch (e: Exception) {
+                ConnectionDiagnostics.centerStage(attempt, CenterStage.EXCEPTION)
+                centerCard = centerCard?.copy(status = "居中中断", detail = "请检查相机与星库", warning = true)
                 Log.w(TAG, "解析居中异常：${e.message}", e)
                 showToast("GOTO ${hit.name}：解析居中异常（${e.message ?: e.javaClass.simpleName}）", 4000)
             } finally {
-                centering = false
+                if (isActive) {
+                    centering = false
+                    centerMount = null
+                }
             }
         }
     }
@@ -1121,7 +1177,22 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     /** 解析居中闭环里下发一次坐标 GOTO（:Sr / :Sd / :MS），失败原因已格式化为中文。 */
     private suspend fun sendGotoForCenter(
         hit: SkyHit, raDeg: Double, decDeg: Double, mount: OnStepClient.CommandSession,
+        camera: PolarDslrSession, attempt: Int,
     ): GotoCenter.StartResult {
+        // 星库校验和目标坐标写入都可能耗时。写坐标前和启动转动前各复查一次。
+        fun cameraRejection(): GotoCenter.StartResult.Rejected? {
+            if (Core.polarDslr.value !== camera || !camera.connected) {
+                ConnectionDiagnostics.centerStage(attempt, CenterStage.CAMERA_CHANGED)
+                return GotoCenter.StartResult.Rejected("主相机连接已变更，未发送 GOTO")
+            }
+            if (camera.occupied) {
+                ConnectionDiagnostics.centerStage(attempt, CenterStage.BUSY)
+                return GotoCenter.StartResult.Rejected("主相机正忙，未发送 GOTO")
+            }
+            return null
+        }
+        cameraRejection()?.let { return it }
+        ConnectionDiagnostics.centerStage(attempt, CenterStage.GOTO)
         gotoBusy = true
         try {
             val raCmd = MountCmd.setTargetRa(GotoCenter.normRa(raDeg) / 15.0)
@@ -1129,6 +1200,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             if (safeCmd(raCmd, session = mount) != "1" || safeCmd(decCmd, session = mount) != "1") {
                 return GotoCenter.StartResult.Rejected("GOTO ${hit.name}：赤道仪未确认目标坐标，未发送转动指令")
             }
+            cameraRejection()?.let { return it }
             val r3 = safeCmd(MountCmd.GOTO, 2000, mount)
             Log.d(TAG, "居中 GOTO ${hit.name}: :MS -> $r3")
             if (r3 == null || r3.length != 1 || r3[0] !in '0'..'9') {
@@ -1147,50 +1219,60 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    /**
-     * 解析居中的一次取帧：由 [PolarDslrSession.sample] 自动退出取景，获取新 JPEG 或 D5100 RAW14，
-     * 先用指令坐标做附近解析，匹配不上再对同一帧做一次全天盲解。
-     */
+    /** 每轮只拍一张。附近匹配不足时，复用同一帧盲解，不接受未经复核的弱匹配。 */
     private suspend fun captureAndSolveForCenter(
-        ctx: Context, mount: OnStepClient.CommandSession, approxRaDeg: Double, approxDecDeg: Double,
-        focalMm: Double, pixelUm: Double, bin: Int, builtinOnly: Boolean,
+        ctx: Context, mount: OnStepClient.CommandSession, motion: GotoMotion, session: PolarDslrSession,
+        optics: GotoOptics, solver: GotoPlateSolver, attempt: Int, approxRaDeg: Double, approxDecDeg: Double,
     ): GotoCenter.Solved {
-        val session = Core.polarDslr.value
-        if (session == null || !session.connected) return GotoCenter.Solved.Fail("单反已断开")
-        val status = try {
-            CatalogPlateSolver.prepare(ctx, useCustom = !builtinOnly, reload = false)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            return GotoCenter.Solved.Fail("星表加载失败：${e.message ?: e.javaClass.simpleName}")
+        fun fail(stage: CenterStage, message: String): GotoCenter.Solved.Fail {
+            ConnectionDiagnostics.centerStage(attempt, stage)
+            centerCard = centerCard?.copy(detail = message, warning = true)
+            return GotoCenter.Solved.Fail(message)
         }
-        if (!status.ready) return GotoCenter.Solved.Fail("星表未就绪：${status.note}")
-        if (!mount.ready()) return GotoCenter.Solved.Fail("赤道仪连接已变更，已取消拍照")
+        fun cameraReady() = session === Core.polarDslr.value && session.connected
+        if (!cameraReady()) return fail(CenterStage.CAMERA_CHANGED, "主相机连接已变更")
+        if (!mount.ready()) return fail(CenterStage.MOUNT_CHANGED, "赤道仪连接已变更")
+        centerCard = centerCard?.copy(status = "第 $attempt 次 · ${solver.label}",
+            detail = "主相机曝光 ${optics.exposureMs / 1000.0} 秒…", thumbnail = null)
+        ConnectionDiagnostics.centerStage(attempt, CenterStage.CAPTURE)
         val frame = try {
             withContext(Dispatchers.IO) {
-                session.sample(ctx.contentResolver, centerExposureMs, null) { msg -> Log.i(TAG, "居中拍照：$msg") }
+                session.sample(ctx.contentResolver, optics.exposureMs, null) { msg -> Log.i(TAG, "居中拍照：$msg") }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: PolarCaptureFailure) {
-            return GotoCenter.Solved.Fail(e.message ?: "拍摄失败")
+            return fail(CenterStage.CAPTURE_FAILED, e.message ?: "拍摄失败")
         } catch (e: Exception) {
-            return GotoCenter.Solved.Fail("拍摄失败：${e.message ?: e.javaClass.simpleName}")
+            return fail(CenterStage.CAPTURE_FAILED, "拍摄失败：${e.message ?: e.javaClass.simpleName}")
         }
-        val solver = CatalogPlateSolver()
-        val solved = withContext(Dispatchers.Default) {
-            val pixelScaleUm = pixelUm * frame.pixelScaleFactor
-            val sensorBin = if (session.directRaw) 1 else bin
-            solver.solve(frame.data, frame.width, frame.height, focalMm, pixelScaleUm, sensorBin,
-                approxRaDeg, approxDecDeg, blind = false)
-                ?: if (solver.canRetryBlind) {
-                    solver.solve(frame.data, frame.width, frame.height, focalMm, pixelScaleUm, sensorBin,
-                        approxRaDeg, approxDecDeg, blind = true)
-                } else null
+        val preview = withContext(Dispatchers.Default) { gotoThumbnail(frame) }
+        centerCard = centerCard?.copy(thumbnail = preview)
+        val verdict = solver.solve(frame, session.directRaw, optics.focalMm, optics.pixelUm, optics.bin,
+            approxRaDeg, approxDecDeg, attempt, centerToleranceArcsec) { progress ->
+            centerCard = centerCard?.copy(detail = progress)
         }
+        if (!mount.ready()) return fail(CenterStage.MOUNT_CHANGED, "赤道仪已变更，已丢弃解算结果")
+        if (!cameraReady()) return fail(CenterStage.CAMERA_CHANGED, "主相机已变更，已丢弃解算结果")
+        val solved = verdict.solution
         if (solved == null) {
-            return GotoCenter.Solved.Fail("${solver.lastNote}（检查单反曝光/对焦，以及三点极轴页里的主镜焦距、像元尺寸）")
+            val reason = when (verdict.outcome) {
+                GotoFieldCheck.Outcome.CONFLICT -> "附近解和盲解相差 %.1f′，已停止修正".format(
+                    checkNotNull(verdict.differenceArcsec) / 60.0)
+                GotoFieldCheck.Outcome.UNVERIFIED -> "附近匹配不足，盲解复核失败"
+                GotoFieldCheck.Outcome.WEAK -> "盲解匹配不足，未采用该指向"
+                else -> verdict.note.ifBlank { "未解出星场" }
+            }
+            centerCard = centerCard?.copy(detail = reason, warning = true)
+            return GotoCenter.Solved.Fail("$reason。请核对主镜焦距、像元及曝光")
         }
+        if (!Core.client.demoMode && !motion.stillAtCapturePosition()) {
+            motion.last?.let(ConnectionDiagnostics::gotoMotion)
+            return fail(CenterStage.POSITION_UNCONFIRMED, "无法确认架台仍在拍摄位置，未使用本帧修正")
+        }
+        if (!cameraReady()) return fail(CenterStage.CAMERA_CHANGED, "主相机已变更，已丢弃解算结果")
+        val count = solved.matchedStars.size
+        centerCard = centerCard?.copy(detail = if (solver.usesAstap) "参考 $count 星" else "匹配 $count 星")
         Log.i(TAG, "居中解析：实际中心 RA=%.4f° Dec=%.4f°；%s".format(
             solved.center.raDeg, solved.center.decDeg, solved.note))
         return GotoCenter.Solved.Ok(solved.center.raDeg, solved.center.decDeg)
@@ -1271,6 +1353,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     } catch (e: Exception) { null }
 
     internal fun cancelPendingGoto() {
+        centerMount = null
+        centerCard = null
         gotoJob?.cancel()
         gotoJob = null
         toastText = ""
@@ -1288,7 +1372,10 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
      * 普通单次 GOTO（centering=false）不受影响，切页后仍可在赤道仪页查看/停止。
      */
     private fun abortCenteringOnLeave(reason: String) {
+        centerCard = null
         if (!centering) return
+        val mount = centerMount
+        centerMount = null
         gotoJob?.cancel()
         gotoJob = null
         centering = false
@@ -1298,7 +1385,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         showToast("已离开星图：自动解析居中已中止，并已请求停止 GOTO", 4000)
         // 生命周期已进入 STOP/DESTROY 时 lifecycleScope 可能很快取消，用独立作用域把 :Q 发出去
         CoroutineScope(Dispatchers.IO).launch {
-            runCatching { Core.client.fire(OnStepCmd.STOP_ALL) }
+            if (mount?.ready() == true) runCatching { Core.client.fire(OnStepCmd.STOP_ALL) }
         }
     }
 
@@ -1526,6 +1613,17 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                             reloadSiteFromPrefs()
                             siteSetupOpen = true
                         }.padding(vertical = 8.dp))
+                    ToggleRow("GOTO 后解析居中", gotoCenter) {
+                        gotoCenter = it
+                        context?.getSharedPreferences(PREFS, 0)?.edit()
+                            ?.putBoolean(KEY_GOTO_CENTER, it)?.apply()
+                        showToast(if (centering) "设置将在下次 GOTO 生效"
+                            else if (it) "GOTO 后会用单反主相机拍照解析并修正居中" else "已关闭自动解析居中（仅普通 GOTO）")
+                    }
+                    if (gotoCenter) {
+                        GotoOptics.Fields()
+                        Spacer(Modifier.height(8.dp))
+                    }
                     ToggleRow("星座连线", showConstellationLines) {
                         showConstellationLines = it; applySkyAppearance()
                     }
@@ -1553,12 +1651,6 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         followMount = it
                         evalSky("BeichenSky.setFollowMount($followMount);")
                     }
-                    ToggleRow("GOTO 后解析居中", gotoCenter) {
-                        gotoCenter = it
-                        context?.getSharedPreferences(PREFS, 0)?.edit()
-                            ?.putBoolean(KEY_GOTO_CENTER, it)?.apply()
-                        showToast(if (it) "GOTO 后会用单反主相机拍照解析并修正居中" else "已关闭自动解析居中（仅普通 GOTO）")
-                    }
                     Spacer(Modifier.height(6.dp))
                     Text("望远镜名称（显示在图标下方）", color = c.textSecondary, fontSize = 11.sp)
                     OutlinedTextField(
@@ -1576,7 +1668,8 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             }
 
             // 选中目标卡
-            if (!touring && !searchOpen && !settingsOpen) selected?.let { hit ->
+            val card = centerCard?.takeIf { centering || it.target == selected }
+            if (!touring && !searchOpen && !settingsOpen && !siteSetupOpen) (card?.target ?: selected)?.let { hit ->
                 Column(
                     Modifier
                         .align(Alignment.BottomStart)
@@ -1593,25 +1686,28 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                             lineHeight = if (tightCard) 16.sp else 19.sp, fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f, fill = false), maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.width(8.dp))
-                        IconButton(onClick = { clearSkySelection() }, modifier = Modifier.size(28.dp)) {
+                        if (!centering) IconButton(onClick = { clearSkySelection() }, modifier = Modifier.size(28.dp)) {
                             Icon(Icons.Rounded.Close, "关闭", tint = c.textMuted, modifier = Modifier.size(16.dp))
                         }
                     }
-                    Text("${SkyMath.raToHms(hit.ra * 15.0)}  ${SkyMath.decPretty(hit.dec)}",
-                        color = c.textSecondary, fontSize = if (tightCard) 11.sp else 12.sp, lineHeight = 15.sp)
-                    // 【单位修复】hit.ra 是小时，SkyMath.altAz() 按全局约定收「度」，必须 ×15；
-                    // 之前直接传小时，卡片高度角/方位角全是错的（金星曾显示 -24°）。
-                    val altAz = SkyMath.altAz(hit.ra * 15.0, hit.dec,
-                        SkyMath.localSiderealHours(
-                            if (timeAuto) System.currentTimeMillis() else timeMillis, lonDeg), latDeg)
-                    Text("高度 ${"%.0f".format(altAz.first)}°  方位 ${"%.0f".format(altAz.second)}°",
-                        color = c.textSecondary, fontSize = if (tightCard) 11.sp else 12.sp, lineHeight = 15.sp)
+                    if (card != null) {
+                        GotoCenterPreview(card.thumbnail, card.status, card.detail, card.warning, tightCard)
+                    } else {
+                        Text("${SkyMath.raToHms(hit.ra * 15.0)}  ${SkyMath.decPretty(hit.dec)}",
+                            color = c.textSecondary, fontSize = if (tightCard) 11.sp else 12.sp, lineHeight = 15.sp)
+                        // hit.ra 是小时，SkyMath.altAz() 接收度。
+                        val altAz = SkyMath.altAz(hit.ra * 15.0, hit.dec,
+                            SkyMath.localSiderealHours(
+                                if (timeAuto) System.currentTimeMillis() else timeMillis, lonDeg), latDeg)
+                        Text("高度 ${"%.0f".format(altAz.first)}°  方位 ${"%.0f".format(altAz.second)}°",
+                            color = c.textSecondary, fontSize = if (tightCard) 11.sp else 12.sp, lineHeight = 15.sp)
+                    }
                     Spacer(Modifier.height(if (tightCard) 4.dp else 8.dp))
                     // GOTO 进行中（:D 检测到赤道仪物理转动）：显示"GOTO 中…"并闪烁，禁止重复下发。
                     val gotoRunning = gotoBusy || slewing || centering
                     val gotoLabel = when {
                         !gotoRunning -> "GOTO 去这里"
-                        centering && !slewing && !gotoBusy -> "解析居中中…"
+                        centering && !slewing && !gotoBusy -> "正在居中…"
                         else -> "GOTO 中…"
                     }
                     val blink = rememberInfiniteTransition(label = "gotoBlink").animateFloat(

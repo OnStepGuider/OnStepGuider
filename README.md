@@ -59,7 +59,7 @@ Android 7.0 及以上 · 64 位 ARM 系统（`arm64-v8a`）· 连接 USB 设备�
 
 1. **[连接设备](https://github.com/OnStepGuider/OnStepGuider/wiki/Quick-Start-and-Hardware)**　核对赤道仪的时间和位置。分别确认导星相机能连续出图、主相机能保存照片，再让两台相机同时工作。
 2. **[对准极轴](https://github.com/OnStepGuider/OnStepGuider/wiki/Three-Point-Polar-Alignment)**　对好焦，打开「工具中心 → 三点极轴」。用导星相机、单反或微单拍三处星场，按提示调整高度和方位。看不到北极星也能用。
-3. **[找到目标](https://github.com/OnStepGuider/OnStepGuider/wiki/Sky-Chart-and-Simulation)**　先检查镜筒和线缆的转动空间。赤道仪连接后，**点星图搜索结果会请求转向（GOTO）**。搭配单反或微单还可拍照解算、自动居中。
+3. **[找到目标](https://github.com/OnStepGuider/OnStepGuider/wiki/Sky-Chart-and-Simulation)**　先检查镜筒和线缆的转动空间。赤道仪连接后，**点星图搜索结果会请求转向（GOTO）**。使用单反或微单自动居中时，先在「星图 → 显示设置」核对主镜焦距、原始像元和曝光。居中沿用三点极轴的星库，实拍偏差显示在目标卡片上。
 4. **[开始导星](https://github.com/OnStepGuider/OnStepGuider/wiki/Autoguiding-and-Cameras)**　等架台停稳，确认恒星时跟踪已开启。点「自动选星 → 开始导星」，等校准通过、主星锁定、误差曲线稳定。
 5. **[主相机拍摄](https://github.com/OnStepGuider/OnStepGuider/wiki/Main-Camera-DSLR)**　试拍一张，放大检查星点和构图，再设置曝光和张数。天文相机和单反连拍可开启[导星抖动](https://github.com/OnStepGuider/OnStepGuider/wiki/Main-Camera-DSLR#连拍时开启导星抖动)，每次抖动后等导星稳定再拍。
 

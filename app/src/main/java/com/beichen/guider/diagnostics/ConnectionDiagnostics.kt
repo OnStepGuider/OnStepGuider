@@ -11,9 +11,12 @@ import com.beichen.guider.link.BtSppLink
 import com.beichen.guider.link.OnStepLink
 import com.beichen.guider.link.TcpLink
 import com.beichen.guider.link.UsbSerialLink
+import com.beichen.guider.onstep.GotoCenter
 import com.beichen.guider.onstep.GotoMotion
 import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.onstep.OnStepCmd
+import com.beichen.guider.polar.GotoFieldCheck
+import com.beichen.guider.polar.astap.AstapDatabase
 
 /**
  * The only text originating outside this file is classified before use. Never subscribe
@@ -109,6 +112,70 @@ internal object ConnectionDiagnostics {
 
     fun gotoMotion(sample: GotoMotion.Sample) = emit("goto_motion", "goto:$sample") {
         "state=$sample"
+    }
+
+    // 同一秒内可能连续完成取帧、附近解、盲解和偏差判定。逐步记录，不采样，不透传目标、坐标或错误原文。
+    enum class CenterStage {
+        DISABLED, SUN, NO_CAMERA, BUSY, GOTO, SETTLED, MOUNT_CHANGED, CATALOG_FAILED,
+        CAPTURE, CAPTURE_FAILED, OPTICS_MISSING, CAMERA_CHANGED, POSITION_UNCONFIRMED, CANCELLED, EXCEPTION,
+    }
+
+    fun centerStage(attempt: Int, stage: CenterStage) = emit("goto_center") {
+        "attempt=$attempt\tstage=$stage"
+    }
+
+    fun centerSetup(
+        exposureMs: Int, toleranceArcsec: Double, focalMm: Double, pixelUm: Double,
+    ) = emit("goto_center") {
+        "attempt=0\tstage=SETUP\texposure_ms=$exposureMs\ttolerance_arcsec=$toleranceArcsec" +
+            "\tfocal_mm=$focalMm\tpixel_um=$pixelUm"
+    }
+
+    fun centerFrame(
+        attempt: Int, raw: Boolean, width: Int, height: Int, scaleFactor: Double, bin: Int,
+        customCatalog: Boolean, catalogStars: Int, database: AstapDatabase? = null,
+    ) = emit("goto_center") {
+        "attempt=$attempt\tstage=FRAME\traw=$raw\tw=$width\th=$height\tscale_factor=$scaleFactor\tbin=$bin" +
+            if (database != null) "\tsolver=ASTAP\tdatabase=$database"
+            else "\tsolver=CATALOG\tcustom_catalog=$customCatalog\tcatalog_stars=$catalogStars"
+    }
+
+    fun centerAstap(attempt: Int, blind: Boolean, success: Boolean, references: Int?) = emit("goto_center") {
+        val stage = if (success) "SOLVED" else "NO_SOLUTION"
+        "attempt=$attempt\tstage=$stage\tsolver=ASTAP\tblind=$blind\treferences=${references ?: -1}"
+    }
+
+    fun centerCheck(attempt: Int, outcome: GotoFieldCheck.Outcome, delta: Double?) = emit("goto_center") {
+        "attempt=$attempt\tstage=CHECK\toutcome=$outcome" +
+            if (delta == null) "" else "\tdifference_arcsec=$delta"
+    }
+
+    fun centerSolve(
+        attempt: Int, blind: Boolean, detected: Int?, matched: Int?, confidence: Double?,
+    ) = emit("goto_center") {
+        val stage = when {
+            matched != null -> "SOLVED"
+            detected == null -> "DETECTION_FAILED"
+            detected < 4 -> "TOO_FEW_STARS"
+            else -> "NO_MATCH"
+        }
+        "attempt=$attempt\tstage=$stage\tblind=$blind\tdetected=${detected ?: -1}" +
+            if (matched == null) "" else "\tmatched=$matched\tconfidence=$confidence"
+    }
+
+    fun centerMeasurement(attempt: Int, error: Double, offset: Double, rejected: Boolean) = emit("goto_center") {
+        "attempt=$attempt\tstage=MEASURED\terror_arcsec=$error\tcommand_offset_arcsec=$offset\trejected=$rejected"
+    }
+
+    fun centerFinish(result: GotoCenter.Result) = emit("goto_center") {
+        when (result) {
+            is GotoCenter.Result.Centered -> "attempt=${result.iterations}\tstage=CENTERED"
+            is GotoCenter.Result.OffTarget -> "attempt=${result.iterations}\tstage=OFF_TARGET"
+            is GotoCenter.Result.GotoRejected -> "attempt=${result.iteration}\tstage=GOTO_REJECTED"
+            is GotoCenter.Result.SlewTimeout -> "attempt=${result.iteration}\tstage=SLEW_TIMEOUT"
+            is GotoCenter.Result.StopUnconfirmed -> "attempt=${result.iteration}\tstage=STOP_UNCONFIRMED"
+            is GotoCenter.Result.SolveFailed -> "attempt=${result.iteration}\tstage=SOLVE_FAILED"
+        }
     }
 
     // Reuse only existing :GU observations. Never poll the mount on behalf of recording.

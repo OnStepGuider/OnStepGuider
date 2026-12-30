@@ -23,6 +23,25 @@ class GotoMotionTest {
         }
     }
 
+    @Test fun oldPhotoCannotDriveCorrectionsAfterRepointingOrLostStatus() = runBlocking {
+        val rig = Rig()
+        assertFalse(rig.probe.stillAtCapturePosition())
+        assertEquals(false, rig.probe.poll())
+        assertTrue(rig.probe.stillAtCapturePosition())
+        rig.ra = "03:39:17"
+        assertFalse(rig.probe.stillAtCapturePosition())
+        assertEquals(GotoMotion.Sample.DRIFT, rig.probe.last)
+        assertFalse(rig.probe.stillAtCapturePosition())
+        assertEquals(false, rig.probe.poll())
+        rig.d = null
+        assertFalse(rig.probe.stillAtCapturePosition())
+        rig.d = "#"
+        assertFalse(rig.probe.stillAtCapturePosition())
+        assertEquals(false, rig.probe.poll())
+        rig.gu = "pEW180"
+        assertFalse(rig.probe.stillAtCapturePosition())
+    }
+
     @Test fun stopRequiresDistanceAndACompleteIndependentStatus() = runBlocking {
         val rig = Rig()
         for (d in listOf("#", "0", "N", "n")) {

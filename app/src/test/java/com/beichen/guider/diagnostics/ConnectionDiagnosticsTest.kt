@@ -10,8 +10,11 @@ import com.beichen.guider.camera.astro.WordAlignment
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.IoResult
 import com.beichen.guider.link.OnStepLink
+import com.beichen.guider.onstep.GotoCenter
 import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.onstep.OnStepCmd
+import com.beichen.guider.polar.GotoFieldCheck
+import com.beichen.guider.polar.astap.AstapDatabase
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -49,6 +52,75 @@ class ConnectionDiagnosticsTest {
     }
 
     @After fun end() { ConnectionDiagnostics.sink = null }
+
+    private fun centerWith(vararg offsets: Double): GotoCenter.Result = runBlocking {
+        var clock = 0L
+        var commands = 0
+        val target = 131.2468
+        GotoCenter(toleranceArcsec = 40.0, settleMs = 0, startGraceMs = 0, pollMs = 10,
+            nowMs = { clock }, pause = { clock += it }).run(
+            targetRaDeg = target, targetDecDeg = 0.0,
+            goto = { _, _ -> commands++; GotoCenter.StartResult.Started },
+            moving = { false },
+            capture = { _, _ -> GotoCenter.Solved.Ok(target + offsets[commands - 1], 0.0) },
+            onMeasurement = ConnectionDiagnostics::centerMeasurement,
+        ).also {
+            ConnectionDiagnostics.centerFinish(it)
+            assertEquals(offsets.size, commands)
+        }
+    }
+
+    @Test fun centeredAndRetriedMeasurementsAreNotSampledOrLeaked() {
+        assertTrue(centerWith(0.01) is GotoCenter.Result.Centered)
+        assertTrue(centerWith(0.1, 0.0) is GotoCenter.Result.Centered)
+        assertEquals(5, rows.size)
+        assertTrue(rows[0].startsWith("goto_center\tattempt=1\tstage=MEASURED"))
+        assertEquals(36.0, rows[0].substringAfter("error_arcsec=").substringBefore('\t').toDouble(), 0.001)
+        assertTrue(rows[1].endsWith("stage=CENTERED"))
+        assertTrue(rows[3].contains("attempt=2\tstage=MEASURED"))
+        assertEquals(360.0, rows[3].substringAfter("command_offset_arcsec=").substringBefore('\t').toDouble(), 0.001)
+        assertTrue(rows[4].endsWith("attempt=2\tstage=CENTERED"))
+        assertFalse(rows.any { "131.2468" in it || "131.3468" in it || "ra_deg" in it })
+    }
+
+    @Test fun outlierIsLoggedBeforeAbortingWithoutAnotherSlew() {
+        assertTrue(centerWith(16.0) is GotoCenter.Result.SolveFailed)
+        assertTrue(rows.first().contains("rejected=true"))
+        assertTrue(rows.last().endsWith("stage=SOLVE_FAILED"))
+    }
+
+    @Test fun diagnosticFailureDoesNotBlockCentering() {
+        ConnectionDiagnostics.sink = { _, _ -> throw IOException("recorder unavailable") }
+        assertTrue(centerWith(0.1, 0.0) is GotoCenter.Result.Centered)
+    }
+
+    @Test fun centerTraceSeparatesCaptureDetectionAndMatchingWithoutRawErrors() {
+        ConnectionDiagnostics.centerSetup(2000, 40.0, 400.0, 4.8)
+        ConnectionDiagnostics.centerStage(1, ConnectionDiagnostics.CenterStage.CAPTURE)
+        ConnectionDiagnostics.centerFrame(1, true, 1232, 816, 4.0, 1, false, 1000)
+        ConnectionDiagnostics.centerSolve(1, false, 3, null, null)
+        ConnectionDiagnostics.centerSolve(1, false, 12, null, null)
+        ConnectionDiagnostics.centerSolve(1, true, 12, 8, 0.92)
+        ConnectionDiagnostics.centerFinish(GotoCenter.Result.SolveFailed(1, "private /storage/secret"))
+        ConnectionDiagnostics.centerFinish(GotoCenter.Result.GotoRejected(1, "private 13h42m"))
+        assertEquals(8, rows.size)
+        assertTrue(rows[0].contains("focal_mm=400.0\tpixel_um=4.8"))
+        assertTrue(rows[2].contains("stage=FRAME\traw=true\tw=1232\th=816"))
+        assertTrue(rows[3].contains("stage=TOO_FEW_STARS"))
+        assertTrue(rows[4].contains("stage=NO_MATCH\tblind=false"))
+        assertTrue(rows[5].contains("stage=SOLVED\tblind=true\tdetected=12\tmatched=8"))
+        assertFalse(rows.any { "private" in it || "secret" in it || "13h42m" in it })
+    }
+
+    @Test fun astapReferenceStarsAndVerificationConflictsHaveDistinctFields() {
+        ConnectionDiagnostics.centerFrame(2, true, 1232, 816, 4.0, 1, false, 0, AstapDatabase.D50)
+        ConnectionDiagnostics.centerAstap(2, true, true, 8)
+        ConnectionDiagnostics.centerCheck(2, GotoFieldCheck.Outcome.CONFLICT, 128.0)
+        assertTrue(rows[0].contains("solver=ASTAP\tdatabase=D50"))
+        assertTrue(rows[1].contains("blind=true\treferences=8"))
+        assertFalse(rows[1].contains("matched="))
+        assertTrue(rows[2].contains("stage=CHECK\toutcome=CONFLICT\tdifference_arcsec=128.0"))
+    }
 
     @Test fun recordsCategoriesWithoutPayloadAddressesOrErrors() = runBlocking {
         val client = OnStepClient()

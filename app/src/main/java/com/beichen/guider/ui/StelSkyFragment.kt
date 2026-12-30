@@ -207,16 +207,16 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     private var followPhone by mutableStateOf(false)
     // 手机跟随刷新率固定为省电档（最流畅）——开关已按用户要求移除。
     private var phoneAttitudeAvailable by mutableStateOf(true)
-    private var nightVision by mutableStateOf(false)
+    private val displayPrefs = SkyDisplayPreferences { requireContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
+    private var nightVision by displayPrefs.nightVision
     private var settingsOpen by mutableStateOf(false)
-    // 用户指定默认：赤道坐标系/子午圈/地景/深空影像开，星座连线/大气层/地平坐标关。
-    private var showConstellationLines by mutableStateOf(false)
-    private var showAtmosphere by mutableStateOf(false)
-    private var showEquatorialGrid by mutableStateOf(true)
-    private var showHorizontalGrid by mutableStateOf(false)
-    private var showMeridian by mutableStateOf(true)
-    private var showLandscape by mutableStateOf(true)
-    private var showDss by mutableStateOf(true)
+    private var showConstellationLines by displayPrefs.constellationLines
+    private var showAtmosphere by displayPrefs.atmosphere
+    private var showEquatorialGrid by displayPrefs.equatorialGrid
+    private var showHorizontalGrid by displayPrefs.horizontalGrid
+    private var showMeridian by displayPrefs.meridian
+    private var showLandscape by displayPrefs.landscape
+    private var showDss by displayPrefs.dss
     private var searchOpen by mutableStateOf(false)
     private var searchQuery by mutableStateOf("")
     private var searchResults by mutableStateOf<List<SkyHit>>(emptyList())

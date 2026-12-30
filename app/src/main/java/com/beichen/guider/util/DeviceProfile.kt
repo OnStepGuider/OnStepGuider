@@ -65,7 +65,7 @@ data class DeviceProfile(
             camWidth = o.optInt("camW", 0),
             camHeight = o.optInt("camH", 0),
             camName = o.optString("camName", ""),
-            calibRecord = o.optString("calib", ""),
+            calibRecord = normalizeCalibrationPrefix(o.optString("calib", "")),
             updatedAt = o.optLong("at", 0L),
         )
     }

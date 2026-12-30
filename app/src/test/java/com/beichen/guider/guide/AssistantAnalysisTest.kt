@@ -88,6 +88,11 @@ class AssistantAnalysisTest {
         assertNull(many.projectedArcMin)
     }
 
+    @Test fun localizedAssistantHistoryRetainsTheOriginalSetup() {
+        val r = report().copy(fingerprint = "219,0|3,75|1|0,500|640|480")
+        assertEquals(r.copy(fingerprint = "219.0|3.75|1|0.500|640|480"), parseAssistantReport(r.toJson()))
+    }
+
     @Test fun oldJsonIsReadOnlyAndNewReportRoundTrips() {
         val r = report().copy(backlashState = "valid", backlashMs = 800, trace = listOf(0.0, 2.0, 1.0))
         assertEquals(r, parseAssistantReport(r.toJson()))

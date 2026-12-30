@@ -9,6 +9,25 @@ import android.content.Context
 import androidx.core.content.edit
 import com.beichen.guider.camera.UvcConfig
 import com.beichen.guider.camera.UvcDenoise
+import java.util.Locale
+
+// 旧版用系统区域格式化前六项，后续矩阵字段则始终以逗号分隔、点号作小数点。
+// 只规范格式完全吻合的指纹，保留原始参数、校准矩阵和 UVC 设备标识。
+private val legacyFingerprint = Regex(
+    """^\p{Nd}+([.,\u066B])\p{Nd}\|\p{Nd}+\1\p{Nd}{2}\|\p{Nd}+\|\p{Nd}+\1\p{Nd}{3}\|\p{Nd}+\|\p{Nd}+(?=,|$)"""
+)
+
+internal fun normalizeCalibrationPrefix(raw: String): String {
+    if (raw.isEmpty() || (raw.first() in '0'..'9' && '.' in raw.substringBefore('|'))) return raw
+    val prefix = legacyFingerprint.find(raw)?.value ?: return raw
+    return buildString(raw.length) {
+        for (ch in prefix) append(when (ch) {
+            ',', '\u066B' -> '.'
+            else -> ch.digitToIntOrNull()?.digitToChar() ?: ch
+        })
+        append(raw, prefix.length, raw.length)
+    }
+}
 
 /**
  * 轻量参数存储。全部是非敏感参量，用 SharedPreferences 就够，不引 DataStore。
@@ -113,8 +132,8 @@ class Prefs(context: Context) {
      * 我们这边只存一份，配一个「指纹」，设备/光学一变就作废。
      */
     var calibrationRecord: String
-        get() = sp.getString("calib_record", "") ?: ""
-        set(v) = sp.edit().putString("calib_record", v).apply()
+        get() = normalizeCalibrationPrefix(sp.getString("calib_record", "").orEmpty())
+        set(v) = sp.edit().putString("calib_record", normalizeCalibrationPrefix(v)).apply()
 
     var polarMonitorEnabled: Boolean
         get() = sp.getBoolean("polar_drift_monitor", true)
@@ -142,8 +161,13 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putString("last_demo_assistant_report", v).apply()
 
     /** 校准指纹：焦距、像元、binning、导星速率、相机分辨率任何一项变了，旧校准就不再生效 */
-    fun calibrationFingerprint(): String =
-        "%.1f|%.2f|%d|%.3f|%d|%d".format(focalMm, pixelUm, binning, pulseRateX, camWidth, camHeight)
+    fun calibrationFingerprint(): String = calibrationFingerprint(focalMm, pixelUm, binning, camWidth, camHeight)
+
+    // 编辑设备时也按 SharedPreferences 中的 Float 精度比较，避免保存前后舍入不同。
+    internal fun calibrationFingerprint(focal: Double, pixel: Double, bin: Int, width: Int, height: Int): String =
+        "%.1f|%.2f|%d|%.3f|%d|%d".format(
+            Locale.ROOT, focal.toFloat().toDouble(), pixel.toFloat().toDouble(), bin, pulseRateX, width, height
+        )
 
     /** 「自动使用上一次校准数据」：关掉就每次都重新校准 */
     var autoLoadCalibration: Boolean

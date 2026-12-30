@@ -5805,7 +5805,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     }
                 }
                 // 只有「焦距/像元/binning/导星速率/分辨率」全对得上时，当前这份校准才算这台的
-                val fp = "%.1f|%.2f|%d|%.3f|%d|%d".format(focal, pixel, bin, prefs.pulseRateX, cam.first, cam.second)
+                val fp = prefs.calibrationFingerprint(focal, pixel, bin, cam.first, cam.second)
                 val keepCalib = prefs.calibrationRecord.isNotEmpty() &&
                     prefs.calibrationRecord.substringBefore(',') == fp
                 val prof = DeviceProfile(

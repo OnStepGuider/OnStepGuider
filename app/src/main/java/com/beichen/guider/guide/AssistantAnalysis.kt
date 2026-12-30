@@ -1,5 +1,6 @@
 package com.beichen.guider.guide
 
+import com.beichen.guider.util.normalizeCalibrationPrefix
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.*
@@ -180,7 +181,7 @@ fun parseAssistantReport(raw: String?): AssistantReport? {
             pulseMs = o.optInt("pulseMs"),
             northSteps = o.optInt("northSteps"),
             trace = o.optJSONArray("trace")?.let { a -> List(a.length()) { a.getDouble(it) } }.orEmpty(),
-            fingerprint = o.optString("fingerprint"),
+            fingerprint = normalizeCalibrationPrefix(o.optString("fingerprint")),
             calibrationWarning = o.optString("calibrationWarning"),
             setup = o.optJSONObject("setup")?.let { AssistantSetup.fromJson(it) },
             seeingPx = o.optDouble("seeingPx", 0.0),

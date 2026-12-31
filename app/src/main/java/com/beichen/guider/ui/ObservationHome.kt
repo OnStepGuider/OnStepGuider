@@ -5,7 +5,6 @@ import android.os.SystemClock
 import android.view.View
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -39,6 +38,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -163,27 +163,39 @@ internal fun HomeSlide(
     if (sliding) Box(Modifier.fillMaxSize().screenShield())
 }
 
-/** 同一条时间线，先显出壁纸，再叠入操作区。按系统动画倍率播放，不用定时器等开屏。 */
+/** 描线结束后先从 Logo 过渡到壁纸，短暂保留完整壁纸，再让主页控件上浮。 */
 internal object HomeReveal {
-    const val DURATION_MS = 700
-    private const val CONTROLS_START = 0.40f
+    private const val LOGO_FADE_MS = 680
+    private const val WALLPAPER_MS = 1_050
+    private const val CONTROLS_START_MS = WALLPAPER_MS + 100
+    private const val CONTROLS_MS = 900
+    const val DURATION_MS = CONTROLS_START_MS + CONTROLS_MS
 
-    fun wallpaperAlpha(progress: Float) = FastOutSlowInEasing.transform((progress / 0.8f).coerceIn(0f, 1f))
-    fun controlsAlpha(progress: Float) = FastOutSlowInEasing.transform(
-        ((progress - CONTROLS_START) / (1f - CONTROLS_START)).coerceIn(0f, 1f)
+    private val fade = CubicBezierEasing(0.35f, 0f, 0.30f, 1f)
+    private val rise = CubicBezierEasing(0.28f, 0f, 0.22f, 1f)
+
+    fun logoAlpha(progress: Float) = 1f - fade.transform((progress * DURATION_MS / LOGO_FADE_MS).coerceIn(0f, 1f))
+    fun wallpaperAlpha(progress: Float) = fade.transform((progress * DURATION_MS / WALLPAPER_MS).coerceIn(0f, 1f))
+    fun controlsAlpha(progress: Float) = rise.transform(
+        ((progress * DURATION_MS - CONTROLS_START_MS) / CONTROLS_MS).coerceIn(0f, 1f)
     )
 }
 
 @Composable
 internal fun rememberHomeReveal(
-    visible: Boolean, wallpaperReady: Boolean, onFinished: (Boolean) -> Unit,
+    logo: LaunchLogo, visible: Boolean, wallpaperReady: Boolean, onFinished: (Boolean) -> Unit,
 ): State<Float>? {
     val progress = remember { Animatable(0f) }
+    val view = LocalView.current
+    DisposableEffect(logo) { onDispose { logo.dismiss() } }
     LaunchedEffect(visible, wallpaperReady) {
         if (!visible) {
             onFinished(false)
         } else if (wallpaperReady) {
-            progress.animateTo(1f, tween(HomeReveal.DURATION_MS, easing = LinearEasing))
+            logo.awaitDrawing(view)
+            progress.animateTo(1f, tween(HomeReveal.DURATION_MS, easing = LinearEasing)) {
+                logo.fade(HomeReveal.logoAlpha(value))
+            }
             onFinished(true)
         }
     }
@@ -224,7 +236,9 @@ internal fun ObservationHome(
             }
         }
         val controls = if (reveal == null) Modifier else Modifier.graphicsLayer {
-            alpha = HomeReveal.controlsAlpha(reveal.value)
+            val opacity = HomeReveal.controlsAlpha(reveal.value)
+            alpha = opacity
+            translationY = (1f - opacity) * 14.dp.toPx()
         }.then(if (hidden) Modifier.clearAndSetSemantics {} else Modifier)
         BoxWithConstraints(controls.fillMaxSize().safeDrawingPadding()) {
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)

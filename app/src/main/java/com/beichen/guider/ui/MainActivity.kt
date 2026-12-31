@@ -174,6 +174,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var homeVisible by mutableStateOf(false)
     // 仅普通冷启动等待主页渐入。相机初始化和 USB 交接不等动画。
     private var afterHomeReveal by mutableStateOf<(() -> Unit)?>(null)
+    private val launchLogo = LaunchLogo()
     private var homeSliding by mutableStateOf(false)
     private var homeSlideByGesture by mutableStateOf(false)
     private val homeSwipe by lazy {
@@ -725,6 +726,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 系统已接管启动窗口，工作区恢复常规主题，避免透出开屏图案。
+        setTheme(R.style.Theme_OnStepGuider)
         super.onCreate(savedInstanceState)
         EquipmentUsage.init(this)
         BeichenThemeState.init(this)
@@ -1092,6 +1095,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             // null 是恢复现场或设备直达，0 是致谢彩蛋。两者都不叠加普通开屏。
             startWorkspace(revealHome = misses != null)
         }
+        if (afterHomeReveal != null) launchLogo.install(this)
         appendLog("等待连接赤道仪")
 
         // 插上尼康等 PTP 单反时，系统选择「地平线上」后直接进单反控制页
@@ -1658,6 +1662,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         super.onNewIntent(intent)
         if (intent.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED ||
             intent.hasExtra(EXTRA_TARGET_TAB) || intent.hasExtra(EXTRA_OPEN_TOOLS)) {
+            launchLogo.dismiss()
             afterHomeReveal = null
             tributeSplashDialog?.dismissImmediately()
             endTour()
@@ -1716,6 +1721,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             } ?: "USB 设备"
             when (action) {
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    launchLogo.dismiss()
                     afterHomeReveal = null
                     tributeSplashDialog?.dismissImmediately()
                     endTour()
@@ -4080,6 +4086,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         oneTapWatchJob = null
         tributeSplashDialog?.dismissImmediately()
         tributeSplashDialog = null
+        launchLogo.dismiss()
         super.onDestroy()
         runCatching { unregisterReceiver(usbPermReceiver) }
         runCatching { unregisterReceiver(usbPlugReceiver) }
@@ -5843,6 +5850,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 WallpaperLifecycle(overlayState, visible = drawHome || overlayState.toolsOpen)
                 val reveal = afterHomeReveal?.let { prompts ->
                     rememberHomeReveal(
+                        logo = launchLogo,
                         visible = homeVisible && !homeSliding && !homeCovered && !overlayState.blocksHomeGesture,
                         wallpaperReady = overlayState.wallpaper != null,
                     ) { completed ->

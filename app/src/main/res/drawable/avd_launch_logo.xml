@@ -1,0 +1,232 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 先画人物和望远镜（0–1160 ms），再显出地平线、月牙和星点（1210–1769 ms）。 -->
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:drawable="@drawable/ic_launch_logo">
+
+    <!-- 仰望星空的观测者 -->
+    <target android:name="profile">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0.1" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="0" android:duration="440" />
+        </aapt:attr>
+    </target>
+    <target android:name="hair">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="55" android:duration="465" />
+        </aapt:attr>
+    </target>
+    <target android:name="temple">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="335" android:duration="280" />
+        </aapt:attr>
+    </target>
+    <target android:name="raisedArm">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="220" android:duration="405" />
+        </aapt:attr>
+    </target>
+    <target android:name="forearm">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="445" android:duration="275" />
+        </aapt:attr>
+    </target>
+    <target android:name="shirt">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="370" android:duration="390" />
+        </aapt:attr>
+    </target>
+    <target android:name="collar">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="365" android:duration="415" />
+        </aapt:attr>
+    </target>
+    <target android:name="strap">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="525" android:duration="315" />
+        </aapt:attr>
+    </target>
+    <target android:name="backpack">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="675" android:duration="335" />
+        </aapt:attr>
+    </target>
+    <target android:name="sleeve">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="590" android:duration="430" />
+        </aapt:attr>
+    </target>
+    <target android:name="jacket">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="740" android:duration="280" />
+        </aapt:attr>
+    </target>
+    <target android:name="knees">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="770" android:duration="335" />
+        </aapt:attr>
+    </target>
+    <target android:name="seat">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="885" android:duration="270" />
+        </aapt:attr>
+    </target>
+    <target android:name="hand">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="873" android:duration="238" />
+        </aapt:attr>
+    </target>
+
+    <!-- 物镜、镜筒与目镜 -->
+    <target android:name="objective">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="175" android:duration="350" />
+        </aapt:attr>
+    </target>
+    <target android:name="tubeTop">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="340" android:duration="375" />
+        </aapt:attr>
+    </target>
+    <target android:name="tubeBottom">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="385" android:duration="382" />
+        </aapt:attr>
+    </target>
+    <target android:name="collars">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="520" android:duration="250" />
+        </aapt:attr>
+    </target>
+    <target android:name="focuser">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="603" android:duration="290" />
+        </aapt:attr>
+    </target>
+    <target android:name="eyepiece">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="754" android:duration="246" />
+        </aapt:attr>
+    </target>
+    <target android:name="focusKnob">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="795" android:duration="248" />
+        </aapt:attr>
+    </target>
+
+    <!-- 云台、支撑和三脚架 -->
+    <target android:name="head">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="540" android:duration="285" />
+        </aapt:attr>
+    </target>
+    <target android:name="counterweight">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="661" android:duration="236" />
+        </aapt:attr>
+    </target>
+    <target android:name="saddle">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="686" android:duration="218" />
+        </aapt:attr>
+    </target>
+    <target android:name="frontLeft">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="780" android:duration="307" />
+        </aapt:attr>
+    </target>
+    <target android:name="frontRight">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="778" android:duration="357" />
+        </aapt:attr>
+    </target>
+    <target android:name="frontRail">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="811" android:duration="337" />
+        </aapt:attr>
+    </target>
+    <target android:name="rear">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="802" android:duration="345" />
+        </aapt:attr>
+    </target>
+    <target android:name="rearRail">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="825" android:duration="335" />
+        </aapt:attr>
+    </target>
+    <target android:name="spreader">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="893" android:duration="240" />
+        </aapt:attr>
+    </target>
+
+    <!-- 地平线 -->
+    <target android:name="horizonLeft">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="1210" android:duration="305" />
+        </aapt:attr>
+    </target>
+    <target android:name="horizonRight">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="1210" android:duration="330" />
+        </aapt:attr>
+    </target>
+    <target android:name="horizonMiddle">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="1210" android:duration="210" />
+        </aapt:attr>
+    </target>
+
+    <!-- 月牙与星空 -->
+    <target android:name="moon">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="1240" android:duration="405" />
+        </aapt:attr>
+    </target>
+    <target android:name="starsWest">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="1370" android:duration="310" />
+        </aapt:attr>
+    </target>
+    <target android:name="starsEast">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="1440" android:duration="329" />
+        </aapt:attr>
+    </target>
+</animated-vector>

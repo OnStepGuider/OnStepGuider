@@ -26,6 +26,18 @@
         <item name="alertDialogTheme">@style/ThemeOverlay.Beichen.AlertDialog</item>
     </style>
 
+    <!-- 仅供系统创建启动窗口。Android 7–11 使用居中的图层，12 起由系统单独绘制图标。 -->
+    <style name="Theme.OnStepGuider.Launch" parent="Theme.OnStepGuider">
+        <item name="android:windowBackground">@drawable/bg_launch</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowLayoutInDisplayCutoutMode" tools:targetApi="28">shortEdges</item>
+        <item name="android:statusBarColor">@android:color/black</item>
+        <item name="android:navigationBarColor">@android:color/black</item>
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">@android:color/black</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@drawable/avd_launch_logo</item>
+        <item name="android:windowSplashScreenAnimationDuration" tools:targetApi="31">1769</item>
+    </style>
+
     <!--
       三点极轴页主题：API 27+ 在 values-v27 中覆盖为半透明全屏，
       让下层 MainActivity 保持可见（仅 onPause、不 onStop），导星页的 UVC 相机会话不被打断。

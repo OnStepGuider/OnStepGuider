@@ -100,6 +100,61 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.post(self.bug, "/v1/bugs"), 200)
         self.assertEqual(self.cli("bugs"), "")
 
+    def test_diagnostic_preview_stays_in_bug_report_and_retries_do_not_duplicate_it(self):
+        body = "试拍失败" * 375
+        events = "-4000ms activity visible=true\n-1000ms ptp_link state=CAPTURE_FAILED failures=2"
+        report = dict(self.bug, schema=2, description=body, diagnostics=events, category="CAPTURE", devices=[])
+        self.assertEqual(self.post(report, "/v1/bugs"), 200)
+        self.assertEqual(self.post(report, "/v1/bugs"), 200)
+        self.assertEqual(self.cli("bugs").count(report["id"]), 1)
+        # The CLI prefixes the JSON with a UTC date and time.
+        saved = self.cli("bugs", report["id"]).split(" ", 2)[2]
+        self.assertEqual(json.loads(saved), report)
+        self.assertNotIn("CAPTURE_FAILED", self.cli("bugs"))
+        self.assertEqual(self.post(dict(report, diagnostics="-0ms activity visible=false"), "/v1/bugs"), 409)
+        self.assertEqual(self.post(dict(report, log=body), "/v1/bugs"), 400)
+        self.assertEqual(self.post(report), 400)
+        self.assertEqual(len(self.cli("summary").splitlines()), 1)
+
+    def test_write_limits_survive_restart_allow_same_id_and_do_not_cross_routes(self):
+        later = dict(self.bug, id=str(uuid.uuid4()))
+        third = dict(self.bug, id=str(uuid.uuid4()))
+        with patch.dict(server.WRITE_LIMITS, bugs=(1, 2)), patch("server.time.time") as clock:
+            clock.return_value = 100000
+            self.assertEqual(self.post(self.bug, "/v1/bugs"), 200)
+            self.app = server.create_app(self.path)
+            self.assertEqual(self.post(self.bug, "/v1/bugs"), 200)
+            self.assertEqual(self.post(dict(self.bug, description="changed"), "/v1/bugs"), 409)
+            self.assertEqual(self.post(later, "/v1/bugs", REMOTE_ADDR="198.51.100.2"), 429)
+            self.assertEqual(self.post(self.usage), 200)
+            clock.return_value += 3600
+            self.assertEqual(self.post(later, "/v1/bugs"), 200)
+            clock.return_value += 3600
+            self.assertEqual(self.post(third, "/v1/bugs"), 429)
+            clock.return_value = 100000 + 86400
+            self.assertEqual(self.post(third, "/v1/bugs"), 200)
+
+    def test_budgeted_bytes_and_usage_dimensions_roll_back_on_rejection(self):
+        large = dict(self.bug, description="测" * 1500)
+        with patch.object(server, "BUG_SPACE", (4096, 8192)):
+            self.assertEqual(self.post(large, "/v1/bugs"), 429)
+            self.assertEqual(self.post(self.bug, "/v1/bugs"), 200)
+        with patch.object(server, "MAX_COUNTERS", 1):
+            self.assertEqual(self.post(self.usage), 429)
+            self.assertEqual(self.post(dict(self.usage, devices=[MOUNT])), 200)
+            self.assertEqual(self.post(dict(self.usage, id=str(uuid.uuid4()), devices=[MOUNT])), 200)
+        with closing(server.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM receipts").fetchone(), (3,))
+            self.assertEqual(db.execute("SELECT sum(requests) FROM write_budget").fetchone(), (3,))
+            self.assertEqual(db.execute("SELECT sum(total) FROM usage").fetchone(), (2,))
+
+    def test_simultaneous_unique_reports_cannot_overrun_shared_budget(self):
+        reports = [dict(self.bug, id=str(uuid.uuid4())) for _ in range(6)]
+        with patch.dict(server.WRITE_LIMITS, bugs=(2, 2)), ThreadPoolExecutor(max_workers=3) as pool:
+            result = list(pool.map(lambda data: self.post(data, "/v1/bugs"), reports))
+        self.assertEqual(sorted(result), [200, 200, 429, 429, 429, 429])
+        self.assertEqual(len(self.cli("bugs").splitlines()), 2)
+
     def test_expired_receipts_and_bug_content_purged_together(self):
         with patch("server.time.time", return_value=1):
             self.assertEqual(self.post(self.bug, "/v1/bugs"), 200)

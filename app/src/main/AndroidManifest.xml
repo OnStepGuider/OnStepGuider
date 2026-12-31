@@ -46,6 +46,7 @@
         android:required="false" />
 
     <application
+        android:name=".diagnostics.GuiderApplication"
         android:largeHeap="true"
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"

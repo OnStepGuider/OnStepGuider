@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.beichen.guider.ui.WallpaperStyle
 import com.beichen.guider.util.Prefs
 import java.util.Calendar
 import java.util.concurrent.CopyOnWriteArrayList
@@ -47,8 +48,9 @@ import kotlinx.coroutines.delay
 /**
  * 地平线上（OnStepGuider）主题切换模式：
  * - LOCKED(0)：锁定一种配色，不随时间变化
- * - DAY_NIGHT(1)：随日出日落两时段自动切换（默认），白天/夜晚主题色均可自由指定
+ * - DAY_NIGHT(1)：随日出日落两时段自动切换，白天/夜晚主题色均可自由指定
  * - THREE_PERIOD(2)：白天 / 日落 / 夜晚三时段自动切换，三种状态主题色均可任意选择
+ * - WALLPAPER(3)：跟随主页壁纸主色（默认）
  */
 enum class HorizonThemeScheduleMode(
     val prefCode: Int,
@@ -58,16 +60,18 @@ enum class HorizonThemeScheduleMode(
 ) {
     LOCKED(0, "锁定配色", "锁定", "固定单一主题色，不随时间变化"),
     DAY_NIGHT(1, "日出日落", "日出日落", "随日出日落自动切换白天 / 夜晚配色"),
-    THREE_PERIOD(2, "三时段", "三时段", "白天 / 日落 / 夜晚三时段自动切换配色");
+    THREE_PERIOD(2, "三时段", "三时段", "白天 / 日落 / 夜晚三时段自动切换配色"),
+    WALLPAPER(3, "跟随壁纸", "壁纸", "应用新壁纸时自动更新主题色");
 
     companion object {
         fun fromPrefCode(code: Int): HorizonThemeScheduleMode =
-            entries.firstOrNull { it.prefCode == code } ?: DAY_NIGHT
+            entries.firstOrNull { it.prefCode == code } ?: WALLPAPER
     }
 }
 
 /** 各模式下可独立配置颜色的时段槽位 */
 enum class ThemeSlot(val label: String) {
+    WALLPAPER("壁纸主色"),
     LOCKED_SINGLE("锁定配色"),
     TWO_DAY("白天"),
     TWO_NIGHT("夜晚"),
@@ -400,6 +404,7 @@ fun resolveActiveSlot(
     minuteOfDay: Int,
     solar: SolarWindow = SolarWindow(),
 ): ThemeSlot = when (mode) {
+    HorizonThemeScheduleMode.WALLPAPER -> ThemeSlot.WALLPAPER
     HorizonThemeScheduleMode.LOCKED -> ThemeSlot.LOCKED_SINGLE
     HorizonThemeScheduleMode.DAY_NIGHT -> resolveTwoPeriodSlot(minuteOfDay, solar)
     HorizonThemeScheduleMode.THREE_PERIOD -> resolveThreePeriodSlot(minuteOfDay, solar)
@@ -488,6 +493,8 @@ fun buildCustomPalette(accentArgb: Int): BeichenColors {
     )
 }
 
+private val defaultWallpaperPalette = paletteForAccentArgb(WallpaperAccent.DEFAULT)
+
 fun resolvePalette(
     nightRed: Boolean,
     mode: HorizonThemeScheduleMode,
@@ -499,9 +506,11 @@ fun resolvePalette(
     threeNightArgb: Int,
     minuteOfDay: Int,
     solar: SolarWindow = SolarWindow(),
+    wallpaperPalette: BeichenColors = defaultWallpaperPalette,
 ): BeichenColors {
     if (nightRed) return NightRedPalette
     val activeAccent = when (resolveActiveSlot(mode, minuteOfDay, solar)) {
+        ThemeSlot.WALLPAPER -> return wallpaperPalette
         ThemeSlot.LOCKED_SINGLE -> lockedArgb
         ThemeSlot.TWO_DAY -> twoDayArgb
         ThemeSlot.TWO_NIGHT -> twoNightArgb
@@ -516,15 +525,17 @@ val LocalBeichenColors = staticCompositionLocalOf { EmberPalette }
 
 /**
  * 进程级主题状态：
- * - 支持三种切换模式：锁定配色 / 日出日落两时段（默认）/ 白天·日落·夜晚三时段；
+ * - 默认跟随壁纸，另可锁定配色或按日出日落、三时段切换；
  * - 每个时段的主题色均可自由指定，并支持最高优先级的「夜间红光护眼模式」覆盖；
  * - 任意页面切换时，全部 Compose 页面与原生 MainActivity 视图即时同步并落盘。
  */
 object BeichenThemeState {
     var nightRed by mutableStateOf(false)
         private set
-    var scheduleMode by mutableStateOf(HorizonThemeScheduleMode.DAY_NIGHT)
+    var scheduleMode by mutableStateOf(HorizonThemeScheduleMode.WALLPAPER)
         private set
+    private var wallpaperPalette by mutableStateOf(defaultWallpaperPalette)
+    val wallpaperAccentArgb get() = wallpaperPalette.accent.toArgb()
     var lockedAccentArgb by mutableIntStateOf(DEFAULT_LOCKED_ARGB)
         private set
     var twoDayAccentArgb by mutableIntStateOf(DEFAULT_TWO_DAY_ARGB)
@@ -571,6 +582,7 @@ object BeichenThemeState {
             val p = Prefs(appCtx)
             nightRed = p.nightRedMode
             scheduleMode = HorizonThemeScheduleMode.fromPrefCode(p.themeScheduleMode)
+            wallpaperPalette = paletteForAccentArgb(WallpaperStyle.cachedAccent(appCtx))
             lockedAccentArgb = p.themeLockedColor
             twoDayAccentArgb = p.themeTwoDayColor
             twoNightAccentArgb = p.themeTwoNightColor
@@ -590,6 +602,7 @@ object BeichenThemeState {
     fun activeSlot(): ThemeSlot = resolveActiveSlot(scheduleMode, currentMinuteOfDay, solarWindow)
 
     fun colorForSlot(slot: ThemeSlot): Int = when (slot) {
+        ThemeSlot.WALLPAPER -> wallpaperAccentArgb
         ThemeSlot.LOCKED_SINGLE -> lockedAccentArgb
         ThemeSlot.TWO_DAY -> twoDayAccentArgb
         ThemeSlot.TWO_NIGHT -> twoNightAccentArgb
@@ -598,7 +611,7 @@ object BeichenThemeState {
         ThemeSlot.THREE_NIGHT -> threeNightAccentArgb
     }
 
-    fun currentPalette(): BeichenColors = resolvePalette(
+    fun currentPalette(nightRed: Boolean = this.nightRed): BeichenColors = resolvePalette(
         nightRed = nightRed,
         mode = scheduleMode,
         lockedArgb = lockedAccentArgb,
@@ -609,6 +622,7 @@ object BeichenThemeState {
         threeNightArgb = threeNightAccentArgb,
         minuteOfDay = currentMinuteOfDay,
         solar = solarWindow,
+        wallpaperPalette = wallpaperPalette,
     )
 
     fun statusDescription(): String {
@@ -616,6 +630,7 @@ object BeichenThemeState {
         val slot = activeSlot()
         val colorName = swatchNameForArgb(colorForSlot(slot))
         return when (scheduleMode) {
+            HorizonThemeScheduleMode.WALLPAPER -> "跟随壁纸 · $colorName"
             HorizonThemeScheduleMode.LOCKED -> "锁定配色 · $colorName"
             HorizonThemeScheduleMode.DAY_NIGHT -> "日出日落 · 当前「${slot.label}」($colorName)"
             HorizonThemeScheduleMode.THREE_PERIOD -> "三时段 · 当前「${slot.label}」($colorName)"
@@ -667,10 +682,18 @@ object BeichenThemeState {
         notifyListeners(currentPalette())
     }
 
+    /** 主线程更新，只持有色板。离开主页释放壁纸时，工作区仍沿用同一配色。 */
+    internal fun updateWallpaperAccent(argb: Int) {
+        if (wallpaperAccentArgb == argb) return
+        wallpaperPalette = paletteForAccentArgb(argb)
+        if (scheduleMode == HorizonThemeScheduleMode.WALLPAPER && !nightRed) notifyListeners(wallpaperPalette)
+    }
+
     fun setSlotColor(ctx: Context, slot: ThemeSlot, argb: Int) {
         val opaque = argb or (0xFF shl 24)
         val p = Prefs(ctx)
         when (slot) {
+            ThemeSlot.WALLPAPER -> return
             ThemeSlot.LOCKED_SINGLE -> {
                 lockedAccentArgb = opaque
                 p.themeLockedColor = opaque
@@ -716,6 +739,7 @@ object BeichenThemeState {
     fun resetModeDefaults(ctx: Context, mode: HorizonThemeScheduleMode) {
         val p = Prefs(ctx)
         when (mode) {
+            HorizonThemeScheduleMode.WALLPAPER -> return
             HorizonThemeScheduleMode.LOCKED -> {
                 lockedAccentArgb = DEFAULT_LOCKED_ARGB
                 p.themeLockedColor = DEFAULT_LOCKED_ARGB
@@ -807,18 +831,10 @@ fun BeichenTheme(
 ) {
     val ctx = LocalContext.current
     val mode = BeichenThemeState.scheduleMode
-    val lockedArgb = BeichenThemeState.lockedAccentArgb
-    val twoDayArgb = BeichenThemeState.twoDayAccentArgb
-    val twoNightArgb = BeichenThemeState.twoNightAccentArgb
-    val threeDayArgb = BeichenThemeState.threeDayAccentArgb
-    val threeSunsetArgb = BeichenThemeState.threeSunsetAccentArgb
-    val threeNightArgb = BeichenThemeState.threeNightAccentArgb
-    val minuteOfDay = BeichenThemeState.currentMinuteOfDay
-    val solar = BeichenThemeState.solarWindow
 
     // 日出日落 / 三时段自动模式下，每 60 秒静默核对时间边界并平滑过渡配色
     LaunchedEffect(mode) {
-        if (mode != HorizonThemeScheduleMode.LOCKED) {
+        if (mode == HorizonThemeScheduleMode.DAY_NIGHT || mode == HorizonThemeScheduleMode.THREE_PERIOD) {
             while (true) {
                 BeichenThemeState.refreshClock(ctx)
                 delay(60_000L)
@@ -826,18 +842,7 @@ fun BeichenTheme(
         }
     }
 
-    val target = resolvePalette(
-        nightRed = nightRed,
-        mode = mode,
-        lockedArgb = lockedArgb,
-        twoDayArgb = twoDayArgb,
-        twoNightArgb = twoNightArgb,
-        threeDayArgb = threeDayArgb,
-        threeSunsetArgb = threeSunsetArgb,
-        threeNightArgb = threeNightArgb,
-        minuteOfDay = minuteOfDay,
-        solar = solar,
-    )
+    val target = BeichenThemeState.currentPalette(nightRed)
     val animSpec = tween<Color>(durationMillis = 260)
 
     val bgDeep by animateColorAsState(target.bgDeep, animSpec, label = "bgDeep")

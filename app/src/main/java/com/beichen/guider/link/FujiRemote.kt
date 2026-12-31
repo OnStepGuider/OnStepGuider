@@ -1,5 +1,8 @@
 package com.beichen.guider.link
 
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraPhase
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.PtpBrand
 import com.beichen.guider.link.FujiCodec as Codec
 import com.beichen.guider.link.PtpCameraLink as Ptp
 import com.beichen.guider.link.PtpCameraLink.PropDesc
@@ -490,14 +493,23 @@ internal class FujiRemote(
 
     /** D208 只设置动作，随后一次 InitiateCapture 才执行。回包不明时不重发快门。 */
     private fun press(action: Int, cancelled: () -> Boolean): Response = synchronized(monitor) {
+        fun rejected(code: Int, reason: String): Response {
+            val phase = when (action) {
+                HALF -> CameraPhase.HALF_PRESS
+                FULL -> CameraPhase.FULL_PRESS
+                else -> CameraPhase.BULB
+            }
+            ConnectionDiagnostics.ptpFailure(PtpBrand.FUJI, phase, code)
+            return fail(code, reason)
+        }
         if (!opened || cancelled()) return result(Ptp.RC_TRANSACTION_CANCELLED)
         val set = write(RELEASE, action)
-        if (!set.ok) return fail(set.code, "机身未接受富士快门动作 0x${action.toString(16)}")
+        if (!set.ok) return rejected(set.code, "机身未接受富士快门动作 0x${action.toString(16)}")
         if (!opened || cancelled()) return result(Ptp.RC_TRANSACTION_CANCELLED)
         if (action != HALF) uncertain = true // 只在确定取得本次照片后解除，避免迟到的 JPEG 归到下一次
         pendingRelease = if (action == BULB_ON) BULB_OFF else HALF_UP
         val trigger = send(Ptp.OC_INITIATE_CAPTURE, 0, 0)
-        if (!trigger.ok) return fail(trigger.code, "富士快门响应异常，已停止重试，请检查机身")
+        if (!trigger.ok) return rejected(trigger.code, "富士快门响应异常，已停止重试，请检查机身")
         if (action == FULL) pendingRelease = 0 // 0x0304 已包含松开半按
         trigger
     }
@@ -583,7 +595,10 @@ internal class FujiRemote(
         }
         val started: Long
         try {
-            focus(cancelled)?.let { return it }
+            focus(cancelled)?.let {
+                ConnectionDiagnostics.ptpFailure(PtpBrand.FUJI, CameraPhase.FOCUS, it.code)
+                return it
+            }
             val shot = press(if (bulb) BULB_ON else FULL, cancelled)
             if (!shot.ok) return shot
             started = now()

@@ -14,6 +14,7 @@ import androidx.lifecycle.lifecycleScope
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.GuideDetectionSettings
 import com.beichen.guider.camera.GuideFrameRecorder
+import com.beichen.guider.diagnostics.BugReportLog
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import com.beichen.guider.diagnostics.DiagnosticJournal
 import com.beichen.guider.diagnostics.JournalSnapshot
@@ -145,8 +146,16 @@ internal class DeveloperTools(
         }
     }
 
+    // 复用主界面现有刷新节奏，不启动后台轮询，不读 USB 列表或请求抓帧。
+    fun sampleForReport() {
+        if (recording || visible) return
+        val report = BugReportLog.current ?: return
+        runCatching { sample().let { report.sample(it.config, it.health) } }
+    }
+
     private fun tick() {
         val snapshot = sample()
+        BugReportLog.current?.sample(snapshot.config, snapshot.health)
         if (visible) current = snapshot
         if (recording) {
             val now = SystemClock.elapsedRealtime()
@@ -196,12 +205,14 @@ internal class DeveloperTools(
     }
 
     fun usb(action: String, device: UsbDevice?, granted: Boolean? = null) {
+        if (action != "present") BugReportLog.current?.record("usb", "action=$action\tgranted=$granted")
         if (!recording) return
         journal?.record("app", "usb",
             "action=$action\tvid=${device?.vendorId}\tpid=${device?.productId}\tgranted=$granted")
     }
 
     fun camera2(open: Boolean) {
+        BugReportLog.current?.record("camera2", "open=$open")
         if (recording) journal?.record("app", "camera2", "open=$open")
     }
 

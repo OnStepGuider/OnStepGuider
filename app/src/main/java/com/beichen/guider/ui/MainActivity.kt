@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.interpolator.view.animation.FastOutSlowInInterpolator
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
+import com.beichen.guider.diagnostics.BugReportLog
 import com.beichen.guider.diagnostics.EquipmentUsage
 import com.beichen.guider.camera.Camera2Preview
 import com.beichen.guider.camera.CameraModes
@@ -166,6 +167,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 当前可见工作区页（单窗口四页横向切换：0 导星 / 1 赤道仪 / 2 单反 / 3 星图） */
     private var activeTab by mutableStateOf(BeichenTab.GUIDER)
+    // 主页下方会停放导星页，不因预选模块而创建相机页面或启动赤道仪轮询。
+    private var homeModule by mutableStateOf(BeichenTab.GUIDER)
+    private val navigationTab get() = if (homeVisible) homeModule else activeTab
     private var fromLauncher = false
     private var homeVisible by mutableStateOf(false)
     // 仅普通冷启动等待主页渐入。相机初始化和 USB 交接不等动画。
@@ -175,13 +179,19 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private val homeSwipe by lazy {
         HomeSwipe(
             workspace = b.root,
+            atHome = { homeVisible },
             canStart = ::canStartHomeSwipe,
-            eligible = ::canReturnBySwipe,
+            eligible = ::canNavigateBySwipe,
             start = {
+                if (homeVisible) showWorkspace(homeModule, animate = false)
                 homeSlideByGesture = true
                 homeSliding = true
             },
-            release = { complete -> homeVisible = complete },
+            switchModule = { dx, velocity ->
+                val rtl = b.root.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                homeModule = HomeSwipePolicy.neighbor(homeModule, dx, velocity, rtl)
+            },
+            release = { toHome -> homeVisible = toHome },
         )
     }
     internal var tourSession by mutableStateOf<TourSession?>(null)
@@ -1015,6 +1025,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             ?.takeIf { it >= 0 }
             ?: intent.getIntExtra(EXTRA_TARGET_TAB, -1)
         val initialTab = BeichenTab.byIndex(initialTabIdx) ?: BeichenTab.GUIDER
+        homeModule = BeichenTab.byIndex(savedInstanceState?.getInt("home.module", initialTab.index) ?: initialTab.index)
+            ?.takeUnless { it == BeichenTab.SKYCHART } ?: BeichenTab.GUIDER
         homeLocationPending = savedInstanceState?.getBoolean("home.locationPending") == true
         val offerTour = !designPreview && !intent.getBooleanExtra(EXTRA_OPEN_TOOLS, false) &&
             !intent.hasExtra(EXTRA_TARGET_TAB) && initialTab == BeichenTab.GUIDER &&
@@ -1121,6 +1133,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     // UVC 兜底重试：只看「有没有真的出帧」，不看 AUSBC 那个会撒谎的 isCameraOpened()。
                     // 一键连接的 Watch 协程正在接管时跳过，避免两路同时 rebuild 打架。
                     tick++
+                    if (tick % 2 == 0 && !prefs.demoMode && !readyForHome()) {
+                        overlayState.developer?.sampleForReport()
+                    }
                     if (tick % 10 == 0 && EquipmentUsage.status.value.pending > 0 && !observationBusy()) {
                         EquipmentUsage.flushIfIdle()
                     }
@@ -1339,6 +1354,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         outState.putInt(STATE_ACTIVE_TAB, if (restoreHome) BeichenTab.GUIDER.index else tourSession?.returnTab ?: activeTab.index)
         outState.putBoolean("home.launcher", fromLauncher)
         outState.putBoolean("home.visible", restoreHome)
+        outState.putInt("home.module", homeModule.index)
         outState.putBoolean("home.locationPending", homeLocationPending)
         tourSession?.let { outState.putBoolean("tour.directory", it.directory) }
     }
@@ -1424,6 +1440,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     fun selectTab(target: BeichenTab, animate: Boolean = true) {
         // 主动跳转工作区（如三点极轴的「前往主相机」）才退出工具中心。
         overlayState.toolsOpen = false
+        if (!tourActive && target != BeichenTab.SKYCHART) homeModule = target
         homeVisible = false
         finishHomeSlide()
         showWorkspace(target, animate)
@@ -1516,15 +1533,17 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
-    private fun canReturnBySwipe(): Boolean = fromLauncher && activeTab != BeichenTab.SKYCHART &&
+    private fun canNavigateBySwipe(): Boolean = fromLauncher && activeTab != BeichenTab.SKYCHART &&
         activityStarted && !supportFragmentManager.isStateSaved && !tourActive && !roles.busy &&
+        !homeLocationPending && usagePromptOrigin == null && afterHomeReveal == null &&
         roleDialog == null && !showUvcNoise && consoleNumber == null && !solarWarningDialogShowing &&
         !siteCheckDialogShowing && !overlayState.blocksHomeGesture &&
         tabFragment(activeTab)?.blocksHomeGesture != true && readyForHome()
 
     private fun canStartHomeSwipe(event: MotionEvent): Boolean {
-        if (!fromLauncher || homeVisible || homeSliding || activeTab == BeichenTab.SKYCHART ||
-            b.root.height <= 0 || pageView(activeTab).translationX != 0f) return false
+        if (!fromLauncher || homeSliding || activeTab == BeichenTab.SKYCHART || b.root.height <= 0) return false
+        if (homeVisible) return true
+        if (pageView(activeTab).translationX != 0f) return false
         val bounds = android.graphics.Rect()
         fun hit(view: View) = view.isShown && view.getGlobalVisibleRect(bounds) &&
             bounds.contains(event.rawX.toInt(), event.rawY.toInt())
@@ -1536,7 +1555,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         return true
     }
 
-    internal fun reserveWorkspaceDrag() = homeSwipe.reserve()
+    internal fun reserveWorkspaceDrag(verticalOnly: Boolean = false) = homeSwipe.reserve(verticalOnly)
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (::b.isInitialized && homeSwipe.intercept(event) { super.dispatchTouchEvent(it) }) return true
@@ -1554,8 +1573,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             return true
         }
         if (activeTab == BeichenTab.GUIDER) return false
-        selectTab(BeichenTab.GUIDER, animate = !showHome)
-        homeVisible = showHome
+        if (showHome) {
+            // 关闭全屏星图时复位底层页面，保留进星图前的主页选择。
+            homeVisible = true
+            showWorkspace(BeichenTab.GUIDER, animate = false)
+        } else selectTab(BeichenTab.GUIDER)
         return true
     }
 
@@ -1823,6 +1845,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             if (!homeSlideByGesture && status.mount && !status.demo && !status.camera && !observationBusy() && !FrameHub.remoteStopped) {
                 selectTab(BeichenTab.MOUNT, animate = false)
             } else {
+                // 设备接入可直接揭开下层工作区，覆盖此前仅在首页预选的模块。
+                if (activeTab != BeichenTab.SKYCHART) homeModule = activeTab
                 homeVisible = false
                 finishHomeSlide()
             }
@@ -4640,6 +4664,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     override fun onStart() {
         super.onStart()
+        BugReportLog.current?.record("activity", "visible=true")
         activityStarted = true
         mainUvc?.setVisible(activeTab == BeichenTab.DSLR)
         syncUvcBackground()
@@ -4661,6 +4686,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     override fun onStop() {
         hudGesture.reset()
+        BugReportLog.current?.record("activity", "visible=false")
         activityStarted = false
         mainUvc?.setVisible(false)
         if (backgroundGuiding) GuideDiagnostics.emit("uvc_session") { "event=background\tguide=${engine.state}" }
@@ -5579,7 +5605,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 // 预留导星菜单指示的位置，避免切页时整个导航栏改变宽度。
                 val width = maxWidth.value
                 BeichenLandscapeTabBar(
-                    active = activeTab,
+                    active = navigationTab,
                     glass = activeTab == BeichenTab.GUIDER || activeTab == BeichenTab.DSLR,
                     compact = width < 144 + 132 * scale,
                     iconsOnly = width < 108 + 84 * scale,
@@ -5590,7 +5616,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         b.portraitDock.setContent {
             BeichenPortraitDock(
-                active = activeTab,
+                active = navigationTab,
                 glass = activeTab == BeichenTab.GUIDER || activeTab == BeichenTab.DSLR,
                 onSelect = { tab -> selectTab(tab) },
                 onGuideAction = ::openGuideAction,
@@ -5849,6 +5875,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                             onVersion = { b.tvBrandName.performClick() },
                             onTools = { showTools() },
                             onFeedback = { showTools(ToolsPage.FEEDBACK) },
+                            selectedTab = navigationTab,
                             onTab = ::openHomeTab,
                             site = homeSite,
                             scanCameras = ::homeCameras,

@@ -42,6 +42,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -57,6 +59,8 @@ import com.beichen.guider.sky.currentSkySite
 import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.ConsoleDialog
 import com.beichen.guider.ui.components.MountStop
+import com.beichen.guider.ui.components.tabTint
+import com.beichen.guider.ui.components.tabTrack
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenColors
 import com.beichen.guider.ui.theme.BeichenThemeState
@@ -87,13 +91,13 @@ internal fun Modifier.screenShield() = pointerInput(Unit) {
 }
 
 @Composable
-internal fun Modifier.horizonAction(label: String? = null, onClick: () -> Unit): Modifier {
+internal fun Modifier.horizonAction(label: String? = null, role: Role = Role.Button, onClick: () -> Unit): Modifier {
     val input = remember { MutableInteractionSource() }
     val down by input.collectIsPressedAsState()
     val scale = animateFloatAsState(if (down) 0.96f else 1f, tween(if (down) 70 else 145), label = "按压")
     return graphicsLayer { scaleX = scale.value; scaleY = scale.value }
         .clickable(interactionSource = input, indication = androidx.compose.material3.ripple(),
-            role = Role.Button, onClickLabel = label, onClick = onClick)
+            role = role, onClickLabel = label, onClick = onClick)
 }
 
 @Composable
@@ -191,7 +195,7 @@ internal fun ObservationHome(
     covered: Boolean, version: String, onVersion: () -> Unit, onTools: () -> Unit,
     onFeedback: () -> Unit,
     wallpaper: WallpaperStyle?, reveal: State<Float>?,
-    onTab: (BeichenTab) -> Unit, site: NinaAstro.Site?,
+    selectedTab: BeichenTab, onTab: (BeichenTab) -> Unit, site: NinaAstro.Site?,
     scanCameras: () -> List<UsbScan.DevInfo>, pickCamera: (UsbScan.DevInfo) -> Unit,
     callbacks: MainOverlayCallbacks,
 ) {
@@ -248,11 +252,11 @@ internal fun ObservationHome(
                     HorizonButton(Icons.Outlined.GridView, "工具中心", ink, onClick = onTools)
                     HorizonButton(if (ink.night) Icons.Outlined.LightMode else Icons.Rounded.NightlightRound,
                         "切换夜间红光模式", ink) { BeichenThemeState.toggle(context) }
-                    MountStop(Modifier.padding(start = 6.dp), compact = compact)
+                    MountStop(Modifier.padding(start = 6.dp).reserveWorkspaceDrag(), compact = compact)
                 }
                 val body = Modifier.weight(1f).fillMaxWidth().padding(vertical = if (compact) 3.dp else 7.dp)
                 if (stacked) {
-                    Column(body.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
+                    Column(body.homeVerticalScroll(), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(18.dp)) {
                         HomeClock(ink, true, site)
                         PreparationPanel(ink, callbacks, scan, true, Modifier.fillMaxWidth())
@@ -260,31 +264,33 @@ internal fun ObservationHome(
                 } else {
                     Row(body, verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween) {
-                        Box(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                        Box(Modifier.weight(1f).homeVerticalScroll()) {
                             HomeClock(ink, compact, site)
                         }
-                        Box(Modifier.width(panelWidth).verticalScroll(rememberScrollState())) {
+                        Box(Modifier.width(panelWidth).homeVerticalScroll()) {
                             PreparationPanel(ink, callbacks, scan, compact, Modifier.fillMaxWidth())
                         }
                     }
                 }
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp))
                     .background(ink.panel.copy(alpha = 0.76f))
-                    .border(1.dp, ink.stroke, RoundedCornerShape(22.dp)).padding(5.dp),
+                    .border(1.dp, ink.stroke, RoundedCornerShape(22.dp)).padding(5.dp)
+                    .tabTrack(selectedTab, BeichenTab.entries.size),
                     verticalAlignment = Alignment.CenterVertically) {
-                    @Composable
-                    fun RowScope.item(icon: ImageVector, label: String, open: () -> Unit) {
+                    BeichenTab.entries.forEach { tab ->
+                        val selected = tab == selectedTab
                         Row(Modifier.weight(1f).heightIn(min = rowHeight).clip(RoundedCornerShape(17.dp))
-                            .horizonAction(onClick = open),
+                            .semantics { this.selected = selected }
+                            .horizonAction(role = Role.Tab) { onTab(tab) },
                             horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp, Alignment.CenterHorizontally),
                             verticalAlignment = Alignment.CenterVertically) {
-                            Icon(icon, if (iconOnly) label else null, Modifier.size(if (compact) 19.dp else 23.dp),
-                                tint = ink.accent)
-                            if (!iconOnly) Text(label, color = ink.primary, fontSize = if (compact) 12.sp else 15.sp,
-                                fontWeight = FontWeight.Medium, maxLines = 1)
+                            Icon(tab.icon, if (iconOnly) tab.label else null, Modifier.size(if (compact) 19.dp else 23.dp),
+                                tint = tabTint(selected, ink.accent))
+                            if (!iconOnly) Text(tab.label, color = tabTint(selected, ink.primary),
+                                fontSize = if (compact) 12.sp else 15.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
                         }
                     }
-                    BeichenTab.entries.forEach { tab -> item(tab.icon, tab.label) { onTab(tab) } }
                 }
             }
         }

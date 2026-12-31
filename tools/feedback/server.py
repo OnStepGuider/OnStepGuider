@@ -12,6 +12,20 @@ import time
 
 
 MAX_BODY = 65536
+MAX_DIAGNOSTICS = 32768
+MAX_EVENTS = 160
+# Shared by all workers, across process restarts. Leave space for receipts, indexes and cleanup.
+WRITE_LIMITS = {"bugs": (90, 600), "usage": (500, 4000)}
+BUG_SPACE = (768 * 1024, 3 * 1024 * 1024)
+MAX_COUNTERS = 80000
+EVENTS = frozenset("""
+    activity settings health device camera2 usb uvc_link uvc_session uvc_sampling uvc_interrupted
+    ptp_link astro_link astro_settings astro_frame toup_stream toup_brightness mount_io mount_status
+    mount_link selection candidate guide tap guide_state guide_service calibration cal_step assistant
+    frame_gap correction pulse auto_exposure polar_point goto_center goto_motion
+""".split())
+EVENT_TIME = re.compile(r"-([0-9]{1,6})ms")
+EVENT_FIELD = re.compile(r"[a-zA-Z][a-zA-Z_0-9]{0,31}=[a-zA-Z0-9.,_+-]{1,96}")
 RETENTION = 30 * 86400
 MEDIA_TYPE = re.compile(r'application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?', re.I | re.ASCII)
 UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -39,6 +53,35 @@ def unique_fields(pairs):
     fields = dict(pairs)
     require(len(fields) == len(pairs))
     return fields
+
+
+def validate_diagnostics(text, category):
+    """Only bounded, relative-time events, separate from the user-authored description."""
+    require(isinstance(text, str) and 0 < len(text) <= MAX_DIAGNOSTICS and text.isascii())
+    lines = text.split("\n")
+    require(len(lines) <= MAX_EVENTS)
+    age = 900000
+    for index, line in enumerate(lines):
+        require(0 < len(line) <= 2112)
+        if index == 0 and line.startswith("previous_exit "):
+            require(category == "CRASH" and line in {
+                "previous_exit reason=CRASH", "previous_exit reason=NATIVE",
+                "previous_exit reason=ANR", "previous_exit reason=MEMORY",
+            })
+            continue
+        tokens = line.split(" ")
+        require(len(tokens) >= 3 and tokens[1] in EVENTS)
+        match = EVENT_TIME.fullmatch(tokens[0])
+        require(match and int(match[1]) <= age)
+        age = int(match[1])
+        names = set()
+        for field in tokens[2:]:
+            require(EVENT_FIELD.fullmatch(field))
+            name = field.partition("=")[0].lower()
+            require(name not in names and name not in {
+                "vid", "pid", "serial", "address", "latitude", "longitude", "token", "path", "ip", "url",
+            })
+            names.add(name)
 
 
 def device_key(device):
@@ -71,10 +114,13 @@ def parse(kind, raw):
         raise ValueError() from None
     require(kind in ("usage", "bugs") and isinstance(data, dict))
     keys = {"schema", "id", "version", "api", "devices"}
+    schema = data.get("schema")
+    require(type(schema) is int and (schema == 1 or (kind == "bugs" and schema == 2)))
     if kind == "bugs":
         keys.update(("category", "description"))
+        if schema == 2:
+            keys.add("diagnostics")
     require(data.keys() == keys)
-    require(type(data["schema"]) is int and data["schema"] == 1)
     require(type(data["api"]) is int and 21 <= data["api"] <= 99)
     require(isinstance(data["id"], str) and UUID4.fullmatch(data["id"]))
     require(isinstance(data["version"], str) and VERSION.fullmatch(data["version"]))
@@ -85,6 +131,8 @@ def parse(kind, raw):
         description.encode("utf-8")  # Reject unpaired surrogate escapes.
         data["description"] = description.strip()
         require(1 <= len(data["description"]) <= 1500)
+        if schema == 2:
+            validate_diagnostics(data["diagnostics"], data["category"])
     devices = data["devices"]
     require(isinstance(devices, list) and len(devices) <= 48 and (devices or kind == "bugs"))
     for device in devices:
@@ -95,7 +143,7 @@ def parse(kind, raw):
 
 
 def connect(path):
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, timeout=2.0)
     # Bound growth even if a client submits many distinct model IDs.
     page_size = db.execute("PRAGMA page_size").fetchone()[0]
     db.execute(f"PRAGMA max_page_count = {256 * 1024 * 1024 // page_size}")
@@ -115,6 +163,10 @@ def initialize(path):
                 id TEXT PRIMARY KEY, digest BLOB NOT NULL, received INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS expiry ON receipts(received);
+            CREATE TABLE IF NOT EXISTS write_budget(
+                kind TEXT, minute INTEGER, requests INTEGER NOT NULL, space INTEGER NOT NULL,
+                PRIMARY KEY(kind, minute)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS bugs(
                 id TEXT PRIMARY KEY REFERENCES receipts(id) ON DELETE CASCADE, report TEXT NOT NULL
             );
@@ -126,6 +178,34 @@ def initialize(path):
         """)
 
 
+class WriteLimited(Exception):
+    pass
+
+
+def reserve(db, kind, now, length):
+    """Rolling hourly/daily quotas for *new* IDs. Counters have no client identifiers."""
+    minute = now // 60
+    db.execute("DELETE FROM write_budget WHERE minute<=?", (minute - 1440,))
+    requests, space, recent, recent_space = db.execute("""
+        SELECT total(requests), total(space), total(CASE WHEN minute>? THEN requests END),
+               total(CASE WHEN minute>? THEN space END)
+        FROM write_budget WHERE kind=?
+    """, (minute - 60, minute - 60, kind)).fetchone()
+    hour, day = WRITE_LIMITS[kind]
+    if recent >= hour or requests >= day:
+        raise WriteLimited
+    charge = 0
+    if kind == "bugs":
+        # Round up to a SQLite page so even tiny reports consume a finite budget.
+        charge = ((length + 4095) // 4096) * 4096
+        if recent_space + charge > BUG_SPACE[0] or space + charge > BUG_SPACE[1]:
+            raise WriteLimited
+    db.execute("""
+        INSERT INTO write_budget VALUES (?, ?, 1, ?)
+        ON CONFLICT(kind, minute) DO UPDATE SET requests=requests+1, space=space+excluded.space
+    """, (kind, minute, charge))
+
+
 def record(path, kind, data):
     body = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(body.encode("utf-8")).digest()
@@ -135,7 +215,9 @@ def record(path, kind, data):
         old = db.execute("SELECT digest FROM receipts WHERE id=?", (data["id"],)).fetchone()
         if old:
             return old[0] == digest
-        db.execute("INSERT INTO receipts VALUES (?, ?, ?)", (data["id"], digest, int(time.time())))
+        now = int(time.time())
+        reserve(db, kind, now, len(body.encode("utf-8")))
+        db.execute("INSERT INTO receipts VALUES (?, ?, ?)", (data["id"], digest, now))
         if kind == "bugs":
             db.execute("INSERT INTO bugs VALUES (?, ?)", (data["id"], body))
         else:
@@ -144,6 +226,8 @@ def record(path, kind, data):
                 ON CONFLICT DO UPDATE SET total=total+1
             """, ((data["version"], data["api"], *device_key(device), stage)
                   for device in data["devices"] for stage in device["stages"]))
+            if db.execute("SELECT count(*) FROM usage").fetchone()[0] > MAX_COUNTERS:
+                raise WriteLimited
     return True
 
 
@@ -158,6 +242,8 @@ def create_app(path=None):
                        ("Cache-Control", "no-store")]
             if status == 405:
                 headers.append(("Allow", "POST"))
+            if status == 429:
+                headers.append(("Retry-After", "60"))
             start_response(f"{status} {HTTPStatus(status).phrase}", headers)
             return [body]
 
@@ -188,6 +274,8 @@ def create_app(path=None):
         try:
             if not record(path, kind, data):
                 return reply(409)
+        except WriteLimited:
+            return reply(429)
         except sqlite3.Error:
             return reply(503)
         return reply(200, {"id": data["id"]})

@@ -1902,7 +1902,7 @@ class GuideEngine(
                         (!recoveringUvc || (tracker.multiStar && tracker.stars.size >= 3))
                     val reselectId = if (request != null) GuideDiagnostics.selectionId() else null
                     detector.saturation = prefs.starSaturation
-                    val detection = if (GuideDiagnostics.sink == null) null else GuideDiagnostics.Detection(frame, tracker.primary)
+                    val detection = if (!GuideDiagnostics.active) null else GuideDiagnostics.Detection(frame, tracker.primary)
                     // 计算量大的全图找峰在锁外执行。失败时同帧仍允许正常回捕原星。
                     val auto = if (request is Reselect.Auto) chooseAutoStar(frame, reselectId) else null
                     val stars = when {

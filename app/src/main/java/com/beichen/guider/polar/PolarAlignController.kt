@@ -326,7 +326,7 @@ class PolarAlignController(
     private fun recordPoint(
         index: Int, stage: PolarStage, mountTravel: Double? = null, center: PolarAlignSolver.SkyPoint? = null,
     ) {
-        if (demo || ConnectionDiagnostics.sink == null) return
+        if (demo || !ConnectionDiagnostics.active) return
         val previous = points.getOrNull(index - 1)
         val pair = previous != null && center != null
         ConnectionDiagnostics.polarPoint(index + 1, stage, manual, pointSpacingDeg, mountTravel,

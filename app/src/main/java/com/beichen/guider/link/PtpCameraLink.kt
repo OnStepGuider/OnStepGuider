@@ -4,6 +4,8 @@ import com.beichen.guider.storage.PhonePhoto
 
 import android.content.Context
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraPhase
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.PtpBrand
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
@@ -732,6 +734,13 @@ class PtpCameraLink(private val ctx: Context) {
     @Volatile private var sony: SonyRemote? = null
     @Volatile private var tether: TetherRemote? = null
     val isCanonCamera: Boolean get() = tether is CanonRemote
+    private fun diagnosticBrand() = when (device?.vendorId) {
+        VID_NIKON -> PtpBrand.NIKON
+        VID_CANON -> PtpBrand.CANON
+        VID_SONY -> PtpBrand.SONY
+        VID_FUJI -> PtpBrand.FUJI
+        else -> PtpBrand.PTP
+    }
     val isFujiCamera: Boolean get() = tether is FujiRemote
     internal val fujiFramePending get() = isCaptureActive || (tether as? FujiRemote)?.framePending == true
     val isTetherCamera: Boolean get() = tether != null
@@ -1501,6 +1510,15 @@ class PtpCameraLink(private val ctx: Context) {
         objectSize: Int = 0,
     ): Response {
         if (connection == null) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        val brand = diagnosticBrand()
+        return transferLocked(opCode, params, dataOut, expectDataIn, timeoutMs, forcedTid, objectOutput, objectSize)
+            .also { if (!it.ok && it.type == CT_RESPONSE) ConnectionDiagnostics.ptpResponse(brand, opCode, it.code) }
+    }
+
+    private fun transferLocked(
+        opCode: Int, params: IntArray, dataOut: ByteArray?, expectDataIn: Boolean, timeoutMs: Int,
+        forcedTid: Int?, objectOutput: java.io.OutputStream?, objectSize: Int,
+    ): Response {
         val tid = forcedTid ?: transactionId.getAndIncrement().let { if (it <= 0) 1 else it }
         val dataTimeout = if (timeoutMs == TIMEOUT_CMD) TIMEOUT_DATA else timeoutMs
 
@@ -2136,9 +2154,22 @@ class PtpCameraLink(private val ctx: Context) {
         onBulbClosing: () -> Unit = {},
         isCancelled: () -> Boolean = { false },
     ): Response {
-        if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        val brand = diagnosticBrand()
+        if (!isConnected) {
+            ConnectionDiagnostics.ptpFailure(brand, CameraPhase.CAPTURE, RC_SESSION_NOT_OPEN)
+            return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        }
         val needBulb = needsBulbMode(exposureSec, maxTimedShutterSec()) ||
             (isNikonCamera && isCurrentShutterBulb())
+        return performCapture(target, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
+            .also { if (!it.ok) ConnectionDiagnostics.ptpFailure(brand,
+                if (needBulb) CameraPhase.BULB else CameraPhase.CAPTURE, it.code) }
+    }
+
+    private fun performCapture(
+        target: StorageTarget, exposureSec: Double, needBulb: Boolean,
+        onBulbProgress: (Double, Double) -> Unit, onBulbClosing: () -> Unit, isCancelled: () -> Boolean,
+    ): Response {
         tether?.let {
             return captureTether(it, target, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
         }

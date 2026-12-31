@@ -17,6 +17,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
+import com.beichen.guider.ui.components.BeichenTab
 import kotlin.math.abs
 
 /** 列表还没回到顶部时，整次操作都交给它。到顶后下一次下滑才回主页。 */
@@ -25,20 +26,40 @@ internal fun Modifier.workspaceVerticalScroll(): Modifier = composed {
     reserveWorkspaceDrag { scroll.canScrollBackward || scroll.isScrollInProgress }.verticalScroll(scroll)
 }
 
+/** 首页列表能继续往下读时，上滑优先滚动列表。横滑仍可换选中项。 */
+internal fun Modifier.homeVerticalScroll(): Modifier = composed {
+    val scroll = rememberScrollState()
+    reserveWorkspaceDrag(verticalOnly = true) { scroll.canScrollForward || scroll.isScrollInProgress }
+        .verticalScroll(scroll)
+}
+
 /** 命中刻度尺或可滚动区域时优先保留原有手势，不消费按下事件。 */
-internal fun Modifier.reserveWorkspaceDrag(reserve: () -> Boolean = { true }): Modifier = composed {
+internal fun Modifier.reserveWorkspaceDrag(
+    verticalOnly: Boolean = false, reserve: () -> Boolean = { true },
+): Modifier = composed {
     val host = LocalView.current.context as? MainActivity ?: return@composed this
     val current by androidx.compose.runtime.rememberUpdatedState(reserve)
-    pointerInput(host) {
+    pointerInput(host, verticalOnly) {
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-            if (current()) host.reserveWorkspaceDrag()
+            if (current()) host.reserveWorkspaceDrag(verticalOnly)
         }
     }
 }
 
 internal object HomeSwipePolicy {
     fun downward(dx: Float, dy: Float) = dy > abs(dx) * 1.25f
+
+    fun horizontal(dx: Float, dy: Float) = abs(dx) > abs(dy) * 1.25f
+
+    /** 一次只换一格，星图仍由点击直接进入，不加入上下滑动的工作区。 */
+    fun neighbor(current: BeichenTab, dxDp: Float, velocityXDp: Float, rtl: Boolean): BeichenTab {
+        if (current == BeichenTab.SKYCHART || abs(dxDp) < 24f) return current
+        val speed = if (dxDp < 0) -velocityXDp else velocityXDp
+        if (speed < -650f || (abs(dxDp) < 48f && speed < 800f)) return current
+        val step = if ((dxDp < 0) != rtl) 1 else -1
+        return BeichenTab.byIndex(current.index + step)?.takeUnless { it == BeichenTab.SKYCHART } ?: current
+    }
 
     fun commit(downDp: Float, heightDp: Float, velocityYDp: Float): Boolean {
         if (velocityYDp < -650f) return false
@@ -52,14 +73,19 @@ internal object HomeSwipePolicy {
  */
 internal class HomeSwipe(
     private val workspace: View,
+    private val atHome: () -> Boolean,
     private val canStart: (MotionEvent) -> Boolean,
     private val eligible: () -> Boolean,
     private val start: () -> Unit,
+    private val switchModule: (dxDp: Float, velocityXDp: Float) -> Unit,
     private val release: (Boolean) -> Unit,
 ) {
-    private enum class Phase { IDLE, WATCH, DRAG, DISCARD }
+    private enum class Phase { IDLE, WATCH, DRAG, HORIZONTAL, DISCARD }
     private var phase by mutableStateOf(Phase.IDLE)
     val dragging get() = phase == Phase.DRAG
+    private val captured get() = dragging || phase == Phase.HORIZONTAL
+    private var fromHome = false
+    private var verticalReserved = false
     private var downX = 0f
     private var downY = 0f
     private var velocity: VelocityTracker? = null
@@ -73,21 +99,24 @@ internal class HomeSwipe(
         phase = next
     }
 
-    fun reserve() {
-        if (phase == Phase.WATCH) stop(Phase.IDLE)
+    fun reserve(verticalOnly: Boolean = false) {
+        if (phase != Phase.WATCH) return
+        if (verticalOnly) verticalReserved = true else stop(Phase.IDLE)
     }
 
     fun reset() {
-        stop(if (dragging || phase == Phase.DISCARD) Phase.DISCARD else Phase.IDLE)
+        stop(if (captured || phase == Phase.DISCARD) Phase.DISCARD else Phase.IDLE)
         offset = 0f
     }
 
     fun intercept(event: MotionEvent, cancelChild: (MotionEvent) -> Unit): Boolean {
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_DOWN) {
-            if (dragging) release(false)
+            if (dragging) release(fromHome)
             stop(Phase.IDLE)
             if (canStart(event) && eligible()) {
+                fromHome = atHome()
+                verticalReserved = false
                 downX = event.rawX
                 downY = event.rawY
                 slop = ViewConfiguration.get(workspace.context).scaledTouchSlop
@@ -103,21 +132,24 @@ internal class HomeSwipe(
             return true
         }
         if (event.pointerCount != 1 || action == MotionEvent.ACTION_CANCEL) {
-            val captured = dragging
-            stop(if (captured && !ended) Phase.DISCARD else Phase.IDLE)
-            if (captured) release(false)
-            return captured
+            val consume = captured
+            val rollback = dragging
+            stop(if (consume && !ended) Phase.DISCARD else Phase.IDLE)
+            if (rollback) release(fromHome)
+            return consume
         }
         val dx = event.rawX - downX
         val dy = event.rawY - downY
         velocity?.addMovement(event)
-        if (!dragging) {
+        if (phase == Phase.WATCH) {
             if (ended) {
                 reserve()
                 return false
             }
             if (maxOf(abs(dx), abs(dy)) <= slop) return false
-            if (!HomeSwipePolicy.downward(dx, dy) || !eligible()) {
+            val horizontal = fromHome && HomeSwipePolicy.horizontal(dx, dy)
+            val vertical = !verticalReserved && HomeSwipePolicy.downward(dx, if (fromHome) -dy else dy)
+            if ((!horizontal && !vertical) || !eligible()) {
                 reserve()
                 return false
             }
@@ -128,18 +160,32 @@ internal class HomeSwipe(
             } finally {
                 cancel.recycle()
             }
-            phase = Phase.DRAG
-            start()
+            phase = if (horizontal) Phase.HORIZONTAL else Phase.DRAG
+            if (dragging) start()
+        }
+        val density = workspace.resources.displayMetrics.density
+        if (phase == Phase.HORIZONTAL) {
+            if (ended) {
+                velocity?.computeCurrentVelocity(1000)
+                val speed = (velocity?.xVelocity ?: 0f) / density
+                stop(Phase.IDLE)
+                if (atHome() && eligible()) switchModule(dx / density, speed)
+            }
+            return true
         }
         val height = workspace.height.toFloat()
-        offset = (dy - slop).coerceIn(0f, height)
+        val travel = ((if (fromHome) -dy else dy) - slop).coerceIn(0f, height)
+        offset = if (fromHome) height - travel else travel
         workspace.translationY = offset
         if (ended) {
-            val density = workspace.resources.displayMetrics.density
             velocity?.computeCurrentVelocity(1000)
             val speed = (velocity?.yVelocity ?: 0f) / density
             stop(Phase.IDLE)
-            release(eligible() && HomeSwipePolicy.commit(offset / density, height / density, speed))
+            val commit = eligible() && HomeSwipePolicy.commit(
+                travel / density, height / density, if (fromHome) -speed else speed,
+            )
+            // 中途出现弹层或手势距离不足时，退回开始拖动的页面。
+            release(if (fromHome) !commit else commit)
         }
         return true
     }

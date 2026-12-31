@@ -6,6 +6,9 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -33,15 +36,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.beichen.guider.diagnostics.BugCategory
+import com.beichen.guider.diagnostics.FeedbackClient
+import com.beichen.guider.diagnostics.GuiderApplication
 import com.beichen.guider.diagnostics.DeviceStages
 import com.beichen.guider.diagnostics.EquipmentUsage
 import com.beichen.guider.diagnostics.FeedbackPacket
+import com.beichen.guider.diagnostics.PreviousExit
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
 import com.beichen.guider.ui.components.BeichenSwitchRow
 import com.beichen.guider.ui.components.ConsoleDialog
 import com.beichen.guider.ui.theme.Beichen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun UsageConsentDialog(origin: String, answer: (Boolean) -> Unit) {
@@ -82,14 +90,15 @@ internal fun FeedbackPage() {
     val status by EquipmentUsage.status.collectAsState()
     BoxWithConstraints(Modifier.fillMaxSize().imePadding()) {
         val gap = Arrangement.spacedBy(14.dp)
+        val reportScroll = rememberScrollState()
         if (maxWidth >= 560.dp * LocalDensity.current.fontScale) {
             Row(Modifier.fillMaxSize(), horizontalArrangement = gap) {
                 UsagePanel(status, Modifier.weight(0.45f).verticalScroll(rememberScrollState()))
-                ReportPanel(status.devices, Modifier.weight(0.55f).verticalScroll(rememberScrollState()))
+                ReportPanel(status.devices, reportScroll, Modifier.weight(0.55f).verticalScroll(reportScroll))
             }
         } else {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = gap) {
-                ReportPanel(status.devices, Modifier.fillMaxWidth())
+            Column(Modifier.fillMaxSize().verticalScroll(reportScroll), verticalArrangement = gap) {
+                ReportPanel(status.devices, reportScroll, Modifier.fillMaxWidth())
                 UsagePanel(status, Modifier.fillMaxWidth())
             }
         }
@@ -152,7 +161,47 @@ private fun FeedbackPacket.preview() = buildString {
 }
 
 @Composable
-private fun ReportPanel(devices: DeviceStages, modifier: Modifier) {
+private fun DiagnosticPreview(packet: FeedbackPacket) {
+    val log = packet.log
+    val c = Beichen.colors
+    var open by remember(log) { mutableStateOf(false) }
+    val count = remember(log) { log.count { it == '\n' } + 1 }
+    val marker = remember(log) { log.lineSequence().firstOrNull { it.endsWith(" anchor=true") } }
+    if (marker != null) {
+        val ago = marker.substringAfter('-').substringBefore("ms").toLongOrNull() ?: 0L
+        val rc = marker.split(' ').firstOrNull { it.startsWith("rc=") || it.startsWith("code=") }
+        Hint("故障标记 · 预览前 ${ago / 1000} 秒" + (rc?.let { " · 返回码 ${it.substringAfter('=')}" } ?: ""))
+    }
+    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        BeichenButton("查看诊断日志", { open = true })
+        Hint("已附 $count 条记录")
+    }
+    if (open) ConsoleDialog(onDismissRequest = { open = false }) {
+        Column(Modifier.fillMaxWidth().background(c.surface, RoundedCornerShape(16.dp)).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("诊断日志 · $count 条", color = c.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                BeichenButton("收起日志", { open = false })
+            }
+            Hint(if (packet.crashId != null) "上次闪退前的事件与应用调用位置，-1000ms 表示闪退前 1 秒。"
+                else "按时间顺序排列，-1000ms 表示预览前 1 秒，anchor=true 是故障标记。")
+            // 分块排版，避免小屏或大字号时构造一个极高的文本节点。
+            val blocks = remember(packet) { packet.timeline.lines().chunked(8) }
+            LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(blocks) { lines ->
+                    SelectionContainer {
+                        Text(lines.joinToString("\n"), color = c.textPrimary, fontSize = 12.sp, lineHeight = 18.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReportPanel(devices: DeviceStages, scroll: ScrollState, modifier: Modifier) {
     val context = LocalContext.current
     val c = Beichen.colors
     val focus = LocalFocusManager.current
@@ -161,11 +210,24 @@ private fun ReportPanel(devices: DeviceStages, modifier: Modifier) {
     var category by remember { mutableStateOf(BugCategory.CAMERA) }
     var expanded by remember { mutableStateOf(false) }
     var attach by remember(devices.isEmpty()) { mutableStateOf(false) }
+    var includeLog by remember { mutableStateOf(true) }
+    var preparing by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<FeedbackPacket?>(null) }
     var sending by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }
     var failed by remember { mutableStateOf(false) }
-    LaunchedEffect(devices, sending) {
+    var limited by remember { mutableStateOf(false) }
+    val crashes = (context.applicationContext as? GuiderApplication)?.crashes
+    var savedId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(crashes) { savedId = withContext(Dispatchers.IO) { crashes?.read()?.id } }
+    LaunchedEffect(limited) {
+        if (limited) {
+            kotlinx.coroutines.delay(60_000L)
+            limited = false
+        }
+    }
+    LaunchedEffect(preview) { scroll.scrollTo(0) }
+    LaunchedEffect(devices, sending, preview) {
         if (!sending && preview?.let { !EquipmentUsage.canSubmit(it) } == true) {
             preview = null
             result = "已清除设备记录，请再次预览"
@@ -176,7 +238,24 @@ private fun ReportPanel(devices: DeviceStages, modifier: Modifier) {
         Text(if (packet == null) "报告故障" else "提交前预览",
             color = c.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
         result?.let { Text(it, color = c.accent, fontSize = 13.sp) }
-        if (packet == null) {
+        if (preparing) {
+            Hint("正在整理故障信息…")
+        } else if (packet == null) {
+            savedId?.let { id ->
+                Hint("本机有一份闪退记录，24 小时内可用。仅选「闪退」并附上日志时才会加入报告。")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (category != BugCategory.CRASH) BeichenButton("反馈闪退", { category = BugCategory.CRASH })
+                    BeichenButton("清除闪退记录", {
+                        scope.launch {
+                            savedId = withContext(Dispatchers.IO) {
+                                crashes?.discard(id)
+                                crashes?.read()?.id
+                            }
+                            result = if (savedId == null) "本机闪退记录已清除" else "记录已更新或未能清除"
+                        }
+                    })
+                }
+            }
             Box {
                 BeichenButton("问题类型  ·  ${category.title}  ▾", { expanded = true })
                 DropdownMenu(expanded, { expanded = false }, containerColor = c.surfaceElevated) {
@@ -188,7 +267,7 @@ private fun ReportPanel(devices: DeviceStages, modifier: Modifier) {
             }
             BasicTextField(
                 description, { text ->
-                    if (text.length <= 1500 && text.none { it.isISOControl() && it !in "\n\r\t" }) {
+                    if (text.length <= FeedbackPacket.MAX_DESCRIPTION && text.none { it.isISOControl() && it !in "\n\r\t" }) {
                         description = text
                         result = null
                     }
@@ -204,45 +283,74 @@ private fun ReportPanel(devices: DeviceStages, modifier: Modifier) {
                     }
                 },
             )
-            Hint("${description.length}/1500  ·  请勿填写联系方式、位置、序列号或密钥。")
+            Hint("${description.length}/${FeedbackPacket.MAX_DESCRIPTION}  ·  请勿填写联系方式、位置、序列号或密钥。")
+            BeichenSwitchRow("附上诊断日志", includeLog, { includeLog = it },
+                subtitle = if (category == BugCategory.CRASH) "优先附上次闪退记录，包含异常类型、代码位置和事发前状态"
+                else "近 15 分钟的设备和算法记录，优先保留故障前 30 秒、后 10 秒")
             if (devices.isNotEmpty()) {
                 BeichenSwitchRow("附上本次设备记录", attach, { attach = it })
             }
             BeichenButton("预览报告", {
+                if (preparing) return@BeichenButton
                 focus.clearFocus()
-                preview = runCatching {
-                    EquipmentUsage.report(category, description, if (attach) devices else emptyMap())
-                }.getOrNull()
-                result = if (preview == null) "请检查应用版本和报告内容" else null
+                preparing = true
+                result = null
                 failed = false
+                val selected = category
+                val text = description
+                val selectedDevices = if (attach) devices else emptyMap()
+                val withLog = includeLog
+                scope.launch {
+                    val report = withContext(Dispatchers.IO) {
+                        runCatching { EquipmentUsage.report(context, selected, text, selectedDevices, withLog) }.getOrNull()
+                    }
+                    preview = report
+                    result = if (report == null) "请检查应用版本和报告内容" else null
+                    preparing = false
+                }
             }, enabled = description.isNotBlank(), variant = BeichenButtonVariant.Primary)
         } else {
             val content = packet.preview()
+            if (includeLog && packet.log.isEmpty()) {
+                Hint("暂无相关记录，本次不会附带日志。")
+            } else if (packet.crashId != null) {
+                Hint("已附上次闪退前的记录。提交成功后清除本机副本。")
+            } else if (includeLog && packet.category == BugCategory.CRASH) {
+                val exit = PreviousExit.entries.firstOrNull { packet.log.startsWith("previous_exit reason=" + it.name) }
+                Hint(exit?.let { "上次退出原因 · ${it.title}。详细事件仅来自本次运行。" }
+                    ?: "系统未提供近期异常退出原因，仅附本次运行记录。")
+            }
             SelectionContainer {
                 Text(content, Modifier.fillMaxWidth().background(c.surface, RoundedCornerShape(12.dp)).padding(12.dp),
                     color = c.textPrimary, fontSize = 13.sp, lineHeight = 19.sp)
             }
+            if (packet.log.isNotEmpty()) DiagnosticPreview(packet)
             EquipmentUsage.origin?.let { origin ->
-                Hint("提交至 $origin，供项目维护者排查，满 30 天后定期删除。附随机回执编号，无照片或原始日志。")
-                BeichenButton(if (failed) "重试提交" else "确认提交", {
-                    if (!sending) {
+                Hint("提交至 $origin，供项目维护者排查，满 30 天后定期删除。附随机回执编号，不附照片或系统日志。")
+                BeichenButton(if (limited) "请稍后重试" else if (failed) "重试提交" else "确认提交", {
+                    if (!sending && !limited) {
                         sending = true
                         result = null
                         scope.launch {
-                            val ok = EquipmentUsage.submit(packet)
+                            val delivery = EquipmentUsage.submit(packet, crashes)
+                            val ok = delivery == FeedbackClient.Delivery.ACCEPTED
                             sending = false
                             failed = !ok
                             if (ok) {
                                 result = "报告已收到 · 编号 ${packet.id}"
+                                if (packet.crashId != null) savedId = null
                                 description = ""
                                 attach = false
                                 preview = null
+                            } else if (delivery == FeedbackClient.Delivery.LIMITED) {
+                                limited = true
+                                result = "反馈服务暂时限流。已保留预览，至少等 1 分钟再重试，或自行分享。"
                             } else {
                                 result = "未收到回执。可用原编号重试，或自行分享。"
                             }
                         }
                     }
-                }, enabled = !sending, loading = sending, variant = BeichenButtonVariant.Primary)
+                }, enabled = !sending && !limited, loading = sending, variant = BeichenButtonVariant.Primary)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 BeichenButton("继续编辑", { preview = null; result = null }, enabled = !sending)
@@ -250,7 +358,8 @@ private fun ReportPanel(devices: DeviceStages, modifier: Modifier) {
                     if (!EquipmentUsage.canSubmit(packet)) return@BeichenButton
                     val intent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, content)
+                        putExtra(Intent.EXTRA_TEXT, if (packet.log.isEmpty()) content
+                            else "$content\n\n${packet.timeline}")
                     }
                     try {
                         context.startActivity(Intent.createChooser(intent, "分享报告"))

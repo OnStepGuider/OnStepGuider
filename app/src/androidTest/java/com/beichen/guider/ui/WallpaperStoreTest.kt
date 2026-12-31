@@ -3,12 +3,17 @@ package com.beichen.guider.ui
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import androidx.test.platform.app.InstrumentationRegistry
+import com.beichen.guider.R
+import com.beichen.guider.ui.theme.HorizonThemeScheduleMode
+import com.beichen.guider.ui.theme.WallpaperAccent
+import com.beichen.guider.util.Prefs
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -41,6 +46,53 @@ class WallpaperStoreTest {
 
     @After fun cleanup() { app.deleteSharedPreferences(prefsName) }
 
+    @Test fun builtInWallpaperHasMatchingStartupAccent() {
+        val photo = BitmapFactory.decodeResource(context.resources, R.drawable.observation_horizon)
+        try {
+            val expected = WallpaperStore.accent(photo)
+            val actual = WallpaperStyle().accentArgb
+            // 不同版本的 WebP 解码器可能有少量取整差异。
+            for (shift in listOf(0, 8, 16)) {
+                val delta = (expected shr shift and 255) - (actual shr shift and 255)
+                assertTrue("内置壁纸需更新预取色 #${Integer.toHexString(expected)}", kotlin.math.abs(delta) <= 4)
+            }
+        } finally {
+            photo.recycle()
+        }
+    }
+
+    @Test fun defaultFollowsWallpaperButExplicitAndLegacySettingsSurvive() {
+        val prefs = Prefs(context)
+        assertEquals(HorizonThemeScheduleMode.WALLPAPER.prefCode, prefs.themeScheduleMode)
+        prefs.themeTwoNightColor = Color.RED
+        assertEquals(HorizonThemeScheduleMode.DAY_NIGHT.prefCode, Prefs(context).themeScheduleMode)
+        for (mode in HorizonThemeScheduleMode.entries) {
+            prefs.themeScheduleMode = mode.prefCode
+            assertEquals(mode.prefCode, Prefs(context).themeScheduleMode)
+            assertEquals(Color.RED, prefs.themeTwoNightColor)
+        }
+    }
+
+    @Test fun accentOnlyChangesOnApplyAndOldWallpapersGetACache() {
+        val first = WallpaperStyle()
+        val photo = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GREEN) }
+        val draft = WallpaperStyle(photo)
+        assertFalse(photo.isRecycled)
+        assertNotEquals(first.accentArgb, draft.accentArgb)
+        assertEquals(first.accentArgb, WallpaperStyle.cachedAccent(context))
+        draft.persist(context, first)
+        assertEquals(draft.accentArgb, WallpaperStyle.cachedAccent(context))
+        assertEquals(draft.accentArgb, draft.copy(dim = 80, tools = true).accentArgb)
+        context.getSharedPreferences("home_appearance", 0).edit().remove("accent_v1").commit()
+        val migrated = WallpaperStyle.load(context)
+        assertEquals(draft.accentArgb, migrated.accentArgb)
+        assertEquals(migrated.accentArgb, WallpaperStyle.cachedAccent(context))
+        first.persist(context, migrated)
+        assertEquals(WallpaperAccent.DEFAULT, WallpaperStyle.cachedAccent(context))
+        photo.recycle()
+        migrated.photo?.recycle()
+    }
+
     @Test fun missingOrBrokenCustomPhotoFallsBackToDefaultOnStartup() {
         val photo = WallpaperStore.importImage(context, Uri.fromFile(source()))
         WallpaperStyle(photo, dim = 60, tools = true).persist(context, WallpaperStyle())
@@ -48,6 +100,7 @@ class WallpaperStoreTest {
         val file = context.noBackupFilesDir.listFiles()!!.single()
         file.writeText("truncated")
         assertEquals(WallpaperStyle(), WallpaperStyle.load(context))
+        assertEquals(WallpaperAccent.DEFAULT, WallpaperStyle.cachedAccent(context))
         assertTrue(file.delete())
         assertEquals(WallpaperStyle(), WallpaperStyle.load(context))
     }

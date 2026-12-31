@@ -63,6 +63,30 @@ class FeedbackClientTest {
         }
     }
 
+    @Test fun retrySendsOnlyTheFrozenPreviewIncludingItsLogAndReceiptId() {
+        val log = BugReportLog()
+        log.record("ptp_link", "state=CAPTURE_FAILED")
+        val report = FeedbackPacket.report(usage.version, usage.api, emptyMap(), BugCategory.CAPTURE, "拍摄失败", log)
+        val requests = mutableListOf<Connection>()
+        val client = FeedbackClient(origin) { url ->
+            Connection(url, if (requests.isEmpty()) 503 else 200,
+                JSONObject().put("id", report.id).toString()).also(requests::add)
+        }
+        assertFalse(client.send(report))
+        log.record("ptp_link", "state=SESSION_LOST")
+        assertTrue(client.send(report))
+        assertEquals(2, requests.size)
+        assertArrayEquals(requests.first().body.toByteArray(), requests.last().body.toByteArray())
+        val sent = JSONObject(requests.last().body.toString("UTF-8"))
+        assertEquals("/v1/bugs", requests.last().url.path)
+        assertEquals(report.id, sent.getString("id"))
+        assertEquals(report.description, sent.getString("description"))
+        assertEquals(report.log, sent.getString("diagnostics"))
+        assertEquals(0, sent.getJSONArray("devices").length())
+        assertTrue(report.log.contains("CAPTURE_FAILED"))
+        assertFalse(report.log.contains("SESSION_LOST"))
+    }
+
     @Test fun refusesRedirectsErrorsAndMissingWrongOrOversizedReceipts() {
         for ((status, reply) in listOf(
             302 to receipt, 307 to receipt, 308 to receipt, 409 to receipt, 503 to receipt,
@@ -81,8 +105,11 @@ class FeedbackClientTest {
     @Test fun permanentErrorsDoNotBlockLaterBatchesAndTransientErrorsRetry() {
         for (code in listOf(400, 409, 413, 415, 422, 429, 500, 503, 307)) {
             val client = FeedbackClient(origin) { Connection(it, code, "") }
-            val expected = if (code in setOf(400, 409, 413, 415, 422))
-                FeedbackClient.Delivery.REJECTED else FeedbackClient.Delivery.RETRY
+            val expected = when (code) {
+                400, 409, 413, 415, 422 -> FeedbackClient.Delivery.REJECTED
+                429 -> FeedbackClient.Delivery.LIMITED
+                else -> FeedbackClient.Delivery.RETRY
+            }
             assertEquals(expected, client.deliver(usage) { true })
         }
     }

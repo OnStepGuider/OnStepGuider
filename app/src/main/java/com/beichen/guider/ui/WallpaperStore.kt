@@ -11,7 +11,9 @@ import android.net.Uri
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.annotation.VisibleForTesting
+import androidx.core.graphics.scale
 import androidx.exifinterface.media.ExifInterface
+import com.beichen.guider.ui.theme.WallpaperAccent
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -22,6 +24,20 @@ import java.util.concurrent.CancellationException
  * 加载失败返回 null，可直接显示默认背景。返回的位图由调用者持有，保存不会回收它。
  */
 internal object WallpaperStore {
+    /** 在导入或读取图片的 IO 线程执行。最多取 4096 个点，避免复制原尺寸像素。 */
+    internal fun accent(bitmap: Bitmap): Int {
+        val w = minOf(64, bitmap.width)
+        val h = minOf(64, bitmap.height)
+        val sample = bitmap.scale(w, h, filter = false)
+        return try {
+            val pixels = IntArray(w * h)
+            sample.getPixels(pixels, 0, w, 0, 0, w, h)
+            WallpaperAccent.fromPixels(pixels)
+        } finally {
+            if (sample !== bitmap) sample.recycle()
+        }
+    }
+
     private const val MAX_BYTES = 32L * 1024 * 1024
     private const val MAX_EDGE = 2560
     private const val MAX_PIXELS = 3L * 1024 * 1024

@@ -33,9 +33,13 @@ internal object ConnectionDiagnostics {
             field = value
         }
 
+    val active get() = sink != null || BugReportLog.current != null
+
     // Keys come only from finite enums and fixed categories. No per-device identifiers.
     private inline fun emit(event: String, key: String? = null, fields: () -> String) {
-        val target = sink ?: return
+        val target = sink
+        val report = BugReportLog.current
+        if (target == null && report == null) return
         try {
             if (key != null) synchronized(lastSample) {
                 if (target !== sink) return
@@ -44,7 +48,9 @@ internal object ConnectionDiagnostics {
                 if (prev != null && now - prev < 1_000_000_000L) return
                 lastSample[key] = now
             }
-            target(event, fields())
+            val data = fields()
+            report?.record(event, data)
+            target?.invoke(event, data)
         } catch (_: Exception) {
             // Even a failed recording must leave the connection untouched.
         }
@@ -68,7 +74,7 @@ internal object ConnectionDiagnostics {
     }
 
     inline fun opening(link: OnStepLink, open: () -> Unit) {
-        if (sink == null) return open()
+        if (!active) return open()
         val started = System.nanoTime()
         try {
             open()
@@ -101,7 +107,7 @@ internal object ConnectionDiagnostics {
         client: OnStepClient, link: OnStepLink?, command: String, result: IoResult,
         ms: Long = 0, timeoutMs: Long = 0, error: Throwable? = null, simulated: Boolean = false,
     ) {
-        if (sink == null) return
+        if (!active) return
         val type = if (simulated) "DEMO" else transport(link)
         val group = group(command)
         emit("mount_io", "io:$type:$group:$result") {
@@ -212,6 +218,36 @@ internal object ConnectionDiagnostics {
         PAUSED, SOFT_PAUSE, RESUMED, RESUME_FAILED,
     }
 
+    enum class CameraPhase { OPEN, INIT, FORMAT, EXPOSURE, GAIN, START, FRAME, STOP, CAPTURE, BULB, FOCUS, HALF_PRESS, FULL_PRESS, RELEASE }
+    enum class PtpBrand { FUJI, CANON, SONY, NIKON, PTP }
+
+    private fun hex16(code: Int) = "0x" + (code and 0xffff).toString(16).uppercase().padStart(4, '0')
+
+    // 事务层只有操作码和返回码，绝不记录参数、对象句柄、原始数据及文件名。
+    // 探测可选属性时会收到不支持/忙，单条拒绝不等价于最终拍照失败。
+    fun ptpResponse(brand: PtpBrand, operation: Int, code: Int) {
+        if (code == 0x2001 || code == 0x2019 || code == 0x201f) return
+        val phase = if (code == 0xffff) "LOCAL_IO" else "PTP_RESPONSE"
+        emit("ptp_link", "ptp:$brand:$phase:$operation") {
+            "vendor=$brand\tphase=$phase\top=${hex16(operation)}\trc=${hex16(code)}"
+        }
+    }
+
+    // 上层也会生成通用错误（如自动对焦失败）。和机身实际回包分开标记。
+    fun ptpFailure(brand: PtpBrand, phase: CameraPhase, code: Int) {
+        if (code == 0x2001 || code == 0x201f) return
+        emit("ptp_link") { "vendor=$brand\tphase=$phase\tstate=CAPTURE_FAILED\trc=${hex16(code)}" }
+    }
+
+    fun sdkFailure(vendor: AstroVendor, main: Boolean, phase: CameraPhase, code: Int) =
+        emit("astro_link", "sdk:$vendor:$main:$phase") {
+            "vendor=$vendor\trole=${role(main)}\tphase=$phase\tstate=SDK_ERROR\tcode=$code"
+        }
+
+    fun qhyTimeout(main: Boolean, lastTransfer: Int) = emit("astro_link") {
+        "vendor=QHY\trole=${role(main)}\tphase=FRAME\tstate=TIMEOUT\tlastTransfer=$lastTransfer"
+    }
+
     private fun exception(error: Throwable?) =
         if (error == null) "" else "\terror=${error.javaClass.simpleName}"
 
@@ -224,7 +260,7 @@ internal object ConnectionDiagnostics {
         vendor: AstroVendor, state: CameraState, main: Boolean = false,
         vid: Int? = null, pid: Int? = null, error: Throwable? = null,
     ) {
-        if (sink == null) return
+        if (!active) return
         val key = when (state) {
             CameraState.PAUSED, CameraState.SOFT_PAUSE, CameraState.RESUMED, CameraState.RESUME_FAILED,
             CameraState.INVALID_FRAME, CameraState.CAPTURE_FAILED -> "astro:$main:$vendor:$state"
@@ -257,7 +293,7 @@ internal object ConnectionDiagnostics {
         vendor: AstroVendor, main: Boolean, width: Int, height: Int, format: AstroFormat,
         guideBits: Int? = null,
     ) {
-        if (sink == null) return
+        if (!active) return
         emit("astro_frame", "frame:$main:$vendor") {
             "role=${role(main)}\tvendor=$vendor\twidth=$width\theight=$height\toutput=${output(format)}" +
                 "\tbits=${format.bits ?: 0}\testimate=${format.estimate ?: 0}\talignment=${format.alignment.name}" +
@@ -272,7 +308,7 @@ internal object ConnectionDiagnostics {
     }
 
     fun toupStream(main: Boolean, phase: StreamPhase, code: Int? = null) {
-        if (sink == null) return
+        if (!active) return
         val key = if (phase == StreamPhase.PULL_ERROR) "pull:$main" else null
         emit("toup_stream", key) {
             "role=${role(main)}\tphase=$phase" + if (code == null) "" else "\tcode=$code"
@@ -280,7 +316,7 @@ internal object ConnectionDiagnostics {
     }
 
     fun toupBrightness(index: Int, stats: FrameBrightness.Stats, shift: Boolean, range: IntRange? = null) {
-        if (sink == null) return
+        if (!active) return
         emit("toup_brightness", if (shift) "toup:shift" else "toup:sample") {
             "frame=$index\tshift=$shift\tmean=${stats.mean}\tmedian=${stats.median}\tp99=${stats.p99}\tmax=${stats.max}" +
                 (range?.let { "\tmin16=${it.first}\tmax16=${it.last}" } ?: "")

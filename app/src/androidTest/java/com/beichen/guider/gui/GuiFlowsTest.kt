@@ -21,6 +21,8 @@ import com.beichen.guider.ui.AstroMainPanel
 import com.beichen.guider.ui.AstroRoleDialog
 import com.beichen.guider.ui.MainAstroSession
 import com.beichen.guider.ui.theme.BeichenTheme
+import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.ui.theme.HorizonThemeScheduleMode
 import kotlinx.coroutines.awaitCancellation
 import android.content.SharedPreferences
 import android.graphics.Bitmap
@@ -36,6 +38,8 @@ import com.beichen.guider.R
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.demo.DemoHarness
 import com.beichen.guider.diagnostics.EquipmentUsage
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.BugReportLog
 import com.beichen.guider.guide.DarkFrameManager
 import com.beichen.guider.guide.DefectMapLibrary
 import com.beichen.guider.guide.DitherOptions
@@ -695,14 +699,60 @@ class GuiFlowsTest {
         }
         fun assertFollowing(offsets: List<Float>) {
             check(offsets[0] in .035f..0.16f && offsets[1] in .15f..0.27f && offsets[2] in .27f..0.37f) {
-                "未持续跟手下移 $offsets"
+                "页面未持续跟手移动 $offsets"
             }
         }
+        fun checkHomeSelection(tab: BeichenTab) {
+            awaitSettled("观测准备")
+            expectSelectedTab(tab.label)
+            gone("@btnTools")
+        }
+        fun horizontal(dx: Float, expected: BeichenTab, cancel: Boolean = false) {
+            check(dragWorkspace(main, .48f, y = .53f, dx = dx, dy = .01f, cancel = cancel).all { it == 0f })
+            checkHomeSelection(expected)
+        }
+        checkHomeSelection(BeichenTab.GUIDER)
+        horizontal(.19f, BeichenTab.GUIDER)
+        horizontal(-.19f, BeichenTab.MOUNT)
+        horizontal(-.19f, BeichenTab.MOUNT, cancel = true)
+        horizontal(-.19f, BeichenTab.DSLR)
+        horizontal(-.19f, BeichenTab.DSLR)
+        horizontal(.19f, BeichenTab.MOUNT)
+        // 横滑只改选中项，未进入前不启动相机或架台页。
+        page(main, R.id.mainBody)
+        // 从底栏里未选中的按钮起手，短滑回弹后不能误打开该按钮。
+        check(dragWorkspace(main, .18f, y = .91f, dy = -.07f).last() in .90f..0.999f)
+        checkHomeSelection(BeichenTab.MOUNT)
+        fun dragIntoModule(cancel: Boolean = false, secondFingerAt: Int? = null) =
+            dragWorkspace(main, .46f, y = .72f, dy = -.35f, cancel = cancel,
+                secondFingerAt = secondFingerAt).map { 1f - it }
+        assertFollowing(dragIntoModule(cancel = true))
+        checkHomeSelection(BeichenTab.MOUNT)
+        dragIntoModule(secondFingerAt = 7)
+        checkHomeSelection(BeichenTab.MOUNT)
+        assertFollowing(dragIntoModule())
+        gone("观测准备")
+        page(main, R.id.pageMountHost)
+        awaitSettled("连接配置")
+        expectSelectedTab("赤道仪")
+        click("主相机")
+        page(main, R.id.pageDslrHost)
+        expectSelectedTab("主相机")
+        assertFollowing(dragWorkspace(main, .32f))
+        checkHomeSelection(BeichenTab.DSLR)
+        assertFollowing(dragIntoModule())
+        gone("观测准备")
+        page(main, R.id.pageDslrHost)
+        awaitSettled("定时")
+        back()
+        checkHomeSelection(BeichenTab.DSLR)
+        step("主页横滑只预选，上滑跟手进入，工作区切换、下滑和系统返回保留同一选中项")
         fun visitWorkspace(tab: BeichenTab, host: Int, marker: String) {
             click(tab.label)
             gone("观测准备")
             page(main, host)
             awaitSettled(marker)
+            expectSelectedTab(tab.label)
             expect("@btnTools")
             check(!has("主页"))
             val x = when (tab) {
@@ -738,8 +788,7 @@ class GuiFlowsTest {
                 }
             }
             assertFollowing(dragWorkspace(main, x))
-            awaitSettled("观测准备")
-            gone("@btnTools")
+            checkHomeSelection(tab)
         }
         visitWorkspace(BeichenTab.GUIDER, R.id.mainBody, "@btnGuide")
         visitWorkspace(BeichenTab.MOUNT, R.id.pageMountHost, "连接配置")
@@ -772,7 +821,7 @@ class GuiFlowsTest {
         expect("关闭星图")
         gone("主页")
         click("关闭星图")
-        awaitSettled("观测准备")
+        checkHomeSelection(BeichenTab.DSLR)
         page(main, R.id.mainBody)
         step("星图全屏显示，无主页手柄，系统返回与关闭星图均可回到观测首页")
         if (noLocation) expectReadOnly("天文黑夜   --")
@@ -913,7 +962,16 @@ class GuiFlowsTest {
         }
         tool("使用引导", "从头开始") { expect("无设备演示") }
         tool("问题反馈", "报告故障") { expect("故障描述") }
-        tool("外观配色", "外观与主题色")
+        tool("外观配色", "外观与主题色") {
+            expect("跟随壁纸")
+            check(BeichenThemeState.scheduleMode == HorizonThemeScheduleMode.WALLPAPER)
+            click("锁定配色")
+            expect("锁定主题色")
+            check(BeichenThemeState.scheduleMode == HorizonThemeScheduleMode.LOCKED)
+            click("跟随壁纸")
+            gone("锁定主题色")
+            check(prefs.themeScheduleMode == HorizonThemeScheduleMode.WALLPAPER.prefCode)
+        }
     }
 
     @Test fun cameraPanels() = flow { main ->
@@ -1082,13 +1140,27 @@ class GuiFlowsTest {
             click("拍摄")
             expect("问题类型  ·  拍摄  ▾")
             val description = "模拟器测试，点击拍摄后没有预览图。"
+            ConnectionDiagnostics.ptp(ConnectionDiagnostics.CameraState.CAPTURE_FAILED,
+                0x04b0, 0x0429, IllegalStateException("private-input"))
             report("故障描述")
             enterDialogValue(description)
+            report("附上诊断日志")
             report("预览报告")
             click("预览报告")
             report("提交前预览")
-            val preview = "OnStepGuider $version  ·  Android API ${Build.VERSION.SDK_INT}\n拍摄\n$description"
-            report(preview)
+            val manual = "OnStepGuider $version  ·  Android API ${Build.VERSION.SDK_INT}\n拍摄\n$description"
+            report(manual)
+            report("查看诊断日志")
+            click("查看诊断日志")
+            expect("收起日志")
+            val log = checkNotNull(textStartingWith(BugReportLog.HEADER))
+            check(log.contains("ptp_link state=CAPTURE_FAILED"))
+            check(!log.contains("private-input") && !log.contains("vid=") && !log.contains("pid="))
+            val preview = "$manual\n\n$log"
+            click("收起日志")
+            gone("收起日志")
+            // 预览后的新事件不能悄悄加入已确认的快照。
+            ConnectionDiagnostics.ptp(ConnectionDiagnostics.CameraState.SESSION_LOST)
             if (origin.isNotEmpty()) report("确认提交")
             report("分享报告")
             if (origin.isEmpty()) check(!has("确认提交"))
@@ -1101,9 +1173,21 @@ class GuiFlowsTest {
             val send = checkNotNull(chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
             check(send.action == Intent.ACTION_SEND && send.type == "text/plain")
             check(send.getStringExtra(Intent.EXTRA_TEXT) == preview && !send.hasExtra(Intent.EXTRA_STREAM))
+            report("继续编辑")
             click("继续编辑")
             report("问题类型  ·  拍摄  ▾")
             report(description)
+            report("附上诊断日志")
+            click("附上诊断日志")
+            report("预览报告")
+            click("预览报告")
+            report("提交前预览")
+            report(manual)
+            check(!has("查看诊断日志"))
+            report("继续编辑")
+            click("继续编辑")
+            report(description)
+            step("统计关闭仍可预览诊断日志，分享冻结的预览，取消附带保留原文")
 
             scrollTo("设备使用统计")
             if (origin.isEmpty()) {

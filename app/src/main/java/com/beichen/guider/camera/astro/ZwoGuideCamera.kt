@@ -4,6 +4,8 @@ import android.content.Context
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.os.SystemClock
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraPhase
 import android.util.Log
 import com.beichen.guider.camera.PulseCapture
 import com.zwo.ASICameraProperty
@@ -123,12 +125,14 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
             val cam = ZwoCamera(prop.cameraID)
             val openRc = cam.openCamera()
             if (openRc.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
+                ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.OPEN, openRc.intVal)
                 return Result.failure(
                     IllegalStateException("ZWO openCamera 失败：${ASIConstants.ASI_ERROR_CODE.getErrorString(openRc.intVal)}")
                 )
             }
             val initRc = cam.initCamera()
             if (initRc.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
+                ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.INIT, initRc.intVal)
                 runCatching { cam.closeCamera() }
                 return Result.failure(
                     IllegalStateException("ZWO initCamera 失败：${ASIConstants.ASI_ERROR_CODE.getErrorString(initRc.intVal)}")
@@ -216,6 +220,10 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
 
         val expRc = cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_EXPOSURE, clampedExp, 0)
         val gainRc = cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_GAIN, clampedGain.toLong(), 0)
+        if (expRc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS)
+            ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.EXPOSURE, expRc)
+        if (gainRc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS)
+            ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.GAIN, gainRc)
         if (photo != null && (expRc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS || gainRc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS)) {
             onError("ZWO 设置主相机曝光或增益失败")
             return false
@@ -232,6 +240,7 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
         errorSink = onError
         val startRc = cam.startVideoCapture()
         if (startRc.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
+            ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.START, startRc.intVal)
             onError("ZWO 启动采图失败：${ASIConstants.ASI_ERROR_CODE.getErrorString(startRc.intVal)}")
             return false
         }
@@ -294,17 +303,22 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
                     ASIConstants.ASI_ERROR_CODE.ASI_ERROR_TIMEOUT -> {
                         consecutiveTimeouts++
                         if (consecutiveTimeouts >= (if (photo == null) 6 else 2 + (currentExposureUs / 8_000_000L).toInt())) {
+                            ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.FRAME, rc.intVal)
                             onError("ZWO 取帧连续超时，请检查 OTG 线缆与供电")
                             consecutiveTimeouts = 0
                         }
                     }
                     ASIConstants.ASI_ERROR_CODE.ASI_ERROR_CAMERA_REMOVED,
                     ASIConstants.ASI_ERROR_CODE.ASI_ERROR_CAMERA_CLOSED -> {
-                        if (active()) onError("ZWO 相机已断开")
+                        if (active()) {
+                            ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.FRAME, rc.intVal)
+                            onError("ZWO 相机已断开")
+                        }
                         break
                     }
                     else -> {
                         if (active()) {
+                            ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.FRAME, rc.intVal)
                             onError("ZWO 采图错误：${ASIConstants.ASI_ERROR_CODE.getErrorString(rc.intVal)}")
                         }
                         runCatching { Thread.sleep(150) }
@@ -333,6 +347,7 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
         captureThread = null
         if (t != null && t !== Thread.currentThread()) runCatching { t.join(800) }
         if (stopRc?.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
+            stopRc?.intVal?.let { ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.STOP, it) }
             val why = stopRc?.intVal?.let { ASIConstants.ASI_ERROR_CODE.getErrorString(it) } ?: "异常"
             Log.w(TAG, "stopVideoCapture 失败（$why），退回连续采集")
             running.set(true)
@@ -349,6 +364,7 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
         if (frameSink == null || errorSink == null || running.get()) return false
         val rc = runCatching { cam.startVideoCapture() }.getOrNull()
         if (rc?.intVal != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
+            rc?.intVal?.let { ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.START, it) }
             val why = rc?.intVal?.let { ASIConstants.ASI_ERROR_CODE.getErrorString(it) } ?: "异常"
             errorSink?.invoke("ZWO 重启采集失败：$why")
             return false
@@ -364,7 +380,10 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
         val c = caps ?: return false
         val clamped = c.clampExposureUs(exposureUs)
         val rc = cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_EXPOSURE, clamped, 0)
-        if (rc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) return false
+        if (rc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS) {
+            ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.EXPOSURE, rc)
+            return false
+        }
         currentExposureUs = clamped
         return true
     }
@@ -375,6 +394,8 @@ class ZwoGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCame
         val clamped = c.clampGain(gain)
         currentGain = clamped
         val rc = cam.setControlValue(ASIConstants.ASI_CONTROL_TYPE.ASI_GAIN, clamped.toLong(), 0)
+        if (rc != ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS)
+            ConnectionDiagnostics.sdkFailure(vendor, photo != null, CameraPhase.GAIN, rc)
         return rc == ASIConstants.ASI_ERROR_CODE.ASI_SUCCESS
     }
 

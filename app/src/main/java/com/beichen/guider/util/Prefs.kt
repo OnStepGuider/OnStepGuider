@@ -710,12 +710,17 @@ class Prefs(context: Context) {
     /**
      * 外观主题切换模式：
      * 0 = 锁定一种配色（LOCKED）
-     * 1 = 随日出日落两时段切换（DAY_NIGHT，默认）
+     * 1 = 随日出日落两时段切换（DAY_NIGHT）
      * 2 = 白天 / 日落 / 夜晚三时段切换（THREE_PERIOD）
+     * 3 = 跟随壁纸（WALLPAPER，默认）
      */
     var themeScheduleMode: Int
-        get() = sp.getInt("theme_schedule_mode", 1).coerceIn(0, 2)
-        set(v) = sp.edit().putInt("theme_schedule_mode", v.coerceIn(0, 2)).apply()
+        get() {
+            // 旧版可直接在默认的日出日落模式中改色，没有单独写入模式编号。
+            val fallback = if (sp.contains("theme_two_day_color") || sp.contains("theme_two_night_color")) 1 else 3
+            return sp.getInt("theme_schedule_mode", fallback).takeIf { it in 0..3 } ?: fallback
+        }
+        set(v) = sp.edit().putInt("theme_schedule_mode", v.takeIf { it in 0..3 } ?: 3).apply()
 
     /** 锁定模式主题强调色（默认日落橙 #FFFF814B） */
     var themeLockedColor: Int

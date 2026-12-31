@@ -6,6 +6,8 @@ import android.hardware.usb.UsbDeviceConnection
 import android.os.SystemClock
 import android.util.Log
 import com.beichen.guider.camera.PulseCapture
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
+import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraPhase
 import com.playeroneastronomy.camera.ConfigValue
 import com.playeroneastronomy.camera.PlayerOneCamera
 import com.playeroneastronomy.camera.PlayerOneCameraSdk
@@ -22,6 +24,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 基于官方 playerone-camera-sdk-release.aar（内置独立 SONAME libusb-1.0-po.so）。
  */
 class PlayerOneGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGuideCamera {
+    private fun recordFailure(stage: CameraPhase, failure: Throwable) {
+        if (failure is PoaException) ConnectionDiagnostics.sdkFailure(vendor, photo != null, stage, failure.errorCode)
+    }
+
     override val depth = DepthSession()
 
     companion object {
@@ -152,6 +158,7 @@ class PlayerOneGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGui
             Log.i(TAG, "Opened $name ${c.sensorWidth}x${c.sensorHeight} px=${c.pixelSizeUm}um color=${c.isColor} bins=$bins")
             Result.success(c)
         } catch (t: Throwable) {
+            recordFailure(CameraPhase.OPEN, t)
             close()
             Result.failure(t)
         }
@@ -220,6 +227,7 @@ class PlayerOneGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGui
             launchWorker(++captureGen, freshAtMs = 0L)
             true
         } catch (t: Throwable) {
+            recordFailure(CameraPhase.START, t)
             onError("Player One 启动失败：${t.message}")
             false
         }
@@ -271,11 +279,13 @@ class PlayerOneGuideCamera(private val photo: AstroPhotoSink? = null) : AstroGui
                     if (err == PoaError.TIMEOUT) {
                         consecutiveTimeouts++
                         if (consecutiveTimeouts >= (if (photo == null) 6 else 2 + (currentExposureUs / 8_000_000L).toInt())) {
+                            recordFailure(CameraPhase.FRAME, e)
                             onError("Player One 取帧连续超时，请检查 OTG 供电")
                             consecutiveTimeouts = 0
                         }
                     } else {
                         if (active()) {
+                            recordFailure(CameraPhase.FRAME, e)
                             onError("Player One 采图错误：${e.message ?: err?.name ?: "未知"}")
                         }
                         break

@@ -43,6 +43,22 @@ class ValidationTests(unittest.TestCase):
         self.reject_fields("bugs", BUG, category=["camera", "UNKNOWN", []], logs=["unexpected"],
                            description=[None, "", " \t\n", "a\0b", "\x1b[0m", "\udfff", "测" * 1501], devices=[None])
 
+    def test_diagnostics_only_on_explicit_v2_reports_with_bounded_chronological_events(self):
+        event = "-0ms guide seq=5 status=lost reason=no_stars snr=2.1"
+        report = dict(BUG, schema=2, diagnostics=event)
+        self.assertEqual(parse("bugs", report), report)
+        parse("bugs", dict(report, diagnostics="\n".join([event] * 160)))
+        parse("bugs", dict(report, category="CRASH", diagnostics="previous_exit reason=ANR\n" + event))
+        self.reject_fields("usage", USAGE, diagnostics=[event])
+        self.reject_fields("bugs", BUG, diagnostics=[event], schema=[2])
+        self.reject_fields("bugs", report, schema=[1, 2.0, 3], diagnostics=[
+            None, [], "", "previous_exit reason=ANR", "-1ms unknown state=OK",
+            "-1ms guide serial=private", "-1ms guide vid=1111", "-1ms guide seq=42 seq=43",
+            event + "\n-7ms guide seq=1", "-900001ms guide seq=1", event + "\n", event + "\x1b",
+            event + " x=位置", "\n".join([event] * 161),
+            "\n".join([event + " a=" + "1" * 90 + " b=" + "2" * 90] * 150),
+        ])
+
     def test_valid_devices(self):
         devices = [dict(CAMERA, driver=driver, role=role, vid=65535, pid=65535,
                         stages="OPEN CONNECTED FAILED LOST CAPTURED CAPTURE_FAILED".split())

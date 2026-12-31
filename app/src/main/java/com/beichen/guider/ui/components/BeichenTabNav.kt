@@ -49,6 +49,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -165,7 +166,7 @@ fun Activity.switchBeichenTab(
 
 /** 选中背景在同一条轨道上移动。仅在绘制时读取动画，连点时从当前位置转向。 */
 @Composable
-private fun Modifier.tabTrack(active: BeichenTab, slots: Int, expanded: Boolean = false): Modifier {
+internal fun Modifier.tabTrack(active: BeichenTab, slots: Int, expanded: Boolean = false): Modifier {
     val c = Beichen.colors
     val index = animateFloatAsState(active.index.toFloat(), tween(240), label = "工作区位置")
     return drawBehind {
@@ -176,6 +177,17 @@ private fun Modifier.tabTrack(active: BeichenTab, slots: Int, expanded: Boolean 
         val radius = CornerRadius(minOf(size.height / 2, 14.dp.toPx()))
         drawRoundRect(c.accentFill, Offset(x, 0f), Size(width, size.height), radius)
     }
+}
+
+/** 首页和工作区共用滑块与前景过渡，等滑块开始移入后再改变选中项的颜色。 */
+@Composable
+internal fun tabTint(selected: Boolean, inactive: Color): Color {
+    val tint by animateColorAsState(
+        if (selected) Beichen.colors.onAccent else inactive,
+        tween(if (selected) 150 else 110, delayMillis = if (selected) 65 else 0),
+        label = "工作区颜色",
+    )
+    return tint
 }
 
 /** 横屏四个工作区共用一个固定宽度的轨道。窄屏给选中项两个位置，最窄时只保留图标。 */
@@ -212,11 +224,7 @@ fun BeichenLandscapeTabBar(
                 BeichenTab.entries.forEach { tab ->
                     val selected = tab == active
                     val menu = onGuideAction?.takeIf { selected && tab == BeichenTab.GUIDER }
-                    val tint by animateColorAsState(
-                        if (selected) c.onAccent else c.textSecondary,
-                        tween(if (selected) 150 else 110, delayMillis = if (selected) 65 else 0),
-                        label = "工作区颜色",
-                    )
+                    val tint = tabTint(selected, c.textSecondary)
                     Row(
                         modifier = Modifier
                             .weight(if (expanded && selected) 2f else 1f)

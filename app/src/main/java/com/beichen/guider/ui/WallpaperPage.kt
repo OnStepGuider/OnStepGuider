@@ -43,6 +43,10 @@ import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
 import com.beichen.guider.ui.components.BeichenSwitchRow
 import com.beichen.guider.ui.theme.Beichen
+import com.beichen.guider.ui.theme.BeichenThemeState
+import com.beichen.guider.ui.theme.HorizonThemeScheduleMode
+import com.beichen.guider.ui.theme.WallpaperAccent
+import com.beichen.guider.ui.theme.paletteForAccentArgb
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -61,6 +65,7 @@ internal data class WallpaperStyle(
     val photo: Bitmap? = null,
     val dim: Int = 0,
     val tools: Boolean = false,
+    val accentArgb: Int = photo?.let(WallpaperStore::accent) ?: WallpaperAccent.DEFAULT,
 ) {
     fun persist(context: Context, original: WallpaperStyle) {
         if (photo !== original.photo) {
@@ -70,16 +75,32 @@ internal data class WallpaperStyle(
             putInt("dim", dim)
             putBoolean("tools", tools)
             putBoolean("custom", photo != null)
+            if (photo == null) remove(ACCENT) else putInt(ACCENT, accentArgb)
         }
     }
 
     companion object {
+        private const val ACCENT = "accent_v1"
+
+        /** 启动先读色值，进入拍摄或导星工作区无需加载壁纸位图。 */
+        fun cachedAccent(context: Context): Int = context.wallpaperPrefs().run {
+            if (getBoolean("custom", false)) getInt(ACCENT, WallpaperAccent.DEFAULT) else WallpaperAccent.DEFAULT
+        }
+
         fun load(context: Context): WallpaperStyle {
             val prefs = context.wallpaperPrefs()
-            val photo = if (prefs.getBoolean("custom", false))
-                WallpaperStore.load(context) ?: return WallpaperStyle()
-            else null
-            return WallpaperStyle(photo, prefs.getInt("dim", 0).coerceIn(0, MAX_DIM), prefs.getBoolean("tools", false))
+            val custom = prefs.getBoolean("custom", false)
+            val photo = if (custom) WallpaperStore.load(context) else null
+            if (custom && photo == null) {
+                prefs.edit { remove(ACCENT) }
+                return WallpaperStyle()
+            }
+            // 旧版本已有壁纸但没有取过色，首次加载时补齐缓存。
+            val accent = if (photo != null && !prefs.contains(ACCENT)) {
+                WallpaperStore.accent(photo).also { prefs.edit { putInt(ACCENT, it) } }
+            } else cachedAccent(context)
+            return WallpaperStyle(photo, prefs.getInt("dim", 0).coerceIn(0, MAX_DIM),
+                prefs.getBoolean("tools", false), accent)
         }
     }
 }
@@ -93,7 +114,9 @@ internal fun WallpaperLifecycle(state: MainOverlayState, visible: Boolean) {
             delay(350)
             state.wallpaper = null
         } else if (state.wallpaper == null) {
-            state.wallpaper = withContext(Dispatchers.IO) { WallpaperStyle.load(app) }
+            val style = withContext(Dispatchers.IO) { WallpaperStyle.load(app) }
+            BeichenThemeState.updateWallpaperAccent(style.accentArgb)
+            state.wallpaper = style
         }
     }
 }
@@ -146,6 +169,10 @@ internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
     val ink = HorizonInk(Beichen.colors)
     val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf(original) }
+    val following = BeichenThemeState.scheduleMode == HorizonThemeScheduleMode.WALLPAPER && !ink.night
+    val previewInk = if (following) remember(draft.accentArgb) {
+        HorizonInk(paletteForAccentArgb(draft.accentArgb))
+    } else ink
     var importing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val busy = importing || state.savingWallpaper
@@ -159,9 +186,12 @@ internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
         error = null
         scope.launch {
             try {
-                val image = withContext(Dispatchers.IO) { WallpaperStore.importImage(app, uri) }
-                draft = if (draft == WallpaperStyle()) WallpaperStyle(image, dim = 30, tools = true)
-                    else draft.copy(photo = image)
+                val previous = draft
+                draft = withContext(Dispatchers.IO) {
+                    val image = WallpaperStore.importImage(app, uri)
+                    if (previous == WallpaperStyle()) WallpaperStyle(image, dim = 30, tools = true)
+                    else WallpaperStyle(image, previous.dim, previous.tools)
+                }
             } catch (e: IOException) {
                 error = e.message ?: "无法读取这张图片"
             } finally {
@@ -188,6 +218,7 @@ internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { selection.persist(app, original) }
+                BeichenThemeState.updateWallpaperAccent(selection.accentArgb)
                 state.wallpaper = selection
                 Toast.makeText(app, if (selection == WallpaperStyle()) "已恢复默认壁纸" else "壁纸已应用",
                     Toast.LENGTH_SHORT).show()
@@ -253,7 +284,7 @@ internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(22.dp)) {
                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    WallpaperPreview(draft, ink, Modifier.aspectRatio(ratio))
+                    WallpaperPreview(draft, previewInk, Modifier.aspectRatio(ratio))
                 }
                 controls(Modifier.width(panelWidth).verticalScroll(rememberScrollState()))
             }
@@ -261,7 +292,7 @@ internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
             val previewHeight = maxHeight * .48f
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                WallpaperPreview(draft, ink, Modifier.heightIn(max = previewHeight).aspectRatio(ratio))
+                WallpaperPreview(draft, previewInk, Modifier.heightIn(max = previewHeight).aspectRatio(ratio))
                 controls(Modifier.fillMaxWidth())
             }
         }

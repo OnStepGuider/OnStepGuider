@@ -8,6 +8,7 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.SystemClock
+import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import kotlin.concurrent.thread
 
 private fun UsbDeviceConnection.qhyProtocol() = Qhy5Protocol { type, request, value, index, bytes ->
@@ -141,6 +142,7 @@ internal class QhyGuideCamera(private val photo: AstroPhotoSink? = null) : Astro
                 Thread.sleep(5)
             }
             check(SystemClock.elapsedRealtime() - lastFrame < exp / 1000 * 2 + 5000) {
+                ConnectionDiagnostics.qhyTimeout(photo != null, count)
                 "超时未收到完整图像，请检查 OTG 线和供电，重新连接相机"
             }
         }

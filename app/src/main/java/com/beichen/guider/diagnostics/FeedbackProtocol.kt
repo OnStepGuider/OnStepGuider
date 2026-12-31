@@ -55,26 +55,34 @@ internal data class FeedbackPacket(
     val category: BugCategory? = null,
     val description: String = "",
     val id: String = UUID.randomUUID().toString(),
+    val log: String = "",
+    val crashId: String? = null,
 ) {
+    val timeline get() = if (crashId != null) "【诊断日志 · 距上次闪退时间】\n$log" else "${BugReportLog.HEADER}\n$log"
+
     init {
+        require(crashId == null || (category == BugCategory.CRASH && log.startsWith("previous_exit reason=CRASH\n")))
         require(version.matches(Regex("[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")) && api in 21..99)
         require(UUID.fromString(id).let { it.version() == 4 && it.variant() == 2 && it.toString() == id })
         require(devices.size <= MAX_DEVICES && devices.all { (key, stages) ->
             key.valid() && stages.isNotEmpty() && stages.all(key::accepts)
         })
-        if (category == null) require(description.isEmpty() && devices.isNotEmpty())
-        else require(description.isNotBlank() && description.length <= 1500 &&
-            description.none { it.isISOControl() && it !in "\n\r\t" })
+        if (category == null) require(description.isEmpty() && log.isEmpty() && devices.isNotEmpty())
+        else require(description.isNotBlank() && description.length <= MAX_DESCRIPTION &&
+            description.none { it.isISOControl() && it !in "\n\r\t" } &&
+            log.length <= BugReportLog.MAX_BYTES && log.all { it == '\n' || it in ' '..'~' } &&
+            log.count { it == '\n' } < BugReportLog.MAX_LINES)
     }
 
     fun json(): JSONObject = JSONObject().apply {
-        put("schema", 1)
+        put("schema", if (log.isEmpty()) 1 else 2)
         put("id", id)
         put("version", version)
         put("api", api)
         if (category != null) {
             put("category", category.name)
             put("description", description)
+            if (log.isNotEmpty()) put("diagnostics", log)
         }
         put("devices", JSONArray().apply {
             devices.forEach { (key, stages) ->
@@ -91,6 +99,21 @@ internal data class FeedbackPacket(
 
     companion object {
         const val MAX_DEVICES = 48
+        const val MAX_DESCRIPTION = 1500
+
+        /** 预览时冻结日志，确认、分享和重试都复用同一个快照。 */
+        fun report(
+            version: String, api: Int, devices: DeviceStages, category: BugCategory, description: String,
+            journal: BugReportLog?, exit: PreviousExit? = null,
+            saved: CrashArchive.Saved? = null,
+        ): FeedbackPacket {
+            val text = description.trim()
+            if (journal != null && category == BugCategory.CRASH && saved != null) {
+                return FeedbackPacket(version, api, devices, category, text, log = saved.log, crashId = saved.id)
+            }
+            val log = journal?.snapshot(category, exit).orEmpty()
+            return FeedbackPacket(version, api, devices, category, text, log = log)
+        }
 
         /** 只从本机队列恢复设备统计。报告正文永远不能进入自动重试队列。 */
         fun readUsage(json: JSONObject): FeedbackPacket {
@@ -126,7 +149,7 @@ internal class FeedbackClient(
             (uri.port == -1 || uri.port in 1..65535) && '%' !in origin)
     }
 
-    enum class Delivery { ACCEPTED, REJECTED, RETRY }
+    enum class Delivery { ACCEPTED, REJECTED, RETRY, LIMITED }
 
     fun send(packet: FeedbackPacket, allowed: () -> Boolean = { true }) =
         deliver(packet, allowed) == Delivery.ACCEPTED
@@ -153,6 +176,7 @@ internal class FeedbackClient(
             }
             when (conn.responseCode) {
                 200 -> Unit
+                429 -> return Delivery.LIMITED
                 400, 409, 413, 415, 422 -> return Delivery.REJECTED
                 else -> return Delivery.RETRY
             }

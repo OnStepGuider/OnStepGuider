@@ -584,6 +584,24 @@ class FujiRemoteTest {
         }
     }
 
+    @Test fun halfPressFailureIsReportedWithStageAndCodeWithoutAnotherExposure() {
+        val previous = com.beichen.guider.diagnostics.BugReportLog.current
+        val log = com.beichen.guider.diagnostics.BugReportLog()
+        try {
+            val b = Body().apply { focusMode = 1 }
+            b.open()
+            com.beichen.guider.diagnostics.BugReportLog.current = log
+            b.intercept = { op, _ -> if (op == 0x100e && b.action == 0x200) fail(0x2002) else null }
+            assertEquals(0x2002, b.shoot().code)
+            assertEquals(listOf(0x200, 4), b.triggers)
+            val trace = log.snapshot(com.beichen.guider.diagnostics.BugCategory.CAPTURE)
+            assertTrue(trace.contains("vendor=FUJI phase=HALF_PRESS state=CAPTURE_FAILED rc=0x2002"))
+            assertTrue(b.downloads.isEmpty())
+        } finally {
+            com.beichen.guider.diagnostics.BugReportLog.current = previous
+        }
+    }
+
     @Test fun unknownAfStatusIsNotProofOfManualFocus() {
         val b = Body().apply { focusMode = 0x8001 }
         b.open()

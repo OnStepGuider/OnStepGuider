@@ -64,6 +64,7 @@ internal object EquipmentUsage {
         client = runCatching { FeedbackClient(app.getString(R.string.feedback_origin)) }.getOrNull()
         version = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull() ?: "unknown"
         enqueue {
+            (app as? GuiderApplication)?.crashes?.read() // 清理过期或未能完整写入的上次闪退记录。
             file = AtomicFile(File(app.noBackupFilesDir, "device-usage.json"))
             val saved = origin?.let { target ->
                 runCatching {
@@ -112,11 +113,14 @@ internal object EquipmentUsage {
     fun systemCamera(stage: Stage) = record("CAMERA2", "GUIDE", 0, 0, stage)
 
     private fun record(driver: String, role: String, vid: Int, pid: Int, stage: Stage) {
+        // 即使没有参加统计，手动报错仍可附上内存中的阶段变化，不附型号编号。
+        val key = EquipmentKey(driver, role, vid, pid)
+        BugReportLog.current?.device(key, stage)
         if (paused) return
         val current = journal ?: return
         enqueue {
             if (journal !== current) return@enqueue
-            if (current.record(EquipmentKey(driver, role, vid, pid), stage, System.currentTimeMillis())) {
+            if (current.record(key, stage, System.currentTimeMillis())) {
                 persist(current)
                 publish()
             }
@@ -142,7 +146,7 @@ internal object EquipmentUsage {
                 sending = false
             }
             if (journal !== current) return@enqueue
-            if (delivery != FeedbackClient.Delivery.RETRY) {
+            if (delivery == FeedbackClient.Delivery.ACCEPTED || delivery == FeedbackClient.Delivery.REJECTED) {
                 current.acknowledge(packet.id)
                 persist(current)
                 retryDelay = MIN_BACKOFF
@@ -155,8 +159,13 @@ internal object EquipmentUsage {
         }
     }
 
-    fun report(category: BugCategory, description: String, devices: DeviceStages) =
-        FeedbackPacket(version, api, devices, category, description.trim())
+    fun report(context: Context, category: BugCategory, description: String, devices: DeviceStages, includeLog: Boolean): FeedbackPacket {
+        val withExit = includeLog && category == BugCategory.CRASH
+        val saved = if (withExit) (context.applicationContext as? GuiderApplication)?.crashes?.read() else null
+        val exit = if (withExit && saved == null) PreviousExit.read(context) else null
+        return FeedbackPacket.report(version, api, devices, category, description,
+            if (includeLog) BugReportLog.current else null, exit, saved)
+    }
 
     fun canSubmit(report: FeedbackPacket): Boolean {
         if (report.category == null) return false
@@ -168,8 +177,13 @@ internal object EquipmentUsage {
     }
 
     // 仅在预览页确认时调用。正文不写盘，也不进入自动重试。
-    suspend fun submit(report: FeedbackPacket): Boolean = withContext(Dispatchers.IO) {
-        canSubmit(report) && client?.send(report) { canSubmit(report) } == true
+    suspend fun submit(report: FeedbackPacket, crashes: CrashArchive?): FeedbackClient.Delivery = withContext(Dispatchers.IO) {
+        if (!canSubmit(report)) return@withContext FeedbackClient.Delivery.REJECTED
+        val delivery = client?.deliver(report) { canSubmit(report) } ?: FeedbackClient.Delivery.RETRY
+        if (delivery == FeedbackClient.Delivery.ACCEPTED && report.crashId != null) {
+            crashes?.discard(report.crashId)
+        }
+        delivery
     }
 
     private fun persist(current: UsageJournal) {

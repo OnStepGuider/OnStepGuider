@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -2348,7 +2349,7 @@ private fun CameraSourceSheetBody(
 
 /**
  * 完整外观主题设置卡：
- * 1) 顶部三模式切换：锁定配色 / 日出日落（默认）/ 三时段（白天·日落·夜晚）
+ * 1) 默认跟随壁纸，也可选择锁定配色、日出日落或三时段
  * 2) 中部时段槽位选择器：点击任意时段（含「⇄ 互换」快捷操作）即可独立定制该时段的主题色
  * 3) 底部 10 色天文色板 + 自定义 #RRGGBB 输入，实时作用于当前选中的时段
  */
@@ -2360,15 +2361,7 @@ private fun HorizonThemeSettingsCard() {
     val activeSlot = BeichenThemeState.activeSlot()
     val solar = BeichenThemeState.solarWindow
 
-    var editingSlot by remember(curMode) {
-        mutableStateOf(
-            when (curMode) {
-                HorizonThemeScheduleMode.LOCKED -> ThemeSlot.LOCKED_SINGLE
-                HorizonThemeScheduleMode.DAY_NIGHT -> activeSlot
-                HorizonThemeScheduleMode.THREE_PERIOD -> activeSlot
-            }
-        )
-    }
+    var editingSlot by remember(curMode) { mutableStateOf(activeSlot) }
 
     val editingColorArgb = BeichenThemeState.colorForSlot(editingSlot)
     var hexInput by remember(editingSlot, editingColorArgb) {
@@ -2391,7 +2384,27 @@ private fun HorizonThemeSettingsCard() {
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 1. 三种切换模式选择
+            val wallpaper = HorizonThemeScheduleMode.WALLPAPER
+            val following = curMode == wallpaper
+            val shape = RoundedCornerShape(10.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth().clip(shape)
+                    .background(if (following) c.accentSoft else c.surfaceInput)
+                    .border(1.dp, if (following) c.borderAccent else c.borderSubtle, shape)
+                    .clickable { BeichenThemeState.setScheduleMode(ctx, wallpaper) }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val swatch = if (c.isRedMode) c.accent else Color(BeichenThemeState.wallpaperAccentArgb)
+                Box(Modifier.size(22.dp).background(swatch, CircleShape))
+                Column(Modifier.weight(1f)) {
+                    Text(wallpaper.label, color = if (following) c.accent else c.textPrimary,
+                        fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(wallpaper.subtitle, color = c.textSecondary, fontSize = 11.sp)
+                }
+                if (following) Icon(Icons.Rounded.Check, "已选中", tint = c.accent, modifier = Modifier.size(18.dp))
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2449,6 +2462,7 @@ private fun HorizonThemeSettingsCard() {
             ) {
                 Text(
                     text = when (curMode) {
+                        HorizonThemeScheduleMode.WALLPAPER -> "在工具中心的「壁纸」中更换图片"
                         HorizonThemeScheduleMode.LOCKED -> "固定单一主题色，不随时间切换"
                         HorizonThemeScheduleMode.DAY_NIGHT -> {
                             val src = if (solar.fromLocation) "当地太阳时刻" else "标准日出日落"
@@ -2493,6 +2507,7 @@ private fun HorizonThemeSettingsCard() {
 
             // 2. 时段槽位卡片（点击某时段即选中该时段进行自由配色）
             when (curMode) {
+                HorizonThemeScheduleMode.WALLPAPER -> return@Column
                 HorizonThemeScheduleMode.LOCKED -> {
                     ThemePeriodSlotCard(
                         title = "锁定主题色",

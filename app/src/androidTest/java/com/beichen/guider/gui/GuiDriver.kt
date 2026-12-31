@@ -93,6 +93,13 @@ internal class GuiDriver {
 
     fun has(key: String) = find(key) != null
 
+    /** Compose 的选中语义挂在标签父节点，图标或文字本身不一定有标志。 */
+    fun expectSelectedTab(label: String) = waitFor("导航栏选中 $label") {
+        var node = find(label)
+        while (node != null && !node.isSelected) node = node.parent
+        node != null
+    }
+
     fun expectReadOnly(key: String) {
         expect(key)
         var node: AccessibilityNodeInfo? = checkNotNull(find(key))
@@ -102,9 +109,11 @@ internal class GuiDriver {
         }
     }
 
-    fun hasTextStartingWith(prefix: String) = root()?.search {
+    fun textStartingWith(prefix: String) = root()?.search {
         it.text?.startsWith(prefix) == true
-    } != null
+    }?.text?.toString()
+
+    fun hasTextStartingWith(prefix: String) = textStartingWith(prefix) != null
 
     fun expect(key: String, timeout: Long = 10_000) = waitFor("出现 $key", timeout) { has(key) }
     fun gone(key: String) = waitFor("关闭 $key") { root() != null && !has(key) }

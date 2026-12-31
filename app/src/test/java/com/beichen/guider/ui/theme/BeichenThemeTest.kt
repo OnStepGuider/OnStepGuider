@@ -25,11 +25,64 @@ class BeichenThemeTest {
     }
 
     @Test
-    fun scheduleMode_defaultsToDayNight() {
+    fun scheduleMode_defaultsToWallpaperAndPreservesExistingCodes() {
         assertEquals(HorizonThemeScheduleMode.LOCKED, HorizonThemeScheduleMode.fromPrefCode(0))
         assertEquals(HorizonThemeScheduleMode.DAY_NIGHT, HorizonThemeScheduleMode.fromPrefCode(1))
         assertEquals(HorizonThemeScheduleMode.THREE_PERIOD, HorizonThemeScheduleMode.fromPrefCode(2))
-        assertEquals(HorizonThemeScheduleMode.DAY_NIGHT, HorizonThemeScheduleMode.fromPrefCode(99))
+        assertEquals(HorizonThemeScheduleMode.WALLPAPER, HorizonThemeScheduleMode.fromPrefCode(3))
+        assertEquals(HorizonThemeScheduleMode.WALLPAPER, HorizonThemeScheduleMode.fromPrefCode(99))
+    }
+
+    @Test
+    fun wallpaperIgnoresClockAndNightRedWins() {
+        val mode = HorizonThemeScheduleMode.WALLPAPER
+        val palette = paletteForAccentArgb(0xFF7BD9B1.toInt())
+        for (minute in listOf(0, 420, 720, 1079, 1260)) {
+            assertEquals(ThemeSlot.WALLPAPER, resolveActiveSlot(mode, minute))
+            fun resolve(red: Boolean) = resolvePalette(red, mode, 1, 2, 3, 4, 5, 6, minute,
+                wallpaperPalette = palette)
+            assertEquals(palette, resolve(false))
+            assertEquals(NightRedPalette, resolve(true))
+        }
+    }
+
+    @Test
+    fun starsGrayAndTransparencyDoNotWashOutTheDominantHue() {
+        val pixels = IntArray(4096) { i -> when {
+            i < 3100 -> 0xFF04080D.toInt()
+            i < 3200 -> 0xFFFFFFFF.toInt()
+            i < 3410 -> 0x00FF0000
+            i < 3510 -> 0xFFFF6A00.toInt()
+            else -> 0xFF164997.toInt()
+        } }
+        val accent = Color(WallpaperAccent.fromPixels(pixels))
+        assertTrue(accent.blue > accent.green && accent.green > accent.red)
+        assertEquals(0xFFD9DEE8.toInt(), WallpaperAccent.fromPixels(IntArray(500) { 0xFF808080.toInt() }))
+        assertEquals(WallpaperAccent.DEFAULT, WallpaperAccent.fromPixels(intArrayOf(0, 0x00FFCC55)))
+    }
+
+    @Test
+    fun adjacentRedsOutvoteBlueEvenAcrossHueBoundary() {
+        val accent = Color(WallpaperAccent.fromPixels(IntArray(100) {
+            when {
+                it < 40 -> 0xFF0000FF.toInt()
+                it < 70 -> 0xFFFF002E.toInt()
+                else -> 0xFFFF2E00.toInt()
+            }
+        }))
+        assertTrue(accent.red > accent.blue && accent.red > accent.green)
+    }
+
+    @Test
+    fun allWallpaperHuesAreLegibleOnButtonsAndDarkPanels() {
+        for (hue in 0 until 360 step 5) {
+            val pixel = Color.hsl(hue.toFloat(), .74f, .21f).toArgb()
+            val palette = paletteForAccentArgb(WallpaperAccent.fromPixels(intArrayOf(pixel)))
+            for (bg in listOf(palette.onAccent, palette.surfaceHighest, palette.bgCanvas)) {
+                val contrast = (palette.accent.luminance() + .05f) / (bg.luminance() + .05f)
+                assertTrue("hue=$hue contrast=$contrast", contrast >= 4.5f)
+            }
+        }
     }
 
     @Test

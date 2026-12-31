@@ -1,16 +1,23 @@
 package com.beichen.guider.guide
 
 import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.diagnostics.BugReportLog
 import java.util.concurrent.atomic.AtomicLong
 
 /** 只观察引擎实际作出的决定。接收端负责限量存储，不能在测量线程做文件 I/O。 */
 internal object GuideDiagnostics {
     @Volatile var sink: ((event: String, fields: String) -> Unit)? = null
 
+    val active get() = sink != null || BugReportLog.current != null
+
     inline fun emit(event: String, fields: () -> String) {
-        val target = sink ?: return
+        val target = sink
+        val report = BugReportLog.current
+        if (target == null && report == null) return
         try {
-            target(event, fields())
+            val data = fields()
+            report?.record(event, data)
+            target?.invoke(event, data)
         } catch (_: Exception) {
             // 诊断不可中断校准、出脉冲或导星。
         }
@@ -30,7 +37,7 @@ internal object GuideDiagnostics {
 
     // 同一相机帧可能被多次使用，seq 只关联帧。一次筛选的检星拒绝和最终决策共用独立 id。
     private val nextId = AtomicLong()
-    fun selectionId(): Long? = if (sink == null) null else nextId.incrementAndGet()
+    fun selectionId(): Long? = if (!active) null else nextId.incrementAndGet()
 
     private fun candidate(seq: Long, id: Long, s: Star, reason: String, score: Double? = null) {
         emit("candidate") { "seq=$seq\tid=$id\treason=$reason\t${star(s)}" + (score?.let { "\tpsf=$it" } ?: "") }
@@ -38,7 +45,7 @@ internal object GuideDiagnostics {
 
     /** 每次选择单独计数。即使没有一颗星通过检星，也能查到为什么。 */
     fun rejections(seq: Long, id: Long?): ((Star, StarDetector.Rejection) -> Unit)? {
-        if (id == null || sink == null) return null
+        if (id == null || !active) return null
         var remaining = 8
         return { s, reason ->
             if (remaining-- > 0) candidate(seq, id, s, reason.name.lowercase())
@@ -52,7 +59,7 @@ internal object GuideDiagnostics {
         minSnr: Double = detector.minSnr, blocked: Star? = null,
         auto: Phd2AutoFind.Result? = null, blockedReason: String = "saturated",
     ) {
-        if (id == null || sink == null) return
+        if (id == null || !active) return
         val sat = detector.saturation
         emit("selection") {
             val eligible = pool?.size ?: if (selected == null) 0 else 1
@@ -102,7 +109,7 @@ internal object GuideDiagnostics {
         }
     }
 
-    /** 只在开发者日志开启时记录。失败帧保留离上次主星最近的拒绝原因，无需再次扫图。 */
+    /** 失败帧保留离上次主星最近的拒绝原因，无需再次扫图。 */
     class Detection(private val frame: FrameHub.Frame, primary: GuideStarRef?) {
         private val start = System.nanoTime()
         private val x = primary?.x

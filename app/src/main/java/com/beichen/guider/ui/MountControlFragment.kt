@@ -338,6 +338,9 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         syncPolling()
     }
 
+    override val blocksHomeGesture get() = connecting || uploadingLimits || keypadReq != null ||
+        confirmReq != null || settingsSheetOpen || logSheetOpen || speedDialogOpen
+
     override fun handleBackPress(): Boolean {
         if (keypadReq != null) {
             keypadReq = null
@@ -685,7 +688,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .workspaceVerticalScroll()
                 .padding(bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(gap),
         ) {
@@ -706,7 +709,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 modifier = Modifier
                     .weight(0.95f)
                     .fillMaxHeight()
-                    .verticalScroll(rememberScrollState()),
+                    .workspaceVerticalScroll(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 MountLocationBar()
@@ -718,7 +721,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 modifier = Modifier
                     .weight(1.05f)
                     .fillMaxHeight()
-                    .verticalScroll(rememberScrollState()),
+                    .workspaceVerticalScroll(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 MountDeviceInfoSection(compact = true)
@@ -1666,17 +1669,21 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                             }
 
                             NavTab.FOCUSER_ROTATOR -> {
-                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
-                                    SectionHeader(title = "电动调焦器")
-                                    Spacer(Modifier.height(10.dp))
-                                    MetricTile("当前位置", focusPos, hero = true, placeholder = focusPos == "—", modifier = Modifier.fillMaxWidth())
-                                    Spacer(Modifier.height(10.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        HoldActionButton("缩回 −", { fire(":F-") }, { fire(":FQ"); pollFocus() }, Modifier.weight(1f), Icons.Rounded.Remove, height = 48.dp)
-                                        HoldActionButton("伸出 +", { fire(":F+") }, { fire(":FQ"); pollFocus() }, Modifier.weight(1f), Icons.Rounded.Add, height = 48.dp)
+                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(12.dp)) {
+                                    SectionHeader(title = "电动调焦器", subtitle = "长按粗调，松手停止") {
+                                        val pos = focusPos.trim().toIntOrNull()
+                                        Text(pos?.let { "位置 $it µm" } ?: "位置 —",
+                                            color = if (pos != null) c.accent else c.textMuted, fontSize = 14.sp)
                                     }
                                     Spacer(Modifier.height(8.dp))
-                                    BeichenButton("停止调焦", { fire(":FQ", "已发 :FQ#：调焦停"); pollFocus() }, Modifier.fillMaxWidth(), BeichenButtonVariant.Danger, Icons.Rounded.Stop, height = 42.dp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        HoldActionButton("缩回 −", { fire(":F-") }, { fire(":FQ"); pollFocus() }, Modifier.weight(1f), height = 46.dp)
+                                        HoldActionButton("伸出 +", { fire(":F+") }, { fire(":FQ"); pollFocus() }, Modifier.weight(1f), height = 46.dp)
+                                        BeichenButton("停止调焦", { fire(":FQ", "已发 :FQ#：调焦停"); pollFocus() },
+                                            Modifier.weight(1f), BeichenButtonVariant.Danger, height = 46.dp, horizontalPadding = 2.dp)
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    MotorFocusActions { pollFocus() }
                                 }
                                 BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
                                     SectionHeader(title = "电动旋转器")

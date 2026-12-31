@@ -7,11 +7,13 @@ import android.hardware.usb.UsbManager
 import android.os.SystemClock
 import android.util.Log
 import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.storage.PhonePhoto
+import com.beichen.guider.storage.PhotoFolder
 import com.indigo.mobileobservatory.camera.frelit.D5100
 import java.io.Closeable
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -25,9 +27,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToLong
 
 /** 一次 FReLIT 全幅 RAW14 拍摄的产物（JPEG 预览 + FITS 原始数据）。 */
-class FrelitPhoto(
-    val jpegFile: File,
-    val fitsFile: File?,
+internal class FrelitPhoto(
+    val jpegFile: PhonePhoto,
+    val fitsFile: PhonePhoto?,
     val fitsError: String?,
     val effectiveUs: Float,
     val captureMs: Long,
@@ -220,20 +222,23 @@ class FrelitD5100Camera internal constructor(
 
     /**
      * 拍摄一张全幅 RAW14 并保存为 JPEG + FITS（阻塞，需在 IO 线程调用）。
-     * 取消或失败返回 null；取消时相机自行返回空闲并丢弃该帧。
+     * 取图取消返回 null；收到完整帧后尽量保留原图，写入异常不影响相机会话。
      */
-    fun capturePhoto(
+    internal fun capturePhoto(
         exposureUs: Long,
         gain: Int,
         outDir: File,
         cancel: AtomicBoolean,
         saveFits: Boolean = true,
         jpegQuality: Int = 92,
+        folder: PhotoFolder? = null,
         onPreview: (Bitmap) -> Unit = {},
     ): FrelitPhoto? {
         val us = exposureUs.coerceIn(MIN_EXPOSURE_US, MAX_EXPOSURE_US)
         val g = clampGain(gain)
         return runOnWorker(Callable {
+            if (cancel.get()) return@Callable null
+            folder?.checkWritable()
             val started = SystemClock.elapsedRealtime()
             val observed = Date()
             val buf = readRaw(us, g, cancel) ?: return@Callable null
@@ -244,50 +249,51 @@ class FrelitD5100Camera internal constructor(
                 val argb = FrelitRaw.previewArgb(buf, WIDTH, HEIGHT, 4, levels)
                 Bitmap.createBitmap(argb, WIDTH / 4, HEIGHT / 4, Bitmap.Config.ARGB_8888)
             }.onFailure { Log.w(TAG, "RAW preview failed", it) }.getOrNull()
-            if (cancel.get() || closed) return@Callable null
-            preview?.let(onPreview)
+            if (cancel.get() || closed) preview?.recycle()
+            else preview?.let(onPreview)
 
-            if (!outDir.isDirectory && !outDir.mkdirs()) throw IOException("已收到 RAW14，无法创建手机照片目录")
+            if (folder == null && !outDir.isDirectory && !outDir.mkdirs()) throw IOException("已收到 RAW14，无法创建手机照片目录")
             val stampFormat = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
             val stamp = stampFormat.format(observed)
             val base = "FRELIT_$stamp"
-            val jpgFile = File(outDir, "$base.jpg")
-            val fitsFile = File(outDir, "$base.fits")
+            fun save(name: String, mime: String, write: (OutputStream) -> Unit): PhonePhoto {
+                if (folder != null) return folder.save(name, mime, write)
+                val file = File(outDir, name)
+                writeFrelitFile(file, write)
+                return PhonePhoto.local(file)
+            }
 
-            var fitsPath: File? = null
+            var fits: PhonePhoto? = null
             var fitsError: String? = null
             if (saveFits) {
                 try {
                     val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
                         .apply { timeZone = TimeZone.getTimeZone("UTC") }
                         .format(observed)
-                    FrelitFits.write(buf, WIDTH, HEIGHT, fitsFile, effectiveUs / 1e6, g, iso)
-                    fitsPath = fitsFile
+                    fits = save("$base.fits", "application/fits") {
+                        FrelitFits.write(buf, WIDTH, HEIGHT, it, effectiveUs / 1e6, g, iso)
+                    }
                 } catch (t: Throwable) {
-                    File(outDir, "$base.fits.part").delete()
                     fitsError = t.message ?: t.javaClass.simpleName
                     Log.w(TAG, "FITS write failed", t)
                 }
             }
 
-            val tmp = File(outDir, "$base.jpg.part")
-            try {
-                FileOutputStream(tmp).buffered(65536).use {
+            val jpeg = try {
+                save("$base.jpg", "image/jpeg") {
                     FrelitRaw.writeJpeg(buf, WIDTH, HEIGHT, levels, jpegQuality, it)
                 }
-                if (tmp.length() == 0L || !tmp.renameTo(jpgFile)) throw IOException("未能保存 JPEG")
             } catch (e: Throwable) {
-                val saved = fitsPath?.let { "FITS 已保存至 ${it.absolutePath}" } ?: "请检查手机存储空间"
+                val saved = fits?.let { "FITS 已保存至 ${it.path}" }
+                    ?: fitsError?.let { "FITS 写入也失败：$it" } ?: "请检查手机存储空间"
                 throw IOException("已收到 RAW14，JPEG 写入失败（$saved）：${e.message}", e)
-            } finally {
-                tmp.delete()
             }
             Log.i(
                 TAG,
                 "capture ok: req=${us}us eff=${"%.1f".format(Locale.US, effectiveUs)}us gain=$g " +
-                    "jpeg=${jpgFile.length() / 1024}KB fits=${fitsPath?.length() ?: 0} captureMs=$captureMs",
+                    "jpeg=${jpeg.size / 1024}KB fits=${fits?.size ?: 0} captureMs=$captureMs",
             )
-            FrelitPhoto(jpgFile, fitsPath, fitsError, effectiveUs, captureMs, WIDTH, HEIGHT)
+            FrelitPhoto(jpeg, fits, fitsError, effectiveUs, captureMs, WIDTH, HEIGHT)
         })
     }
 

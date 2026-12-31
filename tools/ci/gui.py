@@ -15,6 +15,7 @@ FLOWS = {
     "uvcMain": "UVC 主相机用途、预览、拍照与录像",
     "dslr": "主相机、定时与设备",
     "sky": "星图、搜索与显示设置",
+    "observationHome": "观测首页、主相机空列表、全屏跟手上滑、误触与在线设备保护",
     "preparationTools": "三点极轴、相机来源、设备档案",
     "guidingTools": "星点侦测、校准数据、导星助手",
     "diagnostics": "链路总览、相机诊断、指令监视",

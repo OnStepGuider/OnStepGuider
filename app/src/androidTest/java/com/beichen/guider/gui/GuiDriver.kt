@@ -12,6 +12,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.platform.app.InstrumentationRegistry
 import com.beichen.guider.ui.MainActivity
@@ -36,11 +37,29 @@ internal class GuiDriver {
         inst.sendStatus(2, Bundle().apply { putString("gui", message) })
     }
 
-    fun launch(marker: String = "@btnTools"): MainActivity {
-        step("启动导星主页")
-        val activity = inst.startActivitySync(
-            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        ) as MainActivity
+    fun launch(marker: String = "@btnTools", fromLauncher: Boolean = false): MainActivity {
+        step(if (fromLauncher) "从桌面启动观测首页" else "启动导星主页")
+        val intent = Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        if (fromLauncher) {
+            intent.setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            // 首页覆盖原生工作区，按读屏实际可访问的层级找控件，排除首页下方同名的标签。
+            ui.serviceInfo = ui.serviceInfo.apply {
+                flags = flags and AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv()
+            }
+        }
+        // startActivitySync 会等主线程空闲，持续重绘的 5 秒开屏可能已结束。
+        // 桌面入口在 Activity 启动后立即查找控件，不等待动画结束。
+        val activity = if (fromLauncher) {
+            val monitor = inst.addMonitor(MainActivity::class.java.name, null, false)
+            try {
+                context.startActivity(intent)
+                monitor.waitForActivityWithTimeout(20_000) as? MainActivity
+                    ?: error("桌面启动未进入 MainActivity")
+            } finally {
+                inst.removeMonitor(monitor)
+            }
+        } else inst.startActivitySync(intent) as MainActivity
         expect(marker, 20_000)
         return activity
     }
@@ -50,6 +69,8 @@ internal class GuiDriver {
         do {
             if (condition()) return
             SystemClock.sleep(150)
+            // Compose 原地复用节点时（如「本版更新」切换到「收起说明」），重试要读取新文本。
+            if (Build.VERSION.SDK_INT >= 34) ui.clearCache()
         } while (SystemClock.elapsedRealtime() < deadline)
         throw AssertionError("$lastStep · 等待超时 $what")
     }
@@ -72,6 +93,15 @@ internal class GuiDriver {
 
     fun has(key: String) = find(key) != null
 
+    fun expectReadOnly(key: String) {
+        expect(key)
+        var node: AccessibilityNodeInfo? = checkNotNull(find(key))
+        while (node != null) {
+            check(!node.isClickable) { "$key 不应有点击操作" }
+            node = node.parent
+        }
+    }
+
     fun hasTextStartingWith(prefix: String) = root()?.search {
         it.text?.startsWith(prefix) == true
     } != null
@@ -88,26 +118,82 @@ internal class GuiDriver {
         }
     }
 
-    /** 用于只有一个输入框的弹窗，不调起系统键盘或读取剪贴板。 */
+    /** 按工作区宽高比例注入触摸。采样移动期间的实际位移，避免只验证松手后的跳页。 */
+    fun dragWorkspace(
+        main: MainActivity, x: Float, y: Float = .71f, dx: Float = 0f, dy: Float = -.35f,
+        cancel: Boolean = false, secondFingerAt: Int? = null, beforeRelease: (() -> Unit)? = null,
+    ): List<Float> {
+        step("工作区拖动 ($x, $y) → ($dx, $dy)，取消=$cancel")
+        val workspace = main.findViewById<View>(com.beichen.guider.R.id.root)
+        val bounds = Rect()
+        inst.runOnMainSync { check(workspace.getGlobalVisibleRect(bounds)) }
+        val offsets = mutableListOf<Float>()
+        val start = SystemClock.uptimeMillis()
+        var count = 1
+        fun send(action: Int, fraction: Float) {
+            val pointers = Array(count) { i ->
+                MotionEvent.PointerProperties().apply { id = i; toolType = MotionEvent.TOOL_TYPE_FINGER }
+            }
+            val coords = Array(count) { i ->
+                MotionEvent.PointerCoords().also {
+                    it.x = bounds.left + (x + dx * fraction + i * .12f) * bounds.width()
+                    it.y = bounds.top + (y + dy * fraction) * bounds.height()
+                    it.pressure = 1f
+                }
+            }
+            val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, count, pointers, coords,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            try { inst.sendPointerSync(event) } finally { event.recycle() }
+        }
+        send(MotionEvent.ACTION_DOWN, 0f)
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        for (i in 1..12) {
+            SystemClock.sleep(16)
+            if (i == secondFingerAt) {
+                count = 2
+                send(MotionEvent.ACTION_POINTER_DOWN or second, (i - 1) / 12f)
+            }
+            send(MotionEvent.ACTION_MOVE, i / 12f)
+            if (i % 4 == 0) inst.runOnMainSync { offsets += -workspace.translationY / workspace.height }
+        }
+        if (count == 2) {
+            send(MotionEvent.ACTION_POINTER_UP or second, 1f)
+            count = 1
+        }
+        beforeRelease?.invoke()
+        send(if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP, 1f)
+        return offsets
+    }
+
+    /** 用于只有一个输入框的弹窗或页面，不调起系统键盘或读取剪贴板。 */
     fun enterDialogValue(value: String) {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
         }
-        waitFor("填写弹窗输入框") {
+        waitFor("填写输入框") {
             val input = root()?.search { it.isEditable && it.isEnabled }
             input?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
         }
         expect(value)
     }
 
-    fun scrollTo(key: String, atEnd: Boolean = false) {
+    /** 双栏页面分别滚动，按栏内可见标题定位，标题滚出视野后仍可复用。 */
+    fun columnX(title: String): Int {
+        expect(title)
+        return Rect().also(checkNotNull(find(title))::getBoundsInScreen).centerX()
+    }
+
+    fun scrollTo(key: String, atEnd: Boolean = false, columnX: Int? = null) {
         // Compose's page scroll can skip a whole row behind the bottom fade on short displays.
         // Drag part of the visible panel, ending slowly to avoid a fling.
         var forward = true
         repeat(12) {
             if (Build.VERSION.SDK_INT >= 34) ui.clearCache()
             if (!atEnd && has(key)) return
-            val panel = root()?.search { it.isScrollable }
+            val panel = root()?.search { node ->
+                node.isScrollable && (columnX == null ||
+                    Rect().also(node::getBoundsInScreen).let { columnX in it.left until it.right })
+            }
             if (panel == null) {
                 if (atEnd && has(key)) return
                 SystemClock.sleep(160)

@@ -133,6 +133,8 @@ class MainOverlayState {
     var assistantOpen by mutableStateOf(false)
     internal val assistant = AssistantUiState()
     var toolsOpen by mutableStateOf(false)
+    internal var wallpaper by mutableStateOf<WallpaperStyle?>(null)
+    internal var savingWallpaper by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
     var cameraSourceOpen by mutableStateOf(false)
     /** 工具中心 → 外观配色 */
@@ -151,6 +153,34 @@ class MainOverlayState {
     var demoInfoDialog by mutableStateOf(false)
     var algoPickerForRa by mutableStateOf<Boolean?>(null)
     var decModePickerOpen by mutableStateOf(false)
+
+    internal val blocksHomeGesture get() = assistantOpen || toolsOpen || settingsOpen || cameraSourceOpen ||
+        themeDialogOpen || trackMenuOpen || linkInfoText != null || stopTrackConfirm || clearCalibConfirm ||
+        disconnectDialog || demoInfoDialog || algoPickerForRa != null || decModePickerOpen ||
+        developer?.visible == true || updates?.visible == true || cameraConnectProgress.isNotEmpty()
+
+    /** 系统返回和 Compose 返回都只收起最上面一层，保留其下的工具中心。 */
+    internal fun dismissTopOverlay(): Boolean {
+        when {
+            developer?.visible == true -> developer?.close()
+            updates?.visible == true -> updates?.close()
+            themeDialogOpen -> themeDialogOpen = false
+            algoPickerForRa != null -> algoPickerForRa = null
+            decModePickerOpen -> decModePickerOpen = false
+            demoInfoDialog -> demoInfoDialog = false
+            disconnectDialog -> disconnectDialog = false
+            clearCalibConfirm -> clearCalibConfirm = false
+            stopTrackConfirm -> stopTrackConfirm = false
+            trackMenuOpen -> trackMenuOpen = false
+            linkInfoText != null -> linkInfoText = null
+            cameraSourceOpen -> cameraSourceOpen = false
+            settingsOpen -> settingsOpen = false
+            assistantOpen -> assistantOpen = false
+            toolsOpen -> toolsOpen = false
+            else -> return false
+        }
+        return true
+    }
 
     // 设置页实时快照字段（打开时由 MainActivity 注入）
     var demoMode by mutableStateOf(false)
@@ -276,6 +306,7 @@ data class MainOverlayCallbacks(
     val onConnectAstroDevice: (UsbDevice, AstroVendor) -> Unit = { _, _ -> },
     val onRequestUsbPermission: (UsbDevice) -> Unit = {},
     val onConnectUvcCamera: (UsbDevice) -> Unit = {},
+    val onConnectPtpCamera: (UsbDevice) -> Unit = {},
     val onOneTapConnectCamera: () -> Unit = {},
     val onConnectSystemCamera: (String) -> Unit = {},
     val onRequestSystemCameraPermission: () -> Unit = {},
@@ -675,7 +706,7 @@ private fun UnifiedPickerPill(cell: AxisGridCell.Picker, modifier: Modifier = Mo
 /**
  * 主控台全屏 Compose 浮层：
  * - 夜间红光护眼滤镜（不拦截触摸事件，覆盖旧 View 区域）
- * - 现代右侧滑出「工具中心」抽屉
+ * - 全屏「工具中心」及其上方的子菜单
  * - 现代右侧滑出「导星参数设置」抽屉（含内置横屏数字键盘）
  * - 现代确认弹窗与链路状态弹窗
  */
@@ -685,25 +716,15 @@ fun MainConsoleOverlayHost(
     cb: MainOverlayCallbacks,
     prefs: Prefs? = null,
     algoCb: AlgoStripCallbacks? = null,
+    home: @Composable () -> Unit = {},
 ) {
     BeichenTheme {
         BackHandler(
-            enabled = state.assistantOpen || state.toolsOpen || state.settingsOpen || state.trackMenuOpen ||
-                state.themeDialogOpen || state.algoPickerForRa != null || state.decModePickerOpen
-        ) {
-            when {
-                state.themeDialogOpen -> state.themeDialogOpen = false
-                state.algoPickerForRa != null -> state.algoPickerForRa = null
-                state.decModePickerOpen -> state.decModePickerOpen = false
-                else -> {
-                    state.assistantOpen = false
-                    state.toolsOpen = false
-                    state.settingsOpen = false
-                    state.trackMenuOpen = false
-                }
-            }
-        }
+            enabled = state.assistantOpen || state.toolsOpen || state.settingsOpen || state.cameraSourceOpen ||
+                state.trackMenuOpen || state.themeDialogOpen || state.algoPickerForRa != null || state.decModePickerOpen
+        ) { state.dismissTopOverlay() }
         Box(modifier = Modifier.fillMaxSize()) {
+            home()
             // 天文夜间红光滤镜层（纯视觉叠加，不消费触控）
             if (BeichenThemeState.nightRed) {
                 Box(
@@ -713,6 +734,7 @@ fun MainConsoleOverlayHost(
                 )
             }
 
+            MainToolsSheet(state, cb)
             BeichenSideSheet(
                 visible = state.assistantOpen,
                 title = "导星助手",
@@ -723,7 +745,6 @@ fun MainConsoleOverlayHost(
                 GuideAssistantBody(state.intro, state.assistant, cb)
             }
 
-            MainToolsSheet(state, cb)
             state.updates?.let { AppUpdateSheet(it, state.developer) }
             state.developer?.let { DeveloperSheet(it) }
 
@@ -1855,6 +1876,30 @@ private fun TrackingMenuDialog(
     }
 }
 
+@Composable
+internal fun PtpCameraRow(model: String, deviceId: Int, authorized: Boolean, onConnect: () -> Unit) {
+    val c = Beichen.colors
+    Row(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(c.surfaceElevated).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(model, color = c.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            val permission = if (authorized) "已授权" else "待授权"
+            Text("USB PTP · $permission · #$deviceId", color = c.textSecondary, fontSize = 10.5.sp)
+        }
+        BeichenButton(
+            text = "连接主相机",
+            variant = BeichenButtonVariant.Tonal,
+            height = 34.dp,
+            fontSize = 11.sp,
+            onClick = onConnect,
+        )
+    }
+}
+
 /**
  * 现代 Compose 导星相机来源与手动识别抽屉：
  * - 支持自动识别（ZWO / Player One / ToupTek / UVC / Camera2）与手动切换策略；
@@ -1923,6 +1968,14 @@ private fun CameraSourceSheetBody(
                             onClick = { cb.onDisconnectGuideCamera() },
                         )
                     }
+                }
+            }
+
+            // 已有遥控驱动的机身直接进入主相机，避免误选 UVC 或天文相机驱动。
+            state.scannedUsbDevices.forEach { info ->
+                val model = info.ptpName ?: return@forEach
+                PtpCameraRow(model, info.device.deviceId, UsbScan.hasPermission(ctx, info.device)) {
+                    cb.onConnectPtpCamera(info.device)
                 }
             }
 
@@ -2017,12 +2070,12 @@ private fun CameraSourceSheetBody(
             )
 
             // 3) USB 设备列表（主流天文相机 + UVC + 手动指定厂商驱动）
-            val usbList = state.scannedUsbDevices
+            val usbList = state.scannedUsbDevices.filter { it.ptpName == null }
             SectionHeader(
-                title = "USB 相机（${usbList.size}）",
+                title = "USB 相机（${state.scannedUsbDevices.size}）",
                 subtitle = "支持 ZWO / 玩家一号 / 图谱 / QHY5-II、5L-II 及 UVC",
             )
-            if (usbList.isEmpty()) {
+            if (state.scannedUsbDevices.isEmpty()) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -2036,6 +2089,8 @@ private fun CameraSourceSheetBody(
                         modifier = Modifier.padding(12.dp),
                     )
                 }
+            } else if (usbList.isEmpty()) {
+                Text("单反或微单请在上方连接主相机。", color = c.textSecondary, fontSize = 11.sp)
             } else {
                 usbList.forEach { info ->
                     val authorized = UsbScan.hasPermission(ctx, info.device)

@@ -1,0 +1,258 @@
+package com.beichen.guider.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.edit
+import com.beichen.guider.R
+import com.beichen.guider.ui.components.BeichenButton
+import com.beichen.guider.ui.components.BeichenButtonVariant
+import com.beichen.guider.ui.components.BeichenSwitchRow
+import com.beichen.guider.ui.theme.Beichen
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private const val MAX_DIM = 80
+private fun Context.wallpaperPrefs() = getSharedPreferences("home_appearance", Context.MODE_PRIVATE)
+
+internal data class WallpaperStyle(
+    val photo: Bitmap? = null,
+    val dim: Int = 0,
+    val tools: Boolean = false,
+) {
+    fun persist(context: Context, original: WallpaperStyle) {
+        if (photo !== original.photo) {
+            if (photo == null) WallpaperStore.clear(context) else WallpaperStore.save(context, photo)
+        }
+        context.wallpaperPrefs().edit(commit = true) {
+            putInt("dim", dim)
+            putBoolean("tools", tools)
+            putBoolean("custom", photo != null)
+        }
+    }
+
+    companion object {
+        fun load(context: Context): WallpaperStyle {
+            val prefs = context.wallpaperPrefs()
+            val photo = if (prefs.getBoolean("custom", false))
+                WallpaperStore.load(context) ?: return WallpaperStyle()
+            else null
+            return WallpaperStyle(photo, prefs.getInt("dim", 0).coerceIn(0, MAX_DIM), prefs.getBoolean("tools", false))
+        }
+    }
+}
+
+/** 主页和工具中心共享一张位图，退出动画结束后释放引用，给拍摄腾出内存。 */
+@Composable
+internal fun WallpaperLifecycle(state: MainOverlayState, visible: Boolean) {
+    val app = LocalContext.current.applicationContext
+    LaunchedEffect(state, visible) {
+        if (!visible) {
+            delay(350)
+            state.wallpaper = null
+        } else if (state.wallpaper == null) {
+            state.wallpaper = withContext(Dispatchers.IO) { WallpaperStyle.load(app) }
+        }
+    }
+}
+
+@Composable
+internal fun WallpaperBackdrop(style: WallpaperStyle, ink: HorizonInk, modifier: Modifier, tools: Boolean = false) {
+    val tint = if (ink.night) {
+        ColorFilter.tint(if (style.photo != null) Color(0xFF990000) else Color.Red, BlendMode.Modulate)
+    } else null
+    Box(modifier.background(ink.background)) {
+        val photo = style.photo
+        if (photo == null) {
+            Image(painterResource(R.drawable.observation_horizon), null, Modifier.matchParentSize(),
+                contentScale = ContentScale.Crop, colorFilter = tint)
+        } else {
+            Image(remember(photo) { photo.asImageBitmap() }, null, Modifier.matchParentSize(),
+                contentScale = ContentScale.Crop, colorFilter = tint)
+        }
+        // 工具中心的文字直接叠在图上，即使用户选了白色图片也应看得清。
+        val shade = style.dim / 100f
+        if (tools) {
+            Box(Modifier.matchParentSize().background(ink.background.copy(alpha = .68f + .30f * shade)))
+        } else {
+            if (shade > 0f) Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = shade)))
+            if (photo != null) Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
+                listOf(Color.Black.copy(alpha = .52f), Color.Transparent, Color.Black.copy(alpha = .12f)))))
+            Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(
+                ink.background.copy(alpha = .35f), Color.Transparent, ink.background.copy(alpha = .48f)))))
+        }
+    }
+}
+
+@Composable
+internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
+    val original = state.wallpaper
+    if (original == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        return
+    }
+    val app = LocalContext.current.applicationContext
+    val ink = HorizonInk(Beichen.colors)
+    val scope = rememberCoroutineScope()
+    var draft by remember { mutableStateOf(original) }
+    var importing by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val busy = importing || state.savingWallpaper
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri.scheme != android.content.ContentResolver.SCHEME_CONTENT) {
+            error = "请通过系统文件选择器选择图片"
+            return@rememberLauncherForActivityResult
+        }
+        importing = true
+        error = null
+        scope.launch {
+            try {
+                val image = withContext(Dispatchers.IO) { WallpaperStore.importImage(app, uri) }
+                draft = if (draft == WallpaperStyle()) WallpaperStyle(image, dim = 30, tools = true)
+                    else draft.copy(photo = image)
+            } catch (e: IOException) {
+                error = e.message ?: "无法读取这张图片"
+            } finally {
+                importing = false
+            }
+        }
+    }
+    fun applyChanges() {
+        if (busy || draft == original) return
+        val selection = draft
+        state.savingWallpaper = true
+        error = null
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { selection.persist(app, original) }
+                state.wallpaper = selection
+                Toast.makeText(app, if (selection == WallpaperStyle()) "已恢复默认壁纸" else "壁纸已应用",
+                    Toast.LENGTH_SHORT).show()
+                onApplied()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = (e as? IOException)?.message ?: "应用失败，请检查手机剩余空间"
+            } finally {
+                state.savingWallpaper = false
+            }
+        }
+    }
+    @Composable
+    fun controls(modifier: Modifier) {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BeichenButton("选择图片", {
+                    error = null
+                    try {
+                        picker.launch(arrayOf("image/*"))
+                    } catch (_: Exception) {
+                        error = "无法打开系统图片选择器，请检查文件管理器"
+                    }
+                }, Modifier.weight(1f), icon = Icons.Outlined.PhotoLibrary, enabled = !busy,
+                    loading = importing, horizontalPadding = 6.dp)
+                BeichenButton("恢复默认", { draft = WallpaperStyle(); error = null }, Modifier.weight(1f),
+                    variant = BeichenButtonVariant.Outlined, icon = Icons.Outlined.RestartAlt,
+                    enabled = !busy && draft != WallpaperStyle(), horizontalPadding = 6.dp)
+            }
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                .background(ink.panel).padding(horizontal = 14.dp, vertical = 6.dp)) {
+                Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("背景调暗", Modifier.weight(1f), color = ink.primary, fontSize = 12.sp)
+                    Text("${draft.dim}%", color = ink.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Slider(draft.dim.toFloat(), { draft = draft.copy(dim = it.roundToInt()) },
+                    modifier = Modifier.semantics { contentDescription = "背景调暗" },
+                    enabled = !busy, valueRange = 0f..MAX_DIM.toFloat(),
+                    colors = SliderDefaults.colors(thumbColor = ink.accent, activeTrackColor = ink.accent,
+                        inactiveTrackColor = ink.stroke))
+                HorizontalDivider(color = ink.stroke)
+                BeichenSwitchRow("同时用于工具中心", draft.tools,
+                    { if (!busy) draft = draft.copy(tools = it) })
+            }
+            Text(error ?: "壁纸仅保存在本机，拍摄和导星画面保持原样。",
+                color = if (error != null) Beichen.colors.warn else ink.secondary, fontSize = 11.sp, lineHeight = 15.sp)
+            BeichenButton("应用壁纸", ::applyChanges, Modifier.fillMaxWidth(),
+                variant = BeichenButtonVariant.Primary, enabled = !busy && draft != original, loading = state.savingWallpaper)
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // 与主页全屏背景使用相同的宽高比，包含系统栏和刘海留白。
+        val view = LocalView.current
+        val ratio = if (view.width > 0 && view.height > 0) view.width.toFloat() / view.height
+            else maxWidth.value / maxHeight.value.coerceAtLeast(1f)
+        if (maxWidth >= 580.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) {
+            val panelWidth = minOf(maxWidth * .42f, 370.dp)
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    WallpaperPreview(draft, ink, Modifier.aspectRatio(ratio))
+                }
+                controls(Modifier.width(panelWidth).verticalScroll(rememberScrollState()))
+            }
+        } else {
+            val previewHeight = maxHeight * .48f
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                WallpaperPreview(draft, ink, Modifier.heightIn(max = previewHeight).aspectRatio(ratio))
+                controls(Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+/** 缩略图沿用主页的裁切与滤镜，预览不启动定位或设备扫描。 */
+@Composable
+private fun WallpaperPreview(style: WallpaperStyle, ink: HorizonInk, modifier: Modifier) {
+    val shape = RoundedCornerShape(18.dp)
+    BoxWithConstraints(modifier.clip(shape).border(1.dp, ink.stroke, shape)) {
+        WallpaperBackdrop(style, ink, Modifier.matchParentSize())
+        val time = remember { SimpleDateFormat("HH:mm", Locale.ROOT).format(Date()) }
+        val pad = minOf(maxWidth, maxHeight) * .08f
+        Row(Modifier.padding(pad), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(painterResource(R.drawable.ic_brand), null, Modifier.size(16.dp), tint = ink.accent)
+            Text("主页预览", color = ink.primary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+        Text(time, Modifier.align(Alignment.CenterStart).padding(start = pad), color = ink.primary,
+            fontSize = minOf(maxWidth.value * .21f, maxHeight.value * .23f, 56f).sp,
+            fontWeight = FontWeight.Light, letterSpacing = (-1.5).sp)
+    }
+}

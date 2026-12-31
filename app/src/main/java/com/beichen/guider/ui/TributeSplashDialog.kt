@@ -65,6 +65,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -80,7 +82,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * 每次启动全屏「假开屏广告 · 真开源致敬」原生 Compose 动效页（每次冷启动都展示）。
+ * 冷启动时随机触发的全屏开源致谢彩蛋。
  *
  * 采用原生矢量布局 + 60fps 动效替代固定比例视频：
  * - 100% 全屏铺满，自适应任意竖屏（16:9 / 19.5:9 / 20:9 / 21:9）、横屏、小屏与平板，无黑边、无拉伸、零解码兼容性风险；
@@ -366,6 +368,7 @@ private fun TributeSplashScreen(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .clip(RoundedCornerShape(999.dp))
+                        .semantics { contentDescription = "跳过开源致谢" }
                         .clickable { finishWithFade() },
                     shape = RoundedCornerShape(999.dp),
                     color = Color(0xBA000000),

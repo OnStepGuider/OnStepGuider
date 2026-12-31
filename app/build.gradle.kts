@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -19,14 +21,25 @@ android {
         targetSdk = 30
         val propVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull()
         val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 183
-        versionName = propVersionName ?: "0.2.2"
+        versionCode = propVersionCode ?: 185
+        versionName = propVersionName ?: "0.2.3"
         // 与 tools/cnb/versioning.py 共享。仅在明确放弃覆盖安装、重建两份清单时递增。
         resValue("integer", "update_generation", "0")
         val defaultChannel = if (versionName!!.startsWith("0.") || '-' in versionName!!) "beta" else "stable"
         val channel = providers.gradleProperty("appUpdateChannel").getOrElse(defaultChannel)
         require(channel == "stable" || channel == "beta")
         resValue("string", "update_channel", channel)
+        // 仅接受构建时指定的公开 HTTPS 源。未部署时不向任何地址发送数据。
+        val feedback = providers.gradleProperty("feedbackOrigin").orNull.orEmpty().trim().trimEnd('/')
+        if (feedback.isNotEmpty()) {
+            val uri = URI(feedback)
+            require(uri.scheme == "https" && uri.host != null && uri.rawUserInfo == null &&
+                uri.rawPath.isEmpty() && uri.rawQuery == null && uri.rawFragment == null &&
+                (uri.port == -1 || uri.port in 1..65535) && '%' !in feedback) {
+                "feedbackOrigin must be a bare HTTPS origin"
+            }
+        }
+        resValue("string", "feedback_origin", feedback)
 
         // ToupTek 原生 JNI 桥接仅编译 arm64-v8a（与 ZWO ASI SDK 保持一致，避免 x86/x86_64 膨胀）
         externalNativeBuild {
@@ -61,6 +74,15 @@ android {
             isMinifyEnabled = false
             signingConfigs.findByName("release")?.let { signingConfig = it }
         }
+    }
+
+    // 本地设计预览可与正式包并存。仅在 -PdesignPreview=true 时改变 debug 变体。
+    if (providers.gradleProperty("designPreview").orNull.toBoolean()) {
+        buildTypes.getByName("debug") {
+            applicationIdSuffix = ".preview"
+            resValue("string", "preview_app_name", "地平线上 · 预览")
+        }
+        sourceSets.getByName("debug").manifest.srcFile("src/designPreview/AndroidManifest.xml")
     }
 
     compileOptions {
@@ -104,6 +126,7 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.fragment:fragment-ktx:1.8.5")

@@ -31,19 +31,27 @@ import android.os.SystemClock
 import android.view.View
 import android.widget.TextView
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.intent.IntentStubberRegistry
 import com.beichen.guider.R
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.demo.DemoHarness
+import com.beichen.guider.diagnostics.EquipmentUsage
 import com.beichen.guider.guide.DarkFrameManager
 import com.beichen.guider.guide.DefectMapLibrary
 import com.beichen.guider.guide.DitherOptions
 import com.beichen.guider.guide.GuideState
 import com.beichen.guider.guide.StarSaturation
+import com.beichen.guider.link.OnStepLink
+import com.beichen.guider.link.PhotoDestination
+import com.beichen.guider.link.PhotoStorage
+import com.beichen.guider.ui.PhotoStorageDialog
+import com.beichen.guider.ui.PtpCameraRow
 import com.beichen.guider.ui.Core
 import com.beichen.guider.ui.DarkExposurePicker
 import com.beichen.guider.ui.DefectMapDialog
 import com.beichen.guider.ui.MainActivity
 import com.beichen.guider.ui.TourPlan
+import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.util.Prefs
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -82,7 +90,7 @@ class GuiFlowsTest {
         check(edit.commit())
     }
 
-    private val files = listOf("guider_prefs", "sky_site", "app_updates")
+    private val files = listOf("guider_prefs", "sky_site", "app_updates", "main_photo_folders")
     private val session get() = store("ci_gui_session")
 
     @Test fun prepare() {
@@ -94,7 +102,6 @@ class GuiFlowsTest {
         // Start on a known channel even on v0.x builds that default to beta.
         check(store("app_updates").edit().putBoolean("auto", false).putString("channel", "stable").commit())
         prefs.apply {
-            tributeSplashShown = true
             tourProgress = "done"
             orientationMode = 2
             serverMode = false
@@ -113,10 +120,18 @@ class GuiFlowsTest {
         driver.step("恢复模拟器设置")
     }
 
-    private fun flow(marker: String = "@btnTools", block: GuiDriver.(MainActivity) -> Unit) {
+    private fun flow(
+        marker: String = "@btnTools",
+        fromLauncher: Boolean = false,
+        block: GuiDriver.(MainActivity) -> Unit,
+    ) {
         check(session.getBoolean("backedUp", false))
+        // 已同意统计的模拟器可能在启动后自动补发。保留原记录，启动前直接停止。
+        check(listOf("device-usage.json", "device-usage.json.bak").none { File(context.noBackupFilesDir, it).exists() }) {
+            "GUI 测试需要未启用设备统计的专用模拟器"
+        }
         try {
-            driver.block(driver.launch(marker))
+            driver.block(driver.launch(marker, fromLauncher))
         } catch (e: Throwable) {
             runCatching { driver.evidence() }
             throw e
@@ -138,9 +153,12 @@ class GuiFlowsTest {
         val tools = "@btnTools"
         val plan = TourPlan(false)
         val stops = plan.stops
+        val previousMisses = prefs.tributeMisses
+        prefs.tributeMisses = 20
         prefs.tourProgress = ""
         try {
             flow("欢迎使用地平线上") { main ->
+                check(prefs.tributeMisses == 20) { "非桌面启动不应消耗开源致谢保底" }
                 expect("高亮：" + stops.first().title, 2_000)
                 click("下一步")
                 expect(stops[1].title)
@@ -183,22 +201,23 @@ class GuiFlowsTest {
                         else -> click("下一步")
                     }
                 }
-                expect(tools)
-                page(main, R.id.mainBody)
+                expect("工具中心")
+                expect("使用引导")
                 check(prefs.tourProgress == "done" && !prefs.demoMode)
                 check(!Core.client.connected && !DemoHarness.running && Core.engine?.state == GuideState.IDLE)
-                click(tools)
-                expect("工具中心")
-                scrollTo("使用引导")
                 click("使用引导")
                 expect("从头开始")
                 expect("无设备演示")
                 back()
+                expect("工具中心")
+                back()
+                page(main, R.id.mainBody)
                 expect("@btnGuide")
                 step("完成 ${plan.chapters.size} 章 ${stops.size} 步，未连接设备或启动导星")
             }
         } finally {
             // 如导览失败，仍保证其余流程可正常进入工作台。
+            prefs.tributeMisses = previousMisses
             prefs.tourProgress = "done"
             check(store("guider_prefs").edit().commit())
         }
@@ -231,12 +250,62 @@ class GuiFlowsTest {
         expect("机械零位 (Home)")
         click("调焦/旋转")
         expect("电动调焦器")
+        expect("长按粗调，松手停止")
+        expect("缩回 −")
+        expect("伸出 +")
+        expect("停止调焦")
+        expect("自动调焦")
+        focusDemoMount()
         click("关闭")
         gone("赤道仪高级设置")
         expect("连接配置")
         back()
         page(main, R.id.mainBody)
         step("连接帮助、赤道仪、指令日志及高级设置返回成功")
+    }
+
+    private fun GuiDriver.focusDemoMount() {
+        val client = Core.client
+        check(!client.connected && !client.isReady() && client.linkName == "未连接" && !DemoHarness.running)
+        DemoHarness.reset()
+        client.demoMode = true
+        try {
+            click("细调焦")
+            for ((action, position) in listOf(
+                "读取位置" to 10_000, "伸出 5 µm" to 10_005, "缩回 5 µm" to 10_000
+            )) {
+                check(client.demoMode && !client.connected)
+                click(action)
+                expect("位置 $position µm")
+                check(DemoHarness.handle(":FG") == position.toString()) { "$action 后模拟调焦器位置不符" }
+            }
+            click("自动调焦")
+            for ((mode, target) in listOf("星点" to 10_025, "普通物体" to 9_980)) {
+                click(mode)
+                check(client.demoMode && !client.connected)
+                val start = checkNotNull(DemoHarness.handle(":FG")?.toIntOrNull())
+                click("试拍测焦")
+                waitFor("$mode 原位试拍成功") { hasTextStartingWith("试拍成功") }
+                check(DemoHarness.handle(":FG") == start.toString()) { "$mode 试拍移动了调焦器" }
+                check(client.demoMode && !client.connected)
+                click("开始扫描")
+                waitFor("$mode 自动调焦完成", 30_000) {
+                    check(client.demoMode && !client.connected)
+                    hasTextStartingWith("调焦完成")
+                }
+                val best = checkNotNull(DemoHarness.handle(":FG")?.toIntOrNull())
+                check(best != start && best in (target - 5)..(target + 5)) {
+                    "$mode 模拟调焦器从 $start µm 移至 $best µm，预期约 $target µm"
+                }
+                expect("位置 $best µm")
+                step("$mode 原位试拍成功，自动扫描后停在 $best µm")
+            }
+            click("完成")
+            expect("电动调焦器")
+        } finally {
+            client.demoMode = false
+            DemoHarness.reset()
+        }
     }
 
     private fun GuiDriver.uploadDemoLimits() {
@@ -402,8 +471,92 @@ class GuiFlowsTest {
     }
 
     @Test fun dslr() = flow { main ->
+        // 使用实际 PTP 设备行验证授权前的入口；不向系统伪造 USB 权限。
+        val requests = AtomicInteger()
+        val authorized = mutableStateOf(false)
+        lateinit var row: ComposeView
+        inst.runOnMainSync {
+            row = ComposeView(main).apply {
+                setContent {
+                    BeichenTheme(manageWindow = false) {
+                        PtpCameraRow("尼康 Z30", 42, authorized.value) {
+                            requests.incrementAndGet()
+                            authorized.value = true
+                        }
+                    }
+                }
+            }
+            main.addContentView(row, ViewGroup.LayoutParams(-1, -2))
+        }
+        try {
+            expect("尼康 Z30")
+            expect("USB PTP · 待授权 · #42")
+            click("连接主相机")
+            expect("USB PTP · 已授权 · #42")
+            check(requests.get() == 1)
+            step("模拟尼康 Z30 设备行，验证连接主相机入口和授权状态显示")
+        } finally {
+            inst.runOnMainSync { (row.parent as ViewGroup).removeView(row) }
+        }
         click("主相机")
         page(main, R.id.pageDslrHost)
+        click(if (has("对焦")) "对焦" else "镜头或望远镜对焦")
+        expect("按住 −")
+        expect("按住 +")
+        expect("细调焦")
+        expect("自动调焦")
+        click("完成")
+        gone("按住 +")
+        click("存储")
+        expect("照片保存位置")
+        click("保存目录 · 默认")
+        expect("手机照片保存目录")
+        expect("添加槽位")
+        expect("默认目录 · 当前")
+        expect("槽位 1")
+        scrollTo("槽位 3")
+        click("关闭")
+        gone("手机照片保存目录")
+        expect("连接相机后显示可选档位")
+        expect("仅手机")
+        expect("仅机身")
+        scrollTo("手机和机身")
+        click("关闭")
+        gone("照片保存位置")
+        step("未连接时显示三个保存位置，关闭后回到主相机")
+        // 只注入可选档位，不接入 USB，不改设备偏好。用实际弹窗和触摸事件核对回调。
+        val selected = CopyOnWriteArrayList<PhotoDestination>()
+        val storage = mutableStateOf(PhotoStorage(PhotoStorage.Driver.NIKON, PhotoDestination.CARD,
+            PhotoDestination.entries.toSet()))
+        lateinit var dialog: ComposeView
+        inst.runOnMainSync {
+            dialog = ComposeView(main).apply {
+                setContent {
+                    BeichenTheme(manageWindow = false) {
+                        PhotoStorageDialog(storage.value, { mode ->
+                            selected += mode
+                            storage.value = storage.value.copy(current = mode)
+                        }) {}
+                    }
+                }
+            }
+            main.addContentView(dialog, ViewGroup.LayoutParams(-1, -1))
+        }
+        try {
+            expect("照片保存位置")
+            click("仅手机")
+            scrollTo("手机和机身")
+            click("手机和机身")
+            scrollTo("仅机身")
+            click("仅机身")
+            waitFor("存储位置选择顺序") {
+                selected.toList() == listOf(PhotoDestination.PHONE, PhotoDestination.BOTH, PhotoDestination.CARD)
+            }
+            step("模拟可写机身，依次选择仅手机、双存、仅机身")
+        } finally {
+            inst.runOnMainSync { (dialog.parent as ViewGroup).removeView(dialog) }
+        }
+        gone("照片保存位置")
         click("定时")
         expect("定时触发拍摄")
         val original = prefs.ditherOptions
@@ -464,24 +617,227 @@ class GuiFlowsTest {
         step("星图搜索、显示设置及返回成功")
     }
 
+    @Test fun observationHome() {
+        check(session.getBoolean("backedUp", false))
+        prefs.tributeMisses = 20
+        // 此流程不替用户更改系统权限。模拟已经询问过，星图有手填站点的情况。
+        prefs.homeLocationAsked = true
+        store("sky_site").edit().putFloat("lat", 23.4f).putFloat("lon", 116.56f)
+            .putBoolean("setup_done", false).apply()
+        val skip = "跳过开源致谢"
+        flow(skip, fromLauncher = true) { main ->
+            check(prefs.tributeMisses == 0) { "开源致谢触发后未清零连续未触发次数" }
+            click(skip)
+            gone(skip)
+            expect("观测准备")
+            step("连续 20 次未触发后，桌面启动显示开源致谢，跳过后进入观测首页")
+            verifyObservationHome(main)
+        }
+    }
+
+    private fun GuiDriver.verifyObservationHome(main: MainActivity) {
+        check(!prefs.demoMode && !Core.client.isReady() && !DemoHarness.running)
+        check(context.getSystemService(UsbManager::class.java)?.deviceList.isNullOrEmpty())
+        scrollTo("选择主相机")
+        click("选择主相机")
+        expect("未检测到主相机")
+        back()
+        gone("未检测到主相机")
+        expect("观测准备")
+
+        click("工具中心")
+        expect("相机来源")
+        visitTool("壁纸", "选择壁纸") {
+            expect("主页预览")
+            expect("选择图片")
+            expect("恢复默认")
+            scrollTo("同时用于工具中心")
+            click("同时用于工具中心")
+            scrollTo("应用壁纸")
+            step("调整壁纸预览后返回，不保存更改")
+        }
+        click("相机来源")
+        expect("相机来源与识别")
+        click("关闭")
+        gone("相机来源与识别")
+        expect("相机来源")
+        visitTool("链路总览", "链路与校准总览")
+        back()
+        expect("观测准备")
+
+        // 等读屏恢复且整屏位移归零再继续，兼容系统调整动画速度或关闭动画。
+        fun awaitSettled(marker: String) {
+            expect(marker)
+            waitFor("$marker 所在页面已归位") {
+                var settled = false
+                inst.runOnMainSync { settled = kotlin.math.abs(main.findViewById<View>(R.id.root).translationY) < 1f }
+                settled
+            }
+        }
+        fun assertFollowing(offsets: List<Float>) {
+            check(offsets[0] in .035f..0.16f && offsets[1] in .15f..0.27f && offsets[2] in .27f..0.37f) {
+                "未持续跟手上移 $offsets"
+            }
+        }
+        fun visitWorkspace(tab: BeichenTab, host: Int, marker: String) {
+            click(tab.label)
+            gone("观测准备")
+            page(main, host)
+            awaitSettled(marker)
+            expect("@btnTools")
+            check(!has("主页"))
+            val x = when (tab) {
+                BeichenTab.MOUNT -> {
+                    click("指令日志")
+                    expect("暂无指令记录")
+                    check(dragWorkspace(main, .80f).all { it == 0f })
+                    click("关闭")
+                    gone("暂无指令记录")
+                    // 左列还有手动坐标输入表单，向上拖动必须滚列表。
+                    check(dragWorkspace(main, .24f).all { it == 0f })
+                    expect("实时天球指向")
+                    0.80f
+                }
+                BeichenTab.DSLR -> {
+                    // 快门刻度尺在横屏取景区右侧。滑动刻度不能触发主页。
+                    check(dragWorkspace(main, .71f).all { it == 0f })
+                    expect("定时")
+                    0.32f
+                }
+                else -> {
+                    check(dragWorkspace(main, .27f, dy = -.06f).last() > 0f)
+                    awaitSettled(marker)
+                    check(dragWorkspace(main, .27f, dx = .20f, dy = -.05f).all { it == 0f })
+                    check(dragWorkspace(main, .27f, secondFingerAt = 1).all { it == 0f })
+                    check(dragWorkspace(main, .27f, secondFingerAt = 7).first() > .035f)
+                    awaitSettled(marker)
+                    assertFollowing(dragWorkspace(main, .27f, cancel = true))
+                    awaitSettled(marker)
+                    0.27f
+                }
+            }
+            assertFollowing(dragWorkspace(main, x))
+            awaitSettled("观测准备")
+            gone("@btnTools")
+        }
+        visitWorkspace(BeichenTab.GUIDER, R.id.mainBody, "@btnGuide")
+        visitWorkspace(BeichenTab.MOUNT, R.id.pageMountHost, "连接配置")
+        visitWorkspace(BeichenTab.DSLR, R.id.pageDslrHost, "定时")
+        step("三个工作区全屏跟手上滑，短滑和取消回弹，横滑、弹层、滚动列表和刻度尺不翻页")
+
+        check(!has("设置观测地") && !has("查看天文黑夜"))
+        val noLocation = listOf(android.Manifest.permission.ACCESS_COARSE_LOCATION,
+            android.Manifest.permission.ACCESS_FINE_LOCATION).none {
+            context.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (noLocation) expectReadOnly("天文黑夜   --")
+        click(BeichenTab.SKYCHART.label)
+        page(main, R.id.pageSkyHost)
+        expect("星图时间 / 位置同步")
+        gone("主页")
+        back()
+        gone("星图时间 / 位置同步")
+        expect("关闭星图")
+        check(dragWorkspace(main, .34f).all { it == 0f })
+        expect("关闭星图")
+        back()
+        awaitSettled("观测准备")
+        click(BeichenTab.SKYCHART.label)
+        page(main, R.id.pageSkyHost)
+        expect("关闭星图")
+        gone("主页")
+        click("关闭星图")
+        awaitSettled("观测准备")
+        page(main, R.id.mainBody)
+        step("星图全屏显示，无主页手柄，系统返回与关闭星图均可回到观测首页")
+        if (noLocation) expectReadOnly("天文黑夜   --")
+        step("天文黑夜为只读信息，未授权时不借用星图观测地")
+
+        // 拖到阈值后、抬手前接入相机。此时必须保留原工作区，不能误退到导星或主页。
+        click(BeichenTab.MOUNT.label)
+        awaitSettled("连接配置")
+        assertFollowing(dragWorkspace(main, .80f) {
+            inst.runOnMainSync { main.openMainUvc(72, "测试主相机") }
+        })
+        awaitSettled("连接配置")
+        expect("连接配置")
+        check(!has("观测准备"))
+        step("手势期间接入待机主相机，松手后仍在赤道仪工作区")
+        inst.runOnMainSync { main.selectTab(BeichenTab.DSLR, animate = false) }
+        expect("拍照")
+        check(dragWorkspace(main, .32f).all { it == 0f })
+        back()
+        // 顶栏在两个工作区都存在，不能用它判断异步的系统返回事件已经处理。
+        page(main, R.id.mainBody)
+        expect("@btnGuide")
+        expect("@btnTools")
+        check(!has("观测准备"))
+        check(!has("主页"))
+        inst.runOnMainSync { main.releaseMainUvc() }
+        SystemClock.sleep(2200) // 跨过一次前台状态刷新，确保断开不会打断当前工作区。
+        expect("@btnTools")
+        check(!has("主页"))
+        back()
+        expect("观测准备")
+        step("待机主相机仍视为在线，释放后仅手动返回首页")
+
+        // 连接页在前台时模拟链路就绪。只验证返回页与安全提示，不确认提示或使用真实硬件。
+        click("连接赤道仪")
+        expect("连接帮助")
+        waitFor("主页已进入后台") {
+            var stopped = false
+            inst.runOnMainSync { stopped = main.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.CREATED }
+            stopped
+        }
+        val link = object : OnStepLink {
+            override val displayName = "模拟链路"
+            override var callback: OnStepLink.Callback? = null
+            override fun open() { callback?.onState(true, null) }
+            override fun close() = Unit
+            override fun write(data: ByteArray) { callback?.onData("0#".toByteArray()) }
+        }
+        try {
+            inst.runOnMainSync { Core.connect(link) }
+            back()
+            expect("我已知晓，将严格遵守")
+            page(main, R.id.pageMountHost)
+            step("接入模拟链路后进入赤道仪页并显示太阳观测安全提示")
+        } finally {
+            inst.runOnMainSync { Core.disconnect() }
+        }
+    }
+
     private fun GuiDriver.tool(label: String, marker: String, inspect: GuiDriver.() -> Unit = {}) {
         click("@btnTools")
+        visitTool(label, marker, inspect)
+        back()
+        gone("工具中心")
+        expect("@btnGuide")
+    }
+
+    private fun GuiDriver.visitTool(label: String, marker: String, inspect: GuiDriver.() -> Unit = {}) {
         expect("工具中心")
         scrollTo(label)
         click(label)
-        gone("工具中心")
+        // 相机诊断的对话框和入口同名，等原生对话框接管窗口再检查标题。
+        if (marker == label) gone("工具中心")
         expect(marker, 20_000)
         step("已进入 $label")
         inspect()
         back()
-        gone(marker)
-        expect("@btnGuide")
+        if (marker != label) gone(marker)
+        expect("工具中心")
+        expect(label)
+        step("从 $label 返回工具中心，原入口仍可见")
     }
 
     @Test fun preparationTools() = flow {
-        tool("三点极轴", "三点极轴对准")
-        tool("相机来源", "相机来源与识别")
-        tool("设备档案", "新建设备")
+        click("@btnTools")
+        visitTool("三点极轴", "三点极轴对准")
+        visitTool("相机来源", "相机来源与识别")
+        visitTool("设备档案", "新建设备")
+        click("关闭")
+        expect("@btnGuide")
     }
 
     @Test fun guidingTools() = flow {
@@ -685,6 +1041,79 @@ class GuiFlowsTest {
         check(!has("贡献者") && !has("核心开发者") && !has("tifisht") && !has("泡面不放辣就好了"))
     }
 
+    private fun GuiDriver.checkFeedbackPage(version: String?) {
+        // 先拦截所有跳转，再检查内容。入口误回退成直接打开 GitHub 时也不会打开浏览器。
+        val launches = CopyOnWriteArrayList<Intent>()
+        IntentStubberRegistry.load {
+            launches.add(Intent(it))
+            Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null)
+        }
+        try {
+            scrollTo("问题反馈")
+            click("问题反馈")
+            expect("报告故障")
+            gone("关于")
+            waitFor("设备统计初始化") { EquipmentUsage.status.value.ready }
+            check(!EquipmentUsage.status.value.enabled && launches.isEmpty())
+            val origin = context.getString(R.string.feedback_origin)
+            val reportX = columnX("报告故障")
+            fun report(key: String) = scrollTo(key, columnX = reportX)
+            click("问题类型  ·  相机连接  ▾")
+            click("拍摄")
+            expect("问题类型  ·  拍摄  ▾")
+            val description = "模拟器测试，点击拍摄后没有预览图。"
+            report("故障描述")
+            enterDialogValue(description)
+            report("预览报告")
+            click("预览报告")
+            report("提交前预览")
+            val preview = "OnStepGuider $version  ·  Android API ${Build.VERSION.SDK_INT}\n拍摄\n$description"
+            report(preview)
+            if (origin.isNotEmpty()) report("确认提交")
+            report("分享报告")
+            if (origin.isEmpty()) check(!has("确认提交"))
+            check(launches.isEmpty())
+            click("分享报告")
+            waitFor("拦截报告分享") { launches.isNotEmpty() }
+            val chooser = launches.single()
+            check(chooser.action == Intent.ACTION_CHOOSER)
+            @Suppress("DEPRECATION")
+            val send = checkNotNull(chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
+            check(send.action == Intent.ACTION_SEND && send.type == "text/plain")
+            check(send.getStringExtra(Intent.EXTRA_TEXT) == preview && !send.hasExtra(Intent.EXTRA_STREAM))
+            click("继续编辑")
+            report("问题类型  ·  拍摄  ▾")
+            report(description)
+
+            scrollTo("设备使用统计")
+            if (origin.isEmpty()) {
+                scrollTo("此版本未配置接收服务，统计关闭。可以预览并自行分享报告。")
+                check(!has("自动发送设备统计") && !has("同意并开启"))
+            } else {
+                scrollTo("接收方  $origin")
+                val disabled = "默认关闭 · 查看收集说明"
+                scrollTo(disabled)
+                click("自动发送设备统计")
+                scrollTo("同意并开启")
+                check(!EquipmentUsage.status.value.enabled)
+                click("取消")
+                scrollTo(disabled)
+                check(!has("同意并开启"))
+            }
+            scrollTo("GitHub 问题列表")
+            click("GitHub 问题列表")
+            waitFor("拦截 GitHub 问题列表") { launches.size == 2 }
+            val issues = launches.last()
+            check(issues.action == Intent.ACTION_VIEW &&
+                issues.dataString == "https://github.com/OnStepGuider/OnStepGuider/issues")
+            back()
+            expect("关于")
+            check(EquipmentUsage.status.value.let { !it.enabled && it.pending == 0 && it.devices.isEmpty() })
+        } finally {
+            IntentStubberRegistry.reset()
+        }
+    }
+
     private fun GuiDriver.checkAboutPage() {
         val beta = context.getString(R.string.update_channel) == "beta"
         val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
@@ -707,7 +1136,8 @@ class GuiFlowsTest {
         checkLink("tifisht", "github.com", "/tifisht")
         expect("GitHub")
         checkLink("项目主页", "github.com", "/OnStepGuider/OnStepGuider")
-        checkLink("问题反馈", "github.com", "/OnStepGuider/OnStepGuider/issues")
+        checkFeedbackPage(version)
+        expectPage(true)
         checkLaunch("分享应用", IntentFilter(Intent.ACTION_CHOOSER))
         scrollTo("DIY谐波赤道仪的交流群群友")
         expect("致谢")

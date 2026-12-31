@@ -25,6 +25,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.beichen.guider.camera.astro.*
+import com.beichen.guider.diagnostics.EquipmentUsage.Stage
+import com.beichen.guider.storage.PhotoFolders
 import com.beichen.guider.ui.components.*
 import com.beichen.guider.ui.theme.Beichen
 import kotlinx.coroutines.*
@@ -81,9 +83,40 @@ internal class MainAstroSession<T>(
 
     fun stop() { job?.cancel() }
 
+    suspend fun <R> withFocus(
+        context: Context, meter: FocusMeter = FocusMeter(), block: suspend (suspend () -> FocusReading) -> R,
+    ): R = coroutineScope {
+        check(!busy) { "请先停止主相机预览或拍摄" }
+        val params = settings.copy(frames = 1)
+        busy = true
+        job = coroutineContext.job
+        failed = false
+        status = "自动调焦中 · 不保存照片"
+        try {
+            block {
+                // SDK 可能提前开始下一次曝光。每个位置单独开流，关闭驱动后才允许移动。
+                val (frame, caps) = withContext(Dispatchers.IO) {
+                    var shot: Pair<AstroPhoto, AstroCameraCapabilities>? = null
+                    capture(context, target, params, false, { _, _ -> }) { index, image, caps, _ ->
+                        check(index == 1 && shot == null) { "主相机返回了意外的帧序号" }
+                        shot = image to caps
+                    }
+                    checkNotNull(shot) { "主相机未返回调焦帧" }
+                }
+                withContext(Dispatchers.Default) { meter.measure(frame, caps) }
+            }
+        } finally {
+            status = "自动调焦已结束 · 未保存照片"
+            job = null
+            busy = false
+        }
+    }
+
     fun start(context: Context, scope: CoroutineScope, previewOnly: Boolean) {
         if (busy) return
         val params = settings
+        // 按下快门即锁定目录，等候调度或抖动后重新打开相机也沿用同一目标。
+        val selection = runCatching { if (previewOnly) null else PhotoFolders.current(context) }
         failed = false
         busy = true
         preview = null
@@ -92,9 +125,11 @@ internal class MainAstroSession<T>(
         job = scope.launch {
             var saved = 0
             try {
+                val destination = selection.getOrThrow()
                 val dither = if (previewOnly || params.frames == 1) null else
                     captureDither(context, params.frames) { status = it }
                 withContext(Dispatchers.IO) {
+                    destination?.checkWritable()
                     val analyzer = AstroImageAnalyzer()
                     captureMainSequence(params, previewOnly, dither,
                         stream = { segment, started, received ->
@@ -111,7 +146,7 @@ internal class MainAstroSession<T>(
                     ) { index, frame, caps, actual ->
                         val bitmap = frame.previewBitmap()
                         currentCoroutineContext().ensureActive()
-                        val path = if (previewOnly) null else frame.saveFits(context, caps.modelName, actual)
+                        val path = if (previewOnly) null else frame.saveFits(context, caps.modelName, actual, destination)
                         if (path != null) saved++
                         // 不持有额外的原图队列。先完成 FITS，再测量同帧的中央区域。
                         val colorRaw = frame.bayer != null || (caps.isColor && caps.vendor == AstroVendor.QHY)
@@ -154,6 +189,10 @@ internal class MainAstroSession<T>(
                 status = "主相机失败 · ${e.message ?: e.javaClass.simpleName}$progress"
             } finally {
                 busy = false
+                // 抖动后会重新打开驱动，每组实拍只按已成功保存的 FITS 统计一次。
+                if (!previewOnly && saved > 0 && target is AstroDeviceCandidate) {
+                    target.recordUsage(true, Stage.CAPTURED)
+                }
             }
         }
     }
@@ -205,7 +244,7 @@ internal fun AstroMainPanel(
         Column(mod.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("主相机 · $name", Modifier.tourTarget("camera.connect"),
                 fontWeight = FontWeight.SemiBold, color = c.textPrimary, fontSize = 15.sp)
-            Text(camera.detail, color = c.textSecondary, fontSize = 12.sp)
+            Text("仅手机 · ${camera.detail}", color = c.textSecondary, fontSize = 12.sp)
             Row(Modifier.tourTarget("camera.exposure"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 fields.forEachIndexed { i, label ->
                     val field = Modifier.weight(1f)
@@ -242,7 +281,9 @@ internal fun AstroMainPanel(
                         icon = Icons.Rounded.PhotoCamera, height = 44.dp)
                 }
             }
+            MotorFocusActions(enabled = !camera.busy)
             if (params.frames > 1) CaptureDitherControl(enabled = !camera.busy, modifier = Modifier.fillMaxWidth())
+            PhotoSlotButton(enabled = !camera.busy, modifier = Modifier.fillMaxWidth())
             if (camera.lastSaved.isNotEmpty()) Text(camera.lastSaved, color = c.textSecondary, fontSize = 11.sp)
             Row(Modifier.tourTarget("camera.device"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 BeichenButton("重新选择用途", reassign, Modifier.weight(1f), BeichenButtonVariant.Ghost, enabled = !camera.busy)

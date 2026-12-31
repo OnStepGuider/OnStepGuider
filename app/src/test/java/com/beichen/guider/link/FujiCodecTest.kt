@@ -17,6 +17,28 @@ class FujiCodecTest {
             values.forEach { putShort(it.toShort()) }
         }.array()
 
+    @Test fun onlyWritableRemovableStorageCanConfirmCardOnly() {
+        fun store(type: Int = 4, access: Int = 0, space: Int = 500, photos: Int = 10) =
+            shorts(type, 2, access) + ints(1000, 0, space, 0, photos) + byteArrayOf(0, 0)
+        assertTrue(Fuji.isWritableCard(store()))
+        assertFalse(Fuji.isWritableCard(store(type = 3)))
+        assertFalse(Fuji.isWritableCard(store(access = 1)))
+        assertFalse(Fuji.isWritableCard(store(access = 2)))
+        assertFalse(Fuji.isWritableCard(store(space = 0)))
+        assertFalse(Fuji.isWritableCard(store(photos = 0)))
+        for (n in 0..27) assertFalse(Fuji.isWritableCard(store().copyOf(n)))
+    }
+
+    @Test fun cardFormatAndFileEvidenceAreIndependentOfTransferSizeLimit() {
+        assertEquals(listOf(null, 2, 3, 3, 1, 1, null), (0..6).map(Fuji::cardFormat))
+        fun info(format: Int, size: Int) = ints(0x20000001, format, size) + ByteArray(41)
+        assertEquals(Fuji.CARD_JPEG, Fuji.cardImage(info(0x3801, 40_000_000)))
+        assertEquals(Fuji.CARD_RAW, Fuji.cardImage(info(0xb103, 60_000_000)))
+        assertNull(Fuji.cardImage(info(0x3801, 0)))
+        assertNull(Fuji.cardImage(info(0xb103, -1)))
+        assertNull(Fuji.cardImage(info(0x3001, 65536)))
+    }
+
     @Test fun fujiExposureTimeUsesThirdStopsAndMinuteCodes() {
         val samples = mapOf(
             30 to 1.0 / 32000, 122 to 1.0 / 8000, 976 to 1.0 / 1000, 7812 to 1.0 / 125,

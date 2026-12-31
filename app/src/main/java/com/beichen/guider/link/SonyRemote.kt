@@ -122,8 +122,12 @@ internal class SonyRemote(
     var version = 0
         private set
     private var codes = emptySet<Int>()
+    @Volatile private var seenStore = false
     @Volatile var properties = emptyMap<Int, Property>()
-        private set
+        private set(value) {
+            if (STORE in value) seenStore = true
+            field = value
+        }
     val description get() = "索尼 PC Remote · SDIO ${version / 100}.${version % 100}"
     val previewSupported get() = PtpCameraLink.OC_GET_OBJECT in operations || PtpCameraLink.OC_GET_OBJECT in codes
     val canTrigger get() = CONTROL in operations || CONTROL in codes
@@ -136,15 +140,61 @@ internal class SonyRemote(
         UNKNOWN("待确认", "未确认保存方式，请刷新参数或查看诊断"),
     }
 
-    val destination: Destination get() = when (properties[STORE]?.value) {
-        0x10 -> Destination.CARD
-        0x01 -> Destination.PHONE
-        0x11 -> Destination.BOTH
-        // A7 II 等旧机没有 D222，按主机接收能力判断，不假定有存卡菜单。
-        null -> if (STORE !in codes && memory != null) Destination.PHONE else Destination.UNKNOWN
-        else -> Destination.UNKNOWN
+    // Sony D222 Still Image Save Destination，参见 libgphoto2/camlibs/ptp2/config.c 的 sony_capturetarget。
+    private val PhotoDestination.raw: Int get() = when (this) {
+        PhotoDestination.PHONE -> 0x01
+        PhotoDestination.CARD -> 0x10
+        PhotoDestination.BOTH -> 0x11
+    }
+    val storageMode: PhotoDestination? get() {
+        val p = properties[STORE]?.takeIf { it.type == PtpCameraLink.DT_UINT16 } ?: return null
+        return PhotoDestination.entries.firstOrNull { it.raw == p.value }
+    }
+    val destination: Destination get() = when (storageMode) {
+        PhotoDestination.CARD -> Destination.CARD
+        PhotoDestination.PHONE -> Destination.PHONE
+        PhotoDestination.BOTH -> Destination.BOTH
+        // A7 II 等从未提供 D222 的旧机仍接收照片。已见过 D222 后，缺项不能当成仅手机。
+        null -> if (!seenStore && STORE !in codes && memory != null) Destination.PHONE else Destination.UNKNOWN
     }
     private val memory get() = properties[MEMORY]?.takeIf { it.type == PtpCameraLink.DT_UINT16 }?.value
+    private val canReadPhotos get() = PtpCameraLink.OC_GET_OBJECT_INFO in operations &&
+        PtpCameraLink.OC_GET_OBJECT in operations
+    val storageModes: Set<PhotoDestination> get() {
+        val p = properties[STORE] ?: return emptySet()
+        if (!p.writable || p.form != 2 || storageMode == null || (SET !in operations && SET !in codes))
+            return emptySet()
+        // 切换涉及手机时，须能判断是否有尚未接收的照片。
+        if (memory == null) return emptySet()
+        return PhotoDestination.entries.filterTo(linkedSetOf()) {
+            it.raw in p.choices && (!it.phone || (receiver != null && canReadPhotos))
+        }
+    }
+    @Volatile var storageError = ""
+        private set
+
+    fun setStorageMode(mode: PhotoDestination): Boolean {
+        storageError = ""
+        fun fail(reason: String): Boolean {
+            storageError = reason
+            return false
+        }
+        if (holding) return fail("快门操作中，请稍后再切换保存位置")
+        if (!refresh() || storageMode == null) return fail("未读到索尼保存位置，请在机身检查电脑遥控设置")
+        if (storageMode == mode) return true
+        if (mode !in storageModes) return fail("当前机身未开放此保存方式，或无法确认照片回传能力")
+        if (memory != 0) return fail("还有照片在处理或等待回传，请接收完成后再切换")
+        if (mode.phone && receiver?.canSave() != true) return fail("手机无法保存原片，请检查照片目录授权和剩余空间")
+        val reply = exchange(SET, intArrayOf(STORE), PtpCameraLink.uint16(mode.raw))
+        if (!reply.ok) return fail("索尼未确认保存设置（0x%04X），请在机身检查".format(reply.code))
+        // 仅写一次，等待属性生效。不把成功回包或上次缓存当作新保存位置。
+        properties = properties - STORE
+        repeat(4) {
+            pause(100)
+            if (refresh() && storageMode == mode) return true
+        }
+        return fail("未确认索尼保存位置已切换，请刷新并核对机身设置")
+    }
     @Volatile var transferMessage: String? = null
         private set
     @Volatile var lastPhoto: SonyPhoto? = null
@@ -358,21 +408,23 @@ internal class SonyRemote(
 
     fun capture(
         duration: Double, bulb: Boolean, progress: (Double, Double) -> Unit,
-        closing: () -> Unit, cancelled: () -> Boolean,
+        closing: () -> Unit, expected: PhotoDestination? = null, cancelled: () -> Boolean,
     ): Response {
         transferMessage = null
         // 部分 Alpha 机身刚完成 USB 握手还不能立即触发快门。
         while (now() < readyAt && !cancelled()) pause(100)
         if (cancelled()) return result(PtpCameraLink.RC_TRANSACTION_CANCELLED)
         if (!refresh()) return result(PtpCameraLink.RC_DEVICE_PROP_NOT_SUPPORTED)
-        val receive = destination != Destination.CARD
+        val checkedDestination = destination
+        if (expected != null && storageMode != expected)
+            return transferFailure("索尼实际保存位置与所选档位不符或未确认，未触发快门，请刷新设置")
+        val receive = checkedDestination != Destination.CARD
         if (receive) {
-            if (destination == Destination.UNKNOWN || memory == null)
+            if (checkedDestination == Destination.UNKNOWN || memory == null)
                 return transferFailure("无法确认索尼回传状态，未触发快门。请刷新后查看诊断")
-            if (receiver == null || PtpCameraLink.OC_GET_OBJECT_INFO !in operations ||
-                PtpCameraLink.OC_GET_OBJECT !in operations)
+            if (receiver == null || !canReadPhotos)
                 return transferFailure("当前连接不支持照片回传，请检查 USB 电脑遥控模式")
-            if (!receiver.canSave()) return transferFailure("手机无法保存原片，请检查剩余空间")
+            if (!receiver.canSave()) return transferFailure("手机无法保存原片，未触发快门。请检查照片目录授权和剩余空间")
             if (memory != 0) {
                 if (!photoReady()) return transferFailure("机身正在处理上一张照片，请稍后重试")
                 val previous = receivePhotos()
@@ -381,6 +433,8 @@ internal class SonyRemote(
             }
         }
         if (bulb && shutter?.value != 0 && !setShutter(0.0, true)) return result(PtpCameraLink.RC_ACCESS_DENIED)
+        // 设置 B 门也会刷新属性，不能沿用切换前确认的传输路径。
+        if (destination != checkedDestination) return transferFailure("索尼保存位置已变化，未触发快门，请刷新设置")
         val raw = shutter?.value ?: return result(PtpCameraLink.RC_DEVICE_PROP_NOT_SUPPORTED)
         if ((raw == 0) != bulb) return result(PtpCameraLink.RC_INVALID_PARAMETER)
         val exposure = if (bulb) duration else seconds(raw) ?: return result(PtpCameraLink.RC_INVALID_PARAMETER)
@@ -433,7 +487,7 @@ internal class SonyRemote(
                 // 0x0001 仍在处理。仅对明确就绪的对象读取元数据及原始文件。
                 val info = exchange(PtpCameraLink.OC_GET_OBJECT_INFO, intArrayOf(PHOTO), null)
                 if (!info.ok || info.data == null) return transferFailure("读取原片信息失败，请保持连接并重试")
-                val file = sink.receive(info.data) ?: return transferFailure("手机接收原片失败，请检查空间和 USB 连接")
+                val file = sink.receive(info.data) ?: return transferFailure("手机接收原片失败，请检查照片目录授权、剩余空间和 USB 连接")
                 if (preview == null || file.jpeg) preview = file
                 lastPhoto = preview
                 count++

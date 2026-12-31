@@ -1,5 +1,10 @@
 package com.beichen.guider.ui
 
+import com.beichen.guider.link.PhotoDestination
+import com.beichen.guider.link.PhotoStorage
+import com.beichen.guider.link.PhotoStorage.Driver
+import com.beichen.guider.link.PtpCameraLink.StorageTarget
+import com.beichen.guider.link.expectedDestination
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -54,16 +59,46 @@ class CanonExposureUiTest {
         assertFalse(manual.copy(bulbSeconds = 45.5).ready("45.5"))
     }
 
-    @Test fun fujiTetherAlwaysReturnsJpegToPhoneAndEosRetainsItsStorageChoice() {
-        for (saveToPhone in listOf(false, true)) {
-            val fuji = TetherStorage.resolve(fuji = true, saveToPhone = saveToPhone)
-            assertTrue(fuji.phone)
-            assertEquals("手机 JPEG", fuji.label)
-            assertEquals("手机", fuji.compact)
-            val eos = TetherStorage.resolve(fuji = false, saveToPhone = saveToPhone)
-            assertEquals(saveToPhone, eos.phone)
-            assertEquals(if (saveToPhone) "卡+手机" else "存储卡", eos.label)
+    @Test fun unknownTetherModeStillReceivesWithoutClaimingPhoneOnlyOrChangingTheBody() {
+        for (driver in listOf(Driver.FUJI, Driver.SONY)) {
+            val unknown = PhotoStorage(driver, null, emptySet())
+            assertTrue(unknown.phone)
+            assertEquals("待确认", unknown.label(true))
+            assertEquals(StorageTarget.PHONE, unknown.target)
+            assertNull(unknown.target.expectedDestination)
         }
+    }
+
+    @Test fun localSelectionsKeepCardByDefaultAndMigrateOldDownloadsToDual() {
+        for (driver in listOf(Driver.CANON, Driver.PTP, Driver.NIKON)) {
+            val modes = setOf(PhotoDestination.BOTH, PhotoDestination.CARD)
+            assertEquals(StorageTarget.CAMERA_SD, PhotoStorage.local(driver, modes, null, false).target)
+            assertEquals(StorageTarget.BOTH, PhotoStorage.local(driver, modes, null, true).target)
+            assertEquals(StorageTarget.CAMERA_SD, PhotoStorage.local(driver, modes, "CARD", true).target)
+            assertEquals(StorageTarget.CAMERA_SD, PhotoStorage.local(driver, modes, "PHONE", false).target)
+            val cardOnly = PhotoStorage.local(driver, setOf(PhotoDestination.CARD), "BOTH", true)
+            assertFalse(cardOnly.phone)
+            assertEquals("仅机身", cardOnly.label(false))
+        }
+    }
+
+    @Test fun explicitModesRemainStrictAcrossTheUiAndDriverBoundary() {
+        for (mode in PhotoDestination.entries) {
+            val nikon = PhotoStorage.local(Driver.NIKON, PhotoDestination.entries.toSet(), mode.name, false)
+            assertEquals(mode, nikon.target.expectedDestination)
+            assertEquals(mode.phone, nikon.phone)
+            for (driver in listOf(Driver.FUJI, Driver.SONY)) {
+                val readOnly = PhotoStorage(driver, mode, emptySet())
+                assertEquals(nikon.target, readOnly.target)
+                assertEquals(nikon.label(false), readOnly.label(false))
+                assertTrue(readOnly.writable.isEmpty())
+            }
+        }
+        assertEquals("双存", PhotoStorage(Driver.FUJI, PhotoDestination.BOTH, emptySet()).label(true))
+        assertEquals(StorageTarget.PHONE_ONLY, PhotoStorage.frelit.target)
+        assertTrue(PhotoStorage.frelit.writable.isEmpty())
+        assertFalse(PhotoStorage.offline.phone)
+        assertNull(PhotoStorage.local(Driver.PTP, emptySet(), "BOTH", true).current)
     }
 
     @Test fun fujiOneHourTimedShutterDoesNotRequireBulbOrInheritItsDuration() {

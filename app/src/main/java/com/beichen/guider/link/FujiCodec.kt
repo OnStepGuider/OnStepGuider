@@ -142,6 +142,37 @@ internal object FujiCodec {
         return List(count) { input.int }.filterNot { it == 0 || it == -1 }
     }
 
+    /** X-T3 的 Still 与 Live 都是 Fixed RAM，需要同时核对存储类型、访问权限及名称。 */
+    fun isStillRam(data: ByteArray?): Boolean {
+        if (data == null || data.size < 27) return false
+        val input = data.littleEndian()
+        if (input.getShort(0).toInt() != 3 || input.getShort(4).toInt() !in setOf(0, 2)) return false
+        val length = (data[26].toInt() and 0xff) * 2
+        return length == 12 && data.size >= 27 + length &&
+            String(data, 27, length, Charsets.UTF_16LE).equals("Still\u0000", ignoreCase = true)
+    }
+
+    // PTP StorageInfo。仅接受可读写、有剩余容量的可移动介质，排除固定的 Still / Live RAM。
+    fun isWritableCard(data: ByteArray?): Boolean {
+        if (data == null || data.size < 28) return false
+        val input = data.littleEndian()
+        return input.getShort(0).toInt() == 4 && input.getShort(4).toInt() == 0 &&
+            input.getLong(14) > 0 && input.getInt(22) != 0
+    }
+
+    // D20C 的附加写卡格式与 D018 的机身画质是两套枚举。绝不改写 D018。
+    const val CARD_RAW_JPEG = 1
+    const val CARD_RAW = 2
+    const val CARD_JPEG = 3
+    const val CARD_OFF = 4
+
+    fun cardFormat(quality: Int?): Int? = when (quality) {
+        1 -> CARD_RAW
+        2, 3 -> CARD_JPEG
+        4, 5 -> CARD_RAW_JPEG
+        else -> null
+    }
+
     private data class ObjectInfo(val format: Int, val size: Int, val extension: String)
 
     private fun objectInfo(data: ByteArray?): ObjectInfo? {
@@ -171,6 +202,11 @@ internal object FujiCodec {
 
     fun jpegSize(info: ByteArray?) = declaredJpegSize(info)?.takeIf { it in 4..MAX_JPEG }
     fun oversizedJpeg(info: ByteArray?) = (declaredJpegSize(info) ?: 0) > MAX_JPEG
+    fun cardImage(info: ByteArray?): Int? = when {
+        (declaredJpegSize(info) ?: 0) >= 4 -> CARD_JPEG
+        isRaf(info) && (objectInfo(info)?.size ?: 0) > 0 -> CARD_RAW
+        else -> null
+    }
 
     fun jpeg(data: ByteArray?, expectedSize: Int): ByteArray? = data?.takeIf {
         expectedSize in 4..MAX_JPEG && it.size == expectedSize &&

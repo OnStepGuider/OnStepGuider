@@ -2,8 +2,10 @@ package com.beichen.guider.dslr
 
 import android.graphics.BitmapFactory
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import androidx.test.platform.app.InstrumentationRegistry
 import com.beichen.guider.polar.PolarCaptureFailure
+import com.beichen.guider.storage.PhotoFolder
 import com.beichen.guider.ui.Core
 import com.beichen.guider.ui.FrelitPolarSession
 import kotlinx.coroutines.CompletableDeferred
@@ -13,9 +15,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
-import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** 只替换相机 SDK 的输出，仍使用实际全幅、USB 串行队列、Android 编码器和极轴会话。 */
@@ -61,13 +63,16 @@ class FrelitTransferTest {
                 assertTrue(previewed)
                 assertEquals(listOf(100000L to 20, 2000000L to 115), sensor.requests)
                 val jpeg = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(photo.jpegFile.path, jpeg)
+                photo.jpegFile.open().use { BitmapFactory.decodeStream(it, null, jpeg) }
                 assertEquals(4928, jpeg.outWidth)
                 assertEquals(3264, jpeg.outHeight)
-                RandomAccessFile(photo.fitsFile!!, "r").use { fits ->
-                    assertEquals(0L, fits.length() % FrelitFits.BLOCK)
+                val raw = checkNotNull(photo.fitsFile)
+                assertEquals(photo.jpegFile.name.removeSuffix(".jpg"), raw.name.removeSuffix(".fits"))
+                assertEquals(0L, raw.size % FrelitFits.BLOCK)
+                DataInputStream(raw.open()).use { fits ->
                     // FITS 自底向上存放，核对新曝光的最后一个像素和 BZERO。
-                    fits.seek(FrelitFits.BLOCK + (4928 - 1) * 2L)
+                    val offset = FrelitFits.BLOCK + (4928 - 1) * 2
+                    assertEquals(offset, fits.skipBytes(offset))
                     assertEquals(0x2002, fits.readShort().toInt() + 32768)
                 }
                 assertEquals(2, dir.listFiles()!!.size)
@@ -102,6 +107,22 @@ class FrelitTransferTest {
             }
         } finally {
             invalidDir.delete()
+        }
+    }
+
+    @Test fun unavailableChosenFolderNeverTriggersExposureOrWritesToDefaultFolder() {
+        val sensor = Sensor()
+        val tree = DocumentsContract.buildTreeDocumentUri("${app.packageName}.missing.documents", "offline")
+        val folder = PhotoFolder(app.contentResolver, tree, "已离线")
+        val unused = File(app.cacheDir, "raw-unused-${System.nanoTime()}")
+        FrelitD5100Camera(5, sensor).use { cam ->
+            val failure = runCatching {
+                cam.capturePhoto(100000, 30, unused, AtomicBoolean(), folder = folder) { fail("不可写时已曝光") }
+            }.exceptionOrNull()
+            assertTrue(failure is IOException && failure.message.orEmpty().contains("目录"))
+            assertTrue(sensor.requests.isEmpty())
+            assertFalse(unused.exists())
+            assertTrue(cam.usable)
         }
     }
 

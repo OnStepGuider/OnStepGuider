@@ -36,7 +36,7 @@ internal class AppUpdates(
         it.id == prefs.getString("channel", defaultChannel)
     } ?: Channel.STABLE)
         private set
-    var auto by mutableStateOf(prefs.getBoolean("auto", true))
+    var auto by mutableStateOf(prefs.getBoolean("auto", local.id == APP_ID))
         private set
 
     // Never reuse a test build's last check or badge on a new installation or channel.
@@ -185,8 +185,14 @@ internal class AppUpdates(
         // A disconnected mount Wi-Fi network must not cause a new automatic request every minute.
         if (!manual) prefs.edit { putLong("last/$scope", System.currentTimeMillis()) }
         val next = withContext(Dispatchers.IO) { store.latest(selected) }
-        val decision = UpdatePolicy.decide(local, store.generation, next)
         if (manual) prefs.edit { putLong("last/$scope", System.currentTimeMillis()) }
+        // 独立预览包只展示渠道版本，不能按旧签名安装包引导用户卸载迁移。
+        if (local.id != APP_ID && next != null) {
+            mark(false)
+            message = "${selected.title}当前为 V${next.name}。设计预览版独立安装，不通过此渠道更新。"
+            return@start
+        }
+        val decision = UpdatePolicy.decide(local, store.generation, next)
         val show = next != null && UpdatePolicy.notify(next, prefs.getString("ignore/${selected.id}", null), manual)
         migration = decision == Decision.OLD_CODE || decision == Decision.SIGNATURE
         mark(show && (decision == Decision.UPDATE || decision == Decision.SIGNATURE ||

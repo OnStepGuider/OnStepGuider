@@ -35,7 +35,7 @@ internal fun FocusPanel(
         val gap = if (small) 5.dp else 9.dp
         Column(
             Modifier.align(Alignment.CenterStart).widthIn(max = if (small) 202.dp else 232.dp)
-                .background(glass, shape).padding(10.dp),
+                .background(glass, shape).verticalScroll(rememberScrollState()).padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(gap),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -54,6 +54,7 @@ internal fun FocusPanel(
                         onRelease, Modifier.weight(1f), height = 44.dp, enabled = canMove)
                 }
             }
+            MotorFocusActions(enabled = canMove, onDismiss = onRead)
             BeichenButton("停止调焦", onStop, Modifier.fillMaxWidth(), BeichenButtonVariant.Danger)
             if (!small) Text("松手即停，单次最长 3 秒", fontSize = 11.sp, color = c.textSecondary)
         }

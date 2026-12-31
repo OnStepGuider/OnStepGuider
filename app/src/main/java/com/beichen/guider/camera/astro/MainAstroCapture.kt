@@ -3,12 +3,14 @@ package com.beichen.guider.camera.astro
 import android.content.ContentValues
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
+import com.beichen.guider.diagnostics.EquipmentUsage.Stage
 import android.content.Context
 import android.graphics.Bitmap
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.beichen.guider.storage.PhotoFolder
 import java.io.File
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -44,16 +46,23 @@ internal suspend fun captureMain(
     val inbox = AstroPhotoInbox()
     val driver = astroDriver(target.vendor, inbox)
     driver.depth.mode = settings.depthMode
+    target.recordUsage(true, Stage.OPEN)
     val conn = when (target.vendor) {
-        AstroVendor.QHY, AstroVendor.TOUPTEK -> checkNotNull(usb.openDevice(dev)) {
-            ConnectionDiagnostics.astroLink(target.vendor, CameraState.USB_FAILED, main = true)
-            "主相机 USB 连接失败"
+        AstroVendor.QHY, AstroVendor.TOUPTEK -> try {
+            checkNotNull(usb.openDevice(dev)) {
+                ConnectionDiagnostics.astroLink(target.vendor, CameraState.USB_FAILED, main = true)
+                "主相机 USB 连接失败"
+            }
+        } catch (e: Exception) {
+            target.recordUsage(true, Stage.FAILED)
+            throw e
         }
         else -> null
     }
     var failureState = CameraState.OPEN_FAILED
     try {
         val caps = driver.open(context, dev, conn).getOrThrow()
+        target.recordUsage(true, Stage.CONNECTED)
         ConnectionDiagnostics.astroLink(target.vendor, CameraState.CONNECTED, main = true)
         failureState = CameraState.START_FAILED
         val actual = settings.forCamera(caps)
@@ -92,6 +101,10 @@ internal suspend fun captureMain(
             is kotlinx.coroutines.TimeoutCancellationException -> CameraState.TIMEOUT
             is kotlinx.coroutines.CancellationException -> CameraState.CANCELLED
             else -> failureState
+        }
+        if (state != CameraState.CANCELLED) {
+            if (failureState == CameraState.OPEN_FAILED) target.recordUsage(true, Stage.FAILED)
+            else if (!preview) target.recordUsage(true, Stage.CAPTURE_FAILED)
         }
         ConnectionDiagnostics.astroLink(target.vendor, state, main = true, error = e)
         throw e
@@ -143,14 +156,19 @@ internal fun AstroPhoto.previewBitmap(): Bitmap {
     return Bitmap.createBitmap(values, w, h, Bitmap.Config.ARGB_8888)
 }
 
-internal fun AstroPhoto.saveFits(context: Context, model: String, settings: MainExposure): String {
+internal fun AstroPhoto.saveFits(
+    context: Context, model: String, settings: MainExposure, destination: PhotoFolder?,
+): String {
     val name = "Astro_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(receivedMs))}.fits"
     val date = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
     }.format(Date(receivedMs - settings.exposureUs / 1000))
-    fun save(out: OutputStream) {
-        out.buffered(65536).use { writeFits(it, model, settings.exposureUs, settings.gain, date) }
+    fun write(out: OutputStream) {
+        val buffered = out.buffered(65536)
+        writeFits(buffered, model, settings.exposureUs, settings.gain, date)
+        buffered.flush()
     }
+    if (destination != null) return destination.save(name, "application/fits", ::write).path
     if (Build.VERSION.SDK_INT >= 29) {
         val resolver = context.contentResolver
         val folder = "${Environment.DIRECTORY_DOWNLOADS}/OnStepGuider"
@@ -162,7 +180,7 @@ internal fun AstroPhoto.saveFits(context: Context, model: String, settings: Main
         }
         val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, meta)) { "无法创建 FITS" }
         try {
-            save(checkNotNull(resolver.openOutputStream(uri)))
+            checkNotNull(resolver.openOutputStream(uri)).use(::write)
             val ready = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             check(resolver.update(uri, ready, null, null) == 1) { "无法完成 FITS 写入" }
         } catch (t: Throwable) {
@@ -176,7 +194,7 @@ internal fun AstroPhoto.saveFits(context: Context, model: String, settings: Main
     val file = File(folder, name)
     val tmp = File.createTempFile("astro", ".part", folder)
     try {
-        save(tmp.outputStream())
+        tmp.outputStream().use(::write)
         check(!file.exists() && tmp.renameTo(file)) { "无法保存 FITS" }
     } finally { tmp.delete() }
     return file.absolutePath

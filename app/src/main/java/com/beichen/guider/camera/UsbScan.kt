@@ -9,6 +9,8 @@ import android.hardware.usb.UsbManager
 import android.os.Build
 import com.beichen.guider.camera.astro.AstroVendor
 import com.beichen.guider.camera.astro.AstroVendorRegistry
+import com.beichen.guider.link.NikonZ30
+import com.beichen.guider.link.PtpCameraLink
 
 /**
  * OTG 相机扫描与自检。
@@ -53,7 +55,21 @@ object UsbScan {
     ) {
         /** 接口里有视频类接口 → 大概率是 UVC 相机 */
         val uvcLike: Boolean get() = ifaces.any { it.cls == CLASS_VIDEO }
-        val uvcCamera: Boolean get() = astroVendor == null && (uvcLike || devClass == CLASS_VIDEO)
+        val uvcCamera: Boolean get() = astroVendor == null && (uvcLike || devClass == CLASS_VIDEO) && ptpName == null
+
+        /** 仅为已支持的相机厂商提供主相机入口，不按通用 MTP 端点抢占手机或未知天文相机。 */
+        val ptpName: String? get() {
+            if (NikonZ30.matches(vid, pid)) return NikonZ30.NAME
+            val brand = when (vid) {
+                PtpCameraLink.VID_NIKON -> "尼康"
+                PtpCameraLink.VID_CANON -> "佳能"
+                PtpCameraLink.VID_FUJI -> "富士"
+                PtpCameraLink.VID_SONY -> "索尼"
+                else -> return null
+            }
+            if (!PtpCameraLink.isLikelyPtpDevice(device)) return null
+            return product?.takeIf { it.isNotBlank() } ?: "$brand USB 相机"
+        }
 
         /** 是否命中已适配的天文相机驱动 */
         val astroVendor: AstroVendor?
@@ -206,6 +222,11 @@ object UsbScan {
             sb.appendLine("  接口%d：类 %d 子类 %d 协议 %d，端点 %d".format(f.index, f.cls, f.sub, f.proto, f.endpoints))
         }
         sb.appendLine("USB 授权：" + if (hasPermission(ctx, info.device)) "已授权" else "未授权")
+        info.ptpName?.let { model ->
+            sb.appendLine("$model · PTP 主相机，请在「相机来源」点「连接主相机」")
+            if (NikonZ30.matches(info.vid, info.pid)) sb.appendLine("尼康 Z30 连接异常时，${NikonZ30.USB_HINT}")
+            return sb.toString().trimEnd()
+        }
         val av = info.astroVendor
         if (av == AstroVendor.QHY) {
             sb.appendLine("QHY5-II / QHY5L-II USB 直连（实验性），连接后读取传感器型号")
@@ -253,7 +274,8 @@ object UsbScan {
         return buildString {
             appendLine(
                 "共 ${list.size} 个 USB 设备，天文相机 ${list.count { it.astroVendor != null }} 个，" +
-                    "UVC 相机 ${list.count { it.uvcLike }} 个，UVC 预览可见 ${list.count { ausbcVisible(ctx, it) }} 个"
+                    "PTP 主相机 ${list.count { it.ptpName != null }} 个，" +
+                    "UVC 相机 ${list.count { it.uvcCamera }} 个，UVC 预览可见 ${list.count { it.uvcCamera && ausbcVisible(ctx, it) }} 个"
             )
             list.forEachIndexed { i, d ->
                 appendLine()

@@ -100,15 +100,17 @@ internal fun UvcMainPanel(
                     enabled = recording || ready && !state.busy, height = 46.dp, fontSize = 14.sp,
                     horizontalPadding = 4.dp)
             }
+            MotorFocusActions(enabled = !state.busy)
             if (!ready && !state.busy) {
                 BeichenButton("重新连接", retry, Modifier.fillMaxWidth(), BeichenButtonVariant.Outlined)
             } else {
                 Text(state.status, color = if (state.error) c.warn else if (recording) c.danger else c.ok,
                     fontSize = 13.sp)
             }
+            PhotoSlotButton(enabled = !state.busy, modifier = Modifier.fillMaxWidth())
             Column(Modifier.tourTarget("camera.sequence"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("JPEG 照片 · MP4 无声视频", color = c.textSecondary, fontSize = 12.sp)
-                Text("离开主相机页或切到后台将停止录像并保存。", color = c.textMuted, fontSize = 11.sp)
+                Text("仅手机 · JPEG 照片 · MP4 无声视频", color = c.textSecondary, fontSize = 12.sp)
+                Text("所选目录仅用于照片。离开主相机页或切到后台将停止录像并保存到默认目录。", color = c.textMuted, fontSize = 11.sp)
                 state.lastSaved?.let { Text(it.path, color = c.textSecondary, fontSize = 11.sp) }
             }
             Row(Modifier.tourTarget("camera.device"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

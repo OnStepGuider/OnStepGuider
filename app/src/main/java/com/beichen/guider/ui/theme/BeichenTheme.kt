@@ -134,6 +134,13 @@ fun computeSolarWindow(
     return SolarWindow(sunriseMin = sunrise, sunsetMin = sunset, fromLocation = true)
 }
 
+internal fun Calendar.solarWindowAt(latitude: Double, longitude: Double) = computeSolarWindow(
+    dayOfYear = get(Calendar.DAY_OF_YEAR),
+    latDeg = latitude,
+    lonDeg = longitude,
+    utcOffsetMinutes = (get(Calendar.ZONE_OFFSET) + get(Calendar.DST_OFFSET)) / 60_000,
+)
+
 fun formatMinuteOfDay(minuteOfDay: Int): String {
     val m = ((minuteOfDay % 1440) + 1440) % 1440
     return "%02d:%02d".format(m / 60, m % 60)
@@ -555,13 +562,7 @@ object BeichenThemeState {
             }
         }.getOrNull() ?: return SolarWindow()
 
-        val utcOffsetMin = (cal.get(Calendar.ZONE_OFFSET) + cal.get(Calendar.DST_OFFSET)) / 60_000
-        return computeSolarWindow(
-            dayOfYear = cal.get(Calendar.DAY_OF_YEAR),
-            latDeg = loc.latitude,
-            lonDeg = loc.longitude,
-            utcOffsetMinutes = utcOffsetMin,
-        )
+        return cal.solarWindowAt(loc.latitude, loc.longitude)
     }
 
     fun init(ctx: Context) {
@@ -623,23 +624,28 @@ object BeichenThemeState {
 
     fun refreshClock(ctx: Context? = null) {
         val cal = Calendar.getInstance()
+        val window = if (ctx != null && cal.get(Calendar.DAY_OF_YEAR) != lastSolarDay) {
+            queryPassiveSolarWindow(ctx.applicationContext, cal)
+        } else null
+        applyClock(cal, window)
+    }
+
+    /** 首次授权的定位结果可能晚于主题初始化。仅更新当天日出日落，不保留坐标。 */
+    internal fun updateSolarSite(latitude: Double, longitude: Double) {
+        if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0) return
+        val cal = Calendar.getInstance()
+        applyClock(cal, cal.solarWindowAt(latitude, longitude))
+    }
+
+    private fun applyClock(cal: Calendar, window: SolarWindow?) {
         val nowMin = nowMinuteOfDay(cal)
-        val day = cal.get(Calendar.DAY_OF_YEAR)
+        if (window != null) lastSolarDay = cal.get(Calendar.DAY_OF_YEAR)
+        if (nowMin == currentMinuteOfDay && (window == null || window == solarWindow)) return
         val before = currentPalette()
-        var changed = false
-        if (nowMin != currentMinuteOfDay) {
-            currentMinuteOfDay = nowMin
-            changed = true
-        }
-        if (ctx != null && day != lastSolarDay) {
-            solarWindow = queryPassiveSolarWindow(ctx.applicationContext, cal)
-            lastSolarDay = day
-            changed = true
-        }
-        if (changed) {
-            val after = currentPalette()
-            if (before != after) notifyListeners(after)
-        }
+        currentMinuteOfDay = nowMin
+        if (window != null) solarWindow = window
+        val after = currentPalette()
+        if (before != after) notifyListeners(after)
     }
 
     fun toggle(ctx: Context) {

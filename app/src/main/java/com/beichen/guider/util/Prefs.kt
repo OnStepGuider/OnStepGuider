@@ -762,10 +762,15 @@ class Prefs(context: Context) {
         get() = sp.getString("tour_progress", "").orEmpty()
         set(value) = sp.edit().putString("tour_progress", value).apply()
 
-    /** 首次启动开源致敬开屏是否已播放过（仅首启播放一次） */
-    var tributeSplashShown: Boolean
-        get() = sp.getBoolean("tribute_splash_shown", false)
-        set(v) = sp.edit().putBoolean("tribute_splash_shown", v).apply()
+    /** 首页只自动询问一次，不记录坐标。星图与赤道仪同步仍可由用户手动发起。 */
+    var homeLocationAsked: Boolean
+        get() = sp.getBoolean("home_location_asked", false)
+        set(value) = sp.edit().putBoolean("home_location_asked", value).apply()
+
+    /** 符合条件的冷启动中，连续未展示开源致谢的次数。 */
+    var tributeMisses: Int
+        get() = sp.getInt("tribute_misses", 0)
+        set(v) = sp.edit().putInt("tribute_misses", v).apply()
 
 }
 

@@ -37,6 +37,9 @@ jobs:
       - name: Test the CI result readers
         run: python -B -m unittest discover -s tools/ci -v
 
+      - name: Test the self-hosted feedback receiver
+        run: python -B -m unittest discover -s tools/feedback -v
+
       - uses: ./.github/actions/setup-android
 
       # A simultaneous beta tag can use this result before Debug lint and packaging finish.

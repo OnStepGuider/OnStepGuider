@@ -9,7 +9,7 @@ private fun acosD(x: Double) = Math.toDegrees(acos(x.coerceIn(-1.0, 1.0)))
 private fun airMass(alt: Double) = 1 / sqrt(1 - 0.96 * cosD(alt).pow(2))
 
 /** Low precision geocentric Sun/Moon and first order lunar parallax. See simulator/README.md. */
-private class Ephemeris(site: NinaAstro.Site, ms: Long) {
+internal class Ephemeris(site: NinaAstro.Site, ms: Long) {
     private val d = ms / 86400000.0 - 10956.0
     private val lst = NinaAstro.greenwichSidereal(ms).second + site.longitudeDeg
     private val eps = 23.4393 - 3.563e-7 * d
@@ -25,6 +25,7 @@ private class Ephemeris(site: NinaAstro.Site, ms: Long) {
         0.214*sinD(2*m) - 0.186*sinD(solarAnomaly) - 0.114*sinD(2*f)
     private val lat = 5.128*sinD(f) + 0.280*sinD(m+f) + 0.277*sinD(m-f) + 0.173*sinD(2*delta-f)
     val illuminated = (1 - cosD(lat) * cosD(lon - sun)) / 2
+    val moonPhaseDeg get() = NinaAstro.normDeg(lon - sun)
     val moon = topo(lon, lat, site.latitudeDeg, 1.0 / (60.27 - 3.28*cosD(m)))
     val sunAlt = topo(sun, 0.0, site.latitudeDeg, 0.0).altitudeDeg
 

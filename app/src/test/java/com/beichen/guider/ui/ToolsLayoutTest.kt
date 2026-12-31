@@ -5,42 +5,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ToolsLayoutTest {
-    @Test fun landscapeRowsFillTheSpaceAboveTheShortcuts() {
+    @Test fun landscapeColumnsAlignAndFitTheAvailableHeight() {
         for (height in listOf(300, 315, 322)) {
-            val layout = ToolsLayout(612.dp, height.dp, 1f)
-            val used = layout.headingHeight + layout.rowHeight * 3 + 2.dp + layout.gap + layout.footerHeight
+            val layout = ToolsLayout(820.dp, height.dp, 1f)
+            val used = (layout.headingHeight + layout.rowHeight) * 3 + layout.gap * 2
             assertTrue(height.dp - used in 0.dp..4.dp)
+            assertEquals(used, layout.featureHeight + layout.gap + layout.rowHeight)
+            assertEquals(820.dp, layout.featureWidth + layout.gap + layout.groupWidth)
         }
     }
 
-    @Test fun landscapeIncludesAllToolsAndShortcutsWithoutScrolling() {
+    @Test fun landscapeIncludesAllTwelveToolsWithoutScrolling() {
+        // 全屏工具页去除安全区和顶栏之后的宽高。
         for ((width, height, scale) in listOf(
-            Triple(612, 322, 1f), // 1600 × 720，280 dpi
-            Triple(372, 231, 1f), // 800 × 480，240 dpi
-            Triple(430, 235, 1.3f),
+            Triple(862, 332, 1f), // 1600 × 720，280 dpi
+            Triple(509, 262, 1f), // 800 × 480，240 dpi
+            Triple(509, 262, 1.3f),
+            Triple(612, 315, 1f),
         )) {
             val layout = ToolsLayout(width.dp, height.dp, scale)
             assertFalse(layout.stacked)
-            assertFalse(layout.stackShortcuts)
+            assertFalse(layout.onePerLine)
             assertTrue(layout.rowHeight >= 48.dp)
-            assertTrue(layout.headingHeight + layout.rowHeight * 3 + 2.dp +
-                layout.gap + layout.footerHeight <= height.dp)
-            assertEquals(scale == 1f, layout.showHints)
-            assertEquals(width == 612, layout.showDetails)
+            assertTrue(layout.contentHeight <= height.dp)
+            assertTrue(layout.featureHeight >= 96.dp)
+            assertEquals(width == 862, layout.hints)
+            assertEquals(width == 509, layout.verticalIcons)
         }
     }
 
     @Test fun narrowOrMagnifiedWindowsStackInsteadOfSqueezingTheButtons() {
         val largeType = ToolsLayout(430.dp, 244.dp, 2f)
-        assertFalse(largeType.stacked)
-        assertFalse(largeType.showIcons)
-        assertFalse(largeType.showHints)
-        assertTrue(largeType.headingHeight + largeType.rowHeight * 3 + 2.dp +
-            largeType.gap + largeType.footerHeight <= 244.dp)
+        assertTrue(largeType.stacked)
+        assertFalse(largeType.hints)
+        assertTrue(largeType.verticalIcons)
         val layout = ToolsLayout(288.dp, 210.dp, 2f)
         assertTrue(layout.stacked)
-        assertTrue(layout.stackShortcuts)
-        assertFalse(layout.showDetails)
+        assertTrue(layout.onePerLine)
+        assertFalse(layout.hints)
         assertTrue(layout.rowHeight >= 48.dp)
         assertTrue(ToolsLayout(380.dp, 152.dp, 1f).rowHeight >= 48.dp)
     }

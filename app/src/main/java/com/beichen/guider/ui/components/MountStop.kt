@@ -27,7 +27,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.beichen.guider.ui.MainActivity
 import com.beichen.guider.ui.theme.Beichen
 
-private tailrec fun Context.console(): MainActivity? = when (this) {
+internal tailrec fun Context.console(): MainActivity? = when (this) {
     is MainActivity -> this
     is ContextWrapper -> baseContext.console()
     else -> null

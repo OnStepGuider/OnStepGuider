@@ -94,6 +94,9 @@ jobs:
       - uses: ./.github/actions/setup-android
 
       - name: Build unsigned Release without signing credentials
+        env:
+          # Only upstream releases default to the project's receiver. Forks opt in to their own.
+          ORG_GRADLE_PROJECT_feedbackOrigin: ${{ vars.FEEDBACK_ORIGIN || (github.repository == 'OnStepGuider/OnStepGuider' && 'https://feedback.ttserver.fun' || '') }}
         run: ./gradlew :app:assembleRelease -PciLintBaseline --no-daemon --max-workers=2
 
       - name: Check matching master JVM tests for beta

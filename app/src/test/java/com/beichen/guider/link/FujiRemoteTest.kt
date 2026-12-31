@@ -3,10 +3,13 @@ package com.beichen.guider.link
 import com.beichen.guider.link.PtpCameraLink as Ptp
 import com.beichen.guider.link.PtpCameraLink.Response
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /** 在 USB 事务边界模拟富士机身，属性、对象列表及 JPEG 都通过正式解析路径。 */
 class FujiRemoteTest {
+    @get:Rule val files = TemporaryFolder()
     private val preview = 0x80000001.toInt()
     private val ops = setOf(0x1007, 0x1008, 0x1009, 0x100b, 0x100e, 0x1014, 0x1015, 0x1016, 0x1018, 0x101c, 0x902b)
     private val jpg = byteArrayOf(-1, -40, 78, 12, -1, -39)
@@ -28,6 +31,9 @@ class FujiRemoteTest {
         var priority = 1
         var mode = 1
         var quality = 2
+        var media: Int? = null
+        var mediaValues = intArrayOf(1, 2, 3, 4)
+        val mediaWrites get() = writes.filter { it.first == 0xd20c }.map { it.second }
         var action = 0
         var allowBulb = true
         var echo = true
@@ -44,6 +50,7 @@ class FujiRemoteTest {
 
         private fun usb(op: Int, args: IntArray, payload: ByteArray?): Response {
             assertTrue(op in operations)
+            assertTrue(Ptp.allowFujiCommand(op, args, remote))
             calls += listOf(op) + args.toList()
             if (op == Ptp.OC_INITIATE_CAPTURE) {
                 assertArrayEquals(intArrayOf(0, 0), args)
@@ -58,6 +65,8 @@ class FujiRemoteTest {
                         else desc(code, 4, 0, 0x200, 4, 0x304))
                     0x500d -> ok(desc(code, 6, shutter, 1_000_000, 2_000_000, 64_000_000, -1))
                     0x500f -> ok(desc(code, 5, iso, -3, 100, 800, 1600))
+                    0xd20c -> media?.let { ok(desc(0xd20c, 4, it, *mediaValues)) }
+                        ?: fail(Ptp.RC_DEVICE_PROP_NOT_SUPPORTED)
                     else -> fail(Ptp.RC_DEVICE_PROP_NOT_SUPPORTED)
                 }
                 0x1015 -> when (code) {
@@ -66,6 +75,7 @@ class FujiRemoteTest {
                     0x500a -> focusMode?.let { ok(Ptp.uint16(it)) } ?: fail(Ptp.RC_DEVICE_PROP_NOT_SUPPORTED)
                     0xd201 -> ok(Ptp.uint16(mode))
                     0xd018 -> ok(Ptp.uint16(quality))
+                    0xd20c -> media?.let { ok(Ptp.uint16(it)) } ?: fail(Ptp.RC_DEVICE_PROP_NOT_SUPPORTED)
                     0x500d -> ok(ints(shutter))
                     0x500f -> ok(ints(iso))
                     else -> fail(Ptp.RC_DEVICE_PROP_NOT_SUPPORTED)
@@ -80,14 +90,22 @@ class FujiRemoteTest {
                     when (key) {
                         0xd207 -> priority = v
                         0xd208 -> action = v
+                        0xd20c -> {
+                            check(media != null && v in mediaValues)
+                            if (echo) media = v
+                        }
                         0x500d -> if (echo) shutter = v
                         0x500f -> if (echo) iso = v
-                        else -> error("不得切换存储位置、画质等其他机身设置")
+                        else -> error("不得切换画质等其他机身设置")
                     }
                     ok()
                 }
                 0x101c -> ok(tid = 81)
                 0x1018, 0x100b -> ok()
+                Ptp.OC_GET_STORAGE_INFO -> {
+                    assertArrayEquals(intArrayOf(0x10000001), args)
+                    ok(stillStore())
+                }
                 0x1007 -> {
                     assertArrayEquals(intArrayOf(-1, 0, 0), args)
                     val handles = if (finished) after else initial
@@ -130,6 +148,167 @@ class FujiRemoteTest {
         alreadyHost.open()
         alreadyHost.remote.close()
         assertTrue(alreadyHost.writes.isEmpty())
+    }
+
+    @Test fun noD20cDoesNotBlockJpegOrClaimToControlTheCard() {
+        val b = Body()
+        b.open()
+        assertNull(b.remote.storageMode)
+        assertTrue(b.remote.storageModes.isEmpty())
+        assertFalse(b.remote.setStorageMode(PhotoDestination.CARD))
+        assertTrue(b.shoot().ok)
+        assertArrayEquals(jpg, b.remote.jpeg { true })
+        assertTrue(b.mediaWrites.isEmpty())
+    }
+
+    @Test fun xt3WithOnlyStillAndLiveRamDoesNotClaimCardOnly() {
+        val b = Body(ops + setOf(0x1004, 0x1005)).apply {
+            media = 2 // 用户原先另存 RAF，手机接收 JPEG。
+            intercept = { op, _ -> if (op == 0x1004) ok(ints(2, 0x10000001, 0x10000002)) else null }
+        }
+        b.open()
+        assertEquals(PhotoDestination.BOTH, b.remote.storageMode)
+        assertEquals(setOf(PhotoDestination.PHONE, PhotoDestination.BOTH), b.remote.storageModes)
+        assertFalse(b.remote.setStorageMode(PhotoDestination.CARD))
+        assertTrue(b.remote.setStorageMode(PhotoDestination.BOTH))
+        assertTrue(b.mediaWrites.isEmpty())
+        assertTrue(b.remote.setStorageMode(PhotoDestination.PHONE))
+        assertEquals(PhotoDestination.PHONE, b.remote.storageMode)
+        assertTrue(b.remote.setStorageMode(PhotoDestination.BOTH))
+        assertEquals(listOf(4, 2), b.mediaWrites)
+        assertTrue(b.shoot().ok)
+        assertArrayEquals(jpg, b.remote.jpeg { true })
+        b.remote.close()
+        assertEquals(listOf(4, 2), b.mediaWrites)
+    }
+
+    @Test fun useMatchingCardFormatAndRestoreUnlessUserChangedItOnBody() {
+        for ((q, target) in listOf(2 to 3, 5 to 1)) {
+            val b = Body().apply { media = 4; quality = q }
+            b.open()
+            assertTrue(b.remote.setStorageMode(PhotoDestination.BOTH))
+            assertEquals(listOf(target), b.mediaWrites)
+            assertTrue(b.remote.verifyStorageMode(PhotoDestination.BOTH))
+            if (q == 5) {
+                b.media = 2
+                assertFalse(b.remote.verifyStorageMode(PhotoDestination.BOTH))
+                assertTrue(b.remote.error.isNotEmpty())
+            }
+            b.remote.close()
+            assertEquals(if (q == 2) listOf(target, 4) else listOf(target), b.mediaWrites)
+        }
+    }
+
+    @Test fun neverWriteUnknownReadOnlyOrUnadvertisedCardFormats() {
+        for (raw in listOf(
+            desc(0xd20c, 4, 8, 1, 2, 3, 4, 8),
+            desc(0xd20c, 4, 4, 1, 2, 4), // JPEG 不在枚举内，不擅自改成 RAW。
+            desc(0xd20c, 4, 4, 1, 2, 3, 4).apply { this[4] = 0 },
+            desc(0xd20c, 6, 4, 1, 2, 3, 4),
+            desc(0xd20c, 4, 4, 1, 2, 3, 4).dropLast(1).toByteArray(),
+        )) {
+            val b = Body().apply {
+                media = 4
+                intercept = { op, args -> if (op == 0x1014 && args.single() == 0xd20c) ok(raw) else null }
+            }
+            b.open()
+            assertFalse(b.remote.setStorageMode(PhotoDestination.BOTH))
+            assertTrue(b.mediaWrites.isEmpty())
+        }
+        val ignored = Body().apply { media = 4; echo = false }
+        ignored.open()
+        assertFalse(ignored.remote.setStorageMode(PhotoDestination.BOTH))
+        assertEquals(PhotoDestination.PHONE, ignored.remote.storageMode)
+        assertEquals(listOf(3), ignored.mediaWrites)
+    }
+
+    private fun withCard(cardObjects: Set<Int> = setOf(9)) = Body(ops + setOf(0x1004, 0x1005)).apply {
+        media = 3
+        val cardId = 0x20000001
+        intercept = { op, args ->
+            when {
+                op == 0x1004 -> ok(ints(2, 0x10000001, cardId))
+                op == 0x1005 && args.single() == cardId ->
+                    ok(Ptp.uint16(4) + Ptp.uint16(2) + Ptp.uint16(0) + ints(1000, 0, 500, 0, 20) + byteArrayOf(0, 0))
+                op == 0x1008 && args.single() in cardObjects ->
+                    ok(ints(cardId, if (args.single() == 8) 0xb103 else 0x3801, jpg.size) + ByteArray(41))
+                else -> null
+            }
+        }
+        open()
+        assertTrue(remote.setStorageMode(PhotoDestination.CARD))
+    }
+
+    @Test fun cardOnlyRequiresANewCardObjectAndNeverDeletesOrDownloads() {
+        val b = withCard()
+        assertEquals(PhotoDestination.CARD, b.remote.storageMode)
+        assertTrue(b.shoot(jpeg = false).ok)
+        assertFalse(b.remote.framePending)
+        assertNull(b.remote.jpeg { true })
+        assertTrue(b.downloads.isEmpty() && b.deletes.isEmpty())
+        val missing = withCard(setOf(7)) // 只有旧卡片照片，新增对象均位于临时 RAM。
+        assertFalse(missing.shoot(jpeg = false).ok)
+        assertTrue(missing.remote.error.contains("未能确认"))
+        assertTrue(missing.remote.framePending)
+        val count = missing.triggers.size
+        assertFalse(missing.shoot(jpeg = false).ok)
+        assertEquals(count, missing.triggers.size)
+        assertTrue(missing.downloads.isEmpty() && missing.deletes.isEmpty())
+    }
+
+    @Test fun removedCardStopsBeforeReleaseAndBulbRequiresTheRequestedFormats() {
+        val removed = withCard()
+        removed.intercept = { op, _ -> if (op == 0x1004) ok(ints(0)) else null }
+        assertFalse(removed.shoot(jpeg = false).ok)
+        assertTrue(removed.triggers.isEmpty())
+        val bulb = withCard(setOf(8, 9)).apply { media = 1; shutter = -1 }
+        assertTrue(bulb.remote.setStorageMode(PhotoDestination.CARD))
+        assertTrue(bulb.shoot(60.0, bulb = true, jpeg = false).ok)
+        assertEquals(listOf(0x200, 0x500, 12), bulb.triggers)
+        assertTrue(bulb.downloads.isEmpty() && bulb.deletes.isEmpty())
+        val partial = withCard().apply { media = 1 }
+        assertTrue(partial.remote.setStorageMode(PhotoDestination.CARD))
+        assertFalse(partial.shoot(jpeg = false).ok)
+    }
+
+    @Test fun plateSolvingRequestsAJpegWithoutChangingCardOnly() {
+        val b = withCard()
+        assertTrue(b.shoot(jpeg = true).ok)
+        assertArrayEquals(jpg, b.remote.jpeg { true })
+        assertEquals(PhotoDestination.CARD, b.remote.storageMode)
+        assertTrue(b.mediaWrites.isEmpty() && b.deletes.isEmpty())
+    }
+
+    @Test fun changingCardToBothUsesExistingFormatAndPrefersTheStillRamCopy() {
+        for (ids in listOf(listOf(7, 9, 10), listOf(7, 10, 9))) {
+            val b = withCard().apply { after = ids }
+            assertTrue(b.remote.setStorageMode(PhotoDestination.BOTH))
+            assertEquals(PhotoDestination.BOTH, b.remote.storageMode)
+            assertTrue(b.shoot().ok)
+            assertEquals(listOf(10), b.downloads)
+            assertTrue(b.mediaWrites.isEmpty() && b.deletes.isEmpty())
+        }
+        val duplicate = withCard().apply { after = listOf(7, 9, 10, 11) }
+        assertTrue(duplicate.remote.setStorageMode(PhotoDestination.BOTH))
+        assertFalse(duplicate.shoot().ok)
+        assertTrue(duplicate.downloads.isEmpty() && duplicate.deletes.isEmpty())
+    }
+
+    @Test fun manualStorageRefreshPicksUpChangedBodyAndCardWithoutPollingLiveView() {
+        val b = withCard()
+        val normal = b.intercept
+        b.calls.clear()
+        b.media = 4
+        b.intercept = { op, args -> if (op == 0x1004) ok(ints(0)) else normal(op, args) }
+        assertTrue(b.remote.refresh())
+        assertFalse(b.calls.any { it.first() == 0x1004 || it.getOrNull(1) == 0xd20c })
+        b.remote.refreshStorage()
+        assertEquals(PhotoDestination.PHONE, b.remote.storageMode)
+        assertFalse(PhotoDestination.CARD in b.remote.storageModes)
+        b.intercept = normal
+        b.remote.refreshStorage()
+        assertTrue(PhotoDestination.CARD in b.remote.storageModes)
+        assertTrue(b.mediaWrites.isEmpty())
     }
 
     @Test fun useExtendedPropertiesAndRejectWrongModeBeforePress() {
@@ -548,5 +727,187 @@ class FujiRemoteTest {
         assertTrue(stop >= 0 && stop < b.calls.indexOf(listOf(0x100e, 0, 0)))
         assertFalse(b.remote.liveFrame().ok)
         assertEquals(1, b.deletes.size)
+    }
+
+    private fun stillStore(type: Int = 3, name: String = "Still", access: Int = 2) =
+        Ptp.uint16(type) + Ptp.uint16(2) + Ptp.uint16(access) + ByteArray(20) +
+            byteArrayOf((name.length + 1).toByte()) + (name + "\u0000").toByteArray(Charsets.UTF_16LE) + byteArrayOf(0)
+
+    private fun Body.save() {
+        val jpeg = requireNotNull(remote.jpeg { true })
+        remote.confirmSaved(remote.sequence, jpeg, files.newFile().apply { writeBytes(jpeg) })
+    }
+
+    @Test fun resumeAfterNormalOrBulbShotUsesNewViewTidAndNeverRepeatsShutter() {
+        for (bulb in listOf(false, true)) {
+            val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply {
+                focusMode = 1
+                after = listOf(7, 9)
+                if (bulb) shutter = -1
+            }
+            b.open()
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.remote.liveFrame().ok)
+            assertTrue(b.shoot(if (bulb) 60.0 else 1.0, bulb).ok)
+            assertTrue(b.remote.framePending)
+            b.save()
+            assertFalse(b.remote.framePending)
+            var lists = 0
+            var starts = 0
+            b.intercept = { op, _ ->
+                when {
+                    op == 0x1007 && ++lists == 1 -> fail(Ptp.RC_DEVICE_BUSY)
+                    op == 0x1007 && lists == 2 -> ok(ints(2, 7, preview))
+                    op == 0x101c && ++starts == 1 -> fail(Ptp.RC_DEVICE_BUSY)
+                    op == 0x101c -> ok(tid = 124)
+                    else -> null
+                }
+            }
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.remote.liveFrame().ok)
+            assertTrue(b.remote.endView().ok)
+            assertEquals(listOf(81, 124), b.calls.filter { it.first() == 0x1018 }.map { it[1] })
+            assertEquals(if (bulb) listOf(0x200, 0x500, 12) else listOf(0x200, 0x304), b.triggers)
+            assertEquals(listOf(preview, preview), b.deletes.map { it[1] })
+            assertFalse(b.calls.any { it[0] == Ptp.OC_GET_STORAGE_INFO })
+        }
+    }
+
+    @Test fun blockedPreviewReleasesOnlySavedCurrentStillRamAndWorksOnNextShot() {
+        val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply { after = listOf(7, 9) }
+        b.open()
+        var blocked = false
+        var attempts = 0
+        b.intercept = { op, args ->
+            when {
+                op == 0x101c && blocked -> { attempts++; fail(Ptp.RC_DEVICE_BUSY) }
+                op == 0x100b && args.first() == 9 -> {
+                    assertEquals(2, attempts)
+                    assertFalse(Ptp.allowFujiCommand(op, intArrayOf(7, 0), b.remote))
+                    assertFalse(Ptp.allowFujiCommand(op, intArrayOf(-1, 0), b.remote))
+                    blocked = false
+                    b.finished = false // 机身释放后复用该句柄
+                    ok()
+                }
+                else -> null
+            }
+        }
+        assertTrue(b.remote.startView().ok)
+        repeat(2) {
+            assertTrue(b.shoot().ok)
+            b.save()
+            blocked = true
+            attempts = 0
+            assertFalse(Ptp.allowFujiCommand(0x100b, intArrayOf(9, 0), b.remote))
+            assertTrue(b.remote.startView().ok)
+            assertFalse(Ptp.allowFujiCommand(0x100b, intArrayOf(9, 0), b.remote))
+            assertTrue(b.remote.liveFrame().ok)
+        }
+        assertEquals(listOf(9, preview, 9, preview), b.deletes.map { it[1] })
+        assertEquals(listOf(0x200, 0x304, 0x200, 0x304), b.triggers)
+    }
+
+    @Test fun noStillReleaseOnMissingSaveStaleSequenceOrChangedFile() {
+        for (case in listOf("unsaved", "old", "different", "damaged", "missing")) {
+            val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply { after = listOf(7, 9) }
+            b.open()
+            assertTrue(b.shoot().ok)
+            val saved = files.newFile().apply { writeBytes(jpg) }
+            when (case) {
+                "old" -> b.remote.confirmSaved(0, jpg, saved)
+                "different" -> b.remote.confirmSaved(1, jpg.clone(), saved)
+                "damaged" -> { b.remote.confirmSaved(1, jpg, saved); saved.writeBytes(ByteArray(jpg.size)) }
+                "missing" -> { b.remote.confirmSaved(1, jpg, saved); saved.delete() }
+            }
+            b.intercept = { op, _ -> if (op == 0x101c) fail(Ptp.RC_DEVICE_BUSY) else null }
+            assertFalse(b.remote.startView().ok)
+            assertTrue(case, b.deletes.isEmpty())
+            assertEquals(6, b.calls.count { it[0] == 0x101c })
+        }
+    }
+
+    @Test fun blockedPreviewCannotConsumeCardRafOrReusedHandle() {
+        for (case in listOf("card", "raf", "changed", "reused", "unknown", "live", "readonly", "removable", "gone")) {
+            val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply {
+                if (case != "raf") after = listOf(7, 9)
+            }
+            b.open()
+            b.intercept = { op, _ ->
+                if (case == "card" && op == 0x1008) ok(ints(0x00010001, 0x3801, jpg.size) + ByteArray(41))
+                else null
+            }
+            assertTrue(case, b.shoot().ok)
+            b.save()
+            b.intercept = { op, _ ->
+                when {
+                    op == 0x101c -> fail(Ptp.RC_ACCESS_DENIED)
+                    op == 0x1005 && case == "unknown" -> ok(byteArrayOf(3, 0))
+                    op == 0x1005 && case == "live" -> ok(stillStore(name = "Live"))
+                    op == 0x1005 && case == "readonly" -> ok(stillStore(access = 1))
+                    op == 0x1005 && case == "removable" -> ok(stillStore(type = 4))
+                    op == 0x1008 && case == "changed" -> ok(ints(0x10000001, 0xb103, jpg.size) + ByteArray(41))
+                    op == 0x1009 && case == "reused" -> ok(jpg.clone().also { it[2] = 77 })
+                    op == 0x1007 && case == "gone" -> ok(ints(1, 7))
+                    else -> null
+                }
+            }
+            assertFalse(case, b.remote.startView().ok)
+            assertTrue(case, b.deletes.isEmpty())
+        }
+    }
+
+    @Test fun lostOpenResponseAndLostBufferConfirmationAreNeverReplayed() {
+        for (opCode in listOf(0x101c, 0x100b)) {
+            val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply { after = listOf(7, 9) }
+            b.open()
+            assertTrue(b.shoot().ok)
+            b.save()
+            b.intercept = { op, _ -> when (op) {
+                opCode -> fail(Ptp.RC_LOCAL_IO)
+                0x101c -> fail(Ptp.RC_DEVICE_BUSY)
+                else -> null
+            } }
+            assertFalse(b.remote.startView().ok)
+            assertNull(b.remote.releasingStill)
+            assertFalse(b.remote.startView().ok)
+            assertEquals(1, b.calls.count { it.first() == opCode })
+            assertEquals(listOf(0x200, 0x304), b.triggers)
+        }
+    }
+
+    @Test fun retainedPreviewIsAcceptedOnlyFromOurLiveStoreAndFirstFrameIsSkipped() {
+        for (live in listOf(false, true)) {
+            val b = Body()
+            b.open()
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.shoot().ok)
+            b.after = b.after + preview
+            if (!live) b.intercept = { op, _ ->
+                if (op == 0x1008) ok(ints(0x10000001, 0x3801, jpg.size) + ByteArray(41)) else null
+            }
+            assertEquals(live, b.remote.startView().ok)
+            assertTrue(b.deletes.isEmpty())
+            if (live) {
+                assertEquals(Ptp.RC_DEVICE_BUSY, b.remote.liveFrame().code)
+                assertTrue(b.remote.liveFrame().ok)
+                assertEquals(listOf(preview, preview), b.deletes.map { it[1] })
+            } else assertFalse(b.remote.liveFrame().ok)
+        }
+    }
+
+    @Test fun stoppingDuringRecoveryPreventsStartAndBufferAcknowledgement() {
+        val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply { after = listOf(7, 9) }
+        b.open()
+        assertTrue(b.shoot().ok)
+        b.save()
+        var active = true
+        b.intercept = { op, _ -> when (op) {
+            0x101c -> fail(Ptp.RC_DEVICE_BUSY)
+            0x1009 -> { active = false; ok(jpg) }
+            else -> null
+        } }
+        assertEquals(Ptp.RC_TRANSACTION_CANCELLED, b.remote.startView { active }.code)
+        assertEquals(2, b.calls.count { it.first() == 0x101c })
+        assertTrue(b.deletes.isEmpty())
     }
 }

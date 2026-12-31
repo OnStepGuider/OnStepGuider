@@ -10,8 +10,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.beichen.guider.storage.PhotoFolder
 import java.io.Closeable
 import java.io.File
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -23,8 +25,7 @@ internal class UvcMedia(context: Context, video: Boolean) : Closeable {
     private val resolver = context.contentResolver
     private val directory = if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
     private val folder = "$directory/OnStepGuider"
-    private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-    private val name = "UVC_$stamp." + if (video) "mp4" else "jpg"
+    private val name = mediaName(video)
     private val legacy: File?
     private val uri: Uri
     private var published = false
@@ -50,13 +51,28 @@ internal class UvcMedia(context: Context, video: Boolean) : Closeable {
         }
     }
 
-    fun jpeg(frame: ByteArray, w: Int, h: Int): UvcSaved {
-        val stream = legacy?.outputStream() ?: checkNotNull(resolver.openOutputStream(uri))
-        stream.buffered().use { out ->
-            check(YuvImage(frame, ImageFormat.NV21, w, h, null)
-                .compressToJpeg(Rect(0, 0, w, h), 96, out)) { "JPEG 编码失败" }
+    companion object {
+        private fun mediaName(video: Boolean): String {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+            return "UVC_$stamp." + if (video) "mp4" else "jpg"
         }
-        return publish()
+
+        fun jpeg(context: Context, destination: PhotoFolder?, frame: ByteArray, w: Int, h: Int): UvcSaved {
+            fun write(out: OutputStream) {
+                check(YuvImage(frame, ImageFormat.NV21, w, h, null)
+                    .compressToJpeg(Rect(0, 0, w, h), 96, out)) { "JPEG 编码失败" }
+            }
+            // 构造 UvcMedia 就会创建相册条目，自选目录必须直接写入，避免重复文件。
+            if (destination != null) {
+                val photo = destination.save(mediaName(false), "image/jpeg", ::write)
+                return UvcSaved(photo.uri, photo.path)
+            }
+            return UvcMedia(context, video = false).use { media ->
+                val stream = media.legacy?.outputStream() ?: checkNotNull(media.resolver.openOutputStream(media.uri))
+                stream.buffered().use(::write)
+                media.publish()
+            }
+        }
     }
 
     fun muxer(): MediaMuxer {

@@ -4,6 +4,8 @@ import com.beichen.guider.link.OnStepLink
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.IoResult
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.MountState
+import com.beichen.guider.diagnostics.EquipmentUsage
+import com.beichen.guider.diagnostics.EquipmentUsage.Stage
 import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +56,8 @@ class OnStepClient {
 
     private fun expectsBareNumeric(command: String): Boolean {
         val c = command.trim()
+        // :FS# 本身是经典固件的慢速档，带目标值才是绝对定位。
+        if (c == ":Fp" || c == ":Fc" || (c.startsWith(":FS") && c.drop(3).toIntOrNull() != null)) return true
         if (bareNumericPrefixes.any { c.startsWith(it) }) return true
         // :A1# ~ :A9# 星对齐，同样是 1/0；:A? 回 "mno#" 不在此列
         return c.length == 3 && c[0] == ':' && c[1] == 'A' && c[2] in '1'..'9'
@@ -61,6 +65,9 @@ class OnStepClient {
 
     @Volatile
     private var link: OnStepLink? = null
+    // 同一串口对象也可能重连，旧的长操作不能续发命令。
+    @Volatile
+    private var connectionMarker = Any()
     private val rx = StringBuilder()
     // 应答在 reader 线程上派发，等待者由命令线程写入：必须 volatile，否则 reader 可能读到旧的 null，
     // 把已经到达的应答当作「无等待者」丢掉，表现为「链路已建立但赤道仪没有应答」。
@@ -110,6 +117,12 @@ class OnStepClient {
     internal val diagnosticTransport: String
         get() = if (demoMode) "DEMO" else ConnectionDiagnostics.transport(link)
 
+    internal fun recordMountUsage(connection: OnStepLink, stage: Stage) {
+        if (demoMode || link !== connection) return
+        val transport = ConnectionDiagnostics.transport(connection)
+        if (transport != "OTHER") EquipmentUsage.mount(transport, stage)
+    }
+
     fun attach(newLink: OnStepLink) {
         detach()
         synchronized(rx) { rx.setLength(0) }
@@ -124,7 +137,11 @@ class OnStepClient {
             }
             override fun onState(connected: Boolean, message: String?) {
                 if (link !== newLink) return
+                val changed = this@OnStepClient.connected != connected
+                if (changed && !connected) connectionMarker = Any()
                 this@OnStepClient.connected = connected
+                // 首次连接失败由 open 抛出；主动断开已在 detach 中注销回调。
+                if (changed) recordMountUsage(newLink, if (connected) Stage.CONNECTED else Stage.LOST)
                 ConnectionDiagnostics.mountLink(newLink, if (connected) MountState.CONNECTED else MountState.DISCONNECTED, attachedAt)
                 onConnectionChanged?.invoke(connected, message)
             }
@@ -135,6 +152,7 @@ class OnStepClient {
     fun detach() {
         val l = link
         link = null
+        connectionMarker = Any()
         connected = false
         if (l != null) ConnectionDiagnostics.mountLink(l, MountState.DETACH)
         try {
@@ -148,10 +166,12 @@ class OnStepClient {
 
     /** 多条设置命令只允许在启动本次操作时的连接上执行，排队期间换机也要停止。 */
     internal inner class CommandSession {
+        private val marker = connectionMarker
         private val original = link
         private val demo = demoMode
-        fun ready() = isReady() && link === original && demoMode == demo
+        fun ready() = isReady() && link === original && demoMode == demo && marker === connectionMarker
         suspend fun cmd(command: String, timeoutMs: Long) = exchange(command, timeoutMs, true, this)
+        suspend fun stopFocus() = ready() && fire(MountCmd.FOCUS_STOP, this)
     }
 
     /** 松手、画面消失或按住超过 3 秒均发送 FQ。停止命令不得发给重连后的另一台设备。 */
@@ -248,6 +268,7 @@ class OnStepClient {
             // 关键：socket 写入必须离开主线程，否则 Android 会抛 NetworkOnMainThreadException，
             // 表现为「链路已建立但赤道仪没有应答」——命令其实一条都没发出去。
             withContext(Dispatchers.IO) {
+                if (session != null && (!session.ready() || link !== l)) throw IOException("赤道仪连接已变更")
                 l.write((command + "#").toByteArray(Charsets.US_ASCII))
             }
             val r = withTimeoutOrNull(timeoutMs) { d.await() }
@@ -290,7 +311,10 @@ class OnStepClient {
      * 没连接、或者写到一半断了，都只记日志不抛异常——这条命令本来就是「发了就算」，
      * 抛出去会把后台协程直接炸掉（之前 stop_capture 就是这么崩的）。
      */
-    suspend fun fire(command: String): Boolean {
+    suspend fun fire(command: String): Boolean = fire(command, null)
+
+    private suspend fun fire(command: String, session: CommandSession?): Boolean {
+        if (session != null && !session.ready()) return false
         if (demoMode) {
             com.beichen.guider.demo.DemoHarness.handle(command)
             onLog?.invoke("→ $command（模拟）")
@@ -308,7 +332,7 @@ class OnStepClient {
         }
         // 排队、切换 IO 线程或写入途中都可能断开。部分链路只通过 onState 报错。
         fun ensureConnected() {
-            if (link !== l || !connected || demoMode) throw IOException("赤道仪已断开或连接已变更")
+            if (link !== l || !connected || demoMode || session?.ready() == false) throw IOException("赤道仪已断开或连接已变更")
         }
         return mutex.withLock {
             onLog?.invoke("→ $command")

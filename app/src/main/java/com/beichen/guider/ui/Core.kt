@@ -1,5 +1,6 @@
 package com.beichen.guider.ui
 
+import com.beichen.guider.diagnostics.EquipmentUsage.Stage
 import com.beichen.guider.guide.GuideEngine
 import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.link.OnStepLink
@@ -27,7 +28,13 @@ object Core {
     fun connect(link: OnStepLink) {
         activeLinkName = link.displayName
         client.attach(link)
-        link.open()
+        client.recordMountUsage(link, Stage.OPEN)
+        try {
+            link.open()
+        } catch (e: Exception) {
+            client.recordMountUsage(link, Stage.FAILED)
+            throw e
+        }
     }
 
     fun disconnect() {

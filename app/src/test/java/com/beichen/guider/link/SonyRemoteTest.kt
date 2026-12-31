@@ -27,6 +27,10 @@ class SonyRemoteTest {
     private var shutter = oneSecond
     private var iso = 400
     private var store = 16
+    private var storeType = 4
+    private var storeAccess = 1
+    private var storeChoices: List<Int>? = null
+    private var storeAvailable: List<Int>? = null
     private var memory: Int? = null
     private var receiver: SonyPhotoReceiver? = null
     private var elapsed = 0L
@@ -34,8 +38,8 @@ class SonyRemoteTest {
     private val calls = mutableListOf<Triple<Int, List<Int>, Int?>>()
     private fun properties() = packed {
         putInt(5 + (if (store >= 0) 1 else 0) + (if (memory != null) 1 else 0)).putInt(0)
-        fun header(code: Int, type: Int) {
-            putShort(code.toShort()).putShort(type.toShort()).put(1).put(if (writable) 1 else 2)
+        fun header(code: Int, type: Int, access: Int = 1) {
+            putShort(code.toShort()).putShort(type.toShort()).put(access.toByte()).put(if (writable) 1 else 2)
         }
         header(0xd001, 0xffff)
         put(0).put(2).putShort(65).putShort(0).put(0)
@@ -49,8 +53,16 @@ class SonyRemoteTest {
         header(0xd218, 2)
         put(100).put(85).put(1).put(0).put(100).put(1)
         if (store >= 0) {
-            header(0xd222, 4)
-            putShort(1).putShort(store.toShort()).put(0)
+            header(0xd222, storeType, storeAccess)
+            putShort(1).putShort(store.toShort())
+            val choices = storeChoices
+            if (choices == null) put(0) else {
+                put(2)
+                for (list in listOfNotNull(choices, storeAvailable)) {
+                    putShort(list.size.toShort())
+                    list.forEach { putShort(it.toShort()) }
+                }
+            }
         }
         memory?.let {
             header(0xd215, 4)
@@ -72,6 +84,10 @@ class SonyRemoteTest {
             0x9205 -> {
                 if (args.single() == 0xd20d) shutter = v!!
                 if (args.single() == 0xd21e) iso = v!!
+                if (args.single() == SonyRemote.STORE) {
+                    assertEquals(2, data!!.size)
+                    store = v!!
+                }
                 ok()
             }
             0x9207 -> {
@@ -85,6 +101,8 @@ class SonyRemoteTest {
     private var received = 0
     private fun receivingCamera(
         destination: Int = -1, space: Boolean = true, ready: Boolean = true, fail: Boolean = false,
+        operations: Set<Int> = ops,
+        intercept: (Int, IntArray, Int?) -> Response? = { _, _, _ -> null },
     ): SonyRemote {
         store = destination
         memory = 0
@@ -98,8 +116,8 @@ class SonyRemoteTest {
             }
         }
         var processing = 0
-        val remote = body { op, args, v ->
-            when {
+        val remote = body(operations) { op, args, v ->
+            intercept(op, args, v) ?: when {
                 op == 0x9202 -> ok(capabilities(200))
                 op == 0x9207 && args.single() == SonyRemote.FULL && v == 2 -> {
                     memory = 1
@@ -121,7 +139,8 @@ class SonyRemoteTest {
         return remote
     }
 
-    private fun shoot(remote: SonyRemote) = remote.capture(1.0, false, { _, _ -> }, {}, { false })
+    private fun shoot(remote: SonyRemote, expected: PhotoDestination? = null) =
+        remote.capture(1.0, false, { _, _ -> }, {}, expected) { false }
 
     private var fNumber = 280
     private var fAccess = 1
@@ -218,9 +237,151 @@ class SonyRemoteTest {
         val camera = receivingCamera()
         assertTrue(shoot(camera).ok)
         assertEquals(SonyRemote.Destination.PHONE, camera.destination)
+        assertNull(camera.storageMode)
+        assertTrue(camera.storageModes.isEmpty())
+        assertFalse(camera.setStorageMode(PhotoDestination.PHONE))
         assertEquals(2, received)
         assertTrue(camera.lastPhoto!!.jpeg)
         assertEquals(1, calls.count { it.first == 0x9207 && it.second.single() == 0xd2c2 && it.third == 2 })
+    }
+
+    private val storeWrites get() = calls.filter { it.first == SonyRemote.SET && it.second.single() == SonyRemote.STORE }
+    private val allStores = listOf(1, 17, 16, 99)
+
+    @Test fun storageSwitchesUseOneUint16WriteAndVerifyAllThreeDestinations() {
+        storeChoices = allStores
+        val camera = receivingCamera(16)
+        assertTrue(camera.refresh())
+        assertEquals(PhotoDestination.CARD, camera.storageMode)
+        assertEquals(PhotoDestination.entries.toSet(), camera.storageModes)
+        assertTrue(camera.setStorageMode(PhotoDestination.CARD))
+        assertTrue(storeWrites.isEmpty())
+        for (mode in listOf(PhotoDestination.PHONE, PhotoDestination.BOTH, PhotoDestination.CARD)) {
+            assertTrue(camera.setStorageMode(mode))
+            assertEquals(mode, camera.storageMode)
+            assertTrue(camera.storageError.isBlank())
+        }
+        assertEquals(listOf(1, 17, 16), storeWrites.map { it.third })
+        assertTrue(calls.none { it.first == SonyRemote.CONTROL })
+    }
+
+    @Test fun storageRequiresWritableEnabledUint16EnumAndCurrentChoice() {
+        val camera = receivingCamera(16)
+        assertTrue(camera.refresh())
+        assertEquals(PhotoDestination.CARD, camera.storageMode)
+        assertTrue(camera.storageModes.isEmpty())
+        storeChoices = allStores
+        storeAvailable = listOf(16, 17)
+        assertTrue(camera.refresh())
+        assertEquals(setOf(PhotoDestination.CARD, PhotoDestination.BOTH), camera.storageModes)
+        assertFalse(camera.setStorageMode(PhotoDestination.PHONE))
+        storeAvailable = emptyList()
+        assertFalse(camera.setStorageMode(PhotoDestination.BOTH))
+        storeAvailable = null
+        storeAccess = 0
+        assertFalse(camera.setStorageMode(PhotoDestination.BOTH))
+        storeAccess = 1
+        writable = false
+        assertFalse(camera.setStorageMode(PhotoDestination.BOTH))
+        writable = true
+        storeType = 3 // INT16 不是 UINT16
+        assertFalse(camera.setStorageMode(PhotoDestination.BOTH))
+        assertNull(camera.storageMode)
+        assertEquals(SonyRemote.Destination.UNKNOWN, camera.destination)
+        storeType = 4
+        for (missing in listOf(0x9205, 0x1008, 0x1009)) {
+            assertFalse(receivingCamera(16, operations = ops - missing).setStorageMode(PhotoDestination.BOTH))
+        }
+        assertTrue(storeWrites.isEmpty())
+    }
+
+    @Test fun pendingPhotosMissingMemoryAndNoSpaceBlockStorageChanges() {
+        storeChoices = allStores
+        val camera = receivingCamera(1, ready = false)
+        for (state in listOf(0x8001, 1, null)) {
+            memory = state
+            assertFalse(camera.setStorageMode(PhotoDestination.CARD))
+        }
+        assertFalse(receivingCamera(16, space = false).setStorageMode(PhotoDestination.PHONE))
+        assertTrue(storeWrites.isEmpty())
+        assertEquals(0, received)
+    }
+
+    @Test fun rejectedOrIgnoredStorageWriteNeverReportsSuccessOrRetriesWrite() {
+        storeChoices = allStores
+        for (code in listOf(0x200f, 0x2001)) {
+            val camera = receivingCamera(16) { op, args, _ ->
+                if (op == SonyRemote.SET && args.single() == SonyRemote.STORE) SonyRemote.result(code) else null
+            }
+            assertFalse(camera.setStorageMode(PhotoDestination.PHONE))
+            assertTrue(camera.storageError.isNotEmpty())
+            assertEquals(PhotoDestination.CARD, camera.storageMode)
+        }
+        assertEquals(2, storeWrites.size)
+    }
+
+    @Test fun delayedStorageChangeIsPolledWithoutRewritingAndHeldShutterBlocksSwitch() {
+        storeChoices = allStores
+        var reads = 0
+        val camera = receivingCamera(16) { op, args, _ ->
+            when {
+                op == SonyRemote.SET && args.single() == SonyRemote.STORE -> ok()
+                op == SonyRemote.PROPS && ++reads == 3 -> {
+                    store = 17
+                    ok(properties())
+                }
+                else -> null
+            }
+        }
+        assertTrue(camera.setStorageMode(PhotoDestination.BOTH))
+        assertEquals(3, reads)
+        assertTrue(camera.press(full = false) {
+            assertFalse(camera.setStorageMode(PhotoDestination.CARD))
+        }.ok)
+        assertEquals(1, storeWrites.size)
+    }
+
+    @Test fun missingStoreAfterWriteCannotFallBackToLegacyPhoneOrTrigger() {
+        storeChoices = allStores
+        val camera = receivingCamera(16) { op, args, _ ->
+            if (op == SonyRemote.SET && args.single() == SonyRemote.STORE) {
+                store = -1
+                ok()
+            } else null
+        }
+        assertFalse(camera.setStorageMode(PhotoDestination.PHONE))
+        assertNull(camera.storageMode)
+        assertEquals(SonyRemote.Destination.UNKNOWN, camera.destination)
+        assertFalse(shoot(camera).ok)
+        assertTrue(calls.none { it.first == SonyRemote.CONTROL })
+    }
+
+    @Test fun captureRechecksSelectedDestinationBeforeShutterAndUsesActualPath() {
+        storeChoices = allStores
+        val camera = receivingCamera(16)
+        assertTrue(camera.setStorageMode(PhotoDestination.BOTH))
+        store = 16 // 机身菜单或遥控软件另行修改
+        assertFalse(shoot(camera, PhotoDestination.BOTH).ok)
+        assertTrue(camera.transferMessage!!.contains("未触发"))
+        assertTrue(calls.none { it.first == SonyRemote.CONTROL })
+        assertTrue(shoot(camera, PhotoDestination.CARD).ok)
+        assertEquals(0, received)
+        memory = 0
+        assertTrue(camera.setStorageMode(PhotoDestination.PHONE))
+        assertTrue(shoot(camera, PhotoDestination.PHONE).ok)
+        assertEquals(2, received)
+    }
+
+    @Test fun storageChangeDuringBulbSetupAbortsBeforeShutter() {
+        val camera = body { op, args, _ ->
+            if (op == SonyRemote.SET && args.single() == SonyRemote.SHUTTER) store = 1
+            null
+        }
+        assertNull(camera.open())
+        val result = camera.capture(60.0, true, { _, _ -> }, {}, PhotoDestination.CARD) { false }
+        assertFalse(result.ok)
+        assertTrue(camera.transferMessage!!.contains("已变化"))
+        assertTrue(calls.none { it.first == SonyRemote.CONTROL })
     }
 
     @Test fun pcAndDualSaveBothUseTheReceiver() {
@@ -367,12 +528,12 @@ class SonyRemoteTest {
     @Test fun timedReleaseAndBulbCancellationAlwaysReleaseBothButtons() {
         val remote = body()
         assertNull(remote.open())
-        assertTrue(remote.capture(1.0, false, { _, _ -> }, {}, { false }).ok)
+        assertTrue(shoot(remote).ok)
         val buttons = listOf(0xd2c1 to 2, 0xd2c2 to 2, 0xd2c2 to 1, 0xd2c1 to 1)
         assertEquals(buttons, calls.takeLast(4).map { it.second.single() to it.third })
         var cancel = false
         var closed = false
-        val r = remote.capture(60.0, true, { _, _ -> cancel = true }, { closed = true }, { cancel })
+        val r = remote.capture(60.0, true, { _, _ -> cancel = true }, { closed = true }) { cancel }
         assertEquals(0, shutter)
         assertEquals(0x201f, r.code)
         assertTrue(closed)
@@ -383,7 +544,7 @@ class SonyRemoteTest {
         store = 1
         val remote = body()
         assertNull(remote.open())
-        assertFalse(remote.capture(1.0, false, { _, _ -> }, {}, { false }).ok)
+        assertFalse(shoot(remote).ok)
         assertTrue(calls.none { it.first == 0x9207 })
     }
 
@@ -456,7 +617,7 @@ class SonyRemoteTest {
     @Test fun externalShutterChangeIsNotSilentlyIgnored() {
         val remote = body()
         assertNull(remote.open())
-        assertEquals(0x201d, remote.capture(2.0, false, { _, _ -> }, {}, { false }).code)
+        assertEquals(0x201d, remote.capture(2.0, false, { _, _ -> }, {}) { false }.code)
         assertTrue(calls.none { it.first == 0x9207 })
     }
 }

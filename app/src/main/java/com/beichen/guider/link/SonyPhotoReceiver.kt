@@ -6,7 +6,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.beichen.guider.storage.PhotoFolder
+import com.beichen.guider.storage.PhotoFolders
 import java.io.File
+import java.io.FilterOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -41,6 +45,29 @@ internal fun streamSonyObject(
 }
 
 internal data class SonyObject(val bytes: Int, val extension: String) {
+    val jpeg get() = extension == "jpg" || extension == "jpeg"
+    val mime get() = when {
+        jpeg -> "image/jpeg"
+        extension == "arw" -> "image/x-sony-arw"
+        else -> "image/heif"
+    }
+
+    // 在保存回调内核对 ObjectInfo 长度与 PTP 最终应答，任一失败都由保存方清理。
+    fun writeTo(output: OutputStream, transfer: (OutputStream, Int) -> Boolean) {
+        var written = 0L
+        val stream = object : FilterOutputStream(output) {
+            override fun write(b: Int) {
+                out.write(b)
+                written++
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                out.write(b, off, len)
+                written += len
+            }
+        }
+        if (!transfer(stream, bytes) || written != bytes.toLong()) throw IOException("索尼原片传输未完成")
+    }
+
     companion object {
         const val LIMIT = 256 * 1024 * 1024
 
@@ -65,21 +92,41 @@ internal data class SonyObject(val bytes: Int, val extension: String) {
     }
 }
 
-/** Android 10 起保存到公开下载目录，较老系统保存在应用的 DCIM 目录。 */
+/** 默认保存到公开下载目录，Android 10 之前保存到应用的 DCIM 目录。 */
 internal class SonyPhoneStorage(
     private val context: Context,
     private val transfer: (OutputStream, Int) -> Boolean,
 ) : SonyPhotoReceiver {
+    // 同一快门可能依次回传 RAW、JPEG 等文件。仅在下次预检时读取新的目录选择。
+    // 未通过预检与已确认使用默认目录必须区分，授权失效时不能悄悄换目录。
+    private class Target(val folder: PhotoFolder?)
+    @Volatile private var target: Target? = null
     private val root get() = context.getExternalFilesDir(Environment.DIRECTORY_DCIM)
-    override fun canSave() = runCatching {
-        val dir = root ?: return false
-        (dir.isDirectory || dir.mkdirs()) && dir.canWrite() && dir.usableSpace > 128L * 1024 * 1024
-    }.getOrDefault(false)
+
+    override fun canSave(): Boolean {
+        target = runCatching {
+            val folder = PhotoFolders.current(context)
+            if (folder != null) {
+                folder.checkWritable()
+            } else {
+                val dir = root ?: return@runCatching null
+                if ((!dir.isDirectory && !dir.mkdirs()) || !dir.canWrite() ||
+                    dir.usableSpace <= 128L * 1024 * 1024) return@runCatching null
+            }
+            Target(folder)
+        }.getOrNull()
+        return target != null
+    }
 
     override fun receive(info: ByteArray): SonyPhoto? = runCatching {
+        val checked = target ?: return null
         val obj = SonyObject.parse(info) ?: return null
         val name = "SONY_${System.currentTimeMillis()}.${obj.extension}"
-        val jpeg = obj.extension == "jpg" || obj.extension == "jpeg"
+        if (checked.folder != null) {
+            val saved = checked.folder.save(name, obj.mime) { obj.writeTo(it, transfer) }
+            if (saved.size != obj.bytes.toLong()) return null
+            return@runCatching SonyPhoto(saved.path, saved.uri.toString(), obj.jpeg)
+        }
         val dir = root ?: return null
         if (dir.usableSpace < obj.bytes + 8L * 1024 * 1024) return null
         if (Build.VERSION.SDK_INT < 29) {
@@ -89,8 +136,9 @@ internal class SonyPhoneStorage(
             if (!file.createNewFile()) return null
             var complete = false
             try {
-                complete = file.outputStream().buffered().use { transfer(it, obj.bytes) }
-                if (complete) SonyPhoto(file.absolutePath, Uri.fromFile(file).toString(), jpeg) else null
+                file.outputStream().buffered().use { obj.writeTo(it, transfer) }
+                complete = file.length() == obj.bytes.toLong()
+                if (complete) SonyPhoto(file.absolutePath, Uri.fromFile(file).toString(), obj.jpeg) else null
             } finally {
                 if (!complete) file.delete()
             }
@@ -100,24 +148,20 @@ internal class SonyPhoneStorage(
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
-                put(MediaStore.MediaColumns.MIME_TYPE, when {
-                    jpeg -> "image/jpeg"
-                    obj.extension == "arw" -> "image/x-sony-arw"
-                    else -> "image/heif"
-                })
+                put(MediaStore.MediaColumns.MIME_TYPE, obj.mime)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
-            var received = false
+            var published = false
             try {
-                received = resolver.openOutputStream(uri)?.buffered()?.use { transfer(it, obj.bytes) } == true
-                if (!received) return null
+                val output = resolver.openOutputStream(uri) ?: return null
+                output.buffered().use { obj.writeTo(it, transfer) }
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                val complete = resolver.update(uri, values, null, null) == 1
-                if (complete) SonyPhoto("$folder/$name", uri.toString(), jpeg) else null
+                published = resolver.update(uri, values, null, null) == 1
+                if (published) SonyPhoto("$folder/$name", uri.toString(), obj.jpeg) else null
             } finally {
-                if (!received) resolver.delete(uri, null, null)
+                if (!published) resolver.delete(uri, null, null)
             }
         }
     }.getOrNull()

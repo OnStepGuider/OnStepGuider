@@ -3,6 +3,8 @@ package com.beichen.guider.camera.astro
 import android.content.Context
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
+import com.beichen.guider.diagnostics.EquipmentUsage
+import com.beichen.guider.diagnostics.EquipmentUsage.Stage
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
@@ -10,6 +12,9 @@ import android.util.Log
 import com.beichen.guider.camera.FrameGate
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.DarkSource
+
+internal fun AstroDeviceCandidate.recordUsage(main: Boolean, stage: Stage) =
+    EquipmentUsage.usb(vendor.name, main, vid, pid, stage)
 
 /**
  * 统一天文导星相机控制器（ZWO ASI / Player One / ToupTek / QHY）：
@@ -42,6 +47,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
     private var activeConnection: UsbDeviceConnection? = null
     @Volatile private var activeCaps: AstroCameraCapabilities? = null
     private var lastFrameW: Int = 0
+    @Volatile private var receivedGuideFrame = false
     private var lastFrameH: Int = 0
 
     val isRunning: Boolean get() = activeCamera?.isOpen == true
@@ -88,8 +94,10 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
 
         // QHY 和 ToupTek 由控制器持有 USB 连接；ZWO / PlayerOne 由各自 SDK 内部 openDevice，
         // 避免重复 openDevice 导致接口被抢占。
+        candidate.recordUsage(false, Stage.OPEN)
         val conn: UsbDeviceConnection? = if (candidate.vendor == AstroVendor.TOUPTEK || candidate.vendor == AstroVendor.QHY) {
             runCatching { mgr.openDevice(candidate.device) }.getOrNull() ?: run {
+                candidate.recordUsage(false, Stage.FAILED)
                 ConnectionDiagnostics.astroLink(candidate.vendor, CameraState.USB_FAILED)
                 onStateChanged?.invoke(false, null, "无法打开 ${candidate.vendor.shortTag} USB 连接（可能被占用）")
                 return false
@@ -106,6 +114,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
         driver.depth.mode = com.beichen.guider.util.Prefs(appCtx).guideDepthMode
         val openRes = driver.open(appCtx, candidate.device, conn)
         val caps = openRes.getOrElse { err ->
+            candidate.recordUsage(false, Stage.FAILED)
             ConnectionDiagnostics.astroLink(candidate.vendor, CameraState.OPEN_FAILED, error = err)
             runCatching { conn?.close() }
             val msg = "${candidate.vendor.shortTag} 打开失败：${err.message ?: err.javaClass.simpleName}"
@@ -116,6 +125,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
         }
 
         activeCamera = driver
+        receivedGuideFrame = false
         activeDevice = candidate.device
         activeConnection = conn
         activeCaps = caps
@@ -165,6 +175,10 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
                 FrameHub.push(luma, w, h, lsbScale, wide, wideBits,
                     darkSource = key, sourceWide = result.sourceWide) { activeCamera === driver }
                 ConnectionDiagnostics.astroFrame(driver.vendor, false, w, h, format, wideBits)
+                if (!receivedGuideFrame && activeCamera === driver) {
+                    receivedGuideFrame = true
+                    candidate.recordUsage(false, Stage.CONNECTED)
+                }
                 if (firstQhyFrame && activeCamera === driver) onStateChanged?.invoke(true, caps, summary)
             },
             onError = error@{ errMsg ->
@@ -176,6 +190,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                         synchronized(this) {
                             if (activeCamera === driver) {
+                                candidate.recordUsage(false, if (receivedGuideFrame) Stage.LOST else Stage.FAILED)
                                 closeInternal(notify = false)
                                 FrameHub.reset()
                                 onStateChanged?.invoke(false, caps, errMsg)
@@ -189,6 +204,7 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
             },
         )
         if (!started) {
+            candidate.recordUsage(false, Stage.FAILED)
             ConnectionDiagnostics.astroLink(driver.vendor, CameraState.START_FAILED)
             closeInternal(notify = false)
             val reason = if (driver.vendor == AstroVendor.TOUPTEK) FrameHub.lastError else null
@@ -253,7 +269,11 @@ class AstroCameraController(private val appCtx: Context) : FrameGate {
     fun onUsbDetached(device: UsbDevice): Boolean {
         val cur = activeDevice ?: return false
         if (cur.deviceId != device.deviceId) return false
-        activeCamera?.let { ConnectionDiagnostics.astroLink(it.vendor, CameraState.UNPLUGGED) }
+        activeCamera?.let {
+            EquipmentUsage.usb(it.vendor.name, false, cur.vendorId, cur.productId,
+                if (receivedGuideFrame) Stage.LOST else Stage.FAILED)
+            ConnectionDiagnostics.astroLink(it.vendor, CameraState.UNPLUGGED)
+        }
         val name = activeCaps?.modelName ?: "天文导星相机"
         val toup = activeCaps?.takeIf { it.vendor == AstroVendor.TOUPTEK }
         closeInternal(notify = false)

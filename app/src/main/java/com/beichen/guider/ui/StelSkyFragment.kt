@@ -316,7 +316,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         return false
     }
 
-    /** 关闭星图界面：收起内部弹窗、停掉跟随与传感器，切回导星主页。 */
+    /** 关闭星图界面：收起内部弹窗、停掉跟随与传感器，返回当前会话的起始页。 */
     private fun closeSkyChart() {
         abortCenteringOnLeave("关闭星图")
         cancelSiteSync()
@@ -330,10 +330,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
             followMount = false
             evalSky("BeichenSky.setFollowMount(false);")
         }
-        val activity = requireActivity()
-        if (activity is MainActivity) {
-            activity.selectTab(com.beichen.guider.ui.components.BeichenTab.GUIDER, animate = true)
-        }
+        (activity as? MainActivity)?.returnToStart()
     }
 
     private fun effectiveVisible() = tabVisible || !embedded
@@ -371,12 +368,18 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         }
     }
 
+    private fun openSiteSetup() {
+        settingsOpen = false
+        reloadSiteFromPrefs()
+        siteSetupOpen = true
+    }
+
     private fun reloadSiteFromPrefs() {
         val ctx = context ?: return
         val p = ctx.getSharedPreferences(PREFS, 0)
-        latDeg = p.getFloat(KEY_LAT, 39.9042f).toDouble()
+        latDeg = p.getFloat(KEY_LAT, DEFAULT_LAT).toDouble()
         // 偏好里存东经为正；若只有旧值则用默认北京
-        lonDeg = p.getFloat(KEY_LON, 116.4074f).toDouble()
+        lonDeg = p.getFloat(KEY_LON, DEFAULT_LON).toDouble()
         timeAuto = p.getBoolean(KEY_TIME_AUTO, true)
         timeMillis = p.getLong(KEY_TIME_MILLIS, 0L).takeIf { !timeAuto && it > 0L } ?: System.currentTimeMillis()
         gotoCenter = p.getBoolean(KEY_GOTO_CENTER, true)
@@ -1608,11 +1611,7 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
                         .padding(12.dp)
                 ) {
                     Text("时间与位置同步  ›", color = c.accent, fontSize = 13.sp,
-                        modifier = Modifier.fillMaxWidth().clickable {
-                            settingsOpen = false
-                            reloadSiteFromPrefs()
-                            siteSetupOpen = true
-                        }.padding(vertical = 8.dp))
+                        modifier = Modifier.fillMaxWidth().clickable(onClick = ::openSiteSetup).padding(vertical = 8.dp))
                     ToggleRow("GOTO 后解析居中", gotoCenter) {
                         gotoCenter = it
                         context?.getSharedPreferences(PREFS, 0)?.edit()
@@ -1983,6 +1982,9 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
         private const val KEY_LAT = "lat"
         private const val KEY_LON = "lon"
         private const val KEY_SETUP_DONE = "setup_done"
+        private const val DEFAULT_LAT = 39.9042f
+        private const val DEFAULT_LON = 116.4074f
+
         private const val KEY_TIME_AUTO = "time_auto"
         private const val KEY_TIME_MILLIS = "time_millis"
         private const val KEY_SCOPE_NAME = "scope_name"

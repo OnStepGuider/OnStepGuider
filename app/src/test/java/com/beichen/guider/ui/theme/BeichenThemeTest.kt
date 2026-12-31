@@ -8,8 +8,21 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Calendar
+import java.util.TimeZone
 
 class BeichenThemeTest {
+
+    @Test
+    fun solarSiteUsesLocalDayAndIncludesDaylightSavingOffset() {
+        val calendar = Calendar.getInstance(TimeZone.getTimeZone("America/New_York")).apply {
+            clear()
+            set(2025, Calendar.JUNE, 21, 12, 0)
+        }
+        assertEquals(computeSolarWindow(172, 40.7, -74.0, -240), calendar.solarWindowAt(40.7, -74.0))
+        calendar.set(2025, Calendar.JANUARY, 1, 12, 0)
+        assertEquals(computeSolarWindow(1, 40.7, -74.0, -300), calendar.solarWindowAt(40.7, -74.0))
+    }
 
     @Test
     fun scheduleMode_defaultsToDayNight() {

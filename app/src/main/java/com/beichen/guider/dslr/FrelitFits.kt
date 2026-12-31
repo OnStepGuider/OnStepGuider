@@ -1,9 +1,28 @@
 package com.beichen.guider.dslr
 
-import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.util.Locale
+
+/** 应用默认目录中先写临时文件，完成后再发布。同名照片不能被新曝光覆盖。 */
+internal fun writeFrelitFile(file: File, write: (OutputStream) -> Unit) {
+    val tmp = File.createTempFile(file.name, ".part", file.absoluteFile.parentFile)
+    try {
+        FileOutputStream(tmp).use { stream ->
+            val output = stream.buffered(65536)
+            write(output)
+            output.flush()
+            stream.fd.sync()
+        }
+        if (tmp.length() == 0L || file.exists() || !tmp.renameTo(file)) {
+            throw IOException("无法保存 ${file.name}，请确认文件名和可用空间")
+        }
+    } finally {
+        tmp.delete()
+    }
+}
 
 /**
  * FReLIT D5100 14-bit RAW 的 FITS 输出（16 位容器 + BZERO=32768，BAYERPAT=RGGB）。
@@ -76,32 +95,29 @@ object FrelitFits {
         exposureSec: Double,
         gain: Int,
         dateObs: String,
+    ) = writeFrelitFile(file) { write(raw, width, height, it, exposureSec, gain, dateObs) }
+
+    /** 按行直接输出到目标目录，关闭和校验交给调用方。 */
+    internal fun write(
+        raw: ByteArray, width: Int, height: Int, out: OutputStream,
+        exposureSec: Double, gain: Int, dateObs: String,
     ) {
-        val header = buildHeader(width, height, exposureSec, gain, dateObs)
-        val fileTmp = File(file.parentFile, file.name + ".part")
-        BufferedOutputStream(FileOutputStream(fileTmp), 1 shl 16).use { out ->
-            out.write(header)
-            val row = ByteArray(width * 2)
-            for (y in height - 1 downTo 0) {
-                var o = y * width * 2
-                var d = 0
-                for (x in 0 until width) {
-                    val v = ((raw[o].toInt() and 0xFF) or ((raw[o + 1].toInt() and 0xFF) shl 8)) and 0x3FFF
-                    // FITS 16 位：有符号存储 + BZERO 32768 -> 字节值 (v + 32768) 大端
-                    row[d++] = ((v ushr 8) or 0x80).toByte()
-                    row[d++] = (v and 0xFF).toByte()
-                    o += 2
-                }
-                out.write(row)
+        require(width > 0 && height > 0 && width.toLong() * height * 2 == raw.size.toLong()) { "RAW14 帧长度异常" }
+        out.write(buildHeader(width, height, exposureSec, gain, dateObs))
+        val row = ByteArray(width * 2)
+        for (y in height - 1 downTo 0) {
+            var o = y * width * 2
+            var d = 0
+            for (x in 0 until width) {
+                val v = ((raw[o].toInt() and 0xFF) or ((raw[o + 1].toInt() and 0xFF) shl 8)) and 0x3FFF
+                // FITS 16 位：有符号存储 + BZERO 32768 -> 字节值 (v + 32768) 大端
+                row[d++] = ((v ushr 8) or 0x80).toByte()
+                row[d++] = (v and 0xFF).toByte()
+                o += 2
             }
-            val dataBytes = width.toLong() * height.toLong() * 2L
-            val pad = ((BLOCK - (dataBytes % BLOCK)) % BLOCK).toInt()
-            if (pad > 0) out.write(ByteArray(pad))
+            out.write(row)
         }
-        if (file.exists()) file.delete()
-        if (!fileTmp.renameTo(file)) {
-            fileTmp.copyTo(file, overwrite = true)
-            fileTmp.delete()
-        }
+        val pad = (BLOCK - raw.size % BLOCK) % BLOCK
+        if (pad > 0) out.write(ByteArray(pad))
     }
 }

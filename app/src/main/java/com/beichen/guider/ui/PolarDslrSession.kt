@@ -3,6 +3,8 @@ package com.beichen.guider.ui
 import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
 import android.net.Uri
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.dslr.FrelitD5100Camera
@@ -15,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,6 +42,8 @@ internal suspend fun StateFlow<PolarLiveImage?>.nextPolarImage(after: Long): Pol
 /** 三点极轴与星图居中共用主相机连接，绝不另开一条 USB 会话。 */
 internal sealed class PolarDslrSession {
     val live = MutableStateFlow<PolarLiveImage?>(null)
+    private val focusLock = AtomicBoolean()
+    protected val focusing get() = focusLock.get()
     abstract val model: String
     open val sony get() = false
     open val canon get() = false
@@ -46,8 +51,9 @@ internal sealed class PolarDslrSession {
     open val directRaw get() = false
     open val supportsLive get() = !directRaw
     open val connected get() = Core.polarDslr.value === this
-    open val reading get() = false
-    abstract val occupied: Boolean
+    abstract val reading: Boolean
+    protected abstract val cameraBusy: Boolean
+    val occupied get() = focusing || cameraBusy
     abstract val viewing: () -> Boolean
     open val toggleView: () -> Unit = {}
 
@@ -55,8 +61,25 @@ internal sealed class PolarDslrSession {
         (!liveView || (supportsLive && viewing() && live.value?.fresh() == true))
 
     open fun release() { live.value = null }
+
+    open fun checkFocusReady() {
+        check(ready(false)) { "请先结束主相机拍摄、定时或解算任务" }
+    }
+
+    // 两次曝光之间也保留机身，不能让极轴解算或定时任务插入一张照片。
+    suspend fun <T> withFocus(block: suspend () -> T): T {
+        checkFocusReady()
+        check(focusLock.compareAndSet(false, true)) { "主相机已在自动调焦" }
+        return try {
+            check(connected && !cameraBusy) { "主相机已断开或正在拍摄" }
+            block()
+        } finally {
+            focusLock.set(false)
+        }
+    }
+
     abstract suspend fun sample(
-        resolver: ContentResolver, exposureMs: Int, liveWidth: Int?, log: (String) -> Unit,
+        resolver: ContentResolver, exposureMs: Int, liveWidth: Int?, focus: Boolean = false, log: (String) -> Unit,
     ): FrameHub.Frame
 }
 
@@ -69,8 +92,8 @@ internal class FrelitPolarSession(
     private val active = AtomicReference<AtomicBoolean?>(null)
     override val model = "Nikon D5100 · FReLIT RAW14"
     override val directRaw = true
-    override val reading get() = active.get() != null
-    override val occupied get() = reading || busy()
+    override val reading get() = focusing || active.get() != null
+    override val cameraBusy get() = active.get() != null || busy()
     override val connected get() = super.connected && camera.usable
 
     override fun release() {
@@ -79,14 +102,14 @@ internal class FrelitPolarSession(
     }
 
     override suspend fun sample(
-        resolver: ContentResolver, exposureMs: Int, liveWidth: Int?, log: (String) -> Unit,
+        resolver: ContentResolver, exposureMs: Int, liveWidth: Int?, focus: Boolean, log: (String) -> Unit,
     ): FrameHub.Frame {
         if (liveWidth != null) throw PolarCaptureFailure("FReLIT 请使用 RAW14 拍摄，无法订阅 PTP 取景。")
         val cancel = AtomicBoolean()
         if (!active.compareAndSet(null, cancel)) throw PolarCaptureFailure("D5100 正在读取上一帧。")
         try {
             val gain = withContext(Dispatchers.Main) {
-                if (!connected || busy()) throw PolarCaptureFailure("D5100 已断开或正在拍摄。")
+                if (!connected || busy() || focusing != focus) throw PolarCaptureFailure("D5100 已断开或正在拍摄。")
                 val gain = prepareGain()
                 if (!connected || busy() || viewing() || cancel.get()) throw PolarCaptureFailure("D5100 未就绪，请检查取景与连接。")
                 gain
@@ -136,6 +159,20 @@ internal class PtpSampleGate(private val busy: () -> Boolean) {
     }
 }
 
+/** 部分机身写入成功只表示选中了邻近档位。测焦时每张曝光前都要实际读回。 */
+internal suspend fun confirmFocusShutter(exposureMs: Int, read: () -> Double?): Double {
+    var actual: Double? = null
+    repeat(3) { attempt ->
+        if (attempt != 0) delay(100)
+        currentCoroutineContext().ensureActive()
+        val current = read()?.takeIf { it.isFinite() && it > 0 }
+        if (current != null && PolarExposure.matchesReadback(exposureMs * 1000f, (current * 1e6).toFloat())) return current
+        actual = current
+    }
+    val status = actual?.let { "机身当前为 ${it}s" } ?: "无法读取机身快门"
+    throw PolarCaptureFailure("未触发快门。$status，请在机身切到 M 档并确认 ${exposureMs} ms，或选择其他调焦曝光档位。")
+}
+
 /** 取景模式订阅同一条 JPEG 流，拍照模式先结束取景。 */
 internal class PtpPolarSession(
     private val ptp: PtpCameraLink,
@@ -143,6 +180,7 @@ internal class PtpPolarSession(
     override val viewing: () -> Boolean,
     override val toggleView: () -> Unit,
     private val beforeShot: suspend () -> Unit,
+    private val onFocusShutter: (Double) -> Unit,
 ) : PolarDslrSession() {
     override val model get() = ptp.info?.model?.takeIf { it.isNotBlank() } ?: "PTP"
     override val sony get() = ptp.isSonyCamera
@@ -151,16 +189,23 @@ internal class PtpPolarSession(
     override val supportsLive get() = !ptp.isTetherCamera || ptp.tetherLiveViewSupported
     override val connected get() = super.connected && ptp.isConnected
     private val gate = PtpSampleGate { busy() || ptp.isCaptureActive }
-    override val reading get() = gate.reading
-    override val occupied get() = gate.occupied
+    override val reading get() = focusing || gate.reading
+    override val cameraBusy get() = gate.occupied
     private val canShoot get() = connected && !gate.cameraBusy
     private var lastDigest: ByteArray? = null
 
+    override fun checkFocusReady() {
+        super.checkFocusReady()
+        check(!sony || ptp.sonyDestination != SonyRemote.Destination.CARD) {
+            "索尼当前仅存机身，请在主相机存储设置中启用手机回传"
+        }
+    }
+
     override suspend fun sample(
-        resolver: ContentResolver, exposureMs: Int, liveWidth: Int?, log: (String) -> Unit,
+        resolver: ContentResolver, exposureMs: Int, liveWidth: Int?, focus: Boolean, log: (String) -> Unit,
     ): FrameHub.Frame = withContext(Dispatchers.IO) {
         if (!connected) throw PolarCaptureFailure("机身已断开，请停止测量后重新连接。")
-        if (occupied) throw PolarCaptureFailure("机身正忙，请等拍摄或定时任务结束。")
+        if (gate.occupied || focusing != focus) throw PolarCaptureFailure("机身正忙，请等拍摄或定时任务结束。")
         try {
             if (liveWidth != null) {
                 if (!supportsLive) throw PolarCaptureFailure("机身不支持 USB 取景，请改用拍照回传。")
@@ -169,11 +214,19 @@ internal class PtpPolarSession(
                 if (!ready(true)) throw PolarCaptureFailure("实时取景已停止，请重新开启取景。")
                 decodeNew(image.jpeg, image.requestedAt, 0, liveWidth)
             } else gate.capture {
+                if (focusing != focus) throw PolarCaptureFailure("机身正忙，请稍后重试。")
                 withContext(Dispatchers.Main) { if (canShoot) beforeShot() }
                 if (!canShoot || viewing()) throw PolarCaptureFailure("机身未就绪，请确认已退出实时取景且 USB 仍连接。")
                 val seconds = exposureMs / 1000.0
                 log("$model · 设置快门 ${seconds}s")
-                if (!ptp.setShutterSeconds(seconds)) {
+                val written = ptp.setShutterSeconds(seconds)
+                if (focus) {
+                    val confirmed = confirmFocusShutter(exposureMs) {
+                        if (!connected) throw PolarCaptureFailure("核对快门时主相机已断开")
+                        ptp.currentTimedShutterSeconds()
+                    }
+                    withContext(Dispatchers.Main) { if (connected) onFocusShutter(confirmed) }
+                } else if (!written) {
                     val actual = ptp.currentTimedShutterSeconds()
                     if (!sony) ptp.lastWriteInfo().takeIf { it.isNotBlank() }?.let(log)
                     if (actual == null || !PolarExposure.matchesReadback(exposureMs * 1000f, (actual * 1e6).toFloat())) {
@@ -183,7 +236,7 @@ internal class PtpPolarSession(
                     log("机身快门读回为 ${actual}s，沿用机身设置")
                 }
                 if (sony && ptp.sonyDestination == SonyRemote.Destination.CARD) {
-                    throw PolarCaptureFailure("索尼当前仅存卡，未触发快门。请在机身将遥控保存目的地改为「电脑+拍摄装置」或「仅电脑」。")
+                    throw PolarCaptureFailure("索尼当前仅存机身，未触发快门。请在「主相机 → 存储」选择包含手机的档位，或在机身开启电脑回传。")
                 }
                 val task = currentCoroutineContext()
                 task.ensureActive()
@@ -230,7 +283,7 @@ internal class PtpPolarSession(
                 }
                 task.ensureActive()
                 log("已收到 JPEG（${jpeg.size / 1024} KB）")
-                decodeNew(jpeg, started, exposureMs, null)
+                decodeNew(jpeg, started, exposureMs, null, focus)
             }
         } catch (e: CancellationException) {
             throw e
@@ -241,14 +294,32 @@ internal class PtpPolarSession(
         }
     }
 
-    private fun decodeNew(jpeg: ByteArray, started: Long, exposureMs: Int, liveWidth: Int?): FrameHub.Frame {
+    private fun decodeNew(jpeg: ByteArray, started: Long, exposureMs: Int, liveWidth: Int?, focus: Boolean = false): FrameHub.Frame {
         val digest = MessageDigest.getInstance("SHA-256").digest(jpeg)
         if (digest.contentEquals(lastDigest)) throw PolarCaptureFailure("收到的是上一帧重复图像，请等机身更新后重试。")
-        val frame = decodePolarJpeg(jpeg, started, exposureMs, liveWidth)
+        val frame = (if (focus) decodeFocusJpeg(jpeg, started, exposureMs)
+            else decodePolarJpeg(jpeg, started, exposureMs, liveWidth))
             ?: throw PolarCaptureFailure("收到图像但无法解码，请检查 JPEG 是否完整。")
         if (!connected) throw PolarCaptureFailure("机身已断开，本次图像未用于解算。")
         lastDigest = digest
         return frame
+    }
+}
+
+/** 测焦保留原始像素尺度，仅解码中央区域，避免全幅 JPEG 占满内存。 */
+@Suppress("DEPRECATION")
+internal fun decodeFocusJpeg(jpeg: ByteArray, started: Long, exposureMs: Int): FrameHub.Frame? {
+    val decoder = BitmapRegionDecoder.newInstance(jpeg, 0, jpeg.size, false) ?: return null
+    try {
+        val w = minOf(decoder.width, 768)
+        val h = minOf(decoder.height, 768)
+        if (minOf(w, h) < 64) return null
+        val x = (decoder.width - w) / 2
+        val y = (decoder.height - h) / 2
+        val bitmap = decoder.decodeRegion(Rect(x, y, x + w, y + h), null) ?: return null
+        return bitmap.toLumaFrame(started, exposureMs, 1.0)
+    } finally {
+        decoder.recycle()
     }
 }
 
@@ -268,10 +339,15 @@ internal fun decodePolarJpeg(
     val w = maxOf(1, (bmp.width * scale).toInt())
     val h = maxOf(1, (bmp.height * scale).toInt())
     val small = Bitmap.createScaledBitmap(bmp, w, h, true)
-    val argb = IntArray(w * h)
-    small.getPixels(argb, 0, w, 0, 0, w, h)
     if (bmp !== small) bmp.recycle()
-    small.recycle()
+    return small.toLumaFrame(started, exposureMs, (liveWidth ?: originalWidth).toDouble() / w)
+}
+
+private fun Bitmap.toLumaFrame(started: Long, exposureMs: Int, scale: Double): FrameHub.Frame {
+    val w = width
+    val h = height
+    val argb = IntArray(w * h)
+    try { getPixels(argb, 0, w, 0, 0, w, h) } finally { recycle() }
     val luma = ByteArray(w * h) { i ->
         val px = argb[i]
         val r = (px shr 16) and 0xFF
@@ -280,5 +356,5 @@ internal fun decodePolarJpeg(
         ((r * 299 + g * 587 + b * 114) / 1000).toByte()
     }
     return FrameHub.Frame(luma, w, h, started + exposureMs, started,
-        pixelScaleFactor = (liveWidth ?: originalWidth).toDouble() / w)
+        pixelScaleFactor = scale)
 }

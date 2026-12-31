@@ -98,7 +98,7 @@ object DemoHarness {
     private var simAutoFlip = true
 
     @Volatile
-    private var simFocus = 0
+    private var simFocus = 10_000
 
     /** 只在当前演示会话内保存。中天东/西的协议单位为分钟。 */
     private data class Limits(val overhead: Int = 80, val horizon: Int = -20, val east: Int = 15, val west: Int = 15)
@@ -133,6 +133,7 @@ object DemoHarness {
         offX = 0.0
         offY = 0.0
         limits = Limits()
+        simFocus = 10_000
     }
 
     /** 处理一条 OnStep 命令；返回 null 表示不归我管（会落到真实链路上去） */
@@ -224,8 +225,15 @@ object DemoHarness {
         if (c.startsWith(":St") || c.startsWith(":Sg") || c.startsWith(":SG") || c.startsWith(":SC")) return "1"
         // 电调焦 / 电旋转
         if (c == ":FG") return simFocus.toString()
-        if (c == ":F+") { simFocus += 50; return null }
-        if (c == ":F-") { simFocus -= 50; return null }
+        if (c == ":FT") return "S3"
+        if (c == ":Fp" || c == ":Fc" || c == ":FI") return "0"
+        if (c == ":FM") return "20000"
+        if (c.startsWith(":FS") && c.length > 3) {
+            simFocus = c.drop(3).toIntOrNull()?.takeIf { it in 0..20_000 } ?: return "0"
+            return "1"
+        }
+        if (c == ":F+") { simFocus = (simFocus + 50).coerceAtMost(20_000); return null }
+        if (c == ":F-") { simFocus = (simFocus - 50).coerceAtLeast(0); return null }
         if (c == ":FQ") return null
         if (c == ":rG") return "+000*00"
         if (c.startsWith(":rr")) return null

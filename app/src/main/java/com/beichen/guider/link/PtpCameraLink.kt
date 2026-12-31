@@ -1,5 +1,7 @@
 package com.beichen.guider.link
 
+import com.beichen.guider.storage.PhonePhoto
+
 import android.content.Context
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
@@ -485,6 +487,8 @@ class PtpCameraLink(private val ctx: Context) {
 
         fun isLikelyPtpDevice(dev: UsbDevice): Boolean {
             if (dev.vendorId in USB_SERIAL_VIDS) return false
+            // 部分复合设备还会列出非相机接口。先识别机身，授权后严格筛选可用的 PTP 接口。
+            if (NikonZ30.matches(dev.vendorId, dev.productId)) return true
             if (dev.deviceClass == USB_CLASS_STILL_IMAGE) return true
             var hasStillImage = false
             var hasNonCamera = false
@@ -534,9 +538,10 @@ class PtpCameraLink(private val ctx: Context) {
             else -> info?.isFuji == true
         }
 
-        // 富士取景读完一帧需要释放虚拟缓冲区，绝不允许删除照片或使用通配符。
-        internal fun allowFujiCommand(op: Int, args: IntArray): Boolean =
-            op != OC_DELETE_OBJECT || (args.size == 2 && args[0] == 0x80000001.toInt() && args[1] == 0)
+        // 常规路径只允许消费虚拟取景帧。恢复取景时另有一次性的 Still RAM 精确句柄授权。
+        internal fun allowFujiCommand(op: Int, args: IntArray, remote: FujiRemote? = null): Boolean =
+            op != OC_DELETE_OBJECT || (args.size == 2 && args[1] == 0 &&
+                (args[0] == 0x80000001.toInt() || args[0] > 0 && remote?.releasingStill == args[0]))
 
         // 大尺寸 JPEG 只分配一个完整载荷，避免扩容和重复复制。尾部可能紧跟下一条响应。
         internal fun readPayload(head: ByteArray, length: Int, next: () -> ByteArray?): Pair<ByteArray, ByteArray>? {
@@ -578,8 +583,9 @@ class PtpCameraLink(private val ctx: Context) {
             manufacturer.contains("Canon", true) || model.startsWith("Canon EOS", true))
         val isFuji: Boolean get() = !isSony && !isCanon && (vendorExtensionId == 0x0eL ||
             manufacturer.contains("FUJIFILM", true) || model.startsWith("FUJIFILM ", true))
-        val isNikon: Boolean get() = !isSony && !isCanon && !isFuji && (vendorExtensionId == 6L ||
-            manufacturer.contains("NIKON", ignoreCase = true))
+        // 0x06 是 Microsoft MTP。以 MTP 身份上报的尼康还需核对厂商或型号。
+        val isNikon: Boolean get() = !isSony && !isCanon && !isFuji && (vendorExtensionId == 0x0aL ||
+            manufacturer.contains("NIKON", ignoreCase = true) || model.startsWith("NIKON ", true))
         val supportLiveView: Boolean get() = when {
             isCanon -> CanonRemote.supportsPreview(operations)
             isFuji -> FujiRemote.supportsPreview(operations)
@@ -727,6 +733,7 @@ class PtpCameraLink(private val ctx: Context) {
     @Volatile private var tether: TetherRemote? = null
     val isCanonCamera: Boolean get() = tether is CanonRemote
     val isFujiCamera: Boolean get() = tether is FujiRemote
+    internal val fujiFramePending get() = isCaptureActive || (tether as? FujiRemote)?.framePending == true
     val isTetherCamera: Boolean get() = tether != null
     val tetherBrand: String get() = if (isFujiCamera) "富士" else "佳能 EOS"
     val tetherDescription: String? get() = tether?.description
@@ -826,6 +833,9 @@ class PtpCameraLink(private val ctx: Context) {
     fun connect(dev: UsbDevice): String {
         // 若旧连接存在，先快速断开（不阻塞 10s 等待已失效连接）
         disconnect(graceful = isConnected && consecutiveIoErrors == 0)
+        val z30 = NikonZ30.matches(dev.vendorId, dev.productId)
+        synchronized(handshakeLog) { handshakeLog.clear() }
+        lastBulkError = ""
         ConnectionDiagnostics.ptp(CameraState.OPENING, dev.vendorId, dev.productId)
         val mgr = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager
             ?: return "取不到 USB 服务".also {
@@ -837,7 +847,7 @@ class PtpCameraLink(private val ctx: Context) {
             ConnectionDiagnostics.ptp(CameraState.PERMISSION_DENIED)
             return "未授权：请先点授权按钮".also { lastError = it }
         }
-        val conn = mgr.openDevice(dev)
+        val conn = runCatching { mgr.openDevice(dev) }.getOrNull()
             ?: return "openDevice 失败：可能被其他 App 占用".also {
                 ConnectionDiagnostics.ptp(CameraState.USB_FAILED)
                 lastError = it
@@ -847,6 +857,7 @@ class PtpCameraLink(private val ctx: Context) {
         var out: UsbEndpoint? = null
         var input: UsbEndpoint? = null
         var intr: UsbEndpoint? = null
+        var bestRank = 0
         for (i in 0 until dev.interfaceCount) {
             val intf = dev.getInterface(i)
             var o: UsbEndpoint? = null
@@ -864,20 +875,29 @@ class PtpCameraLink(private val ctx: Context) {
                     }
                 }
             }
+            if (o == null || inEp == null) continue
             val ptpClass = intf.interfaceClass == USB_CLASS_STILL_IMAGE
             if ((dev.vendorId == VID_SONY || dev.vendorId == VID_CANON || dev.vendorId == VID_FUJI) &&
                 !ptpClass && (intf.interfaceClass != 255 || it == null)) continue
-            if ((ptpClass || picked == null) && o != null && inEp != null) {
+            val rank = when {
+                z30 -> NikonZ30.interfaceRank(intf.interfaceClass, intf.interfaceSubclass, intf.interfaceProtocol, it != null)
+                ptpClass -> 2
+                else -> 1
+            }
+            if (rank > bestRank) {
+                bestRank = rank
                 picked = intf; out = o; input = inEp; intr = it
-                if (ptpClass) break
+                if (ptpClass && !z30) break
             }
         }
         if (picked == null || out == null || input == null) {
             ConnectionDiagnostics.ptp(CameraState.INTERFACE_FAILED)
             conn.close()
-            return "找不到 PTP 接口（需要 bulk in/out 端点）".also { lastError = it }
+            lastError = if (z30) "已识别尼康 Z30，未找到拍摄接口。${NikonZ30.USB_HINT}"
+                else "找不到 PTP 接口（需要 bulk in/out 端点）"
+            return lastError
         }
-        if (!conn.claimInterface(picked, true)) {
+        if (!runCatching { conn.claimInterface(picked, true) }.getOrDefault(false)) {
             ConnectionDiagnostics.ptp(CameraState.INTERFACE_FAILED)
             conn.close()
             return "claimInterface 失败：接口被占用".also { lastError = it }
@@ -890,13 +910,16 @@ class PtpCameraLink(private val ctx: Context) {
         packetInSize = maxOf(input.maxPacketSize, 8192).coerceIn(512, 65535)
         pendingIn = ByteArray(0)
         lastReadInfo = ""
-        lastBulkError = ""
         consecutiveIoErrors = 0
         recordingMediaSwitchedToSdram = false
         bulbEnumSupported = false
         getEventSupported = true
         lastError = ""
-        synchronized(handshakeLog) { handshakeLog.clear() }
+        if (z30) synchronized(handshakeLog) {
+            handshakeLog.add("Nikon Z30 04B0:0452 · USB 接口 ${picked.id} " +
+                "(${picked.interfaceClass}/${picked.interfaceSubclass}/${picked.interfaceProtocol}) " +
+                "IN %02X OUT %02X".format(input.address, out.address))
+        }
         synchronized(transferLog) { transferLog.clear() }
         lastTransfer = ""
         device = dev
@@ -912,19 +935,32 @@ class PtpCameraLink(private val ctx: Context) {
             if (dev.vendorId == VID_CANON) drainResidualBulkIn()
 
             // 2) 打开 PTP 会话（规范要求 OpenSession 使用 TID=0）
-            val opened = openSessionRobust()
+            val opened = openSessionRobust(z30)
             if (!opened.first) {
                 ConnectionDiagnostics.ptp(CameraState.SESSION_FAILED)
                 disconnect(graceful = false)
-                return "OpenSession 失败（已重试 3 次，可关闭系统 MTP/相册占用后重试）"
-                    .also { lastError = it }
+                lastError = if (z30) "尼康 Z30 打开会话失败（$lastError）。请退出其他相机应用并检查 USB → MTP/PTP"
+                    else "OpenSession 失败（可关闭系统 MTP/相册占用后重试）"
+                return lastError
             }
             sessionId = opened.second
             transactionId.set(1)
 
             // 3) 读取 DeviceInfo，确认操作支持集（部分机身在进入 PC 模式后才返回，若为空则在 0x90C2 后再读一次）
-            val infoResult = getDeviceInfoInternal()
-            deviceInfo = infoResult?.let { parseDeviceInfo(it) }
+            deviceInfo = if (z30) {
+                var status = ""
+                NikonZ30.identify(read = {
+                    transaction(OC_GET_DEVICE_INFO, expectDataIn = true, timeoutMs = 3000).also {
+                        note("1001-Z30", it)
+                        status = if (it.ok) "数据不完整" else codeHex(it.code)
+                    }
+                }, pause = { Thread.sleep(250) }) ?: run {
+                    ConnectionDiagnostics.ptp(CameraState.SESSION_FAILED)
+                    disconnect(graceful = false)
+                    lastError = "尼康 Z30 读取设备信息失败（$status）。${NikonZ30.USB_HINT}"
+                    return lastError
+                }
+            } else getDeviceInfoInternal()?.let { parseDeviceInfo(it) }
             infoReadOk = deviceInfo != null
 
             if (useFujiProtocol(dev.vendorId, deviceInfo)) {
@@ -933,9 +969,11 @@ class PtpCameraLink(private val ctx: Context) {
                         synchronized(this) {
                             when {
                                 connection !== conn -> Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
-                                !allowFujiCommand(op, args) -> Response(RC_ACCESS_DENIED, intArrayOf(), null)
+                                !allowFujiCommand(op, args, tether as? FujiRemote) -> Response(RC_ACCESS_DENIED, intArrayOf(), null)
                                 else -> transaction(op, args, dataOut = payload, expectDataIn = FujiRemote.readsData(op),
                                     timeoutMs = if (op == OC_GET_OBJECT) 25000 else 3500).also {
+                                    if (op == OC_DELETE_OBJECT && args.firstOrNull() != 0x80000001.toInt())
+                                        transferNote("富士确认已保存的临时 JPEG · ${rcName(it.code)}")
                                     if (payload != null || op == OC_INITIATE_CAPTURE || op == OC_INITIATE_OPEN_CAPTURE ||
                                         op == OC_TERMINATE_OPEN_CAPTURE || !it.ok && it.code != RC_DEVICE_BUSY)
                                         note("Fuji ${codeHex(op)}", it)
@@ -977,7 +1015,7 @@ class PtpCameraLink(private val ctx: Context) {
                     disconnect(graceful = true)
                     return (failure ?: "佳能 USB 连接已断开").also { lastError = it }
                 }
-            } else if (dev.vendorId == VID_SONY || deviceInfo?.isSony == true) {
+            } else if (dev.vendorId == VID_SONY || (dev.vendorId != VID_NIKON && deviceInfo?.isSony == true)) {
                 val storage = SonyPhoneStorage(ctx.applicationContext) { output, size ->
                     synchronized(this) {
                         if (connection !== conn) false
@@ -1028,7 +1066,11 @@ class PtpCameraLink(private val ctx: Context) {
                 }
             }
 
-            val name = deviceInfo?.let { "${it.manufacturer} ${it.model}".trim() }.takeUnless { it.isNullOrBlank() }
+            if (!isConnected || connection !== conn) {
+                ConnectionDiagnostics.ptp(CameraState.SESSION_FAILED)
+                return lastError.ifBlank { "读取相机参数时 PTP 会话已断开，请重新连接" }
+            }
+            val name = if (z30) NikonZ30.NAME else deviceInfo?.let { "${it.manufacturer} ${it.model}".trim() }.takeUnless { it.isNullOrBlank() }
                 ?: runCatching { dev.productName }.getOrNull()?.takeUnless { it.isBlank() }
                 ?: "USB 相机"
             ConnectionDiagnostics.ptp(CameraState.CONNECTED, dev.vendorId, dev.productId)
@@ -1065,7 +1107,7 @@ class PtpCameraLink(private val ctx: Context) {
         Log.i(TAG, "PTP $line")
     }
 
-    private fun openSessionRobust(): Pair<Boolean, Int> {
+    private fun openSessionRobust(z30: Boolean): Pair<Boolean, Int> {
         repeat(3) { attempt ->
             val candidate = attempt + 1
             val r = transaction(
@@ -1075,13 +1117,21 @@ class PtpCameraLink(private val ctx: Context) {
                 forcedTid = 0,
             )
             note("1002-open#$candidate", r)
-            if (r.ok) return true to candidate
+            if (z30) {
+                val id = NikonZ30.sessionId(r, candidate)
+                if (id != 0) {
+                    lastError = ""
+                    return true to id
+                }
+                lastError = "${codeHex(r.code)} ${rcName(r.code)}"
+                if (r.code == RC_ACCESS_DENIED) return false to 0
+            } else if (r.ok) return true to candidate
             if (r.code == RC_SESSION_ALREADY_OPEN) {
                 val existing = r.param(0)
                 if (existing != 0) return true to existing
                 if (device?.vendorId == VID_CANON) return true to candidate
                 runCatching { transaction(OC_CLOSE_SESSION, timeoutMs = 2000) }
-            } else if (r.code == RC_DEVICE_BUSY) {
+            } else if (r.code == RC_DEVICE_BUSY || (z30 && r.code == RC_NIKON_NOT_READY)) {
                 runCatching { Thread.sleep(300) }
             } else if (r.code == RC_LOCAL_IO) {
                 if (!isDeviceAliveOnControlPipe()) return false to 0
@@ -1575,7 +1625,11 @@ class PtpCameraLink(private val ctx: Context) {
         }
         fun array(sixteenBitItems: Boolean): List<Int> {
             val n = u32().toInt()
-            if (n < 0 || n > 4096) return emptyList()
+            val itemSize = if (sixteenBitItems) 2 else 4
+            if (n !in 0..4096 || n > remaining() / itemSize) {
+                pos = b.size
+                return emptyList()
+            }
             return (0 until n).map { if (sixteenBitItems) u16() else u32().toInt() }
         }
         fun string(): String {
@@ -2031,7 +2085,41 @@ class PtpCameraLink(private val ctx: Context) {
 
     // ---- 存储位置与拍摄 ----
 
-    enum class StorageTarget { CAMERA_SD, PHONE }
+    /** PHONE 为解算等旧流程请求回传，PHONE_ONLY 明确禁止改存卡。 */
+    enum class StorageTarget { CAMERA_SD, PHONE, BOTH, PHONE_ONLY }
+
+    @Synchronized
+    internal fun refreshStorage() {
+        if (isConnected && !isCaptureActive) (tether as? FujiRemote)?.refreshStorage()
+    }
+
+    @Synchronized
+    internal fun photoStorage(saved: String?, legacyDownload: Boolean): PhotoStorage {
+        if (!isConnected) return PhotoStorage.offline
+        sony?.let { return PhotoStorage(PhotoStorage.Driver.SONY, it.storageMode, it.storageModes) }
+        return when (val remote = tether) {
+            is FujiRemote -> PhotoStorage(PhotoStorage.Driver.FUJI, remote.storageMode, remote.storageModes)
+            is CanonRemote -> PhotoStorage.local(PhotoStorage.Driver.CANON, remote.storageModes, saved, legacyDownload)
+            else -> PhotoStorage.local(if (isNikonCamera) PhotoStorage.Driver.NIKON else PhotoStorage.Driver.PTP,
+                nikonStorageModes, saved, legacyDownload)
+        }
+    }
+
+    /** 只改变支持读回的机身属性。其他机型的选择随每次快门下发，无需预写机身。 */
+    @Synchronized
+    internal fun setBodyStorage(session: UsbDevice, mode: PhotoDestination): String? {
+        if (!isConnected || device !== session) return "相机连接已变更，请重新选择"
+        if (isCaptureActive) return "正在拍摄，请稍后再切换存储位置"
+        val fuji = tether as? FujiRemote
+        val alpha = sony
+        val failure = when {
+            fuji != null -> if (fuji.setStorageMode(mode)) null else fuji.error
+            alpha != null -> if (alpha.setStorageMode(mode)) null else alpha.storageError
+            else -> "该机身不支持写入存储位置"
+        }?.ifBlank { "机身未确认存储位置，请刷新后重试" }
+        lastWriteInfo = "存储位置 $mode · " + (failure ?: "已读回")
+        return failure
+    }
 
     /**
      * 触发拍摄并等待曝光与写卡完成：
@@ -2055,7 +2143,7 @@ class PtpCameraLink(private val ctx: Context) {
             return captureTether(it, target, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
         }
         sony?.let {
-            return captureSony(it, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
+            return captureSony(it, target, exposureSec, needBulb, onBulbProgress, onBulbClosing, isCancelled)
         }
         if (needBulb) {
             return captureBulb(
@@ -2093,12 +2181,22 @@ class PtpCameraLink(private val ctx: Context) {
     ): Response {
         if (!captureActive.compareAndSet(false, true)) return Response(RC_DEVICE_BUSY, intArrayOf(), null)
         return try {
-            val r = remote.capture(duration, bulb, target == StorageTarget.PHONE, progress, closing) {
+            val expected = target.expectedDestination
+            if (remote is FujiRemote && expected != null && !remote.verifyStorageMode(expected)) {
+                lastError = remote.error
+                return Response(RC_STORE_NOT_AVAILABLE, intArrayOf(), null)
+            }
+            if (remote is CanonRemote && expected != null && expected !in remote.storageModes) {
+                lastError = "佳能当前不支持该存储位置，未触发快门"
+                return Response(RC_OPERATION_NOT_SUPPORTED, intArrayOf(), null)
+            }
+            val r = remote.capture(duration, bulb, target != StorageTarget.CAMERA_SD, progress, closing) {
                 tether !== remote || cancelled()
             }
             if (!r.ok) lastError = remote.error
             transferNote(when {
                 !r.ok -> remote.error.ifBlank { rcName(r.code) }
+                remote is FujiRemote && target == StorageTarget.CAMERA_SD -> "富士已确认存储卡新增照片"
                 remote is FujiRemote -> "富士已收到本次拍摄的 JPEG"
                 else -> "佳能已确认新照片存卡"
             })
@@ -2109,14 +2207,14 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     private fun captureSony(
-        remote: SonyRemote, duration: Double, bulb: Boolean,
+        remote: SonyRemote, target: StorageTarget, duration: Double, bulb: Boolean,
         progress: (Double, Double) -> Unit, closing: () -> Unit, cancelled: () -> Boolean,
     ): Response {
         // Sony 以机身实时返回的保存方式为准，不能像尼康一样用拍摄参数改变目的地。
         if (!duration.isFinite() || duration <= 0) return SonyRemote.result(RC_INVALID_PARAMETER)
         if (!captureActive.compareAndSet(false, true)) return SonyRemote.result(RC_DEVICE_BUSY)
         return try {
-            remote.capture(duration.coerceAtMost(MAX_BULB_EXPOSURE_SEC), bulb, progress, closing) {
+            remote.capture(duration.coerceAtMost(MAX_BULB_EXPOSURE_SEC), bulb, progress, closing, target.expectedDestination) {
                 sony !== remote || cancelled()
             }
         } finally {
@@ -2124,8 +2222,12 @@ class PtpCameraLink(private val ctx: Context) {
         }
     }
 
+    /** 不在 UI 线程操作 USB。标准 PTP 仅根据标准命令判断写卡和双存。 */
+    internal val nikonStorageModes: Set<PhotoDestination>
+        get() = NikonStorage.modes(deviceInfo?.operations.orEmpty(), isNikonCamera)
+
     /**
-     * 尼康 0x9207 拍摄触发：按 libgphoto2 对 DeviceBusy / InvalidStatus / 0xA207 短暂重试；
+     * 仅供临时解算回传。尼康 0x9207 按 libgphoto2 对 DeviceBusy / InvalidStatus / 0xA207 短暂重试；
      * 若机身只接受 1 参数形式（如 D3x 返回 ParameterNotSupported）则退回 1 参数形式。
      */
     private fun nikonCaptureRecMedia(target: StorageTarget): Response {
@@ -2171,43 +2273,69 @@ class PtpCameraLink(private val ctx: Context) {
 
     @Synchronized
     private fun triggerTimedCaptureLocked(target: StorageTarget): Response {
+        val result = triggerPtpLocked(target, bulb = false)
+        note("capture-${target.name}", result)
+        transferNote("拍摄触发 ${target.name} -> 0x%04X %s".format(result.code and 0xFFFF, rcName(result.code)))
+        return result
+    }
+
+    private fun triggerPtpLocked(target: StorageTarget, bulb: Boolean): Response {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
+        val ticket = photoTicket
+        photoTicket = null
+        if (target == StorageTarget.BOTH || target == StorageTarget.PHONE_ONLY) {
+            if (ticket == null || ticket.target != target || ticket.session !== connection || ticket.accepted) {
+                lastError = "未能确认本次照片的拍摄基线，请重试"
+                return Response(RC_ACCESS_DENIED, intArrayOf(), null)
+            }
+        }
         ensureNikonPc()
+        val ops = deviceInfo?.operations.orEmpty()
+        if (target == StorageTarget.PHONE) return triggerTemporaryPhoto(ops, bulb)
 
-        val cmdTimeout = 10000
-        val attempts = ArrayList<Response>(3)
-        val shouldFallback: (Int) -> Boolean = { code ->
-            code == RC_OPERATION_NOT_SUPPORTED || code == RC_PARAMETER_NOT_SUPPORTED || code == RC_INVALID_PARAMETER
-        }
-
-        if (isNikonCamera) {
-            val ops = deviceInfo?.operations.orEmpty()
-            // 按 libgphoto2 ptp_nikon_capture2：0x9207 直接通过 param2(0=卡, 1=SDRAM) 指定介质，
-            // 无需先写 0xD10B（避免单/双卡槽尼康机身对 0xD10B 值 1/2 语义差异导致拒单或 STALL）。
-            if (ops.isEmpty() || OC_NIKON_CAPTURE_REC_MEDIA in ops) {
-                attempts.add(nikonCaptureWithMediaFallback(target))
-            }
-            if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
-                // 仅在不支持 0x9207 回退标准 0x100E 时，才按需切换 0xD10B
-                if (target == StorageTarget.PHONE) {
-                    setNikonRecordingMedia(toSdram = true)
-                } else if (recordingMediaSwitchedToSdram) {
-                    setNikonRecordingMedia(toSdram = false)
+        val result = NikonStorage.trigger(ops, isNikonCamera, target, bulb,
+            prepareCard = {
+                // 仅恢复解算时曾切到内存的旧机身，0x9207 的显式介质无需改属性。
+                if (!recordingMediaSwitchedToSdram) true else {
+                    val ok = setNikonRecordingMedia(false) &&
+                        getDevicePropValue(DP_NIKON_RECORDING_MEDIA)?.firstOrNull() == 0.toByte()
+                    if (!ok) recordingMediaSwitchedToSdram = true
+                    ok
                 }
-                attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
-            }
-            if (shouldFallback(attempts.last().code) && (ops.isEmpty() || OC_NIKON_CAPTURE in ops)) {
-                attempts.add(transaction(OC_NIKON_CAPTURE, intArrayOf(0), timeoutMs = cmdTimeout))
-            }
-        } else {
-            attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
+            },
+            send = { op, args -> transaction(op, args, timeoutMs = 10000) })
+        if (result.ok && (target == StorageTarget.BOTH || target == StorageTarget.PHONE_ONLY)) {
+            ticket?.accepted = true
+            photoTicket = ticket
+        } else if (!result.ok && result.code == RC_OPERATION_NOT_SUPPORTED) {
+            lastError = if (bulb) "机身不支持在该存储位置使用 B 门，请改用常规快门或其他位置"
+                else "机身不支持所选存储位置，请重新选择"
         }
+        return result
+    }
 
+    /** 极轴解算仍允许 SDRAM 失败后从本次写卡结果取图。用户的明确存储选择不走这里。 */
+    private fun triggerTemporaryPhoto(ops: Set<Int>, bulb: Boolean): Response {
+        val attempts = ArrayList<Response>(3)
+        fun fallback() = attempts.isEmpty() || when (attempts.last().code) {
+            RC_OPERATION_NOT_SUPPORTED, RC_PARAMETER_NOT_SUPPORTED, RC_INVALID_PARAMETER -> true
+            else -> false
+        }
+        if (isNikonCamera && (ops.isEmpty() || OC_NIKON_CAPTURE_REC_MEDIA in ops)) {
+            attempts.add(nikonCaptureWithMediaFallback(StorageTarget.PHONE))
+        }
+        if (bulb && fallback() && (ops.isEmpty() || OC_INITIATE_OPEN_CAPTURE in ops)) {
+            attempts.add(transaction(OC_INITIATE_OPEN_CAPTURE, intArrayOf(0, 0), timeoutMs = 10000))
+        }
+        if (fallback()) {
+            if (isNikonCamera) setNikonRecordingMedia(toSdram = true)
+            attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = 10000))
+        }
+        if (!bulb && isNikonCamera && fallback() && (ops.isEmpty() || OC_NIKON_CAPTURE in ops)) {
+            attempts.add(transaction(OC_NIKON_CAPTURE, intArrayOf(0), timeoutMs = 10000))
+        }
         val last = attempts.last()
-        note("capture-${target.name}", last)
-        transferNote("拍摄触发 ${target.name} -> 0x%04X %s".format(last.code and 0xFFFF, rcName(last.code)))
-        if (last.ok) return last
-        return Response(last.code, IntArray(attempts.size) { attempts[it].code }, last.data, last.tid)
+        return if (last.ok) last else Response(last.code, IntArray(attempts.size) { attempts[it].code }, last.data, last.tid)
     }
 
     /**
@@ -2231,7 +2359,11 @@ class PtpCameraLink(private val ctx: Context) {
     ): Response {
         if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
         tether?.let { return captureTether(it, target, durationSec, true, onProgress, onClosing, isCancelled) }
-        sony?.let { return captureSony(it, durationSec, true, onProgress, onClosing, isCancelled) }
+        sony?.let { return captureSony(it, target, durationSec, true, onProgress, onClosing, isCancelled) }
+        if (target == StorageTarget.PHONE_ONLY && OC_NIKON_CAPTURE_REC_MEDIA !in deviceInfo?.operations.orEmpty()) {
+            lastError = "该机身不支持仅手机 B 门，未触发快门"
+            return Response(RC_OPERATION_NOT_SUPPORTED, intArrayOf(), null)
+        }
         if (!captureActive.compareAndSet(false, true)) {
             return Response(RC_DEVICE_BUSY, intArrayOf(), null)
         }
@@ -2337,44 +2469,7 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     @Synchronized
-    private fun startBulbCaptureLocked(target: StorageTarget): Response {
-        if (!isConnected) return Response(RC_SESSION_NOT_OPEN, intArrayOf(), null)
-        ensureNikonPc()
-        val cmdTimeout = 10000
-        val shouldFallback: (Int) -> Boolean = { code ->
-            code == RC_OPERATION_NOT_SUPPORTED || code == RC_PARAMETER_NOT_SUPPORTED || code == RC_INVALID_PARAMETER
-        }
-        val attempts = ArrayList<Response>(3)
-        if (isNikonCamera) {
-            val ops = deviceInfo?.operations.orEmpty()
-            if (ops.isEmpty() || OC_NIKON_CAPTURE_REC_MEDIA in ops) {
-                attempts.add(nikonCaptureWithMediaFallback(target))
-            }
-            if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
-                if (ops.isEmpty() || OC_INITIATE_OPEN_CAPTURE in ops) {
-                    attempts.add(transaction(OC_INITIATE_OPEN_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
-                }
-            }
-            if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
-                if (target == StorageTarget.PHONE) {
-                    setNikonRecordingMedia(toSdram = true)
-                } else if (recordingMediaSwitchedToSdram) {
-                    setNikonRecordingMedia(toSdram = false)
-                }
-                attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
-            }
-        } else {
-            val ops = deviceInfo?.operations.orEmpty()
-            if (ops.isEmpty() || OC_INITIATE_OPEN_CAPTURE in ops) {
-                attempts.add(transaction(OC_INITIATE_OPEN_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
-            }
-            if (attempts.isEmpty() || shouldFallback(attempts.last().code)) {
-                attempts.add(transaction(OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = cmdTimeout))
-            }
-        }
-        val last = attempts.last()
-        return if (last.ok) last else Response(last.code, IntArray(attempts.size) { attempts[it].code }, last.data, last.tid)
-    }
+    private fun startBulbCaptureLocked(target: StorageTarget): Response = triggerPtpLocked(target, bulb = true)
 
     /**
      * B 门曝光期间保活：拉取 0x90C7 事件防止 USB 休眠断联。
@@ -2562,9 +2657,11 @@ class PtpCameraLink(private val ctx: Context) {
     private fun storageIds(): List<Int> {
         val r = transaction(OC_GET_STORAGE_IDS, expectDataIn = true, timeoutMs = 5000)
         val d = r.data ?: return emptyList()
-        if (d.size < 4) return emptyList()
-        val n = toUInt32(d.copyOfRange(0, 4)).coerceIn(0, 64)
-        return (0 until minOf(n, (d.size - 4) / 4)).map {
+        if (!r.ok || d.size < 4) return emptyList()
+        val n = toUInt32(d.copyOfRange(0, 4))
+        // 部分卡槽列表不能当作完整基线，否则稍后恢复的卡槽内每张旧片都会被视为新增。
+        if (n !in 0..64 || n > (d.size - 4) / 4) return emptyList()
+        return (0 until n).map {
             ByteBuffer.wrap(d, 4 + it * 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
         }
     }
@@ -2614,8 +2711,54 @@ class PtpCameraLink(private val ctx: Context) {
         return null
     }
 
-    /** 拍摄前建立基线。尼康 SDRAM 可能反复使用同一对象句柄，因此还要记录新增事件。 */
-    internal class CaptureBaseline(val lookup: PtpJpegLookup, var eventCount: Long, val tether: TetherRemote? = null)
+    /** 一次基线只供同一 USB 连接的一次快门使用。不要让连接长期持有下载的原图。 */
+    internal class PhotoTicket(val target: StorageTarget, val session: UsbDeviceConnection) {
+        var accepted = false
+    }
+
+    private var photoTicket: PhotoTicket? = null
+    private var protectedSdram: UsbDeviceConnection? = null
+
+    internal class CaptureBaseline(
+        val lookup: PtpJpegLookup,
+        var eventCount: Long,
+        val tether: TetherRemote? = null,
+        val ticket: PhotoTicket? = null,
+    ) {
+        var memoryHandle = 0
+        var memoryInfo: ByteArray? = null
+        var memoryPhoto: ByteArray? = null
+    }
+
+    /** 只有「仅手机」在确认落地后释放本次临时对象。卡片及双存永远不发删除指令。 */
+    @Synchronized
+    internal fun confirmNikonSaved(before: CaptureBaseline, jpeg: ByteArray, file: PhonePhoto) {
+        val ticket = before.ticket ?: return
+        val handle = before.memoryHandle
+        if (!isNikonCamera || !isConnected || isCaptureActive || photoTicket !== ticket ||
+            ticket.session !== connection || ticket.target != StorageTarget.PHONE_ONLY || !ticket.accepted ||
+            !NikonStorage.memoryObject(handle) || before.memoryPhoto !== jpeg ||
+            !PtpPhotoFiles.matches(file, jpeg)) return
+        val info = transaction(OC_GET_OBJECT_INFO, intArrayOf(handle), expectDataIn = true, timeoutMs = 2500)
+        if (info.ok && info.data != null && info.data.contentEquals(before.memoryInfo)) {
+            protectedSdram = null
+            releaseSdramObject(handle)
+        } else if (info.code == RC_INVALID_OBJECT_HANDLE) {
+            protectedSdram = null
+        } else {
+            transferNote("SDRAM 对象已变化或无法确认，保留机身数据")
+        }
+        photoTicket = null
+        before.memoryPhoto = null
+    }
+
+    /** 只有主相机已写入手机的本次 JPEG 可用于恢复取景。极轴采样和缩略图不走这里。 */
+    @Synchronized
+    internal fun confirmFujiSaved(before: CaptureBaseline, jpeg: ByteArray, file: PhonePhoto) {
+        val remote = before.tether as? FujiRemote ?: return
+        if (tether === remote && isConnected && !isCaptureActive)
+            remote.confirmSaved(before.eventCount + 1, jpeg, file)
+    }
 
     /**
      * 释放尼康 SDRAM 中的对象（对齐 libgphoto2）：取走后必须删除，否则残留图像会阻塞
@@ -2625,7 +2768,9 @@ class PtpCameraLink(private val ctx: Context) {
      */
     @Synchronized
     private fun releaseSdramObject(handle: Int): Boolean {
-        if (!isNikonCamera || !isSdramHandle(handle)) return true
+        if (!isNikonCamera || !NikonStorage.memoryObject(handle)) return false
+        // 取景恢复、解算及“最近照片”等路径也不能删除尚未落地的唯一副本。
+        if (protectedSdram != null && protectedSdram === connection) return false
         val del = transaction(OC_DELETE_OBJECT, intArrayOf(handle), timeoutMs = 3000)
         if (del.ok) {
             transferNote("SDRAM 已释放 0x%08X (DeleteObject)".format(handle))
@@ -2659,8 +2804,39 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     @Synchronized
-    internal fun captureBaseline(): CaptureBaseline {
+    internal fun captureBaseline(target: StorageTarget = StorageTarget.PHONE): CaptureBaseline {
         tether?.let { return CaptureBaseline(PtpJpegLookup(null), it.sequence, it) }
+        check(target != StorageTarget.CAMERA_SD) { "仅存机身无需建立手机回传基线" }
+        check(!isCaptureActive) { "相机正在拍摄，请稍后重试" }
+        photoTicket = null
+        if (target == StorageTarget.BOTH || target == StorageTarget.PHONE_ONLY) {
+            fun abort(message: String): Nothing {
+                lastError = message
+                transferNote(message)
+                error(message)
+            }
+            val session = connection ?: abort("相机连接已断开")
+            if (!isConnected) abort("相机未就绪，请稍后重试")
+            if (target.expectedDestination !in nikonStorageModes) abort("机身不支持所选存储位置")
+            pollNewObjectHandles()
+            val lookup = if (target == StorageTarget.BOTH) {
+                val old = captureHandles() ?: abort("无法读取存储卡文件列表，未触发快门。请检查存储卡或改为仅机身")
+                PtpJpegLookup(old.toSet(), source = PtpJpegLookup.Source.NEW_CARD)
+            } else {
+                // 先确认默认内存句柄为空。只有这样，拍摄后事件缺失时才能安全地探测固定编号。
+                protectedSdram = session
+                val r = transaction(OC_GET_OBJECT_INFO, intArrayOf(SDRAM_OBJECT_HANDLE),
+                    expectDataIn = true, timeoutMs = 2500)
+                if (r.ok) abort("机身内存还有未取走的照片，请先备份或改为写卡")
+                if (r.code != RC_INVALID_OBJECT_HANDLE && r.code != RC_STORE_NOT_AVAILABLE) {
+                    abort("无法确认尼康内存是否为空，未触发快门。请检查连接或改为写卡")
+                }
+                PtpJpegLookup(null, SDRAM_OBJECT_HANDLE, PtpJpegLookup.Source.SDRAM)
+            }
+            val ticket = PhotoTicket(target, session)
+            photoTicket = ticket
+            return CaptureBaseline(lookup, objectEventCount, ticket = ticket)
+        }
         val handles = captureHandles()
         pollNewObjectHandles()
         // 先清掉上一次遗留在 SDRAM 的旧图：既避免阻塞实时取景/下一次拍摄，也防止旧片被当成本次新片
@@ -2683,6 +2859,9 @@ class PtpCameraLink(private val ctx: Context) {
     @Synchronized
     private fun pollCapturedJpeg(before: CaptureBaseline, active: () -> Boolean): ByteArray? {
         if (!active()) return null
+        val ticket = before.ticket
+        if (ticket != null && (photoTicket !== ticket || ticket.session !== connection ||
+            !ticket.accepted || isCaptureActive)) return null
         val batch = pollNikonEventsInternal()
         if (batch.events.isNotEmpty()) {
             transferNote("事件 " + batch.events.joinToString(" ") { "%04X:%08X".format(it.first, it.second) })
@@ -2690,6 +2869,7 @@ class PtpCameraLink(private val ctx: Context) {
         val events = recentObjectHandles.filterValues { it > before.eventCount }.keys.toList().asReversed()
         before.eventCount = objectEventCount
         var fetchedHandle = 0
+        var fetchedInfo: ByteArray? = null
         val found = before.lookup.find(events,
             handles = { if (active()) captureHandles() else null },
             info = { handle ->
@@ -2697,13 +2877,20 @@ class PtpCameraLink(private val ctx: Context) {
                     val r = transaction(OC_GET_OBJECT_INFO, intArrayOf(handle),
                         expectDataIn = true, timeoutMs = 2500)
                     val d = r.takeIf { it.ok }?.data
+                    fetchedInfo = d
                     describeObjectInfo(handle, r, d).takeIf { it.isNotEmpty() }?.let { transferNote(it) }
                     d
                 }
             },
             read = { handle -> if (active()) getObject(handle)?.also { fetchedHandle = handle } else null })
         if (found != null) {
-            if (isNikonCamera && isSdramHandle(fetchedHandle)) releaseSdramObject(fetchedHandle)
+            if (ticket?.target == StorageTarget.PHONE_ONLY) {
+                before.memoryHandle = fetchedHandle
+                before.memoryInfo = fetchedInfo
+                before.memoryPhoto = found
+            } else if (ticket == null && isNikonCamera && isSdramHandle(fetchedHandle)) {
+                releaseSdramObject(fetchedHandle)
+            }
             return found
         }
         return null
@@ -2733,7 +2920,7 @@ class PtpCameraLink(private val ctx: Context) {
             delay(400)
         } while (System.nanoTime() < deadline)
         // 超时放弃：清掉可能残留的 SDRAM 图像，避免卡住实时取景和下一次拍摄
-        if (isNikonCamera && connected()) releaseSdramObject(SDRAM_OBJECT_HANDLE)
+        if (before.ticket == null && isNikonCamera && connected()) releaseSdramObject(SDRAM_OBJECT_HANDLE)
         return null
     }
     @Synchronized
@@ -2844,8 +3031,12 @@ class PtpCameraLink(private val ctx: Context) {
     }
 
     @Synchronized
-    fun startLiveView(): Response {
-        tether?.let { return if (isCaptureActive) Response(RC_DEVICE_BUSY, intArrayOf(), null) else it.startView() }
+    fun startLiveView(active: () -> Boolean = { true }): Response {
+        if (!active()) return Response(RC_TRANSACTION_CANCELLED, intArrayOf(), null)
+        tether?.let {
+            if (isCaptureActive) return Response(RC_DEVICE_BUSY, intArrayOf(), null)
+            return if (it is FujiRemote) it.startView(active) else it.startView()
+        }
         sony?.let { return SonyRemote.result(if (it.previewSupported) RC_OK else RC_OPERATION_NOT_SUPPORTED) }
         ensureNikonPc()
         var r = transaction(OC_NIKON_START_LIVE_VIEW, timeoutMs = 5000)

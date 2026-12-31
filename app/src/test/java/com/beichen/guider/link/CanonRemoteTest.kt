@@ -197,6 +197,29 @@ class CanonRemoteTest {
         assertEquals(listOf(listOf(0x9128, 1, 1), listOf(0x9129, 1)), b.shutter)
     }
 
+    @Test fun lostCardTargetDuringHalfPressReleasesWithoutTakingPhoto() {
+        for (target in listOf(0, 4, 5)) for (jpeg in listOf(false, true)) {
+            val b = Body()
+            b.open()
+            b.intercept = { op, args ->
+                if (op == 0x9128 && args[0] == 1) b.queue(prop(0xd11c, target))
+                null
+            }
+            assertEquals(Ptp.RC_STORE_NOT_AVAILABLE, b.capture(jpeg = jpeg).code)
+            assertTrue(b.eos.error.contains("存储卡"))
+            assertEquals(listOf(listOf(0x9128, 1, 1), listOf(0x9129, 1)), b.shutter)
+            assertTrue(b.writes.isEmpty())
+        }
+    }
+
+    @Test fun storageModesRequireAnAdvertisedPhotoReaderForDualSave() {
+        val cardOnly = modern - Ptp.OC_GET_OBJECT
+        val modes = setOf(PhotoDestination.CARD, PhotoDestination.BOTH)
+        assertEquals(setOf(PhotoDestination.CARD), Body(cardOnly).eos.storageModes)
+        assertEquals(modes, Body(modern).eos.storageModes)
+        assertEquals(modes, Body(cardOnly + Ptp.OC_GET_PARTIAL_OBJECT).eos.storageModes)
+    }
+
     @Test fun jpegEventBetweenReleasesIsKeptWithoutCardListingSupport() {
         val b = Body(modern - Ptp.OC_GET_OBJECT_HANDLES)
         b.open()

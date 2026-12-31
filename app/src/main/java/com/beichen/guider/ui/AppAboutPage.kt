@@ -38,10 +38,10 @@ import com.beichen.guider.R
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.update.Channel
 
-private const val PROJECT = "https://github.com/OnStepGuider/OnStepGuider"
+internal const val PROJECT = "https://github.com/OnStepGuider/OnStepGuider"
 
 @Composable
-internal fun AppAboutPage(version: String?) {
+internal fun AppAboutPage(version: String?, feedback: () -> Unit) {
     // 分享已安装构建对应的渠道，和用户下次想更新到的渠道无关。
     val buildChannel = stringResource(R.string.update_channel)
     val channel = Channel.entries.first { it.id == buildChannel }
@@ -55,11 +55,11 @@ internal fun AppAboutPage(version: String?) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(36.dp)) {
                     AppIdentity(version, channel, Modifier.weight(1f))
-                    ProjectLinks(channel, Modifier.weight(1f))
+                    ProjectLinks(channel, Modifier.weight(1f), feedback)
                 }
             } else {
                 AppIdentity(version, channel, Modifier.fillMaxWidth())
-                ProjectLinks(channel, Modifier.fillMaxWidth())
+                ProjectLinks(channel, Modifier.fillMaxWidth(), feedback)
             }
         }
     }
@@ -88,7 +88,7 @@ private fun AppIdentity(version: String?, channel: Channel, modifier: Modifier) 
 }
 
 @Composable
-private fun ProjectLinks(channel: Channel, modifier: Modifier) {
+private fun ProjectLinks(channel: Channel, modifier: Modifier, feedback: () -> Unit) {
     val context = LocalContext.current
     val downloads = "https://cnb.cool/OnStepGuider/${channel.repo}/-/releases"
     val app = stringResource(R.string.app_name)
@@ -96,9 +96,7 @@ private fun ProjectLinks(channel: Channel, modifier: Modifier) {
         AboutRow(Icons.Rounded.Link, "项目主页", "GitHub · OnStepGuider", external = true) {
             context.openAboutLink(PROJECT)
         }
-        AboutRow(Icons.Rounded.ChatBubbleOutline, "问题反馈", "在 GitHub 提交问题或建议", external = true) {
-            context.openAboutLink("$PROJECT/issues")
-        }
+        AboutRow(Icons.Rounded.ChatBubbleOutline, "问题反馈", "报告故障与设备使用统计", onClick = feedback)
         AboutRow(Icons.Rounded.Share, "分享应用", "分享${channel.title}下载链接") {
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"

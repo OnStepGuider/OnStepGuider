@@ -19,6 +19,8 @@ internal class TourSession(
     val returnHud: GuiderHudLevel,
     index: Int,
     directory: Boolean,
+    val returnHome: Boolean = false,
+    val returnTools: Boolean = false,
 ) {
     var index by mutableIntStateOf(index)
     var directory by mutableStateOf(directory)

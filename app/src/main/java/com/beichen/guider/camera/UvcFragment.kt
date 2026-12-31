@@ -3,6 +3,8 @@ package com.beichen.guider.camera
 import android.content.Context
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
+import com.beichen.guider.diagnostics.EquipmentUsage
+import com.beichen.guider.diagnostics.EquipmentUsage.Stage
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.os.Bundle
@@ -115,6 +117,8 @@ class UvcFragment : Fragment() {
     private var ctrlBlock: USBMonitor.UsbControlBlock? = null
     // UsbControlBlock 只弱引用设备，销毁相机克隆句柄后 monitor 也会移除映射。
     private var openedDevice: UsbDevice? = null
+    // 同一 USB 连接切换分辨率、回退格式时，不重复累计连接次数。
+    private var connectionStage: Stage? = null
     private val attachment = UvcAttachment()
     private val openedDeviceId get() = openedDevice?.deviceId ?: -1
     @Volatile private var closingSelf = false
@@ -213,6 +217,7 @@ class UvcFragment : Fragment() {
                 // onDisconnect 可能先到并清掉 openedDevice，但设备真正拔出时仍要使临时身份失效。
                 attachment.forget(device.deviceId)
                 if (device.deviceId == openedDeviceId) {
+                    recordInterruption()
                     ConnectionDiagnostics.uvc(CameraState.UNPLUGGED, confirmed)
                     closeCameraInternal(notify = true, reason = "UVC 相机已拔出")
                     releaseControlBlock()
@@ -252,6 +257,7 @@ class UvcFragment : Fragment() {
             if (device == null) return
             postWorker {
                 if (device.deviceId == openedDeviceId && ctrlBlock === this@UvcFragment.ctrlBlock) {
+                    recordInterruption()
                     ConnectionDiagnostics.uvc(CameraState.IO_ERROR, confirmed)
                     closeCameraInternal(notify = true, reason = "UVC 连接已断开")
                     releaseControlBlock()
@@ -542,6 +548,21 @@ class UvcFragment : Fragment() {
         startStream(UvcAttempt(request, old))
     }
 
+    private fun recordConnection(stage: Stage) {
+        val device = openedDevice ?: return
+        connectionStage = stage
+        EquipmentUsage.usb("UVC", mainChannel, device.vendorId, device.productId, stage)
+    }
+
+    private fun recordInterruption() {
+        when (connectionStage) {
+            Stage.OPEN -> recordConnection(Stage.FAILED)
+            Stage.CONNECTED -> recordConnection(Stage.LOST)
+            else -> Unit
+        }
+        connectionStage = null
+    }
+
     /** 一个 native 实例只启动一条流。destroy 内部已经 stopPreview 并等待采集线程结束。 */
     private fun startStream(attempt: UvcAttempt) {
         val cb = ctrlBlock ?: return
@@ -552,6 +573,7 @@ class UvcFragment : Fragment() {
                 releaseCamera()
                 if (replacing && canOpen && !mainChannel) FrameHub.reset()
                 if (!canOpen) return
+                if (connectionStage == null) recordConnection(Stage.OPEN)
                 val c = UVCCamera()
                 cam = c
                 ConnectionDiagnostics.uvc(CameraState.OPENING)
@@ -607,9 +629,11 @@ class UvcFragment : Fragment() {
             else prefs.confirmUvc(deviceKey, stream.config)
         pendingWrite = null
         confirmed = stream
+        if (connectionStage == Stage.OPEN) recordConnection(Stage.CONNECTED)
         ConnectionDiagnostics.uvc(CameraState.CONNECTED, stream)
         if (mainChannel) {
-            output?.connected(active?.stream ?: stream, supportedSizes(UvcFormats.AUTO))
+            output?.connected(active?.stream ?: stream, supportedSizes(UvcFormats.AUTO),
+                openedDevice?.let { it.vendorId to it.productId })
         } else {
             onFrameSizeChanged?.invoke(stream.width, stream.height)
             notifyUi("UVC 首帧 ${stream.width}×${stream.height}（${UvcFormats.formatLabel(stream.format)}）")
@@ -626,6 +650,7 @@ class UvcFragment : Fragment() {
         } else {
             // 普通超时或拒绝不是进程崩溃，不永久屏蔽该档。停止自动重试，等待用户重连。
             blocked = true
+            if (canOpen) recordInterruption()
             closeCameraInternal(notify = false)
             notifyUi("UVC 预览失败（$reason），请重新连接相机")
         }
@@ -634,6 +659,7 @@ class UvcFragment : Fragment() {
     private fun releaseControlBlock() {
         val cb = ctrlBlock
         ctrlBlock = null
+        connectionStage = null
         runCatching { cb?.close() }
         openedDevice = null
     }

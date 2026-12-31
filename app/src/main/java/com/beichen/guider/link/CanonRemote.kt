@@ -69,7 +69,12 @@ internal class CanonRemote(
     private val paired = PRESS in ops && UP in ops
     private val dedicatedBulb = BULB_START in ops && BULB_END in ops
     private val card = CanonCard(ops) { op, args -> exchange(op, args, null) }
+    // 当前 EOS 流程只读取已经写卡的对象，不把卡上唯一的原片删除来模拟仅手机。
+    val storageModes get() = if (card.readable) setOf(PhotoDestination.CARD, PhotoDestination.BOTH)
+        else setOf(PhotoDestination.CARD)
     private val props = mutableMapOf<Int, Int>()
+    // 老机身可能不报告 D11C。明确报告无目标或需要主机接收时，禁止按当前配置触发。
+    private val needsCardTarget get() = props[DEST]?.let { it == 0 || it and HOST_ONLY != 0 } == true
     private val options = mutableMapOf<Int, List<Int>>()
     private var remoteMode = false
     private var eventMode = false
@@ -278,13 +283,12 @@ internal class CanonRemote(
             return fail(PtpCameraLink.RC_OPERATION_NOT_SUPPORTED, "佳能未声明 USB 照片读取，请改用机身存卡")
         if (!endView().ok) return fail(PtpCameraLink.RC_DEVICE_BUSY, "取景状态未恢复，请重新连接")
         if (!refresh()) return result(PtpCameraLink.RC_GENERAL_ERROR)
-        val destination = props[DEST]
-        if (destination == 0 || (destination != null && destination and HOST_ONLY != 0)) {
+        if (needsCardTarget) {
             val storage = options[DEST]?.firstOrNull { it in 1..3 }
             if (storage == null)
                 return fail(PtpCameraLink.RC_STORE_NOT_AVAILABLE, "无法确认佳能存卡目标，请插入可写存储卡后重连")
             // 即使写入应答丢失，也要在正常断开时尝试还原。
-            restoreDestination = destination
+            restoreDestination = props[DEST]
             if (!verified(DEST, storage, "存卡目标")) return result(PtpCameraLink.RC_STORE_NOT_AVAILABLE)
         }
         if (bulb) {
@@ -320,7 +324,7 @@ internal class CanonRemote(
                 if (busy) return fail(PtpCameraLink.RC_DEVICE_BUSY, "佳能机身忙，请等待写卡完成")
                 if (props[DRIVE] in nonSingleDrive)
                     return fail(PtpCameraLink.RC_INVALID_PARAMETER, "请将佳能机身设为单拍，关闭自拍倒计时。连拍由应用控制")
-                if (props[DEST]?.let { it == 0 || it and HOST_ONLY != 0 } == true)
+                if (needsCardTarget)
                     return fail(PtpCameraLink.RC_STORE_NOT_AVAILABLE, "请检查佳能机身存储卡")
                 val manualOnBody = TV !in props && props[AE] == 3
                 if (inBulb != bulb || (!bulb && !matches(seconds) && !manualOnBody))
@@ -356,6 +360,8 @@ internal class CanonRemote(
                     if (!drained || now() >= deadline) break
                     pause(20)
                 } while (true)
+                if (needsCardTarget)
+                    return fail(PtpCameraLink.RC_STORE_NOT_AVAILABLE, "半按后佳能存卡目标已变化，未触发快门，请检查存储卡")
                 if (inBulb || props[DRIVE] in nonSingleDrive)
                     return fail(PtpCameraLink.RC_INVALID_PARAMETER, "半按后机身模式改变，请切换至 M 档单拍并刷新")
                 if (cancelled()) return result(PtpCameraLink.RC_TRANSACTION_CANCELLED)

@@ -16,6 +16,8 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import com.beichen.guider.diagnostics.EquipmentUsage
+import com.beichen.guider.diagnostics.EquipmentUsage.Stage
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -42,6 +44,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
     @Volatile private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     @Volatile private var reader: ImageReader? = null
+    @Volatile private var streamingReader: ImageReader? = null
     private var texture: TextureView? = null
 
     @Volatile private var wantId: String? = null
@@ -114,6 +117,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
             return false
         }
         opening = true
+        EquipmentUsage.systemCamera(Stage.OPEN)
         return try {
             val chars = manager.getCameraCharacteristics(cameraId)
             val external = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_EXTERNAL
@@ -143,6 +147,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
 
                 override fun onDisconnected(cam: CameraDevice) {
                     if (reader !== target) return cam.close()
+                    EquipmentUsage.systemCamera(if (streamingReader === target) Stage.LOST else Stage.FAILED)
                     device = null
                     opening = false
                     cam.close()
@@ -151,6 +156,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
 
                 override fun onError(cam: CameraDevice, error: Int) {
                     if (reader !== target) return cam.close()
+                    EquipmentUsage.systemCamera(if (streamingReader === target) Stage.LOST else Stage.FAILED)
                     device = null
                     opening = false
                     cam.close()
@@ -160,6 +166,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
             true
         } catch (t: Throwable) {
             opening = false
+            EquipmentUsage.systemCamera(Stage.FAILED)
             note("打不开相机 $cameraId：${t.javaClass.simpleName} ${t.message ?: ""}")
             false
         }
@@ -186,16 +193,19 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
                         note("预览已开（${frameSize.width}×${frameSize.height}）")
                         onState?.invoke(true, "预览已开（${frameSize.width}×${frameSize.height}）")
                     } catch (t: Throwable) {
+                        if (cam === device) EquipmentUsage.systemCamera(Stage.FAILED)
                         note("出图失败：${t.message}")
                     }
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
+                    if (cam === device) EquipmentUsage.systemCamera(Stage.FAILED)
                     note("会话配置失败")
                     onState?.invoke(false, "会话配置失败")
                 }
             }, ensureHandler())
         } catch (t: Throwable) {
+            if (cam === device) EquipmentUsage.systemCamera(Stage.FAILED)
             note("建会话失败：${t.message}")
             onState?.invoke(false, "建会话失败")
         }
@@ -220,6 +230,7 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
         } catch (_: Throwable) {
         }
         reader = null
+        streamingReader = null
         FrameHub.reset()
     }
 
@@ -269,6 +280,10 @@ class Camera2Preview(private val ctx: Context, private val host: FrameLayout) {
             }
             if (uvc != null) uvc.push(out, w, h) { reader === r }
             else FrameHub.push(out, w, h, darkSource = source) { reader === r }
+            if (streamingReader !== r && reader === r && device != null) {
+                streamingReader = r
+                EquipmentUsage.systemCamera(Stage.CONNECTED)
+            }
         } catch (_: Throwable) {
         } finally {
             try {

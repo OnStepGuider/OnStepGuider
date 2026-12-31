@@ -1,10 +1,12 @@
 package com.beichen.guider.ui
 
-import android.content.Intent
 import android.location.LocationManager
+import android.os.SystemClock
 import android.view.View
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -30,6 +32,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -49,6 +52,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.beichen.guider.R
 import com.beichen.guider.camera.UsbScan
 import com.beichen.guider.polar.NinaAstro
+import com.beichen.guider.sky.SkySiteFix
 import com.beichen.guider.sky.currentSkySite
 import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.ConsoleDialog
@@ -114,19 +118,18 @@ internal fun HorizonButton(
  */
 @Composable
 internal fun HomeSlide(
-    workspace: View, toHome: Boolean, sliding: Boolean, fromBelow: Boolean,
+    workspace: View, toHome: Boolean, sliding: Boolean, byGesture: Boolean,
     swipe: HomeSwipe, onSettled: () -> Unit, content: @Composable () -> Unit,
 ) {
-    val dragging = fromBelow && swipe.dragging
+    val dragging = byGesture && swipe.dragging
     // 0 为工作区，1 为主页。松手时从最后一次触摸的位置继续，反向拖回也不会跳帧。
     val progress = remember(sliding, dragging) {
         Animatable(when {
-            fromBelow -> swipe.offset / workspace.height.coerceAtLeast(1)
+            byGesture -> swipe.offset / workspace.height.coerceAtLeast(1)
             sliding && toHome -> 0f
             else -> 1f
         })
     }
-    val direction = if (fromBelow) -1f else 1f
     if (sliding) {
         DisposableEffect(workspace) {
             onDispose { workspace.translationY = 0f }
@@ -135,20 +138,20 @@ internal fun HomeSlide(
             if (dragging) return@LaunchedEffect
             val end = if (toHome) 1f else 0f
             val remaining = kotlin.math.abs(end - progress.value)
-            val duration = if (fromBelow) (105 + 205 * remaining).roundToInt()
+            val duration = if (byGesture) (105 + 205 * remaining).roundToInt()
                 else ((if (toHome) 360 else 410) * remaining).roundToInt()
             progress.animateTo(
                 end,
                 tween(duration, easing = CubicBezierEasing(0.32f, 0f, 0.16f, 1f)),
             ) {
-                workspace.translationY = direction * (value * workspace.height).roundToInt()
+                workspace.translationY = (value * workspace.height).roundToInt().toFloat()
             }
             onSettled()
         }
     }
     Box(Modifier.fillMaxSize().graphicsLayer {
         val distance = if (dragging) swipe.offset else (progress.value * size.height).roundToInt().toFloat()
-        translationY = direction * (distance - size.height)
+        translationY = distance - size.height
     }.then(if (sliding) Modifier.clearAndSetSemantics {} else Modifier)) {
         content()
     }
@@ -156,19 +159,58 @@ internal fun HomeSlide(
     if (sliding) Box(Modifier.fillMaxSize().screenShield())
 }
 
+/** 同一条时间线，先显出壁纸，再叠入操作区。按系统动画倍率播放，不用定时器等开屏。 */
+internal object HomeReveal {
+    const val DURATION_MS = 700
+    private const val CONTROLS_START = 0.40f
+
+    fun wallpaperAlpha(progress: Float) = FastOutSlowInEasing.transform((progress / 0.8f).coerceIn(0f, 1f))
+    fun controlsAlpha(progress: Float) = FastOutSlowInEasing.transform(
+        ((progress - CONTROLS_START) / (1f - CONTROLS_START)).coerceIn(0f, 1f)
+    )
+}
+
+@Composable
+internal fun rememberHomeReveal(
+    visible: Boolean, wallpaperReady: Boolean, onFinished: (Boolean) -> Unit,
+): State<Float>? {
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(visible, wallpaperReady) {
+        if (!visible) {
+            onFinished(false)
+        } else if (wallpaperReady) {
+            progress.animateTo(1f, tween(HomeReveal.DURATION_MS, easing = LinearEasing))
+            onFinished(true)
+        }
+    }
+    return if (visible) progress.asState() else null
+}
+
 @Composable
 internal fun ObservationHome(
     covered: Boolean, version: String, onVersion: () -> Unit, onTools: () -> Unit,
-    wallpaper: WallpaperStyle?,
-    onTab: (BeichenTab) -> Unit, locationAllowed: Boolean,
+    onFeedback: () -> Unit,
+    wallpaper: WallpaperStyle?, reveal: State<Float>?,
+    onTab: (BeichenTab) -> Unit, site: NinaAstro.Site?,
     scanCameras: () -> List<UsbScan.DevInfo>, pickCamera: (UsbScan.DevInfo) -> Unit,
     callbacks: MainOverlayCallbacks,
 ) {
     val ink = HorizonInk(Beichen.colors)
     val context = LocalContext.current
-    Box(Modifier.fillMaxSize().screenShield().background(ink.background)) {
-        WallpaperBackdrop(wallpaper ?: WallpaperStyle(), ink, Modifier.matchParentSize())
+    Box(Modifier.fillMaxSize().screenShield().background(if (reveal != null) Color.Black else ink.background)) {
+        // null 表示仍在读取设置，不能提前画默认星空。读取失败时加载器会返回默认样式。
+        if (wallpaper != null) {
+            val backdrop = Modifier.matchParentSize()
+            WallpaperBackdrop(wallpaper, ink, if (reveal == null) backdrop else backdrop.drawWithContent {
+                drawContent()
+                drawRect(Color.Black, alpha = 1f - HomeReveal.wallpaperAlpha(reveal.value))
+            })
+        }
         if (covered) return@Box
+        // 从第一帧就排版，避免在渐入中途才创建整套控件。透明期间屏蔽点击和读屏。
+        val hidden = reveal != null && remember(reveal) {
+            derivedStateOf { HomeReveal.controlsAlpha(reveal.value) < 0.1f }
+        }.value
         var cameras by remember { mutableStateOf<List<UsbScan.DevInfo>?>(null) }
         val scan = { cameras = scanCameras() }
         cameras?.let { devices ->
@@ -177,9 +219,13 @@ internal fun ObservationHome(
                 pickCamera(it)
             }
         }
-        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+        val controls = if (reveal == null) Modifier else Modifier.graphicsLayer {
+            alpha = HomeReveal.controlsAlpha(reveal.value)
+        }.then(if (hidden) Modifier.clearAndSetSemantics {} else Modifier)
+        BoxWithConstraints(controls.fillMaxSize().safeDrawingPadding()) {
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val compact = maxWidth < 730.dp * scale || maxHeight < 396.dp
+            val showFeedbackLabel = maxWidth >= 640.dp * scale
             val stacked = maxWidth < 460.dp || maxWidth < 310.dp * scale
             val iconOnly = stacked || maxWidth < 480.dp * scale
             val side = if (compact) 14.dp else 28.dp
@@ -198,9 +244,8 @@ internal fun ObservationHome(
                             fontSize = 11.sp, color = ink.secondary, maxLines = 1)
                     }
                     HorizonButton(Icons.AutoMirrored.Outlined.HelpOutline, "使用引导", ink, !compact, onClick = callbacks.onGuideIntro)
-                    HorizonButton(Icons.Outlined.Science, "观测仿真", ink, !compact) {
-                        context.startActivity(Intent(context, ObservatoryActivity::class.java))
-                    }
+                    HorizonButton(Icons.Outlined.Feedback, "问题反馈", ink, showFeedbackLabel, onClick = onFeedback)
+                    HorizonButton(Icons.Outlined.GridView, "工具中心", ink, onClick = onTools)
                     HorizonButton(if (ink.night) Icons.Outlined.LightMode else Icons.Rounded.NightlightRound,
                         "切换夜间红光模式", ink) { BeichenThemeState.toggle(context) }
                     MountStop(Modifier.padding(start = 6.dp), compact = compact)
@@ -209,14 +254,14 @@ internal fun ObservationHome(
                 if (stacked) {
                     Column(body.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                        HomeClock(ink, true, locationAllowed)
+                        HomeClock(ink, true, site)
                         PreparationPanel(ink, callbacks, scan, true, Modifier.fillMaxWidth())
                     }
                 } else {
                     Row(body, verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween) {
                         Box(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                            HomeClock(ink, compact, locationAllowed)
+                            HomeClock(ink, compact, site)
                         }
                         Box(Modifier.width(panelWidth).verticalScroll(rememberScrollState())) {
                             PreparationPanel(ink, callbacks, scan, compact, Modifier.fillMaxWidth())
@@ -240,37 +285,56 @@ internal fun ObservationHome(
                         }
                     }
                     BeichenTab.entries.forEach { tab -> item(tab.icon, tab.label) { onTab(tab) } }
-                    Box(Modifier.width(1.dp).height(22.dp).background(ink.stroke))
-                    item(Icons.Outlined.GridView, "工具中心", onTools)
                 }
             }
         }
+        if (hidden) Box(Modifier.matchParentSize().screenShield())
+    }
+}
+
+/** 在首页浮层之外记住手机定位。离开首页即取消请求，不借用星图站点，也不写入存储。 */
+@Composable
+internal fun rememberHomeSite(visible: Boolean, allowed: Boolean): NinaAstro.Site? {
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    var last by remember(allowed) { mutableStateOf<SkySiteFix?>(null) }
+    if (!allowed) return null
+    val manager = remember(context) { context.getSystemService(LocationManager::class.java) } ?: return null
+    val enabled = remember(visible, manager, last) { LocationManagerCompat.isLocationEnabled(manager) }
+    LaunchedEffect(last) {
+        val saved = last ?: return@LaunchedEffect
+        delay(saved.elapsedMs + HOME_FIX_MAX_AGE_MS + 1 - SystemClock.elapsedRealtime())
+        if (last == saved) last = null
+    }
+    LaunchedEffect(owner, visible, manager) {
+        if (!visible) return@LaunchedEffect
+        owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                val on = LocationManagerCompat.isLocationEnabled(manager)
+                last = homeSiteFix(last, null, SystemClock.elapsedRealtime(), on)
+                val fix = try {
+                    if (on) manager.currentSkySite() else null
+                } catch (_: SecurityException) {
+                    last = null
+                    return@repeatOnLifecycle
+                }
+                last = homeSiteFix(last, fix, SystemClock.elapsedRealtime(),
+                    LocationManagerCompat.isLocationEnabled(manager))
+                if (fix != null && fix == last) BeichenThemeState.updateSolarSite(fix.latitude, fix.longitude)
+                delay(if (fix != null) 10 * 60_000L else 60_000L)
+            }
+        }
+    }
+    return homeSiteFix(last, null, SystemClock.elapsedRealtime(), enabled)?.let {
+        NinaAstro.Site(it.latitude, it.longitude)
     }
 }
 
 @Composable
-private fun HomeClock(ink: HorizonInk, compact: Boolean, locationAllowed: Boolean) {
-    val context = LocalContext.current
+private fun HomeClock(ink: HorizonInk, compact: Boolean, currentSite: NinaAstro.Site?) {
     val owner = LocalLifecycleOwner.current
     var now by remember { mutableStateOf(Date()) }
     var night by remember { mutableStateOf<ObservationNight?>(null) }
-    // 不读取星图的手动站点。定位期间月相与时钟继续更新，离开首页即取消定位。
-    var site by remember(locationAllowed) { mutableStateOf<NinaAstro.Site?>(null) }
-    LaunchedEffect(owner, locationAllowed) {
-        if (!locationAllowed) return@LaunchedEffect
-        val manager = context.getSystemService(LocationManager::class.java) ?: return@LaunchedEffect
-        owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            site = null
-            val fix = try {
-                if (LocationManagerCompat.isLocationEnabled(manager)) manager.currentSkySite() else null
-            } catch (_: SecurityException) {
-                null
-            } ?: return@repeatOnLifecycle
-            site = NinaAstro.Site(fix.latitude, fix.longitude)
-            BeichenThemeState.updateSolarSite(fix.latitude, fix.longitude)
-        }
-    }
-    val currentSite = site
     LaunchedEffect(owner, currentSite) {
         owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {

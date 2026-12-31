@@ -100,6 +100,7 @@ import com.beichen.guider.util.moveGearLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -129,11 +130,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     // 首页只计算当地黑夜时段。和会向赤道仪写入时间、地点的同步授权分开处理。
     private var homeLocationAllowed by mutableStateOf(false)
     private var homeLocationPending = false
+    private var usagePromptOrigin by mutableStateOf<String?>(null)
     private val homePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         homeLocationPending = false
         homeLocationAllowed = hasSiteLocationPermission()
         if (!designPreview) lifecycleScope.launch {
-            lifecycle.withResumed { if (homeVisible) offerFirstTour() }
+            lifecycle.withResumed { if (homeVisible) offerUsageThenTour() }
         }
     }
     private val designPreview get() = packageName == com.beichen.guider.update.APP_ID + ".preview"
@@ -166,15 +168,17 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private var activeTab by mutableStateOf(BeichenTab.GUIDER)
     private var fromLauncher = false
     private var homeVisible by mutableStateOf(false)
+    // 仅普通冷启动等待主页渐入。相机初始化和 USB 交接不等动画。
+    private var afterHomeReveal by mutableStateOf<(() -> Unit)?>(null)
     private var homeSliding by mutableStateOf(false)
-    private var homeFromBelow by mutableStateOf(false)
+    private var homeSlideByGesture by mutableStateOf(false)
     private val homeSwipe by lazy {
         HomeSwipe(
             workspace = b.root,
             canStart = ::canStartHomeSwipe,
             eligible = ::canReturnBySwipe,
             start = {
-                homeFromBelow = true
+                homeSlideByGesture = true
                 homeSliding = true
             },
             release = { complete -> homeVisible = complete },
@@ -1043,18 +1047,22 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         b.tvStarLine.setOnClickListener { showStarMonitor() }
         hudGesture.bind()
         applyNativeTheme(BeichenThemeState.currentPalette())
-        fun startWorkspace() {
+        fun offerStartupPrompts() {
+            b.root.post {
+                lifecycleScope.launch {
+                    lifecycle.withResumed {
+                        if (!requestFirstHomeLocation() && offerTour) offerUsageThenTour()
+                    }
+                }
+            }
+        }
+        fun startWorkspace(revealHome: Boolean = false) {
             if (isFinishing || isDestroyed || isChangingConfigurations) return
             setupCamera()
             if (savedInstanceState?.containsKey("tour.directory") == true) {
                 b.root.post { beginTour(savedInstanceState.getBoolean("tour.directory")) }
-            } else if (homeVisible || offerTour) b.root.post {
-                lifecycleScope.launch {
-                    lifecycle.withResumed {
-                        if (!requestFirstHomeLocation() && offerTour) offerFirstTour()
-                    }
-                }
-            }
+            } else if (revealHome && homeVisible) afterHomeReveal = ::offerStartupPrompts
+            else if (homeVisible || offerTour) offerStartupPrompts()
         }
         val misses = tributeTrigger.nextMissCount(
             eligible = savedInstanceState == null && homeVisible && !roles.busy && !hasUsbDevices(),
@@ -1069,7 +1077,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             if (tributeSplashDialog != null) prefs.tributeMisses = 0
         } else {
             if (misses != null) prefs.tributeMisses = misses
-            startWorkspace()
+            // null 是恢复现场或设备直达，0 是致谢彩蛋。两者都不叠加普通开屏。
+            startWorkspace(revealHome = misses != null)
         }
         appendLog("等待连接赤道仪")
 
@@ -1406,7 +1415,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         homeSwipe.reset()
         if (!homeSliding) return
         homeSliding = false
-        homeFromBelow = false
+        homeSlideByGesture = false
         b.root.translationY = 0f
         // 回程期间保留用户刚才看到的工作区，等首页完全盖住后才复位导星页。
         if (homeVisible) showWorkspace(BeichenTab.GUIDER, animate = false)
@@ -1536,7 +1545,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 无设备时一次返回准备页。运行中或外部直达时沿用原有的导星页导航。 */
     internal fun returnToStart(): Boolean {
-        if (homeSliding && homeFromBelow) return true
+        if (homeSliding && homeSlideByGesture) return true
         val showHome = fromLauncher && !tourActive && readyForHome()
         if (homeVisible) return homeSliding
         if (showHome && activeTab != BeichenTab.SKYCHART) {
@@ -1627,6 +1636,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         super.onNewIntent(intent)
         if (intent.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED ||
             intent.hasExtra(EXTRA_TARGET_TAB) || intent.hasExtra(EXTRA_OPEN_TOOLS)) {
+            afterHomeReveal = null
             tributeSplashDialog?.dismissImmediately()
             endTour()
         }
@@ -1684,6 +1694,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             } ?: "USB 设备"
             when (action) {
                 android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    afterHomeReveal = null
                     tributeSplashDialog?.dismissImmediately()
                     endTour()
                     overlayState.developer?.usb("attached", dev)
@@ -1809,7 +1820,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         // 刷新只可收起首页。拔线或短暂丢帧时保留现场，不能把用户拉回首页。
         // ConnectActivity 连接时本页通常已保存状态，回到前台的 updateButtons 再切换工作区。
         if ((homeVisible || homeSliding) && !supportFragmentManager.isStateSaved && !ready) {
-            if (!homeFromBelow && status.mount && !status.demo && !status.camera && !observationBusy() && !FrameHub.remoteStopped) {
+            if (!homeSlideByGesture && status.mount && !status.demo && !status.camera && !observationBusy() && !FrameHub.remoteStopped) {
                 selectTab(BeichenTab.MOUNT, animate = false)
             } else {
                 homeVisible = false
@@ -1866,6 +1877,30 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         return true
     }
 
+    /** 定位请求结束后再询问统计。首次引导等待用户完成选择，USB 直达和观测任务优先。 */
+    private fun offerUsageThenTour() {
+        val origin = EquipmentUsage.origin
+        if (!homeVisible || origin == null) return offerFirstTour()
+        lifecycleScope.launch {
+            EquipmentUsage.status.first { it.ready }
+            lifecycle.withResumed {
+                if (!homeVisible || homeSliding || homeLocationPending || tourActive ||
+                    overlayState.blocksHomeGesture || roleDialog != null || !readyForHome() ||
+                    roles.busy || hasUsbDevices()) return@withResumed
+                if (EquipmentUsage.status.value.needsPrompt(origin, prefs.usagePromptAnswered)) {
+                    usagePromptOrigin = origin
+                } else offerFirstTour()
+            }
+        }
+    }
+
+    private fun answerUsagePrompt(enabled: Boolean) {
+        if (usagePromptOrigin == null) return
+        usagePromptOrigin = null
+        EquipmentUsage.enable(enabled)
+        offerFirstTour()
+    }
+
     private fun offerFirstTour() {
         if (prefs.tourProgress.isNotEmpty() || tourActive || activeTab != BeichenTab.GUIDER ||
             overlayState.toolsOpen || overlayState.settingsOpen || roleDialog != null ||
@@ -1912,7 +1947,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         selectTab(tab, animate = false)
         if (tab == BeichenTab.GUIDER) hudGesture.expand()
         // 仅展示原页面和抽屉。导览从不转发点击或提交表单。
-        overlayState.toolsOpen = step.target.startsWith("tool.")
+        if (step.target.startsWith("tool.")) overlayState.openTools() else overlayState.toolsOpen = false
         overlayState.assistantOpen = step.assistantTab != null
         if (step.assistantTab != null) {
             refreshAssistant(reload = true)
@@ -5777,7 +5812,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             setContent {
                 // 不重挂相机预览。全屏页面打开时，键盘和读屏也不能激活下方的方向键。
                 val drawHome = homeVisible || homeSliding
+                val homeCovered = overlayState.toolsOpen || roleDialog != null
+                val homeSite = rememberHomeSite(visible = homeVisible && !homeCovered, allowed = homeLocationAllowed)
                 WallpaperLifecycle(overlayState, visible = drawHome || overlayState.toolsOpen)
+                val reveal = afterHomeReveal?.let { prompts ->
+                    rememberHomeReveal(
+                        visible = homeVisible && !homeSliding && !homeCovered && !overlayState.blocksHomeGesture,
+                        wallpaperReady = overlayState.wallpaper != null,
+                    ) { completed ->
+                        afterHomeReveal = null
+                        if (completed) prompts()
+                    }
+                }
                 if (drawHome || overlayState.toolsOpen) {
                     androidx.compose.runtime.DisposableEffect(b.root) {
                         val root = b.root
@@ -5793,19 +5839,25 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     }
                 }
                 MainConsoleOverlayHost(overlayState, callbacks, prefs = prefs, algoCb = algoCallbacks) {
-                    if (drawHome) HomeSlide(b.root, homeVisible, homeSliding, homeFromBelow, homeSwipe, ::finishHomeSlide) {
+                    if (drawHome) HomeSlide(b.root, homeVisible, homeSliding, homeSlideByGesture, homeSwipe, ::finishHomeSlide) {
                         ObservationHome(
-                            covered = overlayState.toolsOpen || roleDialog != null,
+                            // 询问期间保留壁纸，急停和可访问控件由前景对话框提供。
+                            covered = homeCovered || usagePromptOrigin != null,
                             wallpaper = overlayState.wallpaper,
+                            reveal = reveal,
                             version = updates.local.name,
                             onVersion = { b.tvBrandName.performClick() },
-                            onTools = ::showTools,
+                            onTools = { showTools() },
+                            onFeedback = { showTools(ToolsPage.FEEDBACK) },
                             onTab = ::openHomeTab,
-                            locationAllowed = homeLocationAllowed,
+                            site = homeSite,
                             scanCameras = ::homeCameras,
                             pickCamera = ::pickHomeCamera,
                             callbacks = callbacks,
                         )
+                    }
+                    if (homeVisible && !homeCovered) usagePromptOrigin?.let { origin ->
+                        UsageConsentDialog(origin, ::answerUsagePrompt)
                     }
                 }
                 tourSession?.let { tour ->
@@ -5867,10 +5919,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         overlayState.rateInRange = prefs.pulseRateInRange
     }
 
-    private fun showTools() {
+    private fun showTools(page: ToolsPage = ToolsPage.TOOLS) {
         overlayState.intro = currentIntro()
         overlayState.settingsOpen = false
-        overlayState.toolsOpen = true
+        overlayState.openTools(page)
     }
 
     private fun showLinkSummary() {

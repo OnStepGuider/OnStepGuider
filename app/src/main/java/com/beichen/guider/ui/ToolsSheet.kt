@@ -1,7 +1,5 @@
 package com.beichen.guider.ui
 
-import android.content.Intent
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
@@ -59,30 +57,20 @@ internal class ToolsLayout(width: Dp, height: Dp, fontScale: Float) {
     val featureHeight = if (stacked) 154.dp else contentHeight - rowHeight - gap
 }
 
-private enum class ToolsPage(val title: String) {
+internal enum class ToolsPage(val title: String) {
     TOOLS("工具中心"), ABOUT("关于"), FEEDBACK("问题反馈"), WALLPAPER("选择壁纸")
 }
 
 @Composable
 internal fun MainToolsSheet(state: MainOverlayState, cb: MainOverlayCallbacks) {
     val ink = HorizonInk(Beichen.colors)
-    var page by remember { mutableStateOf(ToolsPage.TOOLS) }
+    val page = state.toolsPath.last()
     val atRoot = page == ToolsPage.TOOLS
-    fun back() {
-        if (state.savingWallpaper) return
-        when (page) {
-            ToolsPage.FEEDBACK -> page = ToolsPage.ABOUT
-            ToolsPage.ABOUT, ToolsPage.WALLPAPER -> page = ToolsPage.TOOLS
-            ToolsPage.TOOLS -> state.toolsOpen = false
-        }
-    }
     // 导览会自动滚动到高亮项，单独保存用户进入导览前的位置。
     val userScroll = rememberScrollState()
     val scroll = if ((LocalContext.current as? MainActivity)?.tourSession != null) rememberScrollState() else userScroll
     val covered = state.assistantOpen || state.cameraSourceOpen ||
         state.updates?.visible == true || state.developer?.visible == true
-    LaunchedEffect(state.toolsOpen) { if (state.toolsOpen) page = ToolsPage.TOOLS }
-    BackHandler(state.toolsOpen && !atRoot) { back() }
     AnimatedVisibility(
         visible = state.toolsOpen,
         enter = fadeIn(tween(135)) + scaleIn(tween(220), initialScale = 0.965f),
@@ -96,7 +84,7 @@ internal fun MainToolsSheet(state: MainOverlayState, cb: MainOverlayCallbacks) {
             val smallStop = maxWidth < 390.dp
             Column(Modifier.fillMaxSize().padding(horizontal = pad, vertical = pad / 2)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    HorizonButton(Icons.AutoMirrored.Outlined.ArrowBack, if (atRoot) "关闭" else "返回", ink) { back() }
+                    HorizonButton(Icons.AutoMirrored.Outlined.ArrowBack, if (atRoot) "关闭" else "返回", ink, onClick = state::backTool)
                     Text(page.title, Modifier.weight(1f).semantics { heading() },
                         color = ink.primary, fontSize = if (narrow) 17.sp else 21.sp, fontWeight = FontWeight.Bold)
                     if (atRoot) {
@@ -105,14 +93,14 @@ internal fun MainToolsSheet(state: MainOverlayState, cb: MainOverlayCallbacks) {
                                 dev.open()
                             }
                         }
-                        HorizonButton(Icons.Outlined.Wallpaper, "壁纸", ink, !narrow) { page = ToolsPage.WALLPAPER }
+                        HorizonButton(Icons.Outlined.Wallpaper, "壁纸", ink, !narrow) { state.pushTool(ToolsPage.WALLPAPER) }
                         state.updates?.let { updates ->
                             HorizonButton(if (updates.notice) Icons.Outlined.NewReleases else Icons.Outlined.SystemUpdate,
                                 if (updates.notice) "有更新" else "应用更新", ink, !narrow, Modifier.tourTarget("tool.更新")) {
                                 updates.open()
                             }
                         }
-                        HorizonButton(Icons.Outlined.Info, "关于", ink, !narrow) { page = ToolsPage.ABOUT }
+                        HorizonButton(Icons.Outlined.Info, "关于", ink, !narrow) { state.pushTool(ToolsPage.ABOUT) }
                     }
                     MountStop(Modifier.padding(start = 8.dp).tourStopAnchor(), compact = smallStop)
                 }
@@ -124,9 +112,9 @@ internal fun MainToolsSheet(state: MainOverlayState, cb: MainOverlayCallbacks) {
                 }) { detail ->
                     when (detail) {
                         ToolsPage.TOOLS -> ToolsContent(state, cb, ink, scroll)
-                        ToolsPage.ABOUT -> AppAboutPage(state.updates?.local?.name) { page = ToolsPage.FEEDBACK }
+                        ToolsPage.ABOUT -> AppAboutPage(state.updates?.local?.name) { state.pushTool(ToolsPage.FEEDBACK) }
                         ToolsPage.FEEDBACK -> FeedbackPage()
-                        ToolsPage.WALLPAPER -> WallpaperPage(state) { page = ToolsPage.TOOLS }
+                        ToolsPage.WALLPAPER -> WallpaperPage(state) { state.openTools() }
                     }
                 }
             }
@@ -147,7 +135,6 @@ private fun ToolsSurface(
 
 @Composable
 private fun ToolsContent(state: MainOverlayState, cb: MainOverlayCallbacks, ink: HorizonInk, scroll: ScrollState) {
-    val context = LocalContext.current
     // 对话框、抽屉和独立页面覆盖在工具中心上，关闭子页时无需重建工具中心。
     fun launch(action: () -> Unit) {
         if (!state.toolsOpen) return
@@ -248,10 +235,10 @@ private fun ToolsContent(state: MainOverlayState, cb: MainOverlayCallbacks, ink:
                     Tool("链路总览", "连接与参数", Icons.Outlined.Link, cb.onLinkSummary),
                     Tool("相机诊断", "帧率与分辨率", Icons.Outlined.MonitorHeart, cb.onCameraDiag),
                     Tool("指令监视", "赤道仪收发", Icons.Outlined.Terminal, cb.onCmdMonitor))
-                group("探索与设置", ink.explore,
+                group("帮助与设置", ink.explore,
                     Tool("使用引导", "分步导览", Icons.AutoMirrored.Outlined.HelpOutline, cb.onGuideIntro),
-                    Tool("观测仿真", "离线双镜", Icons.Outlined.Science) {
-                        context.startActivity(Intent(context, ObservatoryActivity::class.java))
+                    Tool("问题反馈", "报告故障与统计", Icons.Outlined.Feedback) {
+                        state.pushTool(ToolsPage.FEEDBACK)
                     }, settings)
             }
         }

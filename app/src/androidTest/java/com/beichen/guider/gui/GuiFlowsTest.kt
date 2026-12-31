@@ -622,6 +622,7 @@ class GuiFlowsTest {
         prefs.tributeMisses = 20
         // 此流程不替用户更改系统权限。模拟已经询问过，星图有手填站点的情况。
         prefs.homeLocationAsked = true
+        prefs.usagePromptAnswered = null
         store("sky_site").edit().putFloat("lat", 23.4f).putFloat("lon", 116.56f)
             .putBoolean("setup_done", false).apply()
         val skip = "跳过开源致谢"
@@ -629,7 +630,16 @@ class GuiFlowsTest {
             check(prefs.tributeMisses == 0) { "开源致谢触发后未清零连续未触发次数" }
             click(skip)
             gone(skip)
+            val origin = context.getString(R.string.feedback_origin)
+            if (origin.isNotBlank()) {
+                expect("自动发送设备统计？")
+                check(!EquipmentUsage.status.value.enabled)
+                click("不开启")
+                gone("自动发送设备统计？")
+                check(prefs.usagePromptAnswered != null && !EquipmentUsage.status.value.enabled)
+            }
             expect("观测准备")
+            check(!has("自动发送设备统计？"))
             step("连续 20 次未触发后，桌面启动显示开源致谢，跳过后进入观测首页")
             verifyObservationHome(main)
         }
@@ -638,6 +648,14 @@ class GuiFlowsTest {
     private fun GuiDriver.verifyObservationHome(main: MainActivity) {
         check(!prefs.demoMode && !Core.client.isReady() && !DemoHarness.running)
         check(context.getSystemService(UsbManager::class.java)?.deviceList.isNullOrEmpty())
+        check(!has("观测仿真"))
+        click("问题反馈")
+        expect("报告故障")
+        check(!has("关于") && !has("工具中心"))
+        back()
+        gone("报告故障")
+        expect("观测准备")
+        step("首页直达问题反馈，返回首页且不重复询问统计")
         scrollTo("选择主相机")
         click("选择主相机")
         expect("未检测到主相机")
@@ -649,7 +667,8 @@ class GuiFlowsTest {
         expect("相机来源")
         visitTool("壁纸", "选择壁纸") {
             expect("主页预览")
-            expect("选择图片")
+            expect("相册")
+            expect("文件")
             expect("恢复默认")
             scrollTo("同时用于工具中心")
             click("同时用于工具中心")
@@ -676,7 +695,7 @@ class GuiFlowsTest {
         }
         fun assertFollowing(offsets: List<Float>) {
             check(offsets[0] in .035f..0.16f && offsets[1] in .15f..0.27f && offsets[2] in .27f..0.37f) {
-                "未持续跟手上移 $offsets"
+                "未持续跟手下移 $offsets"
             }
         }
         fun visitWorkspace(tab: BeichenTab, host: Int, marker: String) {
@@ -693,7 +712,8 @@ class GuiFlowsTest {
                     check(dragWorkspace(main, .80f).all { it == 0f })
                     click("关闭")
                     gone("暂无指令记录")
-                    // 左列还有手动坐标输入表单，向上拖动必须滚列表。
+                    // 左列先滚出顶部，这时下滑应优先滚动表单，不应切换页面。
+                    check(dragWorkspace(main, .24f, y = .71f, dy = -.35f).all { it == 0f })
                     check(dragWorkspace(main, .24f).all { it == 0f })
                     expect("实时天球指向")
                     0.80f
@@ -705,9 +725,10 @@ class GuiFlowsTest {
                     0.32f
                 }
                 else -> {
-                    check(dragWorkspace(main, .27f, dy = -.06f).last() > 0f)
+                    check(dragWorkspace(main, .27f, y = .71f, dy = -.35f).all { it == 0f })
+                    check(dragWorkspace(main, .27f, dy = .06f).last() > 0f)
                     awaitSettled(marker)
-                    check(dragWorkspace(main, .27f, dx = .20f, dy = -.05f).all { it == 0f })
+                    check(dragWorkspace(main, .27f, dx = .20f, dy = .05f).all { it == 0f })
                     check(dragWorkspace(main, .27f, secondFingerAt = 1).all { it == 0f })
                     check(dragWorkspace(main, .27f, secondFingerAt = 7).first() > .035f)
                     awaitSettled(marker)
@@ -723,7 +744,7 @@ class GuiFlowsTest {
         visitWorkspace(BeichenTab.GUIDER, R.id.mainBody, "@btnGuide")
         visitWorkspace(BeichenTab.MOUNT, R.id.pageMountHost, "连接配置")
         visitWorkspace(BeichenTab.DSLR, R.id.pageDslrHost, "定时")
-        step("三个工作区全屏跟手上滑，短滑和取消回弹，横滑、弹层、滚动列表和刻度尺不翻页")
+        step("三个工作区全屏跟手下滑，短滑和取消回弹，上滑、横滑、弹层、滚动列表和刻度尺不翻页")
 
         check(!has("设置观测地") && !has("查看天文黑夜"))
         val noLocation = listOf(android.Manifest.permission.ACCESS_COARSE_LOCATION,
@@ -731,6 +752,9 @@ class GuiFlowsTest {
             context.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
         if (noLocation) expectReadOnly("天文黑夜   --")
+        fun hasWindow() = (hasTextStartingWith("天文黑夜   ") && !has("天文黑夜   --")) ||
+            has("暂无天文黑夜") || has("持续天文黑夜")
+        val hadWindow = !noLocation && hasWindow()
         click(BeichenTab.SKYCHART.label)
         page(main, R.id.pageSkyHost)
         expect("星图时间 / 位置同步")
@@ -742,6 +766,7 @@ class GuiFlowsTest {
         expect("关闭星图")
         back()
         awaitSettled("观测准备")
+        if (hadWindow) waitFor("系统返回后保留天文黑夜", 2_000) { hasWindow() }
         click(BeichenTab.SKYCHART.label)
         page(main, R.id.pageSkyHost)
         expect("关闭星图")
@@ -751,6 +776,7 @@ class GuiFlowsTest {
         page(main, R.id.mainBody)
         step("星图全屏显示，无主页手柄，系统返回与关闭星图均可回到观测首页")
         if (noLocation) expectReadOnly("天文黑夜   --")
+        if (hadWindow) waitFor("关闭星图后保留天文黑夜", 2_000) { hasWindow() }
         step("天文黑夜为只读信息，未授权时不借用星图观测地")
 
         // 拖到阈值后、抬手前接入相机。此时必须保留原工作区，不能误退到导星或主页。
@@ -886,13 +912,7 @@ class GuiFlowsTest {
             waitFor("关闭自动检查") { !store("app_updates").getBoolean("auto", true) }
         }
         tool("使用引导", "从头开始") { expect("无设备演示") }
-        tool("观测仿真", "单帧") {
-            val settings = if (has("设置")) "设置" else "环境与设备"
-            click(settings)
-            expect("应用并重置")
-            back()
-            gone("应用并重置")
-        }
+        tool("问题反馈", "报告故障") { expect("故障描述") }
         tool("外观配色", "外观与主题色")
     }
 

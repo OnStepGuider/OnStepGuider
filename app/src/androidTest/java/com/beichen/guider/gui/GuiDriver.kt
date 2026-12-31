@@ -120,7 +120,7 @@ internal class GuiDriver {
 
     /** 按工作区宽高比例注入触摸。采样移动期间的实际位移，避免只验证松手后的跳页。 */
     fun dragWorkspace(
-        main: MainActivity, x: Float, y: Float = .71f, dx: Float = 0f, dy: Float = -.35f,
+        main: MainActivity, x: Float, y: Float = .29f, dx: Float = 0f, dy: Float = .35f,
         cancel: Boolean = false, secondFingerAt: Int? = null, beforeRelease: (() -> Unit)? = null,
     ): List<Float> {
         step("工作区拖动 ($x, $y) → ($dx, $dy)，取消=$cancel")
@@ -154,7 +154,7 @@ internal class GuiDriver {
                 send(MotionEvent.ACTION_POINTER_DOWN or second, (i - 1) / 12f)
             }
             send(MotionEvent.ACTION_MOVE, i / 12f)
-            if (i % 4 == 0) inst.runOnMainSync { offsets += -workspace.translationY / workspace.height }
+            if (i % 4 == 0) inst.runOnMainSync { offsets += workspace.translationY / workspace.height }
         }
         if (count == 2) {
             send(MotionEvent.ACTION_POINTER_UP or second, 1f)

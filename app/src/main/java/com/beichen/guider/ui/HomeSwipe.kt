@@ -19,10 +19,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import kotlin.math.abs
 
-/** 列表能向后滚动时，整次操作都交给它。到达末尾后下一次上滑才翻页。 */
+/** 列表还没回到顶部时，整次操作都交给它。到顶后下一次下滑才回主页。 */
 internal fun Modifier.workspaceVerticalScroll(): Modifier = composed {
     val scroll = rememberScrollState()
-    reserveWorkspaceDrag { scroll.canScrollForward || scroll.isScrollInProgress }.verticalScroll(scroll)
+    reserveWorkspaceDrag { scroll.canScrollBackward || scroll.isScrollInProgress }.verticalScroll(scroll)
 }
 
 /** 命中刻度尺或可滚动区域时优先保留原有手势，不消费按下事件。 */
@@ -38,11 +38,11 @@ internal fun Modifier.reserveWorkspaceDrag(reserve: () -> Boolean = { true }): M
 }
 
 internal object HomeSwipePolicy {
-    fun upward(dx: Float, up: Float) = up > abs(dx) * 1.25f
+    fun downward(dx: Float, dy: Float) = dy > abs(dx) * 1.25f
 
-    fun commit(upDp: Float, heightDp: Float, velocityUpDp: Float): Boolean {
-        if (velocityUpDp < -650f) return false
-        return upDp >= minOf(heightDp * 0.22f, 108f) || (upDp >= 44f && velocityUpDp >= 800f)
+    fun commit(downDp: Float, heightDp: Float, velocityYDp: Float): Boolean {
+        if (velocityYDp < -650f) return false
+        return downDp >= minOf(heightDp * 0.22f, 108f) || (downDp >= 44f && velocityYDp >= 800f)
     }
 }
 
@@ -109,15 +109,15 @@ internal class HomeSwipe(
             return captured
         }
         val dx = event.rawX - downX
-        val up = downY - event.rawY
+        val dy = event.rawY - downY
         velocity?.addMovement(event)
         if (!dragging) {
             if (ended) {
                 reserve()
                 return false
             }
-            if (maxOf(abs(dx), abs(up)) <= slop) return false
-            if (!HomeSwipePolicy.upward(dx, up) || !eligible()) {
+            if (maxOf(abs(dx), abs(dy)) <= slop) return false
+            if (!HomeSwipePolicy.downward(dx, dy) || !eligible()) {
                 reserve()
                 return false
             }
@@ -132,12 +132,12 @@ internal class HomeSwipe(
             start()
         }
         val height = workspace.height.toFloat()
-        offset = (up - slop).coerceIn(0f, height)
-        workspace.translationY = -offset
+        offset = (dy - slop).coerceIn(0f, height)
+        workspace.translationY = offset
         if (ended) {
             val density = workspace.resources.displayMetrics.density
             velocity?.computeCurrentVelocity(1000)
-            val speed = -(velocity?.yVelocity ?: 0f) / density
+            val speed = (velocity?.yVelocity ?: 0f) / density
             stop(Phase.IDLE)
             release(eligible() && HomeSwipePolicy.commit(offset / density, height / density, speed))
         }

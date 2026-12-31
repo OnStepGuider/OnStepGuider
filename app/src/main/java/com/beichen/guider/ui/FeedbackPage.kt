@@ -3,6 +3,7 @@ package com.beichen.guider.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -10,10 +11,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Insights
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -25,6 +31,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import com.beichen.guider.diagnostics.BugCategory
 import com.beichen.guider.diagnostics.DeviceStages
 import com.beichen.guider.diagnostics.EquipmentUsage
@@ -32,8 +39,43 @@ import com.beichen.guider.diagnostics.FeedbackPacket
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
 import com.beichen.guider.ui.components.BeichenSwitchRow
+import com.beichen.guider.ui.components.ConsoleDialog
 import com.beichen.guider.ui.theme.Beichen
 import kotlinx.coroutines.launch
+
+@Composable
+internal fun UsageConsentDialog(origin: String, answer: (Boolean) -> Unit) {
+    val c = Beichen.colors
+    ConsoleDialog(
+        onDismissRequest = { answer(false) },
+        properties = DialogProperties(dismissOnClickOutside = false, usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.padding(horizontal = 16.dp).widthIn(max = 440.dp).fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp), color = c.surface, border = BorderStroke(1.dp, c.border),
+        ) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Icon(Icons.Outlined.Insights, null, Modifier.size(22.dp), tint = c.accent)
+                    Text("自动发送设备统计？", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("帮助我们优先适配大家常用的相机和赤道仪。不开启也能使用全部功能。",
+                        color = c.textPrimary, fontSize = 14.sp, lineHeight = 21.sp)
+                    Hint("开启后，应用会在前台空闲时发送应用与 Android 版本、USB 型号编号、驱动、连接方式、设备用途及连接和拍摄结果。")
+                    Hint("不发送照片、位置、序列号或日志。故障报告仍需手动确认。可随时在「问题反馈」中关闭。")
+                    Hint("接收方  $origin")
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BeichenButton("不开启", { answer(false) }, Modifier.weight(1f), height = 44.dp)
+                    BeichenButton("同意并开启", { answer(true) }, Modifier.weight(1f),
+                        variant = BeichenButtonVariant.Primary, height = 44.dp)
+                }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun FeedbackPage() {

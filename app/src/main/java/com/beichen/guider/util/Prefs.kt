@@ -767,6 +767,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("home_location_asked", false)
         set(value) = sp.edit().putBoolean("home_location_asked", value).apply()
 
+    /** 只用于避免重复询问。此记录不能授予上传权限。 */
+    internal var usagePromptAnswered: String?
+        get() = sp.getString("usage_prompt_answered", null)
+        set(value) = sp.edit { putString("usage_prompt_answered", value) }
+
     /** 符合条件的冷启动中，连续未展示开源致谢的次数。 */
     var tributeMisses: Int
         get() = sp.getInt("tribute_misses", 0)

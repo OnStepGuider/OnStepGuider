@@ -1,9 +1,14 @@
 package com.beichen.guider.ui
 
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -13,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material3.*
@@ -120,6 +126,15 @@ internal fun WallpaperBackdrop(style: WallpaperStyle, ink: HorizonInk, modifier:
     }
 }
 
+/** 没有系统照片选择器的旧手机优先唤起图库，无需查询已安装的应用。 */
+private class WallpaperAlbum : ActivityResultContracts.PickVisualMedia() {
+    override fun createIntent(context: Context, input: PickVisualMediaRequest): Intent {
+        val intent = super.createIntent(context, input)
+        if (intent.action != Intent.ACTION_OPEN_DOCUMENT) return intent
+        return Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+    }
+}
+
 @Composable
 internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
     val original = state.wallpaper
@@ -134,11 +149,11 @@ internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
     var importing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val busy = importing || state.savingWallpaper
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    fun importPhoto(uri: Uri?) {
+        if (uri == null || busy) return
         if (uri.scheme != android.content.ContentResolver.SCHEME_CONTENT) {
-            error = "请通过系统文件选择器选择图片"
-            return@rememberLauncherForActivityResult
+            error = "无法读取这张图片，请换用其他方式选择"
+            return
         }
         importing = true
         error = null
@@ -154,6 +169,17 @@ internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
             }
         }
     }
+    val album = rememberLauncherForActivityResult(remember { WallpaperAlbum() }, ::importPhoto)
+    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), ::importPhoto)
+    fun openFiles() {
+        error = null
+        try {
+            files.launch(arrayOf("image/*"))
+        } catch (_: Exception) {
+            error = "无法打开文件管理器，请检查系统选图应用"
+        }
+    }
+
     fun applyChanges() {
         if (busy || draft == original) return
         val selection = draft
@@ -179,18 +205,22 @@ internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
     fun controls(modifier: Modifier) {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                BeichenButton("选择图片", {
+                BeichenButton("相册", {
                     error = null
                     try {
-                        picker.launch(arrayOf("image/*"))
+                        album.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    } catch (_: ActivityNotFoundException) {
+                        openFiles()
                     } catch (_: Exception) {
-                        error = "无法打开系统图片选择器，请检查文件管理器"
+                        error = "无法打开相册，请点「文件」选择图片"
                     }
                 }, Modifier.weight(1f), icon = Icons.Outlined.PhotoLibrary, enabled = !busy,
-                    loading = importing, horizontalPadding = 6.dp)
-                BeichenButton("恢复默认", { draft = WallpaperStyle(); error = null }, Modifier.weight(1f),
+                    horizontalPadding = 4.dp)
+                BeichenButton("文件", ::openFiles, Modifier.weight(1f), icon = Icons.Outlined.FolderOpen,
+                    enabled = !busy, horizontalPadding = 4.dp)
+                BeichenButton("恢复默认", { draft = WallpaperStyle(); error = null }, Modifier.weight(1.3f),
                     variant = BeichenButtonVariant.Outlined, icon = Icons.Outlined.RestartAlt,
-                    enabled = !busy && draft != WallpaperStyle(), horizontalPadding = 6.dp)
+                    enabled = !busy && draft != WallpaperStyle(), horizontalPadding = 4.dp)
             }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
                 .background(ink.panel).padding(horizontal = 14.dp, vertical = 6.dp)) {
@@ -209,8 +239,8 @@ internal fun WallpaperPage(state: MainOverlayState, onApplied: () -> Unit) {
             }
             Text(error ?: "壁纸仅保存在本机，拍摄和导星画面保持原样。",
                 color = if (error != null) Beichen.colors.warn else ink.secondary, fontSize = 11.sp, lineHeight = 15.sp)
-            BeichenButton("应用壁纸", ::applyChanges, Modifier.fillMaxWidth(),
-                variant = BeichenButtonVariant.Primary, enabled = !busy && draft != original, loading = state.savingWallpaper)
+            BeichenButton(if (importing) "读取图片中" else "应用壁纸", ::applyChanges, Modifier.fillMaxWidth(),
+                variant = BeichenButtonVariant.Primary, enabled = !busy && draft != original, loading = busy)
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {

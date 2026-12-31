@@ -41,6 +41,17 @@ class WallpaperStoreTest {
 
     @After fun cleanup() { app.deleteSharedPreferences(prefsName) }
 
+    @Test fun missingOrBrokenCustomPhotoFallsBackToDefaultOnStartup() {
+        val photo = WallpaperStore.importImage(context, Uri.fromFile(source()))
+        WallpaperStyle(photo, dim = 60, tools = true).persist(context, WallpaperStyle())
+        photo.recycle()
+        val file = context.noBackupFilesDir.listFiles()!!.single()
+        file.writeText("truncated")
+        assertEquals(WallpaperStyle(), WallpaperStyle.load(context))
+        assertTrue(file.delete())
+        assertEquals(WallpaperStyle(), WallpaperStyle.load(context))
+    }
+
     @Test fun appliedStyleReloadsWithoutOriginalFileAndResetRestoresTheBuiltInTheme() {
         val file = source()
         val photo = WallpaperStore.importImage(context, Uri.fromFile(file))

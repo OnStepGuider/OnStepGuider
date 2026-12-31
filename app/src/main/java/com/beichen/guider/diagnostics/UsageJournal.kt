@@ -53,7 +53,7 @@ internal class UsageJournal(private val origin: String, private val version: Str
 
     fun encode(): ByteArray = JSONObject().apply {
         put("origin", origin)
-        put("consent", 1)
+        put("consent", CONSENT_VERSION)
         put("pending", JSONArray().apply {
             queue.forEach {
                 put(JSONObject().put("created", it.created).put("packet", it.packet.json()))
@@ -62,6 +62,9 @@ internal class UsageJournal(private val origin: String, private val version: Str
     }.toString().toByteArray()
 
     companion object {
+        private const val CONSENT_VERSION = 1
+        fun promptKey(origin: String) = "$CONSENT_VERSION:$origin"
+
         const val TTL = 7 * 24 * 60 * 60 * 1000L
         const val CAPACITY = 16
         const val MAX_BYTES = 256 * 1024
@@ -71,7 +74,7 @@ internal class UsageJournal(private val origin: String, private val version: Str
             runCatching {
                 require(data.size <= MAX_BYTES && origin.isNotBlank())
                 val json = JSONObject(data.toString(Charsets.UTF_8))
-                require(json.length() == 3 && json.get("origin") == origin && json.get("consent") == 1)
+                require(json.length() == 3 && json.get("origin") == origin && json.get("consent") == CONSENT_VERSION)
                 val entries = json.getJSONArray("pending")
                 require(entries.length() <= CAPACITY)
                 val journal = UsageJournal(origin, version, api)

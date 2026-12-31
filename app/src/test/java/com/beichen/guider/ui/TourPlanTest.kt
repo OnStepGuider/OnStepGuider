@@ -25,6 +25,8 @@ class TourPlanTest {
 
     @Test fun guideFromSetupToCaptureCoversAllPagesAndSettings() {
         val plan = TourPlan(false)
+        assertTrue(plan.stops.any { it.target == "tool.问题反馈" })
+        assertFalse(plan.stops.any { it.target == "tool.观测仿真" })
         assertEquals(TourPage.entries.toSet(), plan.chapters.map { it.page }.toSet())
         assertEquals((0..4).toList(), plan.stops.mapNotNull { it.settingsTab })
         assertTrue(plan.chapters.all { it.stops.isNotEmpty() })

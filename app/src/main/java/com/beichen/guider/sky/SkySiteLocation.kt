@@ -14,9 +14,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** 只用单调时钟判断位置新旧，避免用户调整设备时间后误用旧地点。 */
 internal data class SkySiteFix(val latitude: Double, val longitude: Double, val elapsedMs: Long) {
-    fun usableAt(nowMs: Long): Boolean =
+    fun usableAt(nowMs: Long, maxAgeMs: Long = 30_000L): Boolean =
         latitude in -90.0..90.0 && longitude in -180.0..180.0 &&
-            elapsedMs > 0 && nowMs - elapsedMs in 0L..30_000L
+            elapsedMs > 0 && nowMs - elapsedMs in 0L..maxAgeMs
 }
 
 private fun Location.asSiteFix() = SkySiteFix(latitude, longitude, elapsedRealtimeNanos / 1_000_000)

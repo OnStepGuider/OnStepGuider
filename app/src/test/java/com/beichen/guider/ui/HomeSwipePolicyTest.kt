@@ -5,11 +5,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HomeSwipePolicyTest {
-    @Test fun directionLocksOutHorizontalDiagonalAndDownwardDrags() {
-        assertFalse(HomeSwipePolicy.upward(-85f, 30f))
-        assertFalse(HomeSwipePolicy.upward(40f, 40f))
-        assertFalse(HomeSwipePolicy.upward(0f, -120f))
-        assertTrue(HomeSwipePolicy.upward(-8f, 27f))
+    @Test fun directionLocksOutHorizontalDiagonalAndUpwardDrags() {
+        assertFalse(HomeSwipePolicy.downward(-85f, 30f))
+        assertFalse(HomeSwipePolicy.downward(40f, 40f))
+        assertFalse(HomeSwipePolicy.downward(0f, -120f))
+        assertTrue(HomeSwipePolicy.downward(0f, 120f))
+        assertTrue(HomeSwipePolicy.downward(-8f, 27f))
+    }
+
+    @Test fun downwardAngleThresholdIsSymmetric() {
+        for (dx in listOf(-40f, 40f)) {
+            assertFalse(HomeSwipePolicy.downward(dx, 50f))
+            assertTrue(HomeSwipePolicy.downward(dx, 51f))
+        }
     }
 
     @Test fun dragDistanceAdaptsToShortAndTallScreens() {
@@ -20,6 +28,7 @@ class HomeSwipePolicyTest {
 
     @Test fun flickNeedsEnoughTravelAndReversingCanCancel() {
         assertFalse(HomeSwipePolicy.commit(19f, 380f, 2200f))
+        assertFalse(HomeSwipePolicy.commit(52f, 380f, -930f))
         assertTrue(HomeSwipePolicy.commit(52f, 380f, 930f))
         assertFalse(HomeSwipePolicy.commit(135f, 380f, -900f))
     }

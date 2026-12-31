@@ -13,6 +13,25 @@ class FeedbackUsageJournalTest {
 
     private fun restore(data: ByteArray, time: Long = now) = UsageJournal.restore(origin, "0.2.3", 36, data, time)
 
+    @Test fun firstPromptWaitsForRestoredConsentAndAConfiguredReceiver() {
+        val idle = EquipmentUsage.Status(ready = true)
+        assertTrue(idle.needsPrompt(origin, null))
+        assertFalse(EquipmentUsage.Status().needsPrompt(origin, null))
+        assertFalse(idle.needsPrompt(null, null))
+        assertFalse(idle.needsPrompt("", null))
+        assertFalse(idle.copy(enabled = true).needsPrompt(origin, null))
+        assertFalse(idle.copy(message = "存储异常").needsPrompt(origin, null))
+    }
+
+    @Test fun answerSuppressesOnlyTheSameReceiverAndConsentVersion() {
+        val idle = EquipmentUsage.Status(ready = true)
+        val answered = UsageJournal.promptKey(origin)
+        assertFalse(idle.needsPrompt(origin, answered))
+        assertTrue(idle.needsPrompt("https://another.example", answered))
+        assertTrue(idle.needsPrompt(origin, "0:$origin"))
+        assertFalse(idle.enabled)
+    }
+
     @Test fun countsEachDeviceRoleAndStageOncePerProcessEvenAfterAcknowledgement() {
         val main = camera.copy(role = "MAIN")
         assertFalse(journal.record(camera.copy(driver = "serial"), Stage.OPEN, now))

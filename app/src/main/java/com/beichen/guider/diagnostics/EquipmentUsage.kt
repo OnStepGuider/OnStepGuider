@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.AtomicFile
 import com.beichen.guider.R
+import com.beichen.guider.util.Prefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,7 +31,11 @@ internal object EquipmentUsage {
         val devices: DeviceStages = emptyMap(),
         val pending: Int = 0,
         val message: String = "",
-    )
+    ) {
+        fun needsPrompt(origin: String?, answered: String?) =
+            ready && !enabled && message.isEmpty() && !origin.isNullOrBlank() &&
+                answered != UsageJournal.promptKey(origin)
+    }
 
     private val mutable = MutableStateFlow(Status())
     val status = mutable.asStateFlow()
@@ -38,6 +43,7 @@ internal object EquipmentUsage {
         Thread(action, "DeviceFeedback")
     }.asCoroutineDispatcher())
     private lateinit var file: AtomicFile
+    private lateinit var prefs: Prefs
     private var initialized = false
     private var client: FeedbackClient? = null
     private var version = ""
@@ -54,6 +60,7 @@ internal object EquipmentUsage {
         if (initialized) return
         initialized = true
         val app = context.applicationContext
+        prefs = Prefs(app)
         client = runCatching { FeedbackClient(app.getString(R.string.feedback_origin)) }.getOrNull()
         version = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull() ?: "unknown"
         enqueue {
@@ -75,6 +82,8 @@ internal object EquipmentUsage {
 
     fun enable(enabled: Boolean) {
         val target = origin ?: return
+        // 首次询问与反馈页共用同一个选择。真正的授权仍须成功写入本机的 UsageJournal。
+        prefs.usagePromptAnswered = UsageJournal.promptKey(target)
         if (!enabled) paused = true
         enqueue {
             if (enabled && journal == null) {

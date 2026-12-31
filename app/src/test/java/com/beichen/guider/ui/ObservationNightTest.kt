@@ -1,6 +1,7 @@
 package com.beichen.guider.ui
 
 import com.beichen.guider.polar.NinaAstro
+import com.beichen.guider.sky.SkySiteFix
 import java.time.Instant
 import java.util.TimeZone
 import org.junit.Assert.*
@@ -8,6 +9,27 @@ import org.junit.Test
 
 class ObservationNightTest {
     private val utc = TimeZone.getTimeZone("UTC")
+
+    @Test fun returningFromSkyKeepsThePhoneFixDuringRefreshAndTimeout() {
+        val old = SkySiteFix(33.6, 118.1, 1_000)
+        assertFalse(old.usableAt(32_000)) // 星图同步仍要求 30 秒内的新定位。
+        val returning = homeSiteFix(old, null, 32_000, true)
+        assertEquals(old, returning)
+        assertEquals(old, homeSiteFix(returning, null, 47_000, true))
+        val fresh = SkySiteFix(34.2, 118.2, 48_000)
+        assertEquals(fresh, homeSiteFix(old, fresh, 48_000, true))
+        assertNull(homeSiteFix(null, old, 48_000, true))
+    }
+
+    @Test fun homeFixCannotOutlivePermissionOrTheOriginalTimestamp() {
+        val fix = SkySiteFix(33.6, 118.1, 1_000)
+        assertNull(homeSiteFix(fix, fix, 1_000, false))
+        assertNull(homeSiteFix(fix, null, 999, true))
+        assertNull(homeSiteFix(fix.copy(latitude = Double.NaN), null, 1_000, true))
+        assertEquals(fix, homeSiteFix(fix, null, 1_801_000, true))
+        assertNull(homeSiteFix(fix, null, 1_801_001, true))
+    }
+
     private val equator = NinaAstro.Site(0.0, 0.0)
     private fun at(time: String) = Instant.parse("${time}:00Z").toEpochMilli()
 

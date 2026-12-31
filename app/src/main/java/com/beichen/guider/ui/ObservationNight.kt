@@ -2,6 +2,7 @@ package com.beichen.guider.ui
 
 import com.beichen.guider.polar.NinaAstro
 import com.beichen.guider.sim.Ephemeris
+import com.beichen.guider.sky.SkySiteFix
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -16,6 +17,17 @@ internal data class ObservationNight(
     val darkWindow: String?,
     val waxing: Boolean,
 )
+
+internal const val HOME_FIX_MAX_AGE_MS = 30 * 60_000L
+
+// 只为首页的天光估算复用本次会话的手机定位。刷新失败不延长原定位的有效期。
+internal fun homeSiteFix(
+    previous: SkySiteFix?, update: SkySiteFix?, nowMs: Long, enabled: Boolean,
+): SkySiteFix? {
+    if (!enabled) return null
+    return update?.takeIf { it.usableAt(nowMs) }
+        ?: previous?.takeIf { it.usableAt(nowMs, maxAgeMs = HOME_FIX_MAX_AGE_MS) }
+}
 
 internal fun darkWindowLabel(window: String?): String = when (window) {
     null -> "天文黑夜   --"

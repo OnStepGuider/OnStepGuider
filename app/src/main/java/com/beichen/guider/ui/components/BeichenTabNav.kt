@@ -120,7 +120,7 @@ private fun GuideMenu(expanded: Boolean, dismiss: () -> Unit, onAction: (GuideMe
 interface BeichenTabPage {
     fun onTabVisibilityChanged(visible: Boolean)
     fun handleBackPress(): Boolean = false
-    /** 子页正在交互时禁用上滑返回，避免绕过输入、确认和全屏预览。 */
+    /** 子页正在交互时禁用下滑返回，避免绕过输入、确认和全屏预览。 */
     val blocksHomeGesture: Boolean get() = false
 }
 

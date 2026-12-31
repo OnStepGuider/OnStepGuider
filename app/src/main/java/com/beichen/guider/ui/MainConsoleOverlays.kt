@@ -133,6 +133,24 @@ class MainOverlayState {
     var assistantOpen by mutableStateOf(false)
     internal val assistant = AssistantUiState()
     var toolsOpen by mutableStateOf(false)
+    internal var toolsPath by mutableStateOf(listOf(ToolsPage.TOOLS))
+        private set
+
+    /** 主页可以直达反馈。系统返回和页内返回都沿用户实际经过的页面退回。 */
+    internal fun openTools(page: ToolsPage = ToolsPage.TOOLS) {
+        toolsPath = listOf(page)
+        toolsOpen = true
+    }
+
+    internal fun pushTool(page: ToolsPage) {
+        if (toolsOpen && toolsPath.last() != page) toolsPath = toolsPath + page
+    }
+
+    internal fun backTool() {
+        if (savingWallpaper) return
+        if (toolsPath.size > 1) toolsPath = toolsPath.dropLast(1) else toolsOpen = false
+    }
+
     internal var wallpaper by mutableStateOf<WallpaperStyle?>(null)
     internal var savingWallpaper by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
@@ -176,7 +194,7 @@ class MainOverlayState {
             cameraSourceOpen -> cameraSourceOpen = false
             settingsOpen -> settingsOpen = false
             assistantOpen -> assistantOpen = false
-            toolsOpen -> toolsOpen = false
+            toolsOpen -> backTool()
             else -> return false
         }
         return true

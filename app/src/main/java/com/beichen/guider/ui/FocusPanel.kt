@@ -35,29 +35,29 @@ internal fun FocusPanel(
             verticalArrangement = Arrangement.spacedBy(gap),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("望远镜", Modifier.weight(1f), color = c.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                Text("OnStep", fontSize = 12.sp, color = c.accent)
+                Text("OnStep 调焦", Modifier.weight(1f), color = c.textPrimary,
+                    fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                BeichenButton("完成", onClose, variant = BeichenButtonVariant.Ghost,
+                    height = 36.dp, horizontalPadding = 8.dp)
             }
             MotorFocusActions(enabled = canMove)
         }
-        Column(
+        if ((connected && canPreview) || canAf || hasFrame) Column(
             Modifier.align(Alignment.CenterEnd).width(if (small) 128.dp else 146.dp)
                 .background(glass, shape).verticalScroll(rememberScrollState()).padding(9.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(gap),
         ) {
-            BeichenButton("完成", onClose, Modifier.fillMaxWidth(), BeichenButtonVariant.Primary)
-            BeichenButton(if (live) "停止取景" else "开启取景", onLive, Modifier.fillMaxWidth(), enabled = connected && canPreview)
-            BeichenButton("镜头 AF", onAf, Modifier.fillMaxWidth(), enabled = canAf)
-            BeichenButton("放大 ${zoom}×", { onZoom(if (zoom == 4) 1 else zoom * 2) },
-                Modifier.fillMaxWidth(), enabled = hasFrame, horizontalPadding = 4.dp)
+            if (connected && canPreview) BeichenButton(if (live) "停止取景" else "开启取景",
+                onLive, Modifier.fillMaxWidth())
+            if (canAf) BeichenButton("镜头 AF", onAf, Modifier.fillMaxWidth())
+            if (hasFrame) BeichenButton("放大 ${zoom}×", { onZoom(if (zoom == 4) 1 else zoom * 2) },
+                Modifier.fillMaxWidth(), horizontalPadding = 4.dp)
         }
-        if (!small) Text(when {
-            live && hasFrame -> "手动调焦时可放大中心画面"
+        if (!small && connected && !(live && hasFrame)) Text(when {
             live -> "等待实时画面"
-            !canPreview -> "机身未提供 USB 取景，可试拍检查焦点"
-            hasFrame -> "当前为静态画面，请开启取景"
-            connected -> "请开启取景查看焦点"
-            else -> "无需连接相机也可使用 OnStep 调焦"
+            hasFrame -> "静态画面"
+            !canPreview -> "机身不支持 USB 取景，请试拍检查焦点"
+            else -> "开启取景查看焦点"
         }, fontSize = 11.sp, color = c.textSecondary,
             modifier = Modifier.align(Alignment.BottomCenter).background(glass, shape).padding(8.dp))
     }

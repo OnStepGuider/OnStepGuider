@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只利用系统等待首帧的时间移动笔尖，应用就绪后立即接管。 -->
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt" android:drawable="@drawable/ic_launch_tip">
+    <target android:name="lead">
+        <aapt:attr name="android:animation">
+            <set>
+                <objectAnimator android:propertyName="trimPathEnd" android:valueType="floatType"
+                    android:valueFrom="0.015" android:valueTo="1" android:duration="860" />
+                <objectAnimator android:propertyName="trimPathStart" android:valueType="floatType"
+                    android:valueFrom="0" android:valueTo="0.988" android:startOffset="130" android:duration="870" />
+            </set>
+        </aapt:attr>
+    </target>
+</animated-vector>

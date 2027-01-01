@@ -20,13 +20,14 @@ internal data class ObservationNight(
 
 internal const val HOME_FIX_MAX_AGE_MS = 30 * 60_000L
 
-// 只为首页的天光估算复用本次会话的手机定位。刷新失败不延长原定位的有效期。
+// 首页可用系统最近的大致定位。较旧的回调不能覆盖新位置或延长原定位的有效期。
 internal fun homeSiteFix(
     previous: SkySiteFix?, update: SkySiteFix?, nowMs: Long, enabled: Boolean,
 ): SkySiteFix? {
     if (!enabled) return null
-    return update?.takeIf { it.usableAt(nowMs) }
-        ?: previous?.takeIf { it.usableAt(nowMs, maxAgeMs = HOME_FIX_MAX_AGE_MS) }
+    val last = previous?.takeIf { it.usableAt(nowMs, HOME_FIX_MAX_AGE_MS) }
+    return update?.takeIf { it.usableAt(nowMs, HOME_FIX_MAX_AGE_MS) && (last == null || it.elapsedMs > last.elapsedMs) }
+        ?: last
 }
 
 internal fun darkWindowLabel(window: String?): String = when (window) {

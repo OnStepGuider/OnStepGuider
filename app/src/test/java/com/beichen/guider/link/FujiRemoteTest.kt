@@ -46,7 +46,9 @@ class FujiRemoteTest {
         val triggers = mutableListOf<Int>()
         val deletes get() = calls.filter { it[0] == Ptp.OC_DELETE_OBJECT }
         val downloads get() = calls.filter { it[0] == Ptp.OC_GET_OBJECT }.map { it[1] }
-        val remote = FujiRemote(operations, props, ::usb, now = { clock }, pause = { clock += it })
+        var onPause: () -> Unit = {}
+        val monitor = Any()
+        val remote = FujiRemote(operations, props, ::usb, monitor, now = { clock }, pause = { clock += it; onPause() })
 
         private fun usb(op: Int, args: IntArray, payload: ByteArray?): Response {
             assertTrue(op in operations)
@@ -825,6 +827,182 @@ class FujiRemoteTest {
         assertEquals(listOf(0x200, 0x304, 0x200, 0x304), b.triggers)
     }
 
+    @Test fun dualSaveReleasesOnlyTheVerifiedRamJpegInEitherListingOrder() {
+        for (ids in listOf(listOf(7, 9, 10), listOf(7, 10, 9))) {
+            val b = withCard().apply { after = ids }
+            assertTrue(b.remote.setStorageMode(PhotoDestination.BOTH))
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.shoot().ok)
+            b.save()
+            val original = b.intercept
+            b.intercept = { op, args ->
+                if (op == 0x101c && b.deletes.isEmpty()) fail(Ptp.RC_DEVICE_BUSY)
+                else original(op, args)
+            }
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.remote.liveFrame().ok)
+            assertEquals(listOf(10, 10, preview), b.downloads)
+            assertEquals(listOf(10, preview), b.deletes.map { it[1] })
+            assertEquals(listOf(0x200, 0x304), b.triggers)
+            assertEquals(PhotoDestination.BOTH, b.remote.storageMode)
+        }
+    }
+
+    @Test fun slowDualSaveCanStayBusyWhileListingOrStartingLiveView() {
+        for (busyOp in listOf(0x1007, 0x101c)) {
+            val b = Body().apply { after = listOf(7, 9); media = 3; focusMode = 1 }
+            b.open()
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.shoot().ok)
+            b.save()
+            val begin = b.clock
+            b.intercept = { op, _ ->
+                if (op == busyOp && b.clock - begin < 4_200L) fail(Ptp.RC_DEVICE_BUSY) else null
+            }
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.clock - begin in 4_200L..6_000L)
+            assertTrue(b.remote.liveFrame().ok)
+            assertEquals(listOf(preview), b.deletes.map { it[1] })
+            assertEquals(listOf(0x200, 0x304), b.triggers)
+        }
+    }
+
+    @Test fun temporarilyBusyBufferCheckCanRecoverWithoutASecondExposure() {
+        for (busyOp in listOf(0x1005, 0x1008, 0x1009)) {
+            val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply { after = listOf(7, 9); media = 3 }
+            b.open()
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.shoot().ok)
+            b.save()
+            var busy = 2
+            b.intercept = { op, _ -> when {
+                op == 0x101c && b.deletes.isEmpty() -> fail(Ptp.RC_DEVICE_BUSY)
+                op == busyOp && busy-- > 0 -> fail(Ptp.RC_DEVICE_BUSY)
+                else -> null
+            } }
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.remote.liveFrame().ok)
+            assertEquals(listOf(9, preview), b.deletes.map { it[1] })
+            assertEquals(listOf(0x200, 0x304), b.triggers)
+        }
+    }
+
+    @Test fun slowSuccessfulBufferConfirmationGetsOneLastOpenAttempt() {
+        for (canResume in listOf(true, false)) {
+            val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply { after = listOf(7, 9) }
+            b.open()
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.shoot().ok)
+            b.save()
+            b.calls.clear()
+            b.intercept = { op, _ -> when {
+                op == 0x101c && (b.deletes.isEmpty() || !canResume) -> fail(Ptp.RC_DEVICE_BUSY)
+                op == 0x1009 -> { b.clock += 8_100L; ok(jpg) }
+                else -> null
+            } }
+            assertEquals(canResume, b.remote.startView().ok)
+            assertEquals(3, b.calls.count { it.first() == 0x101c })
+            assertEquals(listOf(9), b.deletes.map { it[1] })
+            assertEquals(listOf(0x200, 0x304), b.triggers)
+        }
+    }
+
+    @Test fun busyGlobalListingOrLiveQueueCanBlockTheFirstOpenCommand() {
+        for (stage in listOf("all", "live")) {
+            val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply {
+                media = 3
+                after = listOf(7, 9)
+            }
+            b.open()
+            assertTrue(b.remote.startView().ok)
+            assertTrue(b.shoot().ok)
+            b.save()
+            b.intercept = { op, args -> when {
+                b.deletes.isNotEmpty() -> null
+                op == 0x1007 && args.first() == 0x10000001 -> ok(ints(1, 9))
+                op == 0x1007 && stage == "all" -> fail(Ptp.RC_DEVICE_BUSY)
+                op == 0x1007 -> ok(ints(3, 7, 9, preview))
+                op == 0x1008 && args.first() == preview -> fail(Ptp.RC_DEVICE_BUSY)
+                else -> null
+            } }
+            assertTrue(stage, b.remote.startView().ok)
+            assertEquals(listOf(9), b.deletes.map { it[1] })
+            assertTrue(b.remote.liveFrame().ok)
+            assertEquals(listOf(0x200, 0x304), b.triggers)
+        }
+    }
+
+    @Test fun staleLiveHandleIsNeverConsumedBeforeAConfirmedNewView() {
+        val b = Body().apply { after = listOf(7, 9) }
+        b.open()
+        assertTrue(b.remote.startView().ok)
+        assertTrue(b.shoot().ok)
+        b.save()
+        b.after = b.after + preview
+        var restarted = false
+        b.intercept = { op, args -> when {
+            op == 0x1008 && args.single() == preview && !restarted -> fail(Ptp.RC_INVALID_OBJECT_HANDLE)
+            op == 0x101c -> { restarted = true; ok(tid = 96) }
+            else -> null
+        } }
+        assertTrue(b.remote.startView().ok)
+        assertTrue(b.deletes.isEmpty())
+        assertEquals(listOf(9), b.downloads)
+        assertEquals(Ptp.RC_DEVICE_BUSY, b.remote.liveFrame().code)
+        assertTrue(b.remote.liveFrame().ok)
+        assertTrue(b.remote.endView().ok)
+        assertEquals(listOf(0x1018, 96), b.calls.last())
+    }
+
+    @Test fun stopDuringBusyWaitPreventsMoreUsbCommandsAndDoesNotHoldTheLink() {
+        val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply { after = listOf(7, 9) }
+        b.open()
+        assertTrue(b.remote.startView().ok)
+        assertTrue(b.shoot().ok)
+        b.save()
+        b.calls.clear()
+        b.intercept = { op, _ -> if (op == 0x101c) fail(Ptp.RC_DEVICE_BUSY) else null }
+        b.onPause = {
+            assertFalse(Thread.holdsLock(b.monitor))
+            assertTrue(b.remote.endView().ok)
+        }
+        assertEquals(Ptp.RC_TRANSACTION_CANCELLED, b.remote.startView().code)
+        assertEquals(listOf(0x1007, 0x101c), b.calls.map { it[0] })
+        assertTrue(b.deletes.isEmpty())
+    }
+
+    @Test fun dualSaveNeverReleasesAnAlteredFileOrAFileOnTheCard() {
+        val b = withCard().apply { after = listOf(7, 10, 9) }
+        assertTrue(b.remote.setStorageMode(PhotoDestination.BOTH))
+        assertTrue(b.remote.startView().ok)
+        assertTrue(b.shoot().ok)
+        val saved = files.newFile().apply { writeBytes(jpg) }
+        b.remote.confirmSaved(1, jpg, saved)
+        saved.writeBytes(jpg.clone().also { it[2] = 44 })
+        val original = b.intercept
+        b.intercept = { op, args -> if (op == 0x101c) fail(Ptp.RC_DEVICE_BUSY) else original(op, args) }
+        assertEquals(Ptp.RC_DEVICE_BUSY, b.remote.startView().code)
+        assertTrue(b.remote.error.contains("手机文件"))
+        assertEquals(listOf(10), b.downloads)
+        assertTrue(b.deletes.isEmpty())
+    }
+
+    @Test fun outstandingRawStaysOnCameraWithAnActionableBoundedTimeout() {
+        val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply { media = 1; quality = 4 }
+        b.open()
+        assertTrue(b.remote.startView().ok)
+        assertTrue(b.shoot().ok)
+        b.save()
+        val begin = b.clock
+        b.intercept = { op, _ -> if (op == 0x101c) fail(Ptp.RC_DEVICE_BUSY) else null }
+        assertEquals(Ptp.RC_DEVICE_BUSY, b.remote.startView().code)
+        assertTrue(b.clock - begin in 7_000L..8_000L)
+        assertTrue(b.remote.error.contains("RAF") && b.remote.error.contains("0x2019"))
+        assertTrue(b.remote.diagnostic.contains("开启取景"))
+        assertEquals(listOf(9), b.downloads)
+        assertTrue(b.deletes.isEmpty())
+    }
+
     @Test fun noStillReleaseOnMissingSaveStaleSequenceOrChangedFile() {
         for (case in listOf("unsaved", "old", "different", "damaged", "missing")) {
             val b = Body(ops + Ptp.OC_GET_STORAGE_INFO).apply { after = listOf(7, 9) }
@@ -909,7 +1087,10 @@ class FujiRemoteTest {
                 assertEquals(Ptp.RC_DEVICE_BUSY, b.remote.liveFrame().code)
                 assertTrue(b.remote.liveFrame().ok)
                 assertEquals(listOf(preview, preview), b.deletes.map { it[1] })
-            } else assertFalse(b.remote.liveFrame().ok)
+            } else {
+                assertTrue(b.remote.error.contains("0x200F"))
+                assertFalse(b.remote.liveFrame().ok)
+            }
         }
     }
 

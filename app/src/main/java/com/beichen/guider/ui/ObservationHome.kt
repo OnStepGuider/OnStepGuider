@@ -1,11 +1,14 @@
 package com.beichen.guider.ui
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.location.LocationManager
 import android.os.SystemClock
 import android.view.View
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -30,11 +33,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -47,6 +52,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -56,6 +62,7 @@ import com.beichen.guider.camera.UsbScan
 import com.beichen.guider.polar.NinaAstro
 import com.beichen.guider.sky.SkySiteFix
 import com.beichen.guider.sky.currentSkySite
+import com.beichen.guider.ui.HomeReveal.Part
 import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.ConsoleDialog
 import com.beichen.guider.ui.components.MountStop
@@ -65,7 +72,12 @@ import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenColors
 import com.beichen.guider.ui.theme.BeichenThemeState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -168,38 +180,81 @@ internal object HomeReveal {
     private const val LOGO_FADE_MS = 680
     private const val WALLPAPER_MS = 1_050
     private const val CONTROLS_START_MS = WALLPAPER_MS + 100
-    private const val CONTROLS_MS = 900
-    const val DURATION_MS = CONTROLS_START_MS + CONTROLS_MS
+    private const val CONTROLS_MS = 960
+    enum class Part(val delayMs: Int, val riseDp: Int) {
+        HEADER(0, 10), CLOCK(110, 18), PREPARATION(210, 18), NAVIGATION(310, 22)
+    }
+    val DURATION_MS = CONTROLS_START_MS + Part.NAVIGATION.delayMs + CONTROLS_MS
 
     private val fade = CubicBezierEasing(0.35f, 0f, 0.30f, 1f)
-    private val rise = CubicBezierEasing(0.28f, 0f, 0.22f, 1f)
+    private val rise = CubicBezierEasing(0.40f, 0f, 0.34f, 1f)
 
-    fun logoAlpha(progress: Float) = 1f - fade.transform((progress * DURATION_MS / LOGO_FADE_MS).coerceIn(0f, 1f))
-    fun wallpaperAlpha(progress: Float) = fade.transform((progress * DURATION_MS / WALLPAPER_MS).coerceIn(0f, 1f))
-    fun controlsAlpha(progress: Float) = rise.transform(
-        ((progress * DURATION_MS - CONTROLS_START_MS) / CONTROLS_MS).coerceIn(0f, 1f)
+    // 冷启动时首次绘制文字、圆角等可能阻塞数百毫秒。恢复后的第一帧不要追赶整段动画。
+    fun advance(elapsedMs: Float, frameMs: Float, durationScale: Float): Float {
+        if (durationScale <= 0f) return DURATION_MS.toFloat()
+        return (elapsedMs + frameMs.coerceIn(0f, 40f) / durationScale).coerceAtMost(DURATION_MS.toFloat())
+    }
+
+    fun logoAlpha(ms: Float) = 1f - fade.transform((ms / LOGO_FADE_MS).coerceIn(0f, 1f))
+    fun wallpaperAlpha(ms: Float) = fade.transform((ms / WALLPAPER_MS).coerceIn(0f, 1f))
+    fun controlsAlpha(ms: Float, part: Part) = rise.transform(
+        ((ms - CONTROLS_START_MS - part.delayMs) / CONTROLS_MS).coerceIn(0f, 1f)
     )
+
+    fun interactive(ms: Float, part: Part) = controlsAlpha(ms, part) >= 0.1f
+}
+
+@Composable
+private fun Modifier.revealPart(reveal: State<Float>?, part: Part): Modifier {
+    if (reveal == null) return this
+    val layer = graphicsLayer {
+        // 在黑幕下就创建渐入所用的合成层，避免各组第一次变为半透明时临时创建。
+        compositingStrategy = CompositingStrategy.Offscreen
+        if (reveal.value == 0f) return@graphicsLayer
+        val opacity = HomeReveal.controlsAlpha(reveal.value, part)
+        alpha = opacity
+        translationY = (1f - opacity) * part.riseDp.dp.toPx()
+    }
+    // 各组分别开放点击和读屏，顶栏急停无需等待底栏出现。
+    val interactive by remember(reveal, part) {
+        derivedStateOf { HomeReveal.interactive(reveal.value, part) }
+    }
+    if (interactive) return layer
+    return layer.clearAndSetSemantics {}.pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+        }
+    }
 }
 
 @Composable
 internal fun rememberHomeReveal(
     logo: LaunchLogo, visible: Boolean, wallpaperReady: Boolean, onFinished: (Boolean) -> Unit,
 ): State<Float>? {
-    val progress = remember { Animatable(0f) }
+    val elapsed = remember(logo) { mutableFloatStateOf(0f) }
     val view = LocalView.current
     DisposableEffect(logo) { onDispose { logo.dismiss() } }
-    LaunchedEffect(visible, wallpaperReady) {
+    val ready by rememberUpdatedState(wallpaperReady)
+    LaunchedEffect(visible, logo) {
         if (!visible) {
             onFinished(false)
-        } else if (wallpaperReady) {
+        } else {
+            // 相册壁纸在描线期间并行解码，加载完成不会重启开屏。
             logo.awaitDrawing(view)
-            progress.animateTo(1f, tween(HomeReveal.DURATION_MS, easing = LinearEasing)) {
-                logo.fade(HomeReveal.logoAlpha(value))
+            if (!ready) snapshotFlow { ready }.first { it }
+            val motion = coroutineContext[MotionDurationScale]
+            var previous = withFrameNanos { it }
+            while (elapsed.floatValue < HomeReveal.DURATION_MS) {
+                val frame = withFrameNanos { it }
+                val deltaMs = (frame - previous) / 1_000_000f
+                elapsed.floatValue = HomeReveal.advance(elapsed.floatValue, deltaMs, motion?.scaleFactor ?: 1f)
+                previous = frame
+                logo.fade(HomeReveal.logoAlpha(elapsed.floatValue))
             }
             onFinished(true)
         }
     }
-    return if (visible) progress.asState() else null
+    return if (visible) elapsed else null
 }
 
 @Composable
@@ -223,10 +278,8 @@ internal fun ObservationHome(
             })
         }
         if (covered) return@Box
-        // 从第一帧就排版，避免在渐入中途才创建整套控件。透明期间屏蔽点击和读屏。
-        val hidden = reveal != null && remember(reveal) {
-            derivedStateOf { HomeReveal.controlsAlpha(reveal.value) < 0.1f }
-        }.value
+        // Android 会跳过透明度为零的图层。趁 Logo 下方仍是黑幕，先把文字和按钮真正画一次。
+        val preparing = reveal != null && remember(reveal) { derivedStateOf { reveal.value == 0f } }.value
         var cameras by remember { mutableStateOf<List<UsbScan.DevInfo>?>(null) }
         val scan = { cameras = scanCameras() }
         cameras?.let { devices ->
@@ -235,12 +288,7 @@ internal fun ObservationHome(
                 pickCamera(it)
             }
         }
-        val controls = if (reveal == null) Modifier else Modifier.graphicsLayer {
-            val opacity = HomeReveal.controlsAlpha(reveal.value)
-            alpha = opacity
-            translationY = (1f - opacity) * 14.dp.toPx()
-        }.then(if (hidden) Modifier.clearAndSetSemantics {} else Modifier)
-        BoxWithConstraints(controls.fillMaxSize().safeDrawingPadding()) {
+        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val compact = maxWidth < 730.dp * scale || maxHeight < 396.dp
             val showFeedbackLabel = maxWidth >= 640.dp * scale
@@ -250,7 +298,8 @@ internal fun ObservationHome(
             val rowHeight = if (compact) 46.dp else 52.dp
             val panelWidth = if (compact) minOf(242.dp, maxWidth * 0.42f) else minOf(312.dp, maxWidth * 0.335f)
             Column(Modifier.fillMaxSize().padding(horizontal = side, vertical = if (compact) 8.dp else 14.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().revealPart(reveal, Part.HEADER),
+                    verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f).heightIn(min = 40.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Icon(painterResource(R.drawable.ic_brand), "地平线上",
@@ -272,21 +321,22 @@ internal fun ObservationHome(
                 if (stacked) {
                     Column(body.homeVerticalScroll(), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                        HomeClock(ink, true, site)
-                        PreparationPanel(ink, callbacks, scan, true, Modifier.fillMaxWidth())
+                        Box(Modifier.revealPart(reveal, Part.CLOCK)) { HomeClock(ink, true, site) }
+                        PreparationPanel(ink, callbacks, scan, true,
+                            Modifier.fillMaxWidth().revealPart(reveal, Part.PREPARATION))
                     }
                 } else {
                     Row(body, verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween) {
-                        Box(Modifier.weight(1f).homeVerticalScroll()) {
+                        Box(Modifier.weight(1f).revealPart(reveal, Part.CLOCK).homeVerticalScroll()) {
                             HomeClock(ink, compact, site)
                         }
-                        Box(Modifier.width(panelWidth).homeVerticalScroll()) {
+                        Box(Modifier.width(panelWidth).revealPart(reveal, Part.PREPARATION).homeVerticalScroll()) {
                             PreparationPanel(ink, callbacks, scan, compact, Modifier.fillMaxWidth())
                         }
                     }
                 }
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp))
+                Row(Modifier.fillMaxWidth().revealPart(reveal, Part.NAVIGATION).clip(RoundedCornerShape(22.dp))
                     .background(ink.panel.copy(alpha = 0.76f))
                     .border(1.dp, ink.stroke, RoundedCornerShape(22.dp)).padding(5.dp)
                     .tabTrack(selectedTab, BeichenTab.entries.size),
@@ -308,9 +358,21 @@ internal fun ObservationHome(
                 }
             }
         }
-        if (hidden) Box(Modifier.matchParentSize().screenShield())
+        if (preparing) Box(Modifier.matchParentSize().screenShield().background(Color.Black))
     }
 }
+
+// 从下拉快捷设置切换定位时，Activity 不一定重建或重新进入前台。
+private fun Context.homeLocationModes(manager: LocationManager) = callbackFlow {
+    fun update() { trySend(LocationManagerCompat.isLocationEnabled(manager)) }
+    val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = update()
+    }
+    ContextCompat.registerReceiver(this@homeLocationModes, receiver,
+        IntentFilter(LocationManager.MODE_CHANGED_ACTION), ContextCompat.RECEIVER_NOT_EXPORTED)
+    update()
+    awaitClose { unregisterReceiver(receiver) }
+}.distinctUntilChanged()
 
 /** 在首页浮层之外记住手机定位。离开首页即取消请求，不借用星图站点，也不写入存储。 */
 @Composable
@@ -320,7 +382,6 @@ internal fun rememberHomeSite(visible: Boolean, allowed: Boolean): NinaAstro.Sit
     var last by remember(allowed) { mutableStateOf<SkySiteFix?>(null) }
     if (!allowed) return null
     val manager = remember(context) { context.getSystemService(LocationManager::class.java) } ?: return null
-    val enabled = remember(visible, manager, last) { LocationManagerCompat.isLocationEnabled(manager) }
     LaunchedEffect(last) {
         val saved = last ?: return@LaunchedEffect
         delay(saved.elapsedMs + HOME_FIX_MAX_AGE_MS + 1 - SystemClock.elapsedRealtime())
@@ -329,23 +390,30 @@ internal fun rememberHomeSite(visible: Boolean, allowed: Boolean): NinaAstro.Sit
     LaunchedEffect(owner, visible, manager) {
         if (!visible) return@LaunchedEffect
         owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
-                val on = LocationManagerCompat.isLocationEnabled(manager)
-                last = homeSiteFix(last, null, SystemClock.elapsedRealtime(), on)
-                val fix = try {
-                    if (on) manager.currentSkySite() else null
-                } catch (_: SecurityException) {
+            context.homeLocationModes(manager).collectLatest { enabled ->
+                if (!enabled) {
                     last = null
-                    return@repeatOnLifecycle
+                    return@collectLatest
                 }
-                last = homeSiteFix(last, fix, SystemClock.elapsedRealtime(),
-                    LocationManagerCompat.isLocationEnabled(manager))
-                if (fix != null && fix == last) BeichenThemeState.updateSolarSite(fix.latitude, fix.longitude)
-                delay(if (fix != null) 10 * 60_000L else 60_000L)
+                fun accept(fix: SkySiteFix?) {
+                    last = homeSiteFix(last, fix, SystemClock.elapsedRealtime(),
+                        LocationManagerCompat.isLocationEnabled(manager))
+                }
+                while (true) {
+                    val fix = try {
+                        manager.currentSkySite(HOME_FIX_MAX_AGE_MS, ::accept)
+                    } catch (_: SecurityException) {
+                        last = null
+                        return@collectLatest
+                    }
+                    accept(fix)
+                    if (fix != null && fix == last) BeichenThemeState.updateSolarSite(fix.latitude, fix.longitude)
+                    delay(if (fix?.usableAt(SystemClock.elapsedRealtime()) == true) 10 * 60_000L else 60_000L)
+                }
             }
         }
     }
-    return homeSiteFix(last, null, SystemClock.elapsedRealtime(), enabled)?.let {
+    return last?.takeIf { it.usableAt(SystemClock.elapsedRealtime(), HOME_FIX_MAX_AGE_MS) }?.let {
         NinaAstro.Site(it.latitude, it.longitude)
     }
 }

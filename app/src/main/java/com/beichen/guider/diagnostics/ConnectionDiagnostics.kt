@@ -235,6 +235,13 @@ internal object ConnectionDiagnostics {
         }
     }
 
+    // 单次繁忙无需记录，只有拍后恢复耗尽重试才标记取景失败，避免误报为曝光失败。
+    fun ptpLiveResumeFailure(brand: PtpBrand, operation: Int, code: Int, attempts: Int) {
+        emit("ptp_link") {
+            "vendor=$brand\tphase=START\tstate=RESUME_FAILED\top=${hex16(operation)}\trc=${hex16(code)}\tattempt=$attempts"
+        }
+    }
+
     // 上层也会生成通用错误（如自动对焦失败）。和机身实际回包分开标记。
     fun ptpFailure(brand: PtpBrand, phase: CameraPhase, code: Int) {
         if (code == 0x2001 || code == 0x201f) return

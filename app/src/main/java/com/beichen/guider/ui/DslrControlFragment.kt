@@ -409,6 +409,16 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private val d5100Ptp get() = frelit == null && ptp.connectedDevice?.let { FrelitD5100Camera.matches(it) } == true
     private val phoneTarget get() = photoStorage.phone
     private fun storageLabel(short: Boolean) = photoStorage.label(short)
+    private val previewIcon get() = when {
+        waitingFujiView -> Icons.Rounded.Stop
+        canPreview -> Icons.Rounded.PlayArrow
+        else -> Icons.Rounded.VideocamOff
+    }
+    private val previewAction get() = when {
+        waitingFujiView -> "停止预览"
+        canPreview -> "开启相机预览"
+        else -> null
+    }
     private val previewPrompt get() = when {
         connecting -> "正在连接相机…"
         frelit != null && connected -> "D5100 · RAW14 直读\n开启相机预览"
@@ -419,6 +429,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         tetherConnected && tetherExposure?.inBulb == true && tetherExposure?.seconds == null -> "${ptp.tetherBrand} · B 门\n请先指定曝光时长"
         sonyConnected -> "${ptp.info?.model ?: "索尼"} · 开启取景"
         tetherConnected && !canPreview -> "${ptp.tetherBrand} · 无 USB 取景\n请在机身取景或试拍"
+        waitingFujiView -> "富士 · 正在等待取景画面…\n点按停止"
         fujiConnected -> "富士 · 开启取景\n照片 M 档 · 单拍 · MF · JPEG"
         tetherConnected -> "佳能 EOS · 开启取景\n插卡 · 照片模式 · 手动对焦"
         connected -> "开启相机预览"
@@ -431,6 +442,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var burstTargetInput by mutableStateOf("0")
 
     private var liveRunning by mutableStateOf(false)
+    private var awaitingFujiFrame by mutableStateOf(false)
+    private val waitingFujiView get() = awaitingFujiFrame && liveRunning && fujiConnected
     private var timerRunning by mutableStateOf(false)
     private var timerButtonLabel by mutableStateOf("开始定时")
     private var timerHintText by mutableStateOf("输入 24 小时制时刻（如 22:30），到点自动触发拍摄；已过则顺延到明天。")
@@ -1160,8 +1173,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = if (canPreview) Icons.Rounded.PlayArrow else Icons.Rounded.VideocamOff,
-                                contentDescription = if (canPreview) "开启相机预览" else null,
+                                imageVector = previewIcon,
+                                contentDescription = previewAction,
                                 tint = c.textPrimary,
                                 modifier = Modifier.size(26.dp),
                             )
@@ -1326,8 +1339,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 if (previewBitmap == null && maxWidth >= 104.dp && !bulbExposing) {
                     Column(Modifier.align(Alignment.Center).clickable(enabled = canPreview) { if (connected) toggleLive() else onConnectClick() },
                         horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(if (canPreview) Icons.Rounded.PlayArrow else Icons.Rounded.VideocamOff,
-                            if (canPreview) "开启相机预览" else null, tint = c.textSecondary,
+                        Icon(previewIcon, previewAction, tint = c.textSecondary,
                             modifier = Modifier.size(36.dp))
                         Text(if (narrow && !connected && !connecting) "连接相机" else previewPrompt, color = c.textSecondary,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -1348,7 +1360,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        if (liveRunning) {
+                        if (liveRunning && !waitingFujiView) {
                             Box(
                                 modifier = Modifier
                                     .size(6.dp)
@@ -1358,6 +1370,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         }
                         Text(
                             text = when {
+                                waitingFujiView -> "等待取景"
                                 narrow -> "净屏"
                                 liveRunning -> "实时取景 · 净屏"
                                 previewBitmap != null -> "照片 · 净屏"
@@ -3907,6 +3920,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         previewLoadJob?.cancel()
         previewLoadJob = null
         liveRunning = true
+        awaitingFujiFrame = fujiConnected
         previewHint = "正在开启实时取景…"
         previewFault = null
         val owner = polarSession
@@ -3924,6 +3938,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                         else "开启失败：机身可能不支持实时取景（0x%04X）".format(started?.code ?: 0)
                     previewFault = previewHint
                     if (resumingFuji) log("富士恢复取景失败 · $previewHint")
+                    else if (fujiConnected) log(previewHint)
                     toast(if (tetherConnected) previewHint else "实时预览开启失败")
                     return@launch
                 }
@@ -3978,7 +3993,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                                 previewBitmap = bmp
                                 previewFault = null
                                 missingFrames = 0
-                                if (resumingFuji && frames == 0) log("富士实时取景已恢复，收到新画面")
+                                if (frames == 0) {
+                                    awaitingFujiFrame = false
+                                    if (resumingFuji) log("富士实时取景已恢复，收到新画面")
+                                }
                                 frames++
                                 previewHint = "实时预览 · 第 $frames 帧 · ${jpg.size / 1024} KB"
                             } else {
@@ -4019,6 +4037,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     if (ptp.isConnected && Core.polarDslr.value === owner) runCatching { ptp.endLiveView() }
                 }
                 if (polarSession === owner) {
+                    awaitingFujiFrame = false
                     liveJob = null
                     liveRunning = false
                 }

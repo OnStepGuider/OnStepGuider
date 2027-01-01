@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="192dp" android:height="192dp"
+    android:viewportWidth="288" android:viewportHeight="288">
+    <!-- 弧线末端接向观测者的第一笔。旧系统只显示末端。 -->
+    <path android:name="lead" android:strokeColor="#F1F0EE" android:strokeWidth="2.2"
+        android:trimPathStart="0.988" android:strokeLineCap="round"
+        android:pathData="M64,178 C81,138 153,79 190,96 C215,108 198,132 155,161" />
+</vector>

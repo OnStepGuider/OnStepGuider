@@ -2,17 +2,29 @@ package com.beichen.guider.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -28,173 +40,185 @@ import com.beichen.guider.ui.components.MountStop
 import com.beichen.guider.ui.components.console
 import com.beichen.guider.ui.theme.Beichen
 
-@Composable
-private fun FocusUnitRow(
-    motor: MotorFocusController, enabled: Boolean, controls: @Composable (Modifier) -> Unit,
-) {
-    @Composable fun picker(modifier: Modifier) {
-        Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("位移单位", color = Beichen.colors.textSecondary, fontSize = 11.sp)
-            for (unit in FocusUnit.entries) {
-                BeichenButton(unit.label, { motor.selectUnit(unit) }, Modifier.weight(1f),
-                    if (unit == motor.unit) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal,
-                    enabled = enabled, height = 34.dp, horizontalPadding = 2.dp)
-            }
-        }
-    }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        if (maxWidth >= 380.dp) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                controls(Modifier.weight(1f))
-                picker(Modifier.width(168.dp))
-            }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                controls(Modifier.fillMaxWidth())
-                picker(Modifier.fillMaxWidth())
-            }
-        }
-    }
+private enum class FocusPage(val title: String) {
+    FINE("细调设置"), AUTO("自动调焦"), SCAN("扫描设置")
 }
 
 @Composable
 internal fun MotorFocusActions(enabled: Boolean = true, autoEnabled: Boolean = enabled) {
-    val host = LocalContext.current.console() ?: return
-    val motor = host.motorFocus
-    val amounts = motor.amounts
-    val symbol = motor.unit.symbol
+    val motor = LocalContext.current.console()?.motorFocus ?: return
     val c = Beichen.colors
-    var auto by remember { mutableStateOf(false) }
-    val idle = enabled && !motor.busy
-    val ranges = listOf(1, 5, 10, 25, 50)
-    val gap = Arrangement.spacedBy(6.dp)
-    Column(Modifier.fillMaxWidth(), verticalArrangement = gap) {
-        @Composable fun RowScope.coarse(positive: Boolean) {
-            // 按下后保持本按钮可用。改变 pointerInput 的 enabled 会取消正在进行的手势。
-            HoldActionButton(if (positive) "粗调 +" else "粗调 −",
-                { motor.hold(positive) }, { motor.release(positive) }, Modifier.weight(1f),
-                height = 42.dp, enabled = enabled && (!motor.busy || motor.holding == positive))
-        }
-        @Composable fun RowScope.fine(positive: Boolean) {
-            val amount = amounts.fine
-            BeichenButton(if (positive) "细调 +$amount $symbol" else "细调 −$amount $symbol",
-                { motor.adjust(if (positive) amount else -amount) }, Modifier.weight(1f),
-                enabled = idle, height = 42.dp, horizontalPadding = 2.dp)
-        }
+    var page by remember { mutableStateOf<FocusPage?>(null) }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            if (maxWidth >= 312.dp) {
-                Row(horizontalArrangement = gap) { coarse(false); fine(false); fine(true); coarse(true) }
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            if (maxWidth >= 312.dp * scale) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FocusPair(motor, enabled, Modifier.weight(1f))
+                    FocusPair(motor, enabled, Modifier.weight(1f)) { page = FocusPage.FINE }
+                }
             } else {
-                Column(verticalArrangement = gap) {
-                    Row(horizontalArrangement = gap) { coarse(false); coarse(true) }
-                    Row(horizontalArrangement = gap) { fine(false); fine(true) }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FocusPair(motor, enabled, Modifier.fillMaxWidth())
+                    FocusPair(motor, enabled, Modifier.fillMaxWidth()) { page = FocusPage.FINE }
                 }
             }
         }
-        FocusUnitRow(motor, idle) { modifier ->
-            Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = gap) {
-                Text("细调量", color = c.textSecondary, fontSize = 11.sp)
-                BeichenSegmentedControl(ranges.map(Int::toString), ranges.indexOf(amounts.fine),
-                    { if (idle) { amounts.fine = ranges[it]; motor.clear() } }, Modifier.weight(1f), height = 36.dp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BeichenButton("自动调焦", { motor.clear(); page = FocusPage.AUTO }, Modifier.weight(1f),
+                enabled = autoEnabled && !motor.busy, height = 40.dp, horizontalPadding = 2.dp)
+            BeichenButton("停止调焦", motor::stop, Modifier.weight(1f),
+                BeichenButtonVariant.Danger, height = 40.dp, horizontalPadding = 2.dp)
+        }
+        val progress = motor.progress
+        if (page == null && progress.message.isNotBlank() && (motor.holding == null || progress.failure)) {
+            Text(progress.message, color = if (progress.failure) c.warn else c.textSecondary,
+                fontSize = 12.sp, lineHeight = 16.sp)
+        }
+    }
+    page?.let { FocusDialog(motor, it) { next -> page = next } }
+}
+
+/** 正负键位置固定。粗调按住才移动，只有细调中间的数值可打开设置。 */
+@Composable
+private fun FocusPair(
+    motor: MotorFocusController, enabled: Boolean, modifier: Modifier, onSettings: (() -> Unit)? = null,
+) {
+    val c = Beichen.colors
+    val idle = enabled && !motor.busy
+    val fine = onSettings != null
+    val amount = motor.amounts.fine
+    val symbol = motor.unit.symbol
+    @Composable fun RowScope.move(positive: Boolean) {
+        val sign = if (positive) "+" else "−"
+        val key = Modifier.weight(1f).semantics {
+            contentDescription = if (fine) "细调 $sign$amount $symbol" else "粗调 $sign"
+        }
+        if (fine) {
+            BeichenButton(sign, { motor.adjust(if (positive) amount else -amount) }, key,
+                enabled = idle, height = 46.dp, horizontalPadding = 0.dp, fontSize = 21.sp)
+        } else {
+            // 长按中保持原键可用，否则重组会取消手势。
+            HoldActionButton(sign, { motor.hold(positive) }, { motor.release(positive) }, key,
+                height = 46.dp, fontSize = 21.sp, enabled = enabled && (!motor.busy || motor.holding == positive))
+        }
+    }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        move(false)
+        val center = Modifier.widthIn(min = 62.dp).heightIn(min = 46.dp)
+        Column(if (onSettings == null) center else center.clip(RoundedCornerShape(10.dp))
+            .semantics { contentDescription = "细调设置"; stateDescription = "$amount $symbol" }
+            .clickable(enabled = idle, role = Role.Button, onClick = onSettings),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            Text(if (fine) "细调" else "粗调", color = c.textPrimary, fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold, lineHeight = 17.sp)
+            if (fine) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("$amount $symbol", color = c.accent, fontSize = 12.sp, lineHeight = 16.sp)
+                    Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(15.dp), tint = c.accent)
+                }
+            } else {
+                Text(if (motor.holding == null) "按住移动" else "松手停止",
+                    color = c.textSecondary, fontSize = 11.sp, lineHeight = 16.sp)
             }
         }
-        Row(horizontalArrangement = gap) {
-            BeichenButton("自动调焦", { motor.clear(); auto = true }, Modifier.weight(1f),
-                enabled = autoEnabled && !motor.busy, horizontalPadding = 1.dp)
-            BeichenButton("停止调焦", motor::stop, Modifier.weight(1f),
-                BeichenButtonVariant.Danger, horizontalPadding = 1.dp)
-        }
-        val p = motor.progress
-        Text(if (auto || p.message.isBlank()) "按住粗调，松手停 · 点按细调" else p.message,
-            color = if (p.failure) c.warn else c.textSecondary, fontSize = 11.sp, lineHeight = 15.sp)
+        move(true)
     }
-    if (auto) {
-        DisposableEffect(motor) { onDispose { motor.cancel() } }
-        fun close() {
-            if (motor.busy) motor.cancel() else auto = false
+}
+
+@Composable
+private fun FocusDialog(motor: MotorFocusController, page: FocusPage, navigate: (FocusPage?) -> Unit) {
+    val host = LocalContext.current.console() ?: return
+    val c = Beichen.colors
+    val amounts = motor.amounts
+    val symbol = motor.unit.symbol
+    val stars = motor.subject == FocusSubject.STARS
+    val p = motor.progress
+    val reviewing = page == FocusPage.AUTO && !motor.busy && p.samples.isNotEmpty()
+    val dslr by Core.polarDslr.collectAsState()
+    val camera = when {
+        Core.client.demoMode -> "演示模式 · 模拟设备"
+        host.mainAstro != null -> "天文主相机 · 沿用曝光和增益，不保存测焦帧"
+        host.mainUvc != null -> "UVC · 请在主相机页保持实时预览"
+        dslr?.directRaw == true -> "D5100 · RAW14 直读，沿用当前增益"
+        dslr != null -> "使用 M 档和 MF。测焦将停止取景、设置快门，可能存片。"
+        else -> "请先在主相机页连接相机"
+    }
+    val showShutter = dslr != null && !Core.client.demoMode && host.mainAstro == null && host.mainUvc == null
+    if (page != FocusPage.FINE) DisposableEffect(motor) { onDispose { motor.cancel() } }
+    fun close() {
+        when {
+            motor.busy -> motor.cancel()
+            page == FocusPage.SCAN -> navigate(FocusPage.AUTO)
+            else -> navigate(null)
         }
-        Dialog(onDismissRequest = ::close, properties = DialogProperties(
-            dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
-        )) {
-            // 扫描时收起参数区。保持窗口铺满可用空间，避免复拍后按钮被旧窗口高度裁掉。
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(Modifier.safeDrawingPadding().padding(10.dp).widthIn(max = 660.dp).fillMaxWidth()
-                    .background(c.surface, RoundedCornerShape(20.dp)).padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = gap) {
-                        Text("自动调焦", Modifier.weight(1f), color = c.textPrimary,
-                            fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                        BeichenButton(if (motor.busy) "停止调焦" else "完成", ::close,
-                            variant = if (motor.busy) BeichenButtonVariant.Danger else BeichenButtonVariant.Tonal)
-                        MountStop(compact = true)
-                    }
-                    val p = motor.progress
-                    val stars = motor.subject == FocusSubject.STARS
-                    val info = p.message.ifEmpty {
-                        if (stars) "先粗调至中心能看到至少 3 颗星。HFR 越小，星点越紧凑。"
-                        else "把静止的文字、窗框等对准画面中央，固定曝光。清晰度越高越好。"
-                    }
-                    Text(info, color = if (p.failure) c.warn else c.accent, fontSize = 13.sp, lineHeight = 17.sp)
-                    val scroll = rememberScrollState()
-                    LaunchedEffect(motor.busy, motor.subject) { scroll.scrollTo(0) }
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(scroll),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (!motor.busy) FocusUnitRow(motor, enabled = true) { modifier ->
-                            Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                for (subject in FocusSubject.entries) {
-                                    BeichenButton(if (subject == FocusSubject.STARS) "星点" else "普通物体",
-                                        { motor.selectSubject(subject) }, Modifier.weight(1f),
-                                        if (subject == motor.subject) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal,
-                                        height = 34.dp)
-                                }
+    }
+    Dialog(onDismissRequest = ::close, properties = DialogProperties(
+        dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
+    )) {
+        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().padding(10.dp),
+            contentAlignment = Alignment.Center) {
+            val short = maxHeight < 352.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val compact = short || reviewing
+            Column(Modifier.widthIn(max = if (page == FocusPage.FINE) 376.dp else 510.dp).fillMaxWidth()
+                .background(c.surface, RoundedCornerShape(20.dp))
+                .padding(horizontal = 16.dp, vertical = if (compact) 8.dp else 14.dp),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(page.title, Modifier.weight(1f), color = c.textPrimary,
+                        fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                    BeichenButton(if (motor.busy) "停止调焦" else "完成", ::close,
+                        variant = if (motor.busy) BeichenButtonVariant.Danger else BeichenButtonVariant.Ghost)
+                    MountStop(compact = true)
+                }
+                val scroll = rememberScrollState()
+                LaunchedEffect(page, motor.busy, motor.subject) { scroll.scrollTo(0) }
+                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll),
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp)) {
+                    when {
+                        motor.busy -> {
+                            Text(p.message, color = if (p.failure) c.warn else c.accent, fontSize = 14.sp)
+                            if (p.samples.isNotEmpty()) FocusPlot(p, motor.unit)
+                        }
+                        page != FocusPage.AUTO -> FocusSettings(motor, page == FocusPage.FINE, showShutter)
+                        else -> {
+                            BeichenSegmentedControl(listOf("星点", "普通物体"), if (stars) 0 else 1,
+                                { motor.selectSubject(if (it == 0) FocusSubject.STARS else FocusSubject.OBJECT) },
+                                height = 40.dp)
+                            Text(p.message.ifBlank {
+                                if (stars) "先粗调，让画面中央至少有 3 颗清晰的星。"
+                                else "固定曝光，将文字或窗框等细节放在画面中央。"
+                            }, color = when {
+                                p.failure -> c.warn
+                                p.message.isNotBlank() -> c.accent
+                                else -> c.textPrimary
+                            }, fontSize = 13.sp, lineHeight = 18.sp)
+                            if (reviewing) FocusPlot(p, motor.unit, sideBySide = short)
+                            if (!reviewing || (showShutter && dslr?.directRaw != true)) {
+                                Text(camera, color = c.textSecondary, fontSize = 12.sp, lineHeight = 16.sp)
+                            }
+                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                .background(c.surfaceElevated).clickable { navigate(FocusPage.SCAN) }
+                                .heightIn(min = 44.dp).padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text("扫描设置", color = c.textPrimary, fontSize = 13.sp)
+                                val exposure = if (showShutter) " · 快门 ${shutterLabel(motor.exposureMs)}" else ""
+                                Text("${amounts.step} $symbol · 等待 ${waitLabel(amounts.waitMs)}$exposure",
+                                    Modifier.weight(1f).padding(horizontal = 6.dp), color = c.textSecondary,
+                                    textAlign = TextAlign.End, fontSize = 12.sp)
+                                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null,
+                                    Modifier.size(18.dp), tint = c.textSecondary)
                             }
                         }
-                        if (p.samples.isNotEmpty() || motor.busy) FocusPlot(p, motor.unit)
-                        if (!motor.busy) {
-                            val dslr by Core.polarDslr.collectAsState()
-                            val camera = when {
-                                Core.client.demoMode -> "演示模式 · 使用模拟设备"
-                                host.mainAstro != null -> "天文主相机 · 使用当前曝光和增益，测焦帧不保存"
-                                host.mainUvc != null -> "UVC 主相机 · 仅在主相机页使用实时画面"
-                                dslr?.directRaw == true -> "D5100 · 直读 RAW14，沿用当前增益"
-                                dslr != null -> "单反 / 微单 · 请用 M 档和 MF，测焦将停止取景并设置快门，可能存片"
-                                else -> "请先在主相机页连接相机"
-                            }
-                            Text(camera, color = c.textPrimary, fontSize = 12.sp, lineHeight = 16.sp)
-                            if (dslr != null && !Core.client.demoMode && host.mainAstro == null && host.mainUvc == null) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    Text("快门", color = c.textSecondary, fontSize = 12.sp)
-                                    for (ms in if (stars) listOf(100, 250, 500, 1000, 2000, 4000) else listOf(1, 2, 4, 8, 20, 100)) {
-                                        BeichenButton(if (ms >= 1000) "${ms / 1000}s" else "1/${1000 / ms}",
-                                            { motor.setExposure(ms) }, Modifier.weight(1f),
-                                            if (ms == motor.exposureMs) BeichenButtonVariant.Primary else BeichenButtonVariant.Tonal,
-                                            horizontalPadding = 1.dp, height = 34.dp)
-                                    }
-                                }
-                            }
-                        }
-                        if (!motor.busy) {
-                            val steps = listOf(10, 25, 50, 100, 200)
-                            val waits = listOf(500, 1000, 2000, 4000)
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = gap) {
-                                Text("步长（$symbol）", color = c.textSecondary, fontSize = 12.sp)
-                                BeichenSegmentedControl(steps.map(Int::toString), steps.indexOf(amounts.step),
-                                    { amounts.step = steps[it]; motor.clear() }, Modifier.weight(1f))
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = gap) {
-                                Text("每步等待", color = c.textSecondary, fontSize = 12.sp)
-                                BeichenSegmentedControl(listOf("0.5 s", "1 s", "2 s", "4 s"), waits.indexOf(amounts.waitMs),
-                                    { amounts.waitMs = waits[it]; motor.clear() }, Modifier.weight(1f))
-                            }
-                            Text("共拍 9 帧，仅凭画面验焦。若拍摄时仍在移动，请延长每步等待。失败后不自动回位。",
-                                color = c.textSecondary, fontSize = 12.sp, lineHeight = 16.sp)
-                        }
                     }
-                    if (!motor.busy) Text("扫描前请关闭温补，确认两侧各有至少 ${amounts.step * 3} $symbol 的余量。",
+                }
+                if (!motor.busy && page == FocusPage.AUTO) {
+                    Text("先关闭温补，两侧各留 ${amounts.step * 3} $symbol。扫描失败不会自动回位。",
                         color = c.textSecondary, fontSize = 12.sp, lineHeight = 16.sp)
-                    if (!motor.busy) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        BeichenButton("试拍测焦", { motor.scan(true) }, Modifier.weight(1f))
-                        BeichenButton("开始扫描", { motor.scan(false) }, Modifier.weight(1f), BeichenButtonVariant.Primary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BeichenButton("试拍测焦", { motor.scan(true) }, Modifier.weight(1f), height = 42.dp)
+                        BeichenButton("开始扫描", { motor.scan(false) }, Modifier.weight(1f),
+                            BeichenButtonVariant.Primary, height = 42.dp)
                     }
                 }
             }
@@ -202,23 +226,94 @@ internal fun MotorFocusActions(enabled: Boolean = true, autoEnabled: Boolean = e
     }
 }
 
+private fun shutterLabel(ms: Int) = if (ms >= 1000) "${ms / 1000} s" else "1/${1000 / ms}"
+private fun waitLabel(ms: Int) = if (ms < 1000) "0.5 s" else "${ms / 1000} s"
+
 @Composable
-private fun FocusPlot(progress: FocusProgress, unit: FocusUnit) {
+private fun FocusSettings(motor: MotorFocusController, fine: Boolean, showShutter: Boolean) {
+    val amounts = motor.amounts
+    val c = Beichen.colors
+    @Composable fun choices(label: String, labels: List<String>, selected: Int, pick: (Int) -> Unit) {
+        val select = { index: Int -> if (!motor.busy && index != selected) pick(index) }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            if (!fine && maxWidth >= 438.dp * scale) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(label, Modifier.width(96.dp * scale), color = c.textSecondary, fontSize = 12.sp)
+                    BeichenSegmentedControl(labels, selected, select, Modifier.weight(1f), height = 40.dp)
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(label, color = c.textSecondary, fontSize = 12.sp)
+                    BeichenSegmentedControl(labels, selected, select, height = 40.dp)
+                }
+            }
+        }
+    }
+    val units = FocusUnit.entries
+    choices("位移单位", units.map { it.label }, units.indexOf(motor.unit)) { motor.selectUnit(units[it]) }
+    if (fine) {
+        val ranges = listOf(1, 5, 10, 25, 50)
+        choices("细调量（${motor.unit.symbol}）", ranges.map(Int::toString), ranges.indexOf(amounts.fine)) {
+            amounts.fine = ranges[it]
+            motor.clear()
+        }
+    } else {
+        val steps = listOf(10, 25, 50, 100, 200)
+        val waits = listOf(500, 1000, 2000, 4000)
+        choices("扫描步长（${motor.unit.symbol}）", steps.map(Int::toString), steps.indexOf(amounts.step)) {
+            amounts.step = steps[it]
+            motor.clear()
+        }
+        choices("每步等待", waits.map(::waitLabel), waits.indexOf(amounts.waitMs)) {
+            amounts.waitMs = waits[it]
+            motor.clear()
+        }
+        if (showShutter) {
+            val speeds = if (motor.subject == FocusSubject.STARS) listOf(100, 250, 500, 1000, 2000, 4000)
+                else listOf(1, 2, 4, 8, 20, 100)
+            choices("快门", speeds.map(::shutterLabel), speeds.indexOf(motor.exposureMs)) {
+                motor.setExposure(speeds[it])
+            }
+        }
+        Text("共拍 9 帧，按画面验焦。若拍摄时电机仍在移动，请延长每步等待。",
+            color = c.textSecondary, fontSize = 12.sp, lineHeight = 16.sp)
+    }
+    if (motor.unit == FocusUnit.MICRONS) Text("使用微米前，请先在 OnStep 标定每微米步数。",
+        color = c.warn, fontSize = 12.sp, lineHeight = 16.sp)
+}
+
+@Composable
+private fun FocusPlot(progress: FocusProgress, unit: FocusUnit, sideBySide: Boolean = false) {
     val c = Beichen.colors
     val points = progress.samples
-    val last = points.lastOrNull()
-    Text(if (last == null) "等待主相机测量" else buildString {
+    val last = points.lastOrNull() ?: return
+    val summary = buildString {
         append("第 ${points.size} 点 · ${last.summary()}")
         progress.fit?.let { fit ->
             append("  ·  拟合偏移 ${fit.target} ${unit.symbol}")
             fit.r2?.let { append("  ·  R² %.3f".format(it)) }
         }
-    }, color = c.textSecondary, fontSize = 12.sp)
-    Canvas(Modifier.fillMaxWidth().height(82.dp)
+    }
+    if (sideBySide) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(summary, Modifier.weight(1f), color = c.textSecondary, fontSize = 12.sp, lineHeight = 16.sp)
+            FocusGraph(progress, Modifier.weight(1f).height(48.dp))
+        }
+    } else {
+        Text(summary, color = c.textSecondary, fontSize = 12.sp)
+        FocusGraph(progress, Modifier.fillMaxWidth().height(62.dp))
+    }
+}
+
+@Composable
+private fun FocusGraph(progress: FocusProgress, modifier: Modifier) {
+    val c = Beichen.colors
+    val points = progress.samples
+    Canvas(modifier
         .background(c.surfaceElevated, RoundedCornerShape(12.dp)).padding(11.dp)) {
         val dx = size.width / 6
         repeat(7) { drawLine(c.border, Offset(it * dx, 0f), Offset(it * dx, size.height)) }
-        if (points.isEmpty()) return@Canvas
         val min = points.minOf { it.value }
         val span = (points.maxOf { it.value } - min).coerceAtLeast(0.1)
         val xy = points.mapIndexed { i, p -> Offset(i * dx, size.height * (1 - (p.value - min) / span).toFloat()) }

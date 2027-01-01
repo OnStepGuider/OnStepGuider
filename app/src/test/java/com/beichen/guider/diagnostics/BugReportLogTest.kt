@@ -146,6 +146,21 @@ class BugReportLogTest {
         }
     }
 
+    @Test fun fujiViewBusyOnlyAnchorsAfterRecoveryFailsAndDoesNotImplyCaptureFailure() {
+        val previous = BugReportLog.current
+        BugReportLog.current = log
+        try {
+            ConnectionDiagnostics.ptpResponse(ConnectionDiagnostics.PtpBrand.FUJI, 0x101c, 0x2019)
+            assertFalse(log.snapshot(BugCategory.CAMERA).contains("anchor=true"))
+            ConnectionDiagnostics.ptpLiveResumeFailure(ConnectionDiagnostics.PtpBrand.FUJI, 0x101c, 0x2019, 16)
+            val report = log.snapshot(BugCategory.CAMERA)
+            assertTrue(report, report.contains("vendor=FUJI phase=START state=RESUME_FAILED op=0x101C rc=0x2019 attempt=16 anchor=true"))
+            assertFalse(report.contains("CAPTURE_FAILED"))
+        } finally {
+            BugReportLog.current = previous
+        }
+    }
+
     @Test fun fullLengthDescriptionAndDetailedLogsFitOneRequestWithoutPartialEvents() {
         val fields = (1..15).joinToString(",") { "0.123" }
         repeat(500) { log.record("correction", "seq=$it\traParams=$fields\tdecParams=$fields\tok=true") }

@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 以 192 × 192 桌面图标为坐标，四周留出系统遮罩的安全区。每条描边只有一个连续轮廓。 -->
+<!-- 保留桌面图标原坐标，向四周延展夜空。显示窗口由 launchFrame 依屏幕比例定位。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="192dp" android:height="192dp"
-    android:viewportWidth="384" android:viewportHeight="384">
-    <group android:translateX="94" android:translateY="83"
+    android:viewportWidth="600" android:viewportHeight="600">
+    <group android:translateX="200" android:translateY="190"
         android:name="observerLogo">
 
         <!-- 月牙与星空 -->
@@ -19,6 +19,27 @@
             android:strokeColor="#FFF9EC" android:strokeWidth="1.5"
             android:strokeLineCap="round" android:strokeLineJoin="round"
             android:pathData="M81.7,27.9 H82.1 M137.5,27.4 V33 M135.5,30.1 H139.6 M165,40 H165.3 M169.7,54.8 V59.7 M167.6,57.3 H171.9" />
+
+        <path android:name="deepSky" android:strokeAlpha="0"
+            android:strokeColor="#97A2BB" android:strokeWidth="0.59" android:strokeLineCap="round"
+            android:pathData="M-182,60h.2 M-148,118h.2 M-108,46h.2 M-95,112h.2 M-88,40h.2 M-77,60h.2 M-69,101h.2 M-68,113h.2 M-58,74h.2 M-51,23h.2
+                M-45,56h.2 M-43,106h.2 M-37,125h.2 M-23,90h.2 M-20,49h.2 M-17,53h.2 M-12,30h.2 M-8,119h.2 M-4,70h.2 M3,52h.2
+                M14,134h.2 M19,60h.2 M28,24h.2 M32,75h.2 M54,128h.2 M63,19h.2 M74,69h.2 M87,50h.2 M116,16h.2 M131,54h.2 M157,24h.2 M179,81h.2 M186,20h.2
+                M194,110h.2 M207,65h.2 M210,121h.2 M219,47h.2 M231,26h.2 M238,99h.2 M246,81h.2 M258,38h.2 M267,85h.2 M267,26h.2 M279,117h.2 M287,46h.2
+                M289,93h.2 M295,24h.2 M303,79h.2 M314,41h.2 M330,22h.2 M344,92h.2 M362,63h.2 M377,27h.2 M396,113h.2
+                M17,-176h.2 M28,-141h.2 M56,-133h.2 M103,-180h.2 M112,-132h.2 M128,-121h.2 M158,-163h.2 M168,-119h.2 M18,-83h.2 M33,-33h.2
+                M41,-113h.2 M58,-85h.2 M61,-36h.2 M82,-21h.2 M99,-3h.2 M112,-96h.2 M151,-105h.2 M157,-60h.2 M128,-48h.2 M137,-13h.2 M164,-16h.2 M171,-79h.2 M188,-47h.2" />
+        <path android:name="midSky" android:strokeAlpha="0"
+            android:strokeColor="#D7D8DD" android:strokeWidth="0.91" android:strokeLineCap="round"
+            android:pathData="M-174,91h.2 M-136,39h.2 M-109,81h.2 M-81,77h.2 M-71,26h.2 M-51,96h.2 M-24,24h.2 M-27,79h.2 M-17,125h.2
+                M7,98h.2 M15,45h.2 M27,122h.2 M60,105h.2 M73,37h.2 M102,23h.2 M153,58h.2 M182,121h.2 M188,49h.2 M199,31h.2
+                M215,96h.2 M229,111h.2 M238,66h.2 M253,52h.2 M278,75h.2 M300,99h.2 M309,30h.2 M324,137h.2 M353,48h.2 M394,83h.2
+                M12,-101h.2 M22,-48h.2 M35,-14h.2 M40,-65h.2 M51,-104h.2 M74,-91h.2 M88,-124h.2 M91,-51h.2 M115,-10h.2 M124,-159h.2 M139,-77h.2 M163,-42h.2 M184,-96h.2" />
+        <path android:name="brightSky" android:strokeAlpha="0"
+            android:strokeColor="#FFF9EC" android:strokeWidth="1.05" android:strokeLineCap="round"
+            android:pathData="M-112,103h.4 M-91,43v4 M-92.6,45h3.2 M-60,56h.45 M-13,74v4.2 M-14.7,76.1h3.4 M-4,42h.5 M23,93h.45
+                M196,77h.45 M225,35v4.2 M223.3,37.1h3.4 M245,114h.45 M264,61h.5 M288,48v4 M286.4,50h3.2 M319,60h.5 M360,102h.4
+                M43,-94v4 M41.4,-92h3.2 M67,-49h.45 M98,-87h.5 M132,-50v4 M130.4,-48h3.2 M152,-133h.4 M174,-7h.45" />
 
         <!-- 物镜、镜筒与目镜 -->
         <path android:name="objective" android:trimPathEnd="0"
@@ -89,7 +110,7 @@
             android:pathData="M124,138 L135.3,131.8 M124,140.1 L135.3,134.3 M139.4,132.9 L150.6,138 M139.4,135.3 L150.8,140 M135.1,149.6 H140.5 V153.4 H135.1 Z M152.5,149.3 L157.3,147.9 L158.7,152.1 L153.7,153.9 Z M123,151.8 L124.1,157.9 M132.7,98.3 H138.3" />
 
         <!-- 仰望星空的观测者 -->
-        <path android:name="profile" android:trimPathEnd="0.1"
+        <path android:name="profile" android:trimPathEnd="0.02"
             android:strokeColor="#F1F0EE" android:strokeWidth="1.23"
             android:strokeLineCap="round" android:strokeLineJoin="round"
             android:pathData="M105.6,119 L101.3,122.1 L101.4,124.2 L97.8,126 L98.6,128.4 L94.8,132 L97.5,134.5 L100.1,136.3 L100.3,141.8 L97,145.9" />
@@ -150,14 +171,28 @@
         <path android:name="horizonLeft" android:trimPathEnd="0"
             android:strokeColor="#ABAEB4" android:strokeWidth="0.88"
             android:strokeLineCap="round" android:strokeLineJoin="round"
-            android:pathData="M57.8,170.1 Q32,170 8.6,172.9" />
+            android:pathData="M57.8,170.1 Q32,170 8.6,172.9 C-20,176.4 -42,170.2 -68,171.3 S-122,182 -151,179 S-180,173 -200,174" />
         <path android:name="horizonRight" android:trimPathEnd="0"
             android:strokeColor="#ABAEB4" android:strokeWidth="0.88"
             android:strokeLineCap="round" android:strokeLineJoin="round"
-            android:pathData="M126.6,169.1 Q156,169.1 191.2,173.2" />
+            android:pathData="M126.6,169.1 Q156,169.1 191.2,173.2 C225,177 245,168 273,170.6 S312,178 333,176 S377,168 400,171" />
         <path android:name="horizonMiddle" android:trimPathEnd="0"
             android:strokeColor="#ABAEB4" android:strokeWidth="0.91"
             android:strokeLineCap="round" android:strokeLineJoin="round"
             android:pathData="M83.1,169.3 L67.2,169.6" />
+
+        <!-- 地平线后方远山。中间留出原图的人物、目镜和三脚架。 -->
+        <path android:name="ridgeWest" android:strokeAlpha="0"
+            android:strokeColor="#7C859C" android:strokeWidth="0.52"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M-200,151 L-163,139 -141,149 -127,145 -109,151 -95,149 -82,144 -76,145 -64,139 -60,140 -54,136 -47,140 -44,139 -23,151 -16,150 -6,154 6,149 14,151 22,157 27,156 44,164 48,164 58,169.4" />
+        <path android:name="ridgeEast" android:strokeAlpha="0"
+            android:strokeColor="#7C859C" android:strokeWidth="0.52"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M165,170.7 L178,165 185,165 201,154 208,157 220,151 226,151 241,141 249,144 262,133 272,139 276,138 291,149 298,148 316,154 327,151 340,153 355,146 368,150 383,145 400,148" />
+        <path android:name="foothills" android:strokeAlpha="0"
+            android:strokeColor="#687488" android:strokeWidth="0.48"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M-191,167 L-155,164 -130,166 -86,154 -77,157 -67,155 -42,163 -23,159 -14,162 -4,161 17,169 32,170 M220,172 L247,160 253,161 265,156 271,158 291,152 305,159 322,158 341,165 369,157 400,164" />
     </group>
 </vector>

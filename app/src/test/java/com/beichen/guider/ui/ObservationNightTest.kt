@@ -18,7 +18,21 @@ class ObservationNightTest {
         assertEquals(old, homeSiteFix(returning, null, 47_000, true))
         val fresh = SkySiteFix(34.2, 118.2, 48_000)
         assertEquals(fresh, homeSiteFix(old, fresh, 48_000, true))
-        assertNull(homeSiteFix(null, old, 48_000, true))
+    }
+
+    @Test fun coldStartKeepsARecentApproximatePhoneLocationWhileWaitingForUpdates() {
+        val cached = SkySiteFix(33.6, 118.1, 1_000L)
+        val now = 10 * 60_000L + 1_000
+        assertFalse(cached.usableAt(now)) // 不能拿旧坐标给星图做即时同步
+        assertEquals(cached, homeSiteFix(null, cached, now, true))
+        assertEquals(cached, homeSiteFix(cached, null, now + 15_000L, true))
+        assertNull(homeSiteFix(null, cached, now, false))
+        assertNull(homeSiteFix(null, cached, 1_801_001L, true))
+        val newer = cached.copy(latitude = 35.0, elapsedMs = now - 100)
+        assertEquals(newer, homeSiteFix(newer, cached, now, true))
+        assertEquals(newer, homeSiteFix(cached, newer, now, true))
+        assertNull(homeSiteFix(null, cached.copy(longitude = 180.1), now, true))
+        assertNull(homeSiteFix(null, cached.copy(elapsedMs = now + 1), now, true))
     }
 
     @Test fun homeFixCannotOutlivePermissionOrTheOriginalTimestamp() {

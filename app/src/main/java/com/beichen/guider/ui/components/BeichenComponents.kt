@@ -546,6 +546,7 @@ fun HoldActionButton(
     icon: ImageVector? = null,
     enabled: Boolean = true,
     height: Dp = 38.dp,
+    fontSize: TextUnit = 12.sp,
 ) {
     val c = Beichen.colors
     var pressed by remember { mutableStateOf(false) }
@@ -590,7 +591,7 @@ fun HoldActionButton(
             Text(
                 text = text,
                 color = fg.copy(alpha = if (enabled) 1f else 0.5f),
-                fontSize = 12.sp,
+                fontSize = fontSize,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
             )

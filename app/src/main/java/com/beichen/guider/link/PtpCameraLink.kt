@@ -3061,12 +3061,23 @@ class PtpCameraLink(private val ctx: Context) {
         return isConnected
     }
 
-    @Synchronized
     fun startLiveView(active: () -> Boolean = { true }): Response {
-        if (!active()) return Response(RC_TRANSACTION_CANCELLED, intArrayOf(), null)
+        val remote = tether
+        // 富士逐轮持有同一把 USB 锁，写卡等待期间允许停止、断开或切换任务。
+        if (remote is FujiRemote) {
+            if (isCaptureActive) return Response(RC_DEVICE_BUSY, intArrayOf(), null)
+            return remote.startView { active() && tether === remote && isConnected && !isCaptureActive }
+        }
+        return synchronized(this) {
+            if (!active() || remote !== tether) return Response(RC_TRANSACTION_CANCELLED, intArrayOf(), null)
+            startOtherLiveView()
+        }
+    }
+
+    private fun startOtherLiveView(): Response {
         tether?.let {
             if (isCaptureActive) return Response(RC_DEVICE_BUSY, intArrayOf(), null)
-            return if (it is FujiRemote) it.startView(active) else it.startView()
+            return it.startView()
         }
         sony?.let { return SonyRemote.result(if (it.previewSupported) RC_OK else RC_OPERATION_NOT_SUPPORTED) }
         ensureNikonPc()

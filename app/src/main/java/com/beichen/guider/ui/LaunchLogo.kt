@@ -6,91 +6,93 @@ import android.graphics.drawable.Animatable2
 import android.graphics.drawable.AnimatedVectorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
-import android.os.SystemClock
 import android.view.View
 import androidx.appcompat.content.res.AppCompatResources
+import androidx.compose.runtime.withFrameNanos
 import com.beichen.guider.R
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
-/** 系统开屏和首页共用同一次描线。只在普通桌面启动时接管，不延迟设备直达或恢复。 */
+/** 普通桌面启动时只绘制一次。系统启动窗口仅显示起笔，完整矢量由应用绘制，避免系统图标遮罩。 */
 internal class LaunchLogo {
-    private val systemEnd = CompletableDeferred<Long>()
-    private var applyAlpha: ((Float) -> Unit)? = null
+    private var drawing: AnimatedVectorDrawable? = null
     private var remove: (() -> Unit)? = null
     private var dismissed = false
+    private val windowReady = CompletableDeferred<Unit>()
+    private val finished = CompletableDeferred<Unit>()
+    private var restoreBars: (() -> Unit)? = null
+    val immersive get() = restoreBars != null
 
-    fun install(activity: Activity) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        activity.splashScreen.setOnExitAnimationListener { splash ->
-            if (dismissed) {
-                splash.remove()
-                return@setOnExitAnimationListener
+    fun install(activity: Activity, onDismiss: () -> Unit) {
+        restoreBars = onDismiss
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            activity.splashScreen.setOnExitAnimationListener {
+                it.remove()
+                windowReady.complete(Unit)
             }
-            val remaining = remainingMillis(
-                splash.iconAnimationStart?.toEpochMilli(), splash.iconAnimationDuration?.toMillis(),
-                System.currentTimeMillis(),
-            )
-            applyAlpha = { splash.alpha = it }
-            remove = { splash.remove() }
-            systemEnd.complete(SystemClock.uptimeMillis() + remaining)
-        }
+        } else windowReady.complete(Unit)
     }
 
     suspend fun awaitDrawing(view: View) {
         if (dismissed || (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled())) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // 部分启动器不交接启动窗口。没有回调时继续进入首页，不重播动画。
-            val end = withTimeoutOrNull(250) { systemEnd.await() } ?: return
-            delay(end - SystemClock.uptimeMillis())
-        } else {
-            drawLegacy(view)
-        }
-    }
-
-    /** Android 7–11 的启动窗口只显示静态起笔，首帧后在同一位置播放原生矢量动画。 */
-    private suspend fun drawLegacy(view: View) {
         val logo = AppCompatResources.getDrawable(view.context, R.drawable.avd_launch_logo)
             as? AnimatedVectorDrawable ?: return
-        val half = (144 * view.resources.displayMetrics.density).roundToInt()
-        val x = view.width / 2
-        val y = view.height / 2
-        logo.setBounds(x - half, y - half, x + half, y + half)
-        val finished = CompletableDeferred<Unit>()
+        drawing = logo
+        val overlay = view.overlay
+        fun layout() {
+            val frame = launchFrame(view.width, view.height) ?: return
+            logo.setBounds(frame.left, frame.top, frame.left + frame.side, frame.top + frame.side)
+        }
+        val resize = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layout() }
+        view.addOnLayoutChangeListener(resize)
+        layout()
         logo.registerAnimationCallback(object : Animatable2.AnimationCallback() {
             override fun onAnimationEnd(drawable: Drawable) { finished.complete(Unit) }
         })
-        applyAlpha = { logo.alpha = (255 * it).roundToInt() }
         remove = {
+            view.removeOnLayoutChangeListener(resize)
             logo.clearAnimationCallbacks()
             logo.stop()
-            view.overlay.remove(logo)
+            overlay.remove(logo)
         }
-        view.overlay.add(logo)
+        overlay.add(logo)
+        // 首次合成时系统窗口可能还在上层。等应用真正可见再走第一笔，缺少交接回调时也能继续。
+        withTimeoutOrNull(500L) { windowReady.await() }
+        withFrameNanos { }
+        if (dismissed) return
         logo.start()
-        // 老系统可能在切后台或关闭动画时丢失结束回调。
-        withTimeoutOrNull(2_000) { finished.await() }
+        // 切后台或系统关闭动画时，矢量动画可能没有结束回调。
+        withTimeoutOrNull(2_400L) { finished.await() }
     }
 
     fun fade(alpha: Float) {
-        if (alpha <= 0f) dismiss() else applyAlpha?.invoke(alpha)
+        if (alpha <= 0f) dismiss() else drawing?.alpha = (255 * alpha).roundToInt()
     }
 
     fun dismiss() {
         if (dismissed) return
         dismissed = true
-        applyAlpha = null
+        windowReady.complete(Unit)
+        finished.complete(Unit)
         remove?.invoke()
         remove = null
+        drawing = null
+        restoreBars?.invoke()
+        restoreBars = null
     }
+}
 
-    companion object {
-        /** 按系统报告的动画开始时间计算剩余时长。时间缺失、异常或已播完时不再等待。 */
-        internal fun remainingMillis(start: Long?, duration: Long?, now: Long): Long {
-            if (start == null || duration == null || duration <= 0L || start !in 1L..now) return 0L
-            return (duration.coerceAtMost(2_000L) - (now - start)).coerceAtLeast(0L)
-        }
-    }
+internal data class LaunchFrame(val left: Int, val top: Int, val side: Int)
+
+/**
+ * 600 × 600 的矢量场景。主体在原图 (33, 27) 到 (178, 192)，画布两端另有山脊、星点。
+ * 以主体等比取景，超出屏幕的只有远景。竖屏留出上方星空，横屏让地平线向两边展开。
+ */
+internal fun launchFrame(width: Int, height: Int): LaunchFrame? {
+    if (width <= 0 || height <= 0) return null
+    val scale = minOf(width / 184f, height / 202f)
+    val side = (600 * scale).roundToInt()
+    val extraHeight = (height - 202 * scale).coerceAtLeast(0f)
+    return LaunchFrame((width - side) / 2, ((height - side) / 2f + 0.18f * extraHeight).roundToInt(), side)
 }

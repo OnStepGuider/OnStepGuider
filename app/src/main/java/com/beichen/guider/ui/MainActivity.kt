@@ -764,7 +764,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         configureAstroWindow(
             keepScreenOn = true,
             nightRed = com.beichen.guider.ui.theme.BeichenThemeState.nightRed,
-            forceImmersive = activeTab == BeichenTab.SKYCHART,
+            forceImmersive = launchLogo.immersive || activeTab == BeichenTab.SKYCHART,
         )
         applyOrientationLayout()
         syncBoard()
@@ -1155,7 +1155,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             // null 是恢复现场或设备直达，0 是致谢彩蛋。两者都不叠加普通开屏。
             startWorkspace(revealHome = misses != null)
         }
-        if (afterHomeReveal != null) launchLogo.install(this)
+        if (afterHomeReveal != null) {
+            launchLogo.install(this) {
+                if (!isFinishing && !isDestroyed) configureAstroWindow(forceImmersive = activeTab == BeichenTab.SKYCHART)
+            }
+            configureAstroWindow(forceImmersive = true)
+        }
         appendLog("等待连接赤道仪")
 
         // 插上尼康等 PTP 单反时，系统选择「地平线上」后直接进单反控制页
@@ -1619,7 +1624,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         configureAstroWindow(
             keepScreenOn = true,
             nightRed = com.beichen.guider.ui.theme.BeichenThemeState.nightRed,
-            forceImmersive = skyFull,
+            forceImmersive = launchLogo.immersive || skyFull,
         )
         applyOrientationLayout()
         b.root.requestApplyInsets()

@@ -88,6 +88,26 @@ internal class FujiRemote(
         private set
     val framePending get() = !opened || uncertain || pendingRelease != 0 || still?.let { it.saved == null } == true
     private var viewStatus = "未开启"
+    private var transferStatus = "无待确认照片"
+    private var pendingRaf = false
+    private var photoSinceView = false
+
+    private class ViewRequest(val afterShot: Boolean) {
+        var rejected = 0
+        var busyBeforeOpen = 0
+        var code = Ptp.RC_DEVICE_BUSY
+        var operation = Ptp.OC_GET_OBJECT_HANDLES
+        val stage get() = when (operation) {
+            Ptp.OC_GET_OBJECT_HANDLES -> "读取对象列表"
+            Ptp.OC_GET_STORAGE_INFO -> "读取存储区"
+            Ptp.OC_GET_OBJECT_INFO -> "核对照片或取景帧"
+            Ptp.OC_GET_OBJECT -> "复核临时 JPEG"
+            else -> "开启取景"
+        }
+        var checkBuffer = true
+        var justReleased = false
+    }
+    @Volatile private var opening: ViewRequest? = null
     private var focusMode: Int? = null
     private var focusStatus = "未检查"
 
@@ -101,7 +121,7 @@ internal class FujiRemote(
     override val diagnostic get() = "$description · 取景 $previewSupported · B 门 ${shutterRange.supportsBulb} · " +
         "快门 ${shutter?.code?.toString(16)} = ${shutter?.current()} · ISO ${sensitivity?.current()} · D208 ${gestures.size} 档" +
         " · 对焦 500A=${focusMode?.let { hex(it) } ?: "未知"} · D209=$focusStatus · 取景状态 $viewStatus" +
-        " · 存储 D20C=${media?.current() ?: "未知"} · 可验证存储卡 ${cards.size}"
+        " · 传输 $transferStatus · 存储 D20C=${media?.current() ?: "未知"} · 可验证存储卡 ${cards.size}"
     override val previewSupported get() = supportsPreview(ops)
     override val iso get() = sensitivity?.current()?.let(Codec::iso)
     override val isoAuto get() = sensitivity?.current()?.let(Codec::isAutoIso) == true
@@ -338,89 +358,177 @@ internal class FujiRemote(
     fun confirmSaved(shot: Long, jpeg: ByteArray, file: File) = confirmSaved(shot, jpeg, PhonePhoto.local(file))
 
     fun confirmSaved(shot: Long, jpeg: ByteArray, file: PhonePhoto) = synchronized(monitor) {
-        if (opened && !uncertain && shot == sequence && jpeg === photo) still?.saved = file
+        if (opened && !uncertain && shot == sequence && jpeg === photo) still?.let {
+            it.saved = file
+            transferStatus = "手机已保存 · 待核对 Still"
+        }
     }
 
-    // 仅在机身反复拒绝重开取景时，确认手机已保存的本次 Still RAM 传输。
+    // 只有拿到本次手机存档，且机身反复拒绝取景，才尝试确认 Still RAM 传输。
     // X-T3 存储布局见 libgphoto2 #496，联机缓冲阻塞取景见 #1241、PR #1363。
-    private fun releaseBlockedStill(list: Set<Int>, active: () -> Boolean): Response? {
+    private fun releaseBlockedStill(req: ViewRequest, list: Set<Int>, active: () -> Boolean): Response? {
         val image = still ?: return null
         val jpeg = photo ?: return null
-        if (image.handle !in list || Ptp.OC_GET_STORAGE_INFO !in ops || !image.matchesFile(jpeg) || !active()) return null
+        if (!req.checkBuffer || image.saved == null || image.handle !in list || !active()) return null
+        req.checkBuffer = false
+        fun keep(reason: String): Response? {
+            transferStatus = "保留临时照片 · $reason"
+            return null
+        }
+        fun readFailure(operation: Int, response: Response): Response? {
+            // 只允许重试只读核对，不能把检查失败当成删除授权。
+            req.operation = operation
+            req.code = response.code
+            req.checkBuffer = response.code == Ptp.RC_DEVICE_BUSY
+            if (req.checkBuffer || response.code == Ptp.RC_INVALID_OBJECT_HANDLE)
+                return keep("${req.stage} ${hex(response.code)}")
+            return fail(response.code, "富士${req.stage}失败（${hex(response.code)}），已保留临时照片")
+        }
+        if (Ptp.OC_GET_STORAGE_INFO !in ops) return keep("无法核对存储区")
         val storage = send(Ptp.OC_GET_STORAGE_INFO, STILL_STORE)
-        if (!storage.ok) return storage
-        if (!Codec.isStillRam(storage.data)) return null
+        if (!storage.ok) return readFailure(Ptp.OC_GET_STORAGE_INFO, storage)
+        if (!Codec.isStillRam(storage.data)) return keep("存储区不是可确认的 Still RAM")
+        if (!active()) return result(Ptp.RC_TRANSACTION_CANCELLED)
         val current = send(Ptp.OC_GET_OBJECT_INFO, image.handle)
-        if (!current.ok) return current
-        if (!current.data.contentEquals(image.info) || !active()) return null
-        // 富士可能复用同一个句柄。即使文件名、大小等元数据都一样，也要确认内容没变。
+        if (!current.ok) return readFailure(Ptp.OC_GET_OBJECT_INFO, current)
+        if (!current.data.contentEquals(image.info)) return keep("照片信息已变化")
+        if (!image.matchesFile(jpeg)) return keep("手机文件未通过核对")
+        if (!active()) return result(Ptp.RC_TRANSACTION_CANCELLED)
+        // 即使文件名和大小没变，机身也可能复用句柄。再核对一次实际内容。
         val check = send(Ptp.OC_GET_OBJECT, image.handle)
-        if (!check.ok) return check
-        if (!check.data.contentEquals(jpeg) || !active()) return null
-        // 一次性授权，哪怕应答丢失也不再释放该句柄。禁止扫库、删除存储卡照片或 RAF。
+        if (!check.ok) return readFailure(Ptp.OC_GET_OBJECT, check)
+        if (!check.data.contentEquals(jpeg)) return keep("照片内容已变化")
+        if (!active()) return result(Ptp.RC_TRANSACTION_CANCELLED)
+        // 一次性授权。即使应答丢失也不再释放该句柄。禁止扫库、删除存储卡照片或 RAF。
         still = null
         releasingStill = image.handle
-        return try {
+        val ack = try {
             send(Ptp.OC_DELETE_OBJECT, image.handle, 0)
         } finally {
             releasingStill = null
         }
+        transferStatus = if (ack.ok) "已确认临时 JPEG" else "释放应答 ${hex(ack.code)}"
+        if (!ack.ok) return fail(ack.code, "富士临时 JPEG 释放未确认（${hex(ack.code)}），未重发")
+        req.justReleased = true
+        return null
     }
 
     override fun startView(): Response = startView { true }
 
-    fun startView(active: () -> Boolean): Response = synchronized(monitor) {
-        if (!opened || uncertain) return fail(Ptp.RC_SESSION_NOT_OPEN, "请先重新连接富士机身")
-        if (!previewSupported) return fail(Ptp.RC_OPERATION_NOT_SUPPORTED, "当前富士机身未提供 USB 实时取景")
-        if (previewTid != 0) return result(Ptp.RC_OK)
-        var rejected = 0
-        var released = false
-        var code = Ptp.RC_DEVICE_BUSY
-        // 机身拍完会短暂忙，旧取景队列也可能稍后才消失。只重试明确被拒绝的取景命令。
-        for (attempt in 0..5) {
-            if (attempt > 0) pause(100L * attempt)
+    fun startView(active: () -> Boolean): Response {
+        val req = synchronized(monitor) {
+            if (!opened || uncertain) return fail(Ptp.RC_SESSION_NOT_OPEN, "请先重新连接富士机身")
+            if (!previewSupported) return fail(Ptp.RC_OPERATION_NOT_SUPPORTED, "当前富士机身未提供 USB 实时取景")
+            if (previewTid != 0) return result(Ptp.RC_OK)
+            if (opening != null) return result(Ptp.RC_DEVICE_BUSY)
+            ViewRequest(endedOurView && photoSinceView && !framePending).also { opening = it }
+        }
+        fun current() = opening === req && opened && active()
+        val startTime = now()
+        try {
+            // 仅拍后 Busy 延长到约 8 秒。首次开启或其他拒绝保持原来的 6 次上限。
+            var attempt = 0
+            while (true) {
+                if (attempt > 0) {
+                    var wait = minOf(100L * attempt, 600L)
+                    while (wait > 0 && current()) {
+                        val slice = minOf(100L, wait)
+                        pause(slice)
+                        wait -= slice
+                    }
+                }
+                synchronized(monitor) {
+                    if (!current()) return result(Ptp.RC_TRANSACTION_CANCELLED)
+                    req.justReleased = false
+                    tryStartView(req, attempt, ::current)?.let { return it }
+                    if (!current()) return result(Ptp.RC_TRANSACTION_CANCELLED)
+                    attempt++
+                    val longWait = req.afterShot && req.code == Ptp.RC_DEVICE_BUSY
+                    // 大图回读可能耗尽等待时间。确认成功后仍要试一次取景，不能直接沿用释放前的忙状态。
+                    val exhausted = attempt >= (if (longWait) 16 else 6) || now() - startTime >= 8_000L
+                    if (exhausted && !req.justReleased) {
+                        viewStatus = "${req.stage} ${hex(req.code)} · $attempt 次"
+                        if (req.afterShot) ConnectionDiagnostics.ptpLiveResumeFailure(
+                            PtpBrand.FUJI, req.operation, req.code, attempt)
+                        val hint = if (pendingRaf) "机身还有未传输的 RAF，请先保留原片，下次用单张 JPEG 试拍"
+                            else "请检查机身传输状态，稍后点取景重试"
+                        return fail(req.code, "富士取景未就绪（$viewStatus）· $transferStatus。$hint")
+                    }
+                }
+            }
+        } finally {
+            synchronized(monitor) { if (opening === req) opening = null }
+        }
+    }
+
+    // 返回 null 仅表示可以等待后重试取景，不会再次触发快门。
+    private fun tryStartView(req: ViewRequest, attempt: Int, active: () -> Boolean): Response? {
+        req.operation = Ptp.OC_GET_OBJECT_HANDLES
+        val list = send(Ptp.OC_GET_OBJECT_HANDLES, -1, 0, 0)
+        req.code = list.code
+        if (list.code == Ptp.RC_DEVICE_BUSY) {
+            // 写卡时整机列表可能忙，限定到 Still RAM 的只读枚举仍可能可用。
+            // 这份列表只可用于复核手机已有的临时副本，不能据此判断 Live 队列为空。
+            if (!req.afterShot || ++req.busyBeforeOpen < 2 || !req.checkBuffer ||
+                still?.saved == null || Ptp.OC_GET_STORAGE_INFO !in ops || !active()) return null
+            val ram = send(Ptp.OC_GET_OBJECT_HANDLES, STILL_STORE, 0, 0)
+            if (ram.code == Ptp.RC_LOCAL_IO || ram.code == Ptp.RC_SESSION_NOT_OPEN)
+                return fail(ram.code, "富士读取临时照片列表失败（${hex(ram.code)}），请检查连接")
+            val handles = Codec.handles(ram.bytes())?.toSet() ?: return null
+            return releaseBlockedStill(req, handles, active)
+        }
+        val before = Codec.handles(list.bytes())?.toSet()
+            ?: return fail(if (list.ok) Ptp.RC_GENERAL_ERROR else list.code, "未读到富士取景前的对象列表")
+        val queued = PREVIEW in before
+        if (queued) {
+            req.operation = Ptp.OC_GET_OBJECT_INFO
+            req.code = Ptp.RC_DEVICE_BUSY
+            if (endedOurView && attempt < 2) return null
+            // 只允许本次连接曾正常停止的 Live 队列。重开前既不下载也不释放遗留帧。
+            if (!endedOurView) return fail(Ptp.RC_ACCESS_DENIED, "机身已有同名取景对象，为保护照片已停止取景")
             if (!active()) return result(Ptp.RC_TRANSACTION_CANCELLED)
-            val list = send(Ptp.OC_GET_OBJECT_HANDLES, -1, 0, 0)
-            if (list.code == Ptp.RC_DEVICE_BUSY) continue
-            val before = Codec.handles(list.bytes())?.toSet()
-                ?: return fail(if (list.ok) Ptp.RC_GENERAL_ERROR else list.code, "未读到富士取景前的对象列表")
-            val queued = PREVIEW in before
-            if (queued) {
-                if (endedOurView && attempt < 2) continue
-                // 只允许本次连接曾正常停止的 Live 队列。重开前既不下载也不释放遗留帧。
-                val info = if (endedOurView) send(Ptp.OC_GET_OBJECT_INFO, PREVIEW) else null
-                if (info?.code == Ptp.RC_DEVICE_BUSY || info?.code == Ptp.RC_INVALID_OBJECT_HANDLE) continue
-                if (info == null || !info.ok || Ptp.toUInt32(info.data) != LIVE_STORE || Codec.jpegSize(info.data) == null)
-                    return fail(Ptp.RC_ACCESS_DENIED, "机身已有同名取景对象，为保护照片已停止取景")
-            }
-            if (!active()) return result(Ptp.RC_TRANSACTION_CANCELLED)
-            val start = send(Ptp.OC_INITIATE_OPEN_CAPTURE, 0, 0)
-            code = start.code
-            if (start.ok && start.tid > 0) {
-                error = ""
-                previewTid = start.tid
-                endedOurView = false
-                discardQueuedFrame = queued
-                still = null
-                viewStatus = "已开启 · 尝试 ${attempt + 1} 次" + if (released) " · 已确认临时 JPEG" else ""
-                return start
-            }
-            viewStatus = "启动返回 ${hex(code)}"
-            if (code != Ptp.RC_DEVICE_BUSY && code != Ptp.RC_ACCESS_DENIED && code != Ptp.RC_GENERAL_ERROR) {
-                uncertain = start.ok || code == Ptp.RC_LOCAL_IO
-                return fail(if (start.ok) Ptp.RC_INVALID_TRANSACTION else code, "富士取景启动未确认（${hex(code)}），请检查连接")
-            }
-            rejected++
-            if (rejected == 2 && attempt < 5) {
-                val ack = releaseBlockedStill(before, active) ?: continue
-                if (!ack.ok) return fail(ack.code, "富士取景恢复未确认（${hex(ack.code)}），请检查机身传输状态")
-                released = true
+            val info = send(Ptp.OC_GET_OBJECT_INFO, PREVIEW)
+            when {
+                info.code == Ptp.RC_DEVICE_BUSY -> {
+                    if (req.afterShot && ++req.busyBeforeOpen >= 2) return releaseBlockedStill(req, before, active)
+                    return null
+                }
+                // 旧句柄可能还在列表中，实际已失效。重开后 liveFrame 仍须验证 Live RAM，并丢弃首帧。
+                info.code == Ptp.RC_INVALID_OBJECT_HANDLE && req.afterShot -> Unit
+                info.code == Ptp.RC_INVALID_OBJECT_HANDLE -> return null
+                !info.ok || Ptp.toUInt32(info.data) != LIVE_STORE || Codec.jpegSize(info.data) == null -> {
+                    val reason = if (info.ok) Ptp.RC_ACCESS_DENIED else info.code
+                    return fail(reason, "富士旧取景对象未通过核对（${hex(reason)}），已保留机身文件")
+                }
             }
         }
-        fail(code, "富士仍未就绪（${hex(code)}），请检查机身回放或传输状态，稍后再开启取景")
+        if (!active()) return result(Ptp.RC_TRANSACTION_CANCELLED)
+        req.busyBeforeOpen = 0
+        req.operation = Ptp.OC_INITIATE_OPEN_CAPTURE
+        val start = send(Ptp.OC_INITIATE_OPEN_CAPTURE, 0, 0)
+        req.code = start.code
+        if (start.ok && start.tid > 0) {
+            error = ""
+            previewTid = start.tid
+            endedOurView = false
+            photoSinceView = false
+            pendingRaf = false
+            discardQueuedFrame = queued
+            still = null
+            viewStatus = "已开启 · 尝试 ${attempt + 1} 次"
+            return start
+        }
+        viewStatus = "启动返回 ${hex(start.code)}"
+        if (start.code != Ptp.RC_DEVICE_BUSY && start.code != Ptp.RC_ACCESS_DENIED && start.code != Ptp.RC_GENERAL_ERROR) {
+            uncertain = start.ok || start.code == Ptp.RC_LOCAL_IO
+            return fail(if (start.ok) Ptp.RC_INVALID_TRANSACTION else start.code, "富士取景启动未确认（${hex(start.code)}），请检查连接")
+        }
+        if (++req.rejected >= 2) return releaseBlockedStill(req, before, active)
+        return null
     }
 
     override fun endView(): Response = synchronized(monitor) {
+        opening = null
         if (previewTid == 0) return result(Ptp.RC_OK)
         val r = send(Ptp.OC_TERMINATE_OPEN_CAPTURE, previewTid)
         if (r.ok) {
@@ -449,7 +557,7 @@ internal class FujiRemote(
         if (!frame.ok) return previewError(frame)
         if (Codec.jpeg(frame.data, size) == null) return fail(Ptp.RC_GENERAL_ERROR, "富士取景帧不完整")
         if (!opened || previewTid != tid) return result(Ptp.RC_SESSION_NOT_OPEN)
-        // 仅消费本 OpenCapture 的固定虚拟帧；实拍路径从不发 DeleteObject。
+        // 此处仅消费当前 OpenCapture 中已验证属于 Live RAM 的固定虚拟帧。
         val ack = send(Ptp.OC_DELETE_OBJECT, PREVIEW, 0)
         if (!ack.ok) return fail(ack.code, "富士取景帧释放失败，请停止取景后重试")
         if (discardQueuedFrame) {
@@ -588,8 +696,12 @@ internal class FujiRemote(
         val before = synchronized(monitor) {
             if (cancelled()) return result(Ptp.RC_TRANSACTION_CANCELLED)
             sequence++
+            opening = null
             photo = null
             still = null
+            pendingRaf = false
+            photoSinceView = false
+            transferStatus = "等待本次拍摄"
             prepare(seconds, bulb, jpeg)?.let { return it }
             handles() ?: return fail(Ptp.RC_GENERAL_ERROR, "拍摄前未能读取富士照片列表，未触发快门")
         }
@@ -637,6 +749,7 @@ internal class FujiRemote(
             var pending = false
             var jpegStorage = 0
             var paired = false
+            var ramRaf = false
             val cardImages = mutableSetOf<Int>()
             for (id in fresh) {
                 if (!opened || cancelled()) return result(Ptp.RC_TRANSACTION_CANCELLED)
@@ -654,7 +767,10 @@ internal class FujiRemote(
                         return fail(Ptp.RC_GENERAL_ERROR, "富士存储卡新增多张同格式照片，无法确认本次写卡")
                     continue
                 }
-                if (Codec.isRaf(info.data)) rawOnly = true
+                if (Codec.isRaf(info.data)) {
+                    rawOnly = true
+                    if (store == STILL_STORE) ramRaf = true
+                }
                 if (Codec.oversizedJpeg(info.data)) return fail(Ptp.RC_GENERAL_ERROR,
                     "富士 JPEG 超过传输上限，请调低 JPEG 尺寸或画质，使单张小于 32 MiB，再重新连接")
                 val length = Codec.jpegSize(info.data) ?: continue
@@ -671,8 +787,8 @@ internal class FujiRemote(
                 handle = id
                 jpegStorage = store
                 size = length
-                // RAW+JPEG、多对象、旧照片、卡上文件和虚拟句柄都不能成为释放对象。
-                if (fresh.size == 1 && id > 0 && store == STILL_STORE)
+                // 先记录候选，整张对象表检查完才能判断双存。卡上副本的枚举顺序不固定。
+                if (id > 0 && store == STILL_STORE)
                     candidate = Still(id, requireNotNull(info.data).clone())
             }
             if (!pending && !jpeg) {
@@ -684,6 +800,8 @@ internal class FujiRemote(
                 }
                 if (saved) return synchronized(monitor) {
                     if (!opened || cancelled()) return result(Ptp.RC_TRANSACTION_CANCELLED)
+                    photoSinceView = true
+                    transferStatus = "仅机身存卡"
                     uncertain = false
                     result(Ptp.RC_OK)
                 }
@@ -697,7 +815,18 @@ internal class FujiRemote(
                     synchronized(monitor) {
                         if (!opened || cancelled()) return result(Ptp.RC_TRANSACTION_CANCELLED)
                         photo = bytes
-                        still = candidate
+                        photoSinceView = true
+                        // 双存只接受已验证的可移动卡 + Still RAM 等长 JPEG 对。
+                        // 含 RAF、第三份对象、未知存储区时不授权释放任何实拍对象。
+                        still = candidate?.takeIf { it.handle == handle &&
+                            (fresh.size == 1 || (paired && fresh.size == 2)) }
+                        pendingRaf = ramRaf
+                        transferStatus = when {
+                            ramRaf -> "Still 含 RAF，保留"
+                            still == null -> "新增 ${fresh.size} 项，无法唯一确认临时 JPEG"
+                            paired -> "双存 · 等待手机保存"
+                            else -> "Still · 等待手机保存"
+                        }
                         uncertain = false
                         return result(Ptp.RC_OK)
                     }
@@ -716,6 +845,7 @@ internal class FujiRemote(
 
     override fun close() = synchronized(monitor) {
         opened = false
+        photoSinceView = false
         photo = null
         still = null
         release()

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 先画人物和望远镜（0–1160 ms），再显出地平线、月牙和星点（1210–1769 ms）。 -->
+<!-- 先画人物和望远镜（0–1160 ms），再显出地平线、月牙和星点（1210–1980 ms）。 -->
 <animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:drawable="@drawable/ic_launch_logo">
@@ -7,7 +7,7 @@
     <!-- 仰望星空的观测者 -->
     <target android:name="profile">
         <aapt:attr name="android:animation">
-            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0.1" android:valueTo="1"
+            <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0.02" android:valueTo="1"
                 android:valueType="floatType" android:startOffset="0" android:duration="440" />
         </aapt:attr>
     </target>
@@ -194,13 +194,13 @@
     <target android:name="horizonLeft">
         <aapt:attr name="android:animation">
             <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
-                android:valueType="floatType" android:startOffset="1210" android:duration="305" />
+                android:valueType="floatType" android:startOffset="1210" android:duration="540" />
         </aapt:attr>
     </target>
     <target android:name="horizonRight">
         <aapt:attr name="android:animation">
             <objectAnimator android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1"
-                android:valueType="floatType" android:startOffset="1210" android:duration="330" />
+                android:valueType="floatType" android:startOffset="1210" android:duration="540" />
         </aapt:attr>
     </target>
     <target android:name="horizonMiddle">
@@ -227,6 +227,44 @@
         <aapt:attr name="android:animation">
             <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
                 android:valueType="floatType" android:startOffset="1440" android:duration="329" />
+        </aapt:attr>
+    </target>
+
+    <!-- 从前景向外散开的山脊和星空 -->
+    <target android:name="ridgeWest">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="0.8"
+                android:valueType="floatType" android:startOffset="1450" android:duration="436" />
+        </aapt:attr>
+    </target>
+    <target android:name="ridgeEast">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="0.8"
+                android:valueType="floatType" android:startOffset="1490" android:duration="432" />
+        </aapt:attr>
+    </target>
+    <target android:name="foothills">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="0.65"
+                android:valueType="floatType" android:startOffset="1550" android:duration="412" />
+        </aapt:attr>
+    </target>
+    <target android:name="deepSky">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="0.68"
+                android:valueType="floatType" android:startOffset="1410" android:duration="510" />
+        </aapt:attr>
+    </target>
+    <target android:name="midSky">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="0.83"
+                android:valueType="floatType" android:startOffset="1470" android:duration="480" />
+        </aapt:attr>
+    </target>
+    <target android:name="brightSky">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="strokeAlpha" android:valueFrom="0" android:valueTo="1"
+                android:valueType="floatType" android:startOffset="1530" android:duration="450" />
         </aapt:attr>
     </target>
 </animated-vector>

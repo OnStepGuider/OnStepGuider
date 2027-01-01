@@ -280,7 +280,8 @@ class GuiFlowsTest {
         expect("粗调 +")
         expect("细调 −5 步")
         expect("细调 +5 步")
-        expect("细调量")
+        expect("细调设置")
+        check(!has("位移单位"))
         focusDemoMount(main)
         click("关闭")
         gone("赤道仪高级设置")
@@ -361,11 +362,16 @@ class GuiFlowsTest {
                     waitFor("$action 模拟相对移动") { DemoHarness.simFocus == expected && !main.motorFocus.busy }
                 }
                 check(writes.takeLast(2) == listOf(":Fr5", ":Fr-5"))
+                val beforeSwitch = writes.size
+                click("细调设置")
+                expect("位移单位")
                 click("25")
+                click("完成")
                 expect("细调 +25 步")
                 expect("细调 −25 步")
-                val beforeSwitch = writes.size
+                click("细调设置")
                 click("微米")
+                click("完成")
                 expect("细调 +5 μm")
                 check(prefs.focusUnit == FocusUnit.MICRONS && writes.size == beforeSwitch)
                 for ((action, expected) in listOf("细调 +5 μm" to 10010, "细调 −5 μm" to 10000)) {
@@ -373,15 +379,34 @@ class GuiFlowsTest {
                     waitFor("$action 使用固件模拟比例") { DemoHarness.simFocus == expected && !main.motorFocus.busy }
                 }
                 check(writes.takeLast(2) == listOf(":FR5", ":FR-5"))
+                click("细调设置")
                 click("步数")
+                back()
                 expect("细调 +25 步")
                 check(prefs.focusUnit == FocusUnit.STEPS && writes.size == beforeSwitch + 2)
+                click("细调设置")
                 click("5")
+                click("完成")
                 expect("细调 +5 步")
+                check(writes.size == beforeSwitch + 2)
                 scrollTo("自动调焦")
                 expect("停止调焦")
                 snapshot()
                 click("自动调焦")
+                expect("扫描设置")
+                check(!has("每步等待"))
+                click("扫描设置")
+                expect("每步等待")
+                click("100")
+                click("2 s")
+                back()
+                expect("100 步 · 等待 2 s")
+                click("扫描设置")
+                click("50")
+                click("1 s")
+                click("完成")
+                expect("50 步 · 等待 1 s")
+                check(writes.size == beforeSwitch + 2)
                 for ((mode, target, unit) in listOf(
                     Triple("星点", 10025, FocusUnit.STEPS),
                     Triple("普通物体", 9980, FocusUnit.MICRONS),
@@ -389,8 +414,11 @@ class GuiFlowsTest {
                 )) {
                     click(mode)
                     if (main.motorFocus.unit != unit) {
-                        scrollTo(unit.label)
+                        scrollTo("扫描设置")
+                        click("扫描设置")
                         click(unit.label)
+                        click("完成")
+                        expect("扫描设置")
                     }
                     waitFor("$mode 使用 ${unit.label}") { main.motorFocus.unit == unit && prefs.focusUnit == unit }
                     check(client.demoMode && !client.connected)
@@ -413,6 +441,7 @@ class GuiFlowsTest {
                     check(scan.first() == "${prefix}-150" && scan.all { it == ":FQ" || it.startsWith(prefix) })
                     step("$mode · ${unit.label} · 相机验焦通过，模拟电机最终 $best，全程未查询位置")
                     expect("开始扫描")
+                    expect("扫描设置")
                     inst.waitForIdleSync()
                     snapshot()
                 }
@@ -674,6 +703,8 @@ class GuiFlowsTest {
         expect("细调 −5 步")
         expect("细调 +5 步")
         expect("自动调焦")
+        expect("细调设置")
+        check(!has("位移单位") && !has("镜头 AF") && !has("开启取景"))
         snapshot()
         click("完成")
         gone("粗调 +")

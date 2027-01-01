@@ -63,12 +63,12 @@ macOS / Linux 将 `.\verify.ps1` 换为 `python3 -B tools/ci/verify.py`。检查
 
 天文外设（USB 相机、串口、单反 PTP）对线程与生命周期非常敏感。修改代码时请严格遵守以下约束：
 
-1. **禁止擅自提高 `targetSdk` 或升级 `AUSBC` 版本**
-   - `app/build.gradle.kts` 将 `targetSdk` 刻意保持为 **`30`**，原因在于 `AUSBC 3.2.x` 内部 `USBMonitor` 构造 `PendingIntent` 未附带 `FLAG_IMMUTABLE`，升到 31+ 会导致 Android 12+ 侧载后注册 UVC 相机崩溃。
+1. **保留应用统一处理 USB 授权的路径**
+   - 当前 `targetSdk = 36`、`minSdk = 24`。插拔和授权交给 `MainActivity` 与 `UsbScan`。禁止调用旧版 `USBMonitor.register()`、`requestPermission()`，避免 Android 12+ 的 PendingIntent 异常和 Android 14+ 的广播注册异常。升级依赖后请按 [设备验收清单](docs/CI.md#android-设备验收) 回归。
    - `libausbc` / `libuvc` / `libnative` 同步锁定在 **`3.2.3`**（JitPack 上 `3.3.x` 缺失原生模块），且需显式声明 `libuvc:3.2.3` 使其编译期可见。
 2. **导星取景与 `UvcFragment` 必须原地保活**
    - 切换工作台标签页或旋转屏幕时，**严禁销毁、移除或重新挂载** `previewBox` 及其内部的 `UvcFragment`（重建 USB Surface 会导致 UVC 相机掉线或 native 闪退）。
-   - 所有 libuvc 的打开、关闭、切换分辨率与传输格式操作均在单条专用串行线程执行，预览面固定使用 `SurfaceView`，surface 销毁前同步停流。详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+   - 所有 libuvc 的打开、关闭、切换分辨率与传输格式操作均在单条专用串行线程执行。取流窗口由 `UvcPreviewSink` 持有，释放原生相机后才可关闭窗口。详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 3. **赤道仪 `:GU#` 状态轮询严格互斥**
    - 蓝牙、TCP、USB 串口共用一条命令互斥锁。仅当前可见工作台执行状态轮询；切换离开星图时必须立即注销加速度与地磁传感器监听。
 4. **单反会话与长曝光跨页保活**

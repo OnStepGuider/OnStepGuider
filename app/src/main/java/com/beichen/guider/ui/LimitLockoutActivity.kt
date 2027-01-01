@@ -2,7 +2,7 @@ package com.beichen.guider.ui
 
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.background
@@ -69,6 +69,10 @@ class LimitLockoutActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 从锁定页启动起就拦截系统返回。脱困确认框由自己的窗口处理返回，只关闭弹框。
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = Unit
+        })
         BeichenThemeState.init(this)
         val reason = intent?.getStringExtra(LimitAlarm.EXTRA_REASON) ?: "赤道仪限位被触发"
 
@@ -80,10 +84,6 @@ class LimitLockoutActivity : AppCompatActivity() {
                 })
             }
         }
-    }
-
-    override fun onBackPressed() {
-        // 不调用 super，禁止返回退出
     }
 }
 
@@ -98,9 +98,6 @@ private fun LockoutScreen(reason: String, onConfirmed: () -> Unit) {
     var showEscapeDialog by remember { mutableStateOf(false) }
     // 脱困命令下发状态：null=未下发 / "sending" / "sent" / "error:..."
     var escapeState by remember { mutableStateOf<String?>(null) }
-
-    // 吞掉返回键：限位未确认且脱困弹窗未打开时不允许离开
-    BackHandler(enabled = !showEscapeDialog) { /* 忽略 */ }
 
     fun sendEscapeCommand() {
         showEscapeDialog = false

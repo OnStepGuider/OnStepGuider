@@ -68,6 +68,8 @@ class OnStepClient {
     // 同一串口对象也可能重连，旧的长操作不能续发命令。
     @Volatile
     private var connectionMarker = Any()
+    private val observedPointing = ObservedPointing()
+    internal fun lastPointing() = if (isReady()) observedPointing.read(connectionMarker, demoMode) else null
     private val rx = StringBuilder()
     // 应答在 reader 线程上派发，等待者由命令线程写入：必须 volatile，否则 reader 可能读到旧的 null，
     // 把已经到达的应答当作「无等待者」丢掉，表现为「链路已建立但赤道仪没有应答」。
@@ -87,6 +89,10 @@ class OnStepClient {
      */
     @Volatile
     var demoMode: Boolean = false
+        set(value) {
+            if (field != value) connectionMarker = Any()
+            field = value
+        }
 
     var onLog: ((String) -> Unit)? = null
     var onConnectionChanged: ((Boolean, String?) -> Unit)? = null
@@ -171,22 +177,8 @@ class OnStepClient {
         private val demo = demoMode
         fun ready() = isReady() && link === original && demoMode == demo && marker === connectionMarker
         suspend fun cmd(command: String, timeoutMs: Long) = exchange(command, timeoutMs, true, this)
-        suspend fun stopFocus() = ready() && fire(MountCmd.FOCUS_STOP, this)
-    }
-
-    /** 松手、画面消失或按住超过 3 秒均发送 FQ。停止命令不得发给重连后的另一台设备。 */
-    internal suspend fun holdFocuser(positive: Boolean) {
-        if (!isReady()) return
-        val original = link
-        val demo = demoMode
-        try {
-            fire(if (positive) MountCmd.FOCUS_IN else MountCmd.FOCUS_OUT)
-            kotlinx.coroutines.delay(3000)
-        } finally {
-            withContext(kotlinx.coroutines.NonCancellable) {
-                if (link === original && demoMode == demo && isReady()) fire(MountCmd.FOCUS_STOP)
-            }
-        }
+        suspend fun quietCmd(command: String, timeoutMs: Long) = exchange(command, timeoutMs, false, this)
+        suspend fun write(command: String) = fire(command, this)
     }
 
     private fun handleBytes(data: ByteArray) {
@@ -236,6 +228,8 @@ class OnStepClient {
         command: String, timeoutMs: Long, logIt: Boolean, session: CommandSession? = null,
     ): String = mutex.withLock {
         if (session != null && !session.ready()) throw IOException("赤道仪连接已变更")
+        val marker = connectionMarker
+        val trackPointing = command == OnStepCmd.RA || command == OnStepCmd.DEC
         if (demoMode) {
             val simulated = com.beichen.guider.demo.DemoHarness.handle(command)
             if (simulated != null) {
@@ -246,6 +240,7 @@ class OnStepClient {
                 ConnectionDiagnostics.mountIo(this, null, command, IoResult.REPLY, simulated = true)
                 if (command == OnStepCmd.STATUS) ConnectionDiagnostics.mountStatus(true) { OnStepCmd.parseStatus(simulated) }
                 onIo?.invoke("→ $command\n← $simulated    （模拟赤道仪，0ms）")
+                if (trackPointing) observedPointing.record(marker, true, command, simulated)
                 return@withLock simulated
             }
         }
@@ -286,6 +281,7 @@ class OnStepClient {
             lastRttMs = rtt
             ConnectionDiagnostics.mountIo(this, l, command, IoResult.REPLY, rtt, timeoutMs)
             if (command == OnStepCmd.STATUS) ConnectionDiagnostics.mountStatus(false) { OnStepCmd.parseStatus(r) }
+            if (trackPointing) observedPointing.record(marker, false, command, r)
             val display = if (command == MountCmd.IS_MOVING) when (r) {
                 "#" -> "#（GOTO 结束）"
                 "\u007f" -> "0x7F#（GOTO 中）"

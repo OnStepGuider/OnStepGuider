@@ -112,6 +112,15 @@ class GuiTests(unittest.TestCase):
         self.assertIn('href="gui-sky.logcat.txt"', html)
         self.assertIn('href="gui-guide.png"', html)
 
+    def test_system_pip_controls_are_opt_in_and_only_used_on_the_board(self):
+        for flag, method, enabled in (("1", "observationBoard", True), ("0", "observationBoard", False),
+                                      ("1", "backgroundGuide", False)):
+            with patch.dict("os.environ", {"ONSTEP_PIP_EXPAND": flag}), \
+                    patch("gui.subprocess.run", side_effect=TimeoutExpired("adb", 10)) as launch:
+                with self.assertRaises(TimeoutExpired):
+                    gui.run_case(["adb"], "app", self.out, method)
+                self.assertEqual("ciPipExpand" in launch.call_args.args[0], enabled)
+
     def test_uvc_soak_only_applies_to_background_guiding(self):
         for flag, method, enabled in (("1", "backgroundGuide", True), ("0", "backgroundGuide", False),
                                       ("1", "prepare", False)):
@@ -141,7 +150,8 @@ class GuiTests(unittest.TestCase):
         with patch("gui.run_case", side_effect=fake_case), patch("gui.capture") as capture:
             self.run_flows()
         self.assertEqual([c.args[-1] for c in capture.call_args_list],
-                         ["astroMain", "uvcMain", "shortcuts", "cameraPanels", "saveSettings", "developer", "guide"])
+                         ["astroMain", "uvcMain", "shortcuts", "cameraPanels", "saveSettings", "developer",
+                          "observationBoard", "guide"])
         self.assertEqual(attempts[-2:], ["guide", "restore"])
         self.assertEqual(self.report["tests"]["GUI"]["skipped"], ["reopenSettings"])
         self.assertEqual(self.report["tests"]["GUI"]["failed"], ["saveSettings"])

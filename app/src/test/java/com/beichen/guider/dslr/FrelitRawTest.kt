@@ -88,7 +88,7 @@ class FrelitRawTest {
     fun previewArgbFactorRespectsRggbAndAlpha() {
         val w = 8
         val h = 8
-        val raw = writeRaw(w, h) { _, _ -> 4095 }
+        val raw = writeRaw(w, h) { _, _ -> FrelitRaw.MAX_VALUE }
         val argb = FrelitRaw.previewArgb(raw, w, h, 2)
         assertEquals(4 * 4, argb.size)
         for (px in argb) {
@@ -103,7 +103,7 @@ class FrelitRawTest {
     fun previewArgbMapsChannelsToExpectedColors() {
         val w = 8
         val h = 8
-        // R 位=16383，G=8192，B=0，2×2 单元的 R/G/B 应分别反映。
+        // R 位=4095，G=1024，B=0，2×2 单元的 R/G/B 应分别反映。
         val raw = writeRaw(w, h) { x, y ->
             when {
                 (y and 1) == 0 && (x and 1) == 0 -> 4095
@@ -128,10 +128,138 @@ class FrelitRawTest {
         assertEquals(w * h, argb.size)
         for (px in argb) {
             assertEquals(0xFF, (px ushr 24) and 0xFF)
-            assertEquals(0xFF, (px ushr 16) and 0xFF)
-            assertEquals(0xFF, (px ushr 8) and 0xFF)
-            assertEquals(0xFF, px and 0xFF)
+            val gray = px and 255
+            assertTrue("未过曝的均匀背景不应发白", gray in 15..65)
+            assertEquals(gray, (px ushr 16) and 255)
+            assertEquals(gray, (px ushr 8) and 255)
         }
+    }
+
+    @Test fun skyAndFaintStarsStaySeparatedInPreviewAndJpegWithoutChangingRaw() {
+        val w = 160
+        val h = 120
+        for (sky in listOf(150, 800, 1200, 2000, 8000)) {
+            // 星点远少于 0.5%，旧白点会落在带噪声的天光上。
+            val raw = writeRaw(w, h) { x, y ->
+                when {
+                    y < 4 && x < 4 -> sky
+                    y < 4 && x < 8 -> sky + 100
+                    y < 4 && x < 12 -> sky + 2000
+                    y < 4 && x < 16 -> FrelitRaw.MAX_VALUE
+                    else -> sky + ((x / 4 + y / 4) % 25) - 12
+                }
+            }
+            val copy = raw.copyOf()
+            val levels = FrelitRaw.analyzeLevels(raw, w, h)
+            fun checkPixels(argb: IntArray, factor: Int) {
+                fun green(x: Int) = (argb[(1 / factor) * (w / factor) + x / factor] ushr 8) and 255
+                val skyValue = green(1)
+                val faint = green(5)
+                val bright = green(9)
+                assertTrue("sky=$sky factor=$factor gray=$skyValue", skyValue in 15..65)
+                assertTrue("暗星应清晰可见", faint >= skyValue + 45)
+                assertTrue("亮星仍有层次", bright > faint && bright < 255)
+                assertEquals(255, green(13))
+            }
+            checkPixels(FrelitRaw.previewArgb(raw, w, h, 4, levels), 4)
+            checkPixels(FrelitRaw.superPixelArgb(raw, w, h, levels), 2)
+            checkPixels(FrelitRaw.fullArgb(raw, w, h, levels), 1)
+            assertTrue("显示拉伸不应改写 FITS 原值", raw.contentEquals(copy))
+        }
+    }
+
+    @Test fun smallStarsInAnyBayerCellSurviveTheQuarterSizePreview() {
+        val raw = writeRaw(80, 80) { x, y ->
+            // 相邻四格分别把星放在左上、右上、左下、右下。
+            val cell = (y % 4 / 2) * 2 + x % 4 / 2
+            if (y < 4 && x / 4 == cell) 2600 else 2000
+        }
+        val argb = FrelitRaw.previewArgb(raw, 80, 80, 4)
+        for (i in 1..3) assertEquals(argb.first(), argb[i])
+        for (shift in listOf(0, 8, 16)) {
+            val star = (argb[0] ushr shift) and 255
+            val sky = (argb[4] ushr shift) and 255
+            assertTrue("合并后应保留星点", star > sky + 50)
+        }
+    }
+
+    @Test fun coloredBackgroundAndSparseRedHighlightsDoNotTintTheSkyOrClippedStars() {
+        val raw = writeRaw(160, 120) { x, y ->
+            when {
+                x < 4 && y < 4 -> FrelitRaw.MAX_VALUE
+                x % 2 == 0 && y % 2 == 0 -> if (x < 16 && y < 16) 15000 else 3000
+                x % 2 == 1 && y % 2 == 1 -> 1000
+                else -> 2000
+            }
+        }
+        val pixels = FrelitRaw.previewArgb(raw, 160, 120, 4)
+        assertEquals(0xFFFFFFFF.toInt(), pixels.first())
+        val background = pixels.last()
+        val green = (background ushr 8) and 255
+        assertEquals(green, (background ushr 16) and 255)
+        assertEquals(green, background and 255)
+        assertTrue(((pixels[1] ushr 16) and 255) > green + 100)
+    }
+
+    @Test fun wideDaylightGradientRetainsNormalGammaAndMidtones() {
+        val raw = writeRaw(256, 16) { x, _ -> x / 4 * 256 }
+        val pixels = FrelitRaw.previewArgb(raw, 256, 16, 4)
+        val row = pixels.take(64).map { it and 255 }
+        assertTrue(row.zipWithNext().all { (a, b) -> a <= b })
+        assertTrue(row[32] in 180..195)
+    }
+
+    @Test fun previewPreservesBlackAndWarnsOfTrueOverexposure() {
+        for (v in listOf(0, 16000, FrelitRaw.MAX_VALUE)) {
+            val raw = writeRaw(16, 16) { _, _ -> v }
+            val gray = FrelitRaw.previewArgb(raw, 16, 16, 4).first() and 255
+            if (v == 0) assertEquals(0, gray) else assertTrue(gray >= 200)
+        }
+    }
+
+    @Test fun autoMatchesNinaMidtonesForNormalAndHighMedianFields() {
+        // N.I.N.A. 217bd4c9 的 GetStretchMap，BitDepth=14，MAD=8，目标 0.2，裁切 -2.8。
+        val offsets = listOf(-50, -33, -25, -10, 0, 10, 25, 50, 100, 1000)
+        fun verify(center: Int, reference: List<Int>) {
+            val curve = FrelitRaw.Channel(center.toDouble(), 8.0)
+            offsets.zip(reference).forEach { (delta, expected) ->
+                assertEquals(expected.toDouble(), curve.map(center + delta) * 65535.0, 1.01)
+            }
+            assertTrue((1..FrelitRaw.MAX_VALUE).all { curve.map(it) >= curve.map(it - 1) })
+        }
+        verify(2000, listOf(0, 103, 3809, 9742, 13107, 16092, 19989, 25288, 32913, 58476))
+        verify(10000, listOf(5929, 7289, 8170, 10557, 13107, 17274, 32975, 65535, 65535, 65535))
+    }
+
+    @Test fun autoUsesSeparateBayerMediansAndAbsoluteDeviations() {
+        val raw = writeRaw(16, 8) { x, y ->
+            val ramp = x / 4 * 2 + y / 4
+            when {
+                x % 2 == 0 && y % 2 == 0 -> 3000 + ramp
+                x % 2 == 1 && y % 2 == 1 -> 1000 + 12 * ramp
+                else -> 2000 + 4 * ramp
+            }
+        }
+        val levels = FrelitRaw.displayLevels(raw, 16, 8, RawStretch())
+        assertEquals(FrelitRaw.Channel(3003.5, 2.0), levels.red)
+        assertEquals(FrelitRaw.Channel(2014.0, 8.0), levels.green)
+        assertEquals(FrelitRaw.Channel(1042.0, 24.0), levels.blue)
+        assertEquals(1f, levels.skyWeight, 0f)
+    }
+
+    @Test fun fixedStretchIgnoresSceneChangesAndManualLevelsAreBounded() {
+        val raw = writeRaw(16, 4) { x, _ -> listOf(0, 1000, 2000, 3000)[x / 4] }
+        fun ramp(style: RawStretch): List<Int> {
+            val lv = FrelitRaw.displayLevels(raw, 16, 4, style)
+            return FrelitRaw.previewArgb(raw, 16, 4, 4, lv).map { it and 255 }
+        }
+        val manual = RawStretch(StretchMode.MANUAL, 1000, 3000, 1f)
+        assertEquals(listOf(0, 0, 128, 255), ramp(manual))
+        assertEquals(listOf(0, 0, 180, 255), ramp(manual.copy(gamma = 2f)))
+        assertEquals(listOf(0, 16, 31, 47), ramp(manual.copy(mode = StretchMode.LINEAR)))
+        val invalid = manual.copy(black = 99999, white = -1, gamma = Float.NaN).validated()
+        assertEquals(RawStretch(StretchMode.MANUAL, 16382, 16383, 2.2f), invalid)
+        assertEquals(listOf(0, 0, 0, 0), ramp(invalid))
     }
 
     @Test

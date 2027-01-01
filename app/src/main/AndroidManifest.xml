@@ -4,6 +4,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 仅在 TCP 连接存续期间向系统保留赤道仪的 Wi-Fi 路由，允许热点没有互联网。 -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- 经典蓝牙 SPP（Android 12 起需要 BLUETOOTH_CONNECT） -->
@@ -26,10 +28,11 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- UVC 直接使用已授权的 USB 设备。通知权限只影响通知抽屉，不作为导星条件。 -->
+    <!-- 仅在已连接 USB 导星设备并启动任务后使用。通知权限不作为导星条件。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
 
     <!-- 走系统「外部相机」通道取 OTG 相机画面：只要一次相机权限，不需要 USB 授权框 -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -56,11 +59,23 @@
         android:theme="@style/Theme.OnStepGuider"
         android:usesCleartextTraffic="true">
 
+        <receiver android:name=".ui.SequenceActionReceiver" android:exported="false" />
+
+        <activity
+            android:name=".ui.GuidePipActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="behind"
+            android:supportsPictureInPicture="true"
+            android:taskAffinity="${applicationId}.guide.pip" />
+
         <service
             android:name=".ui.GuideKeepAliveService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
-            android:stopWithTask="true" />
+            android:stopWithTask="false" />
 
         <provider
             android:name=".update.UpdateFileProvider"

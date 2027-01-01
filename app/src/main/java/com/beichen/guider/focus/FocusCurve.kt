@@ -21,7 +21,7 @@ internal data class FocusSample(
 }
 internal data class FocusFit(val target: Int, val estimated: Double, val r2: Double? = null)
 
-/** 同一曝光、同一星场的七点扫描。调焦位置用 µm，HFR 用主相机像素。 */
+/** 同一曝光、同一星场的七点扫描。横坐标使用相对指令量，HFR 使用主相机像素。 */
 internal object FocusCurve {
     private const val POINTS = 7
     private const val MIN_R2 = 0.92
@@ -33,7 +33,7 @@ internal object FocusCurve {
         val points = samples.sortedBy { it.position }
         val span = points.last().position.toLong() - points.first().position
         val step = (span.toDouble() / (POINTS - 1)).roundToInt()
-        // 逐点回推起点。每次读数允许 ±1 µm，推得的起点之间最多相差 2 µm。
+        // 检查采样间隔，允许传入的横坐标有整数舍入误差。
         val starts = points.mapIndexed { i, p -> p.position.toLong() - i.toLong() * step }
         require(step > 0 && starts.max() - starts.min() <= 2 &&
             points.zipWithNext().all { (a, b) -> a.position < b.position }) {

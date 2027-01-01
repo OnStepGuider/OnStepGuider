@@ -19,11 +19,15 @@ import com.beichen.guider.util.DeviceStore
 import com.beichen.guider.util.Prefs
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.random.Random
 
 /** 仅替代 USB 图像源。走与原生回调相同的取流开关、降噪和导星引擎。 */
-internal fun GuiDriver.verifyBackgroundGuide(main: MainActivity, soak: Boolean) {
+internal fun GuiDriver.verifyBackgroundGuide(main: MainActivity, soak: Boolean, observing: Boolean = false) {
     val engine = checkNotNull(Core.engine)
     val prefs = Prefs(context)
     val activity = checkNotNull(context.getSystemService(ActivityManager::class.java))
@@ -50,7 +54,7 @@ internal fun GuiDriver.verifyBackgroundGuide(main: MainActivity, soak: Boolean) 
                 check(!main.isDestroyed && Core.engine === engine) { "原导星任务已销毁或被替换" }
                 ready = main.lifecycle.currentState == expected
             }
-            // target 30 首次创建通知渠道后，系统可能等下次返回前台才弹授权页。
+            // Android 13+ 首次启动导星后可询问通知权限。拒绝通知也必须维持前台服务。
             // 每次回前台最多返回一次，不同意授权，也不对工作台或其他界面按返回。
             if (!ready && expected == Lifecycle.State.RESUMED && !dismissed &&
                 ui.rootInActiveWindow?.packageName?.toString().orEmpty() in
@@ -75,20 +79,34 @@ internal fun GuiDriver.verifyBackgroundGuide(main: MainActivity, soak: Boolean) 
     if (!DeviceStore.wizardDone(context) && DeviceStore.all(context).isEmpty()) {
         expect("新建设备")
         back() // 不保存设备，也不写入“已完成向导”。
-        expect("@btnTools")
+        expect("@btnPadStop")
     }
 
-    val pixels = ByteArray(w * h) { 15 }
-    for (x in listOf(-8, 100)) for (dy in -10..10) for (dx in -10..10) {
-        val amplitude = if (x == -8) 170 else 125
-        val signal = amplitude * exp(-(dx * dx + dy * dy) / 3.0)
-        pixels[(h / 2 + dy) * w + w / 2 + x + dx] = (15 + signal.roundToInt()).toByte()
+    val blank = ByteArray(w * h) { 15 }
+    val hideStars = java.util.concurrent.atomic.AtomicBoolean(false)
+    // 工作台测试模拟亚像素漂移和 ±1 ADU 读出噪声。循环重放完全相同的 24 帧会让
+    // 副星质心多次精确回到参考点，触发热像素剔除。后台耐久测试仍使用静止星场。
+    val noise = Random(426)
+    val field = blank.copyOf()
+    fun renderField(n: Int) {
+        val t = n * PI / 48
+        val ra = .22 * sin(t) + .08 * sin(3 * t)
+        val dec = .18 * sin(2 * t) + .07 * (cos(t) - 1)
+        for (x in listOf(-8, 100)) for (dy in -10..10) for (dx in -10..10) {
+            val amplitude = if (x == -8) 170 else 125
+            val dist2 = (dx - ra) * (dx - ra) + (dy - dec) * (dy - dec)
+            val signal = amplitude * exp(-dist2 / 3.0)
+            val readout = if (observing && signal >= 1.0) noise.nextInt(-1, 2) else 0
+            field[(h / 2 + dy) * w + w / 2 + x + dx] = (15 + signal.roundToInt() + readout).toByte()
+        }
     }
     val input = FrameHub.UvcInput(darkSource = "synthetic")
     val producer = Executors.newSingleThreadScheduledExecutor()
     try {
+        var tick = 0
         producer.scheduleWithFixedDelay({
-            input.push(pixels, w, h) { !producer.isShutdown && fragment.keepStream }
+            if (observing || tick == 0) renderField(tick++)
+            input.push(if (hideStars.get()) blank else field, w, h) { !producer.isShutdown && fragment.keepStream }
         }, 0, 50, TimeUnit.MILLISECONDS)
         waitFor("UVC 完成首帧处理") { FrameHub.latest?.darkSource == "synthetic" }
         inst.runOnMainSync { engine.startGuiding() }
@@ -114,7 +132,9 @@ internal fun GuiDriver.verifyBackgroundGuide(main: MainActivity, soak: Boolean) 
                     "$phase · 导星状态或原锁点丢失"
                 }
                 val sample = checkNotNull(engine.monitor)
-                check(!sample.lost && sample.starsTotal == 2 && sample.starsUsed > 0 && sample.primarySnr > 0)
+                check(!sample.lost && sample.starsTotal == 2 && sample.starsUsed > 0 && sample.primarySnr > 0) {
+                    "$phase · 帧 ${sample.frameSeq} 使用 ${sample.starsUsed}/${sample.starsTotal} 星，SNR ${sample.primarySnr}，丢星 ${sample.lost}"
+                }
                 if (sample.frameSeq > previous) {
                     last = now
                     previous = sample.frameSeq
@@ -128,6 +148,15 @@ internal fun GuiDriver.verifyBackgroundGuide(main: MainActivity, soak: Boolean) 
         }
 
         verifyFrames("前台", Lifecycle.State.RESUMED)
+        if (observing) {
+            verifyObservationBoard(main, hideStars)
+            verifyFrames("从小窗返回", Lifecycle.State.RESUMED)
+            click("@btnGuide")
+            waitFor("工作台结束导星后释放服务") {
+                engine.state == GuideState.IDLE && !GuideKeepAliveService.holdsWakeLock && service() == null
+            }
+            return
+        }
         inst.runOnMainSync { check(main.moveTaskToBack(true)) }
         verifyFrames("切到后台", Lifecycle.State.CREATED)
         // 与通知的启动意图相同，不能像 GuiDriver.launch 那样清空任务重新打开。

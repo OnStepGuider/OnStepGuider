@@ -3,6 +3,7 @@ package com.beichen.guider.ui
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
@@ -48,6 +49,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,6 +70,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import androidx.core.content.edit
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.FrameRender
 import com.beichen.guider.onstep.MountCmd
@@ -84,6 +87,7 @@ import com.beichen.guider.polar.PolarAlignController
 import com.beichen.guider.polar.PolarAlignSolver
 import com.beichen.guider.polar.SweepDirection
 import com.beichen.guider.polar.PolarExposure
+import com.beichen.guider.polar.PolarPreviewCadence
 import com.beichen.guider.polar.polarCommand
 import com.beichen.guider.polar.polarDirections
 import com.beichen.guider.guide.GuideState
@@ -267,13 +271,20 @@ private fun PolarAlignScreen(
     var liveWidth by remember { mutableStateOf(settings.getString("dslr_width", "").orEmpty()) }
     var measuredSession by remember { mutableStateOf<PolarDslrSession?>(null) }
     var measuredLive by remember { mutableStateOf(false) }
+    var guideIsUvc by remember { mutableStateOf((FrameHub.latest?.uvcSamples ?: 0) > 0) }
+    val uvcGuide = !isDemo && !mainCamera && guideIsUvc
     val sameCamera = if (mainCamera) dslr != null && measuredSession === dslr && measuredLive == liveView
-        else controller.frameProvider == null
+        else controller.frameProvider == null && controller.uvcGuide == uvcGuide
+    var uvcIntervalMs by remember {
+        mutableIntStateOf(settings.getInt("uvc_interval_ms", controller.exposureMs).coerceIn(100, 30_000))
+    }
+    val uvcSeconds = PolarExposure.secondsText(uvcIntervalMs * 1000f)
     val sourceName = when {
         isDemo -> "演示模式"
         directRaw -> "D5100 · RAW14 直读"
         liveView -> "单反 · 实时取景"
         mainCamera -> "单反 · 拍照回传"
+        uvcGuide -> "UVC 导星相机"
         else -> "导星相机"
     }
 
@@ -310,7 +321,7 @@ private fun PolarAlignScreen(
     var showJpegHelp by remember { mutableStateOf(false) }
     var showNoPointingDialog by remember { mutableStateOf(false) }
 
-    // 相机画面：轮询 FrameHub 最新帧（plate solve 用的就是这一帧），在后台线程转 Bitmap。
+    // 空闲时取最新画面，测量时优先显示实际解算帧。只限制本页渲染，不降低全局出帧率。
     // 不占用 FrameHub.onNewFrame 回调，避免干扰导星页的渲染订阅。
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var cameraSeq by remember { mutableStateOf(-1L) }
@@ -330,6 +341,7 @@ private fun PolarAlignScreen(
         cameraFresh = false
         cameraSeq = -1L
         var lastSeq = -1L
+        val cadence = PolarPreviewCadence()
         while (true) {
             // 微调时叠加标记必须使用解算对应的帧，空闲时直接复用主相机的取景预览。
             if (liveView && (!correcting || !sameCamera || controller.previewFrame == null)) {
@@ -340,25 +352,30 @@ private fun PolarAlignScreen(
                 delay(150)
                 continue
             }
-            val f = when {
-                isDemo -> null
-                mainCamera -> controller.previewFrame.takeIf { sameCamera }
-                controller.frameProvider == null && controller.previewFrame != null && (busy || state.frameSeq != null) -> controller.previewFrame
-                else -> FrameHub.latest
+            val guide = if (isDemo || mainCamera) null else FrameHub.latest
+            if (guide != null) guideIsUvc = guide.uvcSamples > 0
+            val solved = controller.previewFrame.takeIf {
+                !isDemo && sameCamera && (mainCamera || busy || state.frameSeq != null)
             }
+            val f = solved ?: guide
             cameraFresh = f != null && (mainCamera || FrameHub.isCameraFresh())
-            if (f != null && f.seq != lastSeq) {
-                lastSeq = f.seq
+            val interval = if (solved == null && cameraFresh && guideIsUvc) uvcIntervalMs else 0
+            val remaining = cadence.remainingMs(SystemClock.elapsedRealtime(), interval)
+            if (remaining == 0L && f != null && f.seq != lastSeq && (cameraFresh || solved != null)) {
                 val bmp = withContext(Dispatchers.IO) {
                     val whitePoint = if (f.uvcSamples > 0) Prefs(context).uvcWhitePoint else 0
                     runCatching { FrameRender.toBitmap(f, whitePoint) }.getOrNull()
                 }
-                if (bmp != null) {
+                if (bmp != null && (interval == 0 || interval == uvcIntervalMs)) {
                     previewBitmap = bmp
                     cameraSeq = f.seq
+                    lastSeq = f.seq
+                    cadence.presented(SystemClock.elapsedRealtime())
                 }
             }
-            delay(250)
+            // 长间隔仍须及时察觉断流、改值或新的解算帧。
+            val untilNext = cadence.remainingMs(SystemClock.elapsedRealtime(), interval)
+            delay(if (interval == 0) 250L else untilNext.coerceIn(50L, 250L))
         }
     }
 
@@ -453,7 +470,7 @@ private fun PolarAlignScreen(
             warn("请输入取景范围对应的原图宽度（像素）")
             return
         }
-        if (!isDemo && !mainCamera && !FrameHub.isCameraFresh()) {
+        if (!isDemo && !mainCamera && !guideReady(uvcGuide)) {
             showNoCameraDialog = true
             return
         }
@@ -491,9 +508,14 @@ private fun PolarAlignScreen(
         val spacing = spacingText.toDoubleOrNull()
         val tolerance = toleranceText.toDoubleOrNull()
         // 实时取景的曝光由机身控制，使用停稳后新请求的帧及其采样时间。
-        val exp = if (liveView) 0f else PolarExposure.parseUs(exposureText, 100_000f, 30_000_000f)
-        if (spacing == null || spacing !in 5.0..40.0 || tolerance == null || tolerance !in 0.0..30.0 || exp == null) {
-            warn("间距 5–40°，曝光 0.1–30 秒，容差 0–30′（0 表示手动结束）")
+        val exposureMs = when {
+            liveView -> 0
+            uvcGuide -> uvcIntervalMs
+            else -> PolarExposure.parseMs(exposureText)
+        }
+        if (spacing == null || spacing !in 5.0..40.0 || tolerance == null || tolerance !in 0.0..30.0 || exposureMs == null) {
+            val timing = if (uvcGuide) "采样间隔" else "曝光"
+            warn("间距 5–40°，${timing} 0.1–30 秒，容差 0–30′（0 表示手动结束）")
             return
         }
         val focalMm = focal.toDoubleOrNull()
@@ -519,15 +541,13 @@ private fun PolarAlignScreen(
                     if (liveView) putString("dslr_width", liveWidth)
                 }.apply()
         }
-        val exposureMs = (exp / 1000).toInt()
+        controller.uvcGuide = uvcGuide
         controller.frameProvider = if (camera == null) null else {
             { camera.sample(context.contentResolver, exposureMs, sensorWidth) { msg ->
                 logsFlow.update { (it + msg).takeLast(40) }
             } }
         }
-        controller.cameraReady = if (camera != null) {
-            { camera.ready(liveView) }
-        } else FrameHub::isCameraFresh
+        controller.cameraReady = { camera?.ready(liveView) ?: guideReady(uvcGuide) }
         controller.frameProviderName = sourceName
         controller.cameraFailureHint = when {
             liveView -> "请检查 USB 连接及实时取景是否仍在更新"
@@ -594,6 +614,7 @@ private fun PolarAlignScreen(
             CameraPreviewCard(
                 bitmap = previewBitmap, seq = cameraSeq, fresh = cameraFresh, isDemo = isDemo, mainCamera = mainCamera,
                 liveView = liveView, dslrConnected = dslr != null, directRaw = directRaw,
+                uvcIntervalSeconds = uvcSeconds.takeIf { uvcGuide },
                 onJpegHelp = { showJpegHelp = true },
                 geometry = state.geometry.takeIf { isDemo || (sameCamera && state.frameSeq == cameraSeq) },
             )
@@ -769,7 +790,21 @@ private fun PolarAlignScreen(
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         KeypadInput("目标距离（°）", spacingText, Modifier.weight(1f)) { spacingText = it }
-                        if (!liveView) KeypadInput("曝光（秒）", exposureText, Modifier.weight(1f)) { exposureText = it }
+                        if (uvcGuide) {
+                            KeypadInput("采样间隔（秒）", uvcSeconds, Modifier.weight(1f), allowSign = false) { value ->
+                                val ms = PolarExposure.parseMs(value)
+                                if (ms == null) {
+                                    warn("采样间隔应在 0.1–30 秒之间")
+                                } else {
+                                    uvcIntervalMs = ms
+                                    // 三点测完也能给「刷新一次」和「连续微调」更改间隔。
+                                    if (controller.uvcGuide) controller.exposureMs = ms
+                                    settings.edit { putInt("uvc_interval_ms", ms) }
+                                }
+                            }
+                        } else if (!liveView) {
+                            KeypadInput("曝光（秒）", exposureText, Modifier.weight(1f)) { exposureText = it }
+                        }
                         KeypadInput("容差（′）", toleranceText, Modifier.weight(1f)) { toleranceText = it }
                     }
                 }
@@ -816,7 +851,7 @@ private fun PolarAlignScreen(
                     automaticRefresh = it
                     settings.edit().putBoolean(refreshKey, it).apply()
                 }
-                Text(if (automaticRefresh) "每次微调曝光前等待停稳。连续两帧达标后停止，容差填 0 可持续刷新。"
+                Text(if (automaticRefresh) "每次微调采样前等待停稳。连续两帧达标后停止，容差填 0 可持续刷新。"
                     else "完成三点后暂停拍摄。调好螺丝再点「刷新一次」，每次只拍一张。",
                     fontSize = 12.sp, color = c.textSecondary)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1336,6 +1371,7 @@ private fun CameraPreviewCard(
     liveView: Boolean,
     dslrConnected: Boolean,
     directRaw: Boolean,
+    uvcIntervalSeconds: String?,
     onJpegHelp: () -> Unit,
     geometry: PolarCorrectionGeometry? = null,
 ) {
@@ -1354,6 +1390,7 @@ private fun CameraPreviewCard(
                 liveView -> c.ok to "单反取景"
                 mainCamera && bitmap == null -> c.accent to "等待首次拍摄"
                 !fresh || bitmap == null -> c.danger to "未检测到相机帧"
+                uvcIntervalSeconds != null -> c.ok to "UVC · 间隔 $uvcIntervalSeconds 秒"
                 else -> c.ok to "采样预览"
             }
             Box(
@@ -1410,6 +1447,7 @@ private fun CameraPreviewCard(
             else if (mainCamera && !dslrConnected) "用 USB 连接单反，在「相机」页连接后，从工具中心重新打开三点极轴。"
             else if (liveView) "使用机身实时取景，不触发快门。暗星不足时可切换到拍照回传。"
             else if (mainCamera) "在机身选择全尺寸 JPEG。测量时，应用会自动读取每次曝光的新照片。"
+            else if (uvcIntervalSeconds != null) "按间隔取最新画面，UVC 快门不变。测量时显示实际解算帧。"
             else "测量时显示用于解析的导星画面。如无星点，请先在导星页检查相机和对焦。",
             fontSize = 11.sp, lineHeight = 16.sp, color = c.textMuted,
         )
@@ -1717,8 +1755,11 @@ private fun DemoAdjustCard(controller: PolarAlignController) {
     }
 }
 
+private fun guideReady(uvc: Boolean): Boolean =
+    FrameHub.isCameraFresh() && FrameHub.latest?.let { (it.uvcSamples > 0) == uvc } == true
+
 /**
- * 应用曝光设置：写入 Prefs、更新 UVC/手机相机的出帧间隔，并把真实硬件曝光下发给天文相机。
+ * 非 UVC 导星相机沿用原曝光设置。UVC 的极轴间隔由本页单独管理。
  */
 private fun applyExposure(context: Context, ms: Int) {
     Core.astroCam?.takeIf { it.isRunning }?.let {

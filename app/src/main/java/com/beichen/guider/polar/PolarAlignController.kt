@@ -75,7 +75,9 @@ class PolarAlignController(
     var pixelUm: Double = 3.75
     var bin: Int = 1
     var pointSpacingDeg: Double = 15.0
+    /** 对 UVC 表示停稳后等待下一次采样的时长，不是传感器的曝光时间。 */
     var exposureMs: Int = 1000
+    var uvcGuide: Boolean = false
     var gotoTimeoutMs: Long = 45_000
     /**
      * 外部帧提供器（主相机 PTP）：返回当前天区的一帧灰度图。
@@ -198,7 +200,13 @@ class PolarAlignController(
         val startDec = if (startKnown) decDeg else 0.0
         emit(State(Phase.MEASURING, message = "正在核对站点和跟踪状态…"))
         readSite()
-        if (!demo && frameProvider == null) prepareGuideCamera?.invoke(exposureMs)
+        if (!demo && frameProvider == null) {
+            if (uvcGuide) {
+                onLog("UVC · 停稳后等待 ${PolarExposure.secondsText(exposureMs * 1000f)} 秒取新帧，硬件快门不变")
+            } else {
+                prepareGuideCamera?.invoke(exposureMs)
+            }
+        }
         currentCoroutineContext().ensureActive()
         if (!demo && frameProvider != null) {
             check(cameraReady?.invoke() != false) { "$frameProviderName 未就绪，$cameraFailureHint" }
@@ -382,7 +390,7 @@ class PolarAlignController(
             run.confirm(index, mountPosition, sweep.decResolutionArcsec)
             recordPoint(index, PolarStage.SETTLED, mountTravel)
             val position = if (manual || run.useSolvedHint || mountPosition == null) hint else mountPosition
-            emit(State(Phase.MEASURING, index, message = "第 ${index+1} 点，曝光并解析（第 ${attempts + 1} 次）"))
+            emit(State(Phase.MEASURING, index, message = "第 ${index+1} 点，采样并解析（第 ${attempts + 1} 次）"))
             val result = solveFrame(position.raDeg, position.decDeg, index, run.blindFirst && index == 0, mountTravel)
             if (result != null) {
                 val center = result.center
@@ -498,7 +506,7 @@ class PolarAlignController(
         correctionGeometry(det, residual, wcs, lastEpoch, site, anchor)
     }
 
-    /** 采样时只用选定的相机。完成时刻回推半个曝光周期，解析耗时不计入历元。 */
+    /** 采样时只用选定的相机，解析耗时不计入历元。 */
     private suspend fun solveFrame(
         ra: Double, dec: Double, index: Int, blind: Boolean = false, mountTravel: Double? = null,
     ): SolveResult? {
@@ -520,6 +528,9 @@ class PolarAlignController(
                 do {
                     delay(80)
                     fresh = FrameHub.latest
+                    check(fresh == null || (fresh.uvcSamples > 0) == uvcGuide) {
+                        "导星相机类型已改变，请重新确认采样设置"
+                    }
                 } while (fresh == null || !PolarCapture.fresh(fresh, lastFrameSeq, start, exposureMs))
                 fresh
             }
@@ -527,13 +538,17 @@ class PolarAlignController(
         currentCoroutineContext().ensureActive()
         if (frame == null || !demo && (!PolarCapture.fresh(frame, lastFrameSeq, start, exposureMs) ||
                 frame.width <= 0 || frame.height <= 0 || frame.data.size < frame.width.toLong() * frame.height)) {
-            val cause = if (provider == null) "请检查连接与曝光设置" else cameraFailureHint
+            val cause = when {
+                uvcGuide -> "请检查 UVC 连接及导星页是否持续出图"
+                provider == null -> "请检查连接与曝光设置"
+                else -> cameraFailureHint
+            }
             sampleSession.fail(index, PolarSamplePhase.CAPTURING, "$frameProviderName 无新帧，$cause")
             return null
         }
         lastFrameSeq = frame.seq
         if (!demo) previewFrame = frame
-        lastEpoch = (plateSolver as? DemoPlateSolver)?.epochMillis ?: (frame.timestampMs - exposureMs / 2L)
+        lastEpoch = (plateSolver as? DemoPlateSolver)?.epochMillis ?: PolarCapture.epochMs(frame, exposureMs)
         sampleSession.beginSolving(index, lastEpoch)
         val native = astap
         suspend fun solveImage(allSky: Boolean): SolveResult? {
@@ -551,7 +566,7 @@ class PolarAlignController(
         }
         var result = solveImage(blind)
         currentCoroutineContext().ensureActive()
-        // 三个测量点才做全天回退。复用同一帧及其曝光中点，校正刷新不额外等待全天搜索。
+        // 三个测量点才做全天回退。复用同一帧及其采样时刻，校正刷新不额外等待全天搜索。
         if (result != null && !blind && mountTravel != null && needsFieldCheck(result, mountTravel)) {
             // 单纯 ΔRA 偏小不触发耗时的全天搜索。只有重复视场或球面角距异常才复核一次。
             val message = "第 ${index + 1} 点 · 视场疑似重复或跳变，用原图全天盲解复核…"
@@ -664,6 +679,10 @@ class PolarAlignController(
 }
 
 internal object PolarCapture {
+    /** UVC 时间戳是最后一帧到达时间，采样间隔不能拿来推算曝光中点。 */
+    fun epochMs(frame: FrameHub.Frame, exposureMs: Int): Long =
+        if (frame.uvcSamples > 0) frame.timestampMs else frame.timestampMs - exposureMs / 2L
+
     fun fresh(frame: FrameHub.Frame, previousSeq: Long?, settledAt: Long, exposureMs: Int) =
         frame.seq != previousSeq && frame.timestampMs - exposureMs >= settledAt
 }

@@ -8,6 +8,7 @@ class GuiderApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         BugReportLog.start()
+        com.beichen.guider.observing.PhoneThermals.start(this)
         val previous = Thread.getDefaultUncaughtExceptionHandler() ?: return
         val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "unknown"
         Thread.setDefaultUncaughtExceptionHandler(CrashHandler(previous) {

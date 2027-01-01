@@ -5,7 +5,9 @@ import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicReference
@@ -33,10 +35,12 @@ class TcpLink(
 
     override fun open() = ConnectionDiagnostics.opening(this) {
         val s = Socket()
+        val cm = context?.getSystemService(ConnectivityManager::class.java)
+        val wifi = if (isLoopback(host)) null else cm?.let(::wifiNetwork)
         val input = try {
             s.tcpNoDelay = true
-            bindToWifi(s)
-            s.connect(InetSocketAddress(host, port), 6000)
+            s.keepAlive = true
+            s.connect(mountAddress(s, cm, wifi), 6000)
             s.getInputStream()
         } catch (e: Exception) {
             runCatching { s.close() }
@@ -45,6 +49,7 @@ class TcpLink(
         android.util.Log.i("OnStep", "TCP 已连上 $host:$port")
         val previous = socket.getAndSet(s)
         runCatching { previous?.close() }
+        val lease = if (cm != null && wifi != null) retainWifi(cm, wifi, s) else null
         callback?.onState(true, "TCP 已连接")
 
         thread(name = "tcp-reader", isDaemon = true) {
@@ -59,45 +64,76 @@ class TcpLink(
             } catch (e: Exception) {
                 // 对端关闭或网络中断，统一走断开流程
             } finally {
+                if (lease != null) runCatching { cm?.unregisterNetworkCallback(lease) }
                 disconnect(s, "连接已断开")
             }
         }
     }
 
-    /** 把 socket 绑到当前已连的 WiFi 网络上，避免流量被默认网络（移动数据）抢走 */
-    private fun bindToWifi(s: Socket) {
-        val ctx = context ?: return
-        try {
-            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            val wifi: Network? = wifiNetwork(cm)
-            if (wifi == null) {
-                android.util.Log.i("OnStep", "TCP：当前没有已连的 WiFi 网络，按默认网络直连")
-                return
+    /** 解析主机名也走赤道仪所在网络。只绑定这个 socket，不改变更新、反馈等其他请求的出口。 */
+    private fun mountAddress(s: Socket, cm: ConnectivityManager?, wifi: Network?): InetSocketAddress {
+        if (cm == null || isLoopback(host)) return InetSocketAddress(host, port)
+        if (wifi == null) {
+            // USB 网卡、以太网、VPN 仍可直连。手机只有蜂窝数据时不往运营商内网发本地指令。
+            val active = cm.activeNetwork?.let(cm::getNetworkCapabilities)
+            if (active?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true &&
+                !active.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && isLocalMount(host)) {
+                throw IOException("请先连接赤道仪 Wi-Fi，并在系统提示时保留无互联网连接")
             }
+            return InetSocketAddress(host, port)
+        }
+        return try {
             wifi.bindSocket(s)
-            android.util.Log.i("OnStep", "TCP：socket 已绑定到 WiFi 网络")
-        } catch (e: Exception) {
-            android.util.Log.i("OnStep", "TCP：绑定 WiFi 失败（${e.javaClass.simpleName} ${e.message}），按默认网络直连")
+            InetSocketAddress(wifi.getByName(host), port)
+        } catch (e: IOException) {
+            throw IOException("无法通过当前 Wi-Fi 访问赤道仪，请检查热点与地址（${e.javaClass.simpleName}）", e)
+        }
+    }
+
+    /** 只为已经连通的赤道仪保留 Wi-Fi。丢网时关闭原 socket，绝不向替代网络重放指令。 */
+    private fun retainWifi(cm: ConnectivityManager, bound: Network, s: Socket): ConnectivityManager.NetworkCallback? {
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val listener = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: Network) {
+                if (network == bound) runCatching { s.close() }
+            }
+        }
+        return try {
+            cm.requestNetwork(request, listener)
+            listener
+        } catch (e: RuntimeException) {
+            // 部分 ROM 限制后台网络申请，仍保留已绑定的连接。
+            android.util.Log.w("OnStep", "无法保留赤道仪 Wi-Fi（${e.javaClass.simpleName}）")
+            null
         }
     }
 
     companion object {
+        internal fun isLoopback(host: String) = host.equals("localhost", true) || host == "::1" ||
+            host == "[::1]" || host.startsWith("127.") && host.all { it.isDigit() || it == '.' }
+
+        internal fun isLocalMount(host: String): Boolean {
+            if (host.endsWith(".local", true)) return true
+            if (host.split('.').size != 4 || host.any { it !in '0'..'9' && it != '.' }) return false
+            val bytes = host.split('.').map { part ->
+                part.toIntOrNull()?.takeIf { it in 0..255 }?.toByte() ?: return false
+            }.toByteArray()
+            val addr = InetAddress.getByAddress(bytes)
+            return addr.isSiteLocalAddress || addr.isLinkLocalAddress
+        }
+
         /** 取当前连接中的 WiFi 网络（不要求有互联网出口，赤道仪 AP 就是没有外网的） */
         fun wifiNetwork(cm: ConnectivityManager): Network? {
-            val nets = try {
-                cm.allNetworks
-            } catch (e: Exception) {
-                return null
+            fun isWifi(network: Network): Boolean {
+                val caps = cm.getNetworkCapabilities(network) ?: return false
+                return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             }
-            // 先找有 WiFi 传输的网络
-            nets.firstOrNull { n ->
-                val caps = cm.getNetworkCapabilities(n) ?: return@firstOrNull false
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-            }?.let { return it }
-            // 兜底：默认网络本身是 WiFi
-            val active = cm.activeNetwork
-            val caps = active?.let { cm.getNetworkCapabilities(it) }
-            return if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) active else null
+            // 多条链路共存时优先系统选中的 Wi-Fi，移动数据为默认时仍查找无互联网的热点。
+            return cm.activeNetwork?.takeIf(::isWifi) ?: cm.allNetworks.firstOrNull(::isWifi)
         }
 
         /** 给连接失败提示用：当前手机是不是在 WiFi 上、链路地址是多少 */

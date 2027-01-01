@@ -31,7 +31,7 @@ app/src/main/java/com/beichen/guider/
   - `toupcam_guide_jni.cpp` + `toupcam.h`：ToupTek 图谱相机官方 `libtoupcam.so` 的轻量 C++ JNI 桥接（支持位深回读、高位深采集与自动黑电平关闭）。
   - `frelit/`：尼康 D5100 原生 14 位驱动 `libfrelit_d5100.so`。
 - **打包特殊项**：
-  - `jniLibs.useLegacyPackaging = true`：压缩打包 `.so`（显著减小含 `libtoupcam.so` 后的 APK 体积，并兼容 `targetSdk = 30`）。
+  - `jniLibs.useLegacyPackaging = true` 压缩打包 `.so`，减少含 `libtoupcam.so` 的 APK 下载体积。安装包压缩设置与原生库 ELF 内存页对齐是两个独立问题。
   - `keepDebugSymbols` 保留 `libusb-1.0.so`（ZWO 依赖，避免 strip 破坏符号）和 `libastap_cli.so`（按 Android 原生库规则打包的独立 PIE 可执行程序）。
   - Player One 官方 AAR 使用独立 SONAME `libusb-1.0-po.so`，避免与 ZWO 冲突。
   - `androidResources.noCompress` 包含 `wasm`、`js`、`css`、`html`、`json`、`dat`、`eph`、`utf8`、`txt`、`ttf`，确保 Stellarium Web Engine 的 WASM 与星表流式读取稳定。
@@ -50,16 +50,33 @@ app/src/main/java/com/beichen/guider/
 
 ## 二、UVC 导星引擎与依赖约束
 
-普通 OTG / UVC 导星相机通过「一键连接相机」优先走系统 Camera2 外部相机通道；当系统未注册为外部相机时，降级到 USB 授权 + `UvcFragment`（基于 libuvc）。
+插入 OTG / UVC 相机后，用户先选择导星或主相机。两个用途都由 `MainActivity` 在前台处理权限，再交给对应的 `UvcFragment`。用户另外选择的系统相机走 Camera2。
 
-### 为什么锁定 `AUSBC 3.2.3` 与 `targetSdk = 30`
+### Android 16 与 USB 授权
 - `AUSBC 3.2.3`（`libausbc` / `libuvc` / `libnative`）在 `app/build.gradle.kts` 中通过 `resolutionStrategy.force` 强制同步锁定，避免 JitPack 上 `3.3.x` 原生模块缺失（404）。
 - `libausbc 3.2.3` 的 POM 将 `libuvc` 标为 runtime 依赖，因此在 `dependencies` 中显式声明 `libuvc:3.2.3` 以保证编译期直接调用 `USBMonitor` 与 `UVCCamera`。
-- `AUSBC 3.2.x` 内部 `USBMonitor` 构造 `PendingIntent` 未附带 `FLAG_IMMUTABLE`，因此 `targetSdk` 必须保持为 **`30`**，确保 Android 12+ 侧载安装后正常注册 UVC 相机。
+- `targetSdk = 36`，最低 API 24。不要调用旧版 `USBMonitor.register()` 或 `requestPermission()`。旧库注册时遗漏了新版 Android 要求的 PendingIntent 可变性和动态接收器导出标志。现在只在系统确认授权后调用 `openDevice()`，保留原有取流、格式协商和分辨率回退。
+- `UsbScan` 创建包内、一次性、不可变的授权回调，提前绑定设备地址、VID 和 PID。系统回调到达后重新枚举设备，并查询 `UsbManager.hasPermission()`。相机和赤道仪串口分别接收自己的授权结果，同一型号的两台设备不会凭 VID/PID 共用一次选择。
+- 自编译的图谱、D5100 桥接库按 16 KB 对齐。预编译的 `libUVCCamera`、`libuvc`、`libusb100`、`libjpeg-turbo1500`、`libmmkv` 和 `libnativelib` 仍为 4 KB。正式承诺支持 16 KB 页设备前，需替换或从对应源码重编这些库，并在 16 KB 系统上验证取流。
+
+### 后台导星和赤道仪连接
+
+- `UsbGuideSession` 只在前台为已选中的 UVC 或厂商 SDK 导星相机启动 `connectedDevice` 前台服务。校准、锁星、导星、丢星回捕和导星助手共用一次会话。停止、设备拔出或任务失败会释放 CPU 唤醒锁。Android 13+ 首次询问通知权限，拒绝后仍可导星。若系统拒绝前台服务，应用提示保持亮屏，退到后台时停止无保护的导星。主相机预览、演示和 Camera2 不启动此服务。
+- 赤道仪的蓝牙连接共用一个「搜索附近设备」入口。Android 12+ 申请「附近的设备」权限，旧系统使用定位权限。`BluetoothMountScanner` 先列出已配对设备，再依次扫描 BLE 和经典蓝牙。列表按设备地址合并，同名不同地址的设备分开显示。
+- `BluetoothMount` 根据系统设备类型和已知串口服务决定可用协议。在设备支持的范围内，优先使用该地址上次成功的协议，再参考串口服务和配对状态。BLE 有 CCCD 时等待订阅成功后再探测。
+- `BluetoothMountLink` 在独立的连接上用只读 `:GU#` 验证赤道仪应答，通过后才交给 `Core` 并记录协议。首次握手失败时仅尝试同一设备支持的另一种协议。取消、权限失效、接管失败和运行中断连都不触发自动切换。开发者日志保留实际使用的 SPP 或 BLE。
+- `TcpLink` 在赤道仪所用 Wi-Fi 上解析地址和绑定 socket。连通后用 `CHANGE_NETWORK_STATE` 在连接期间请求保留 Wi-Fi，允许局域网热点无互联网。断开后注销网络请求。不会更改全应用的默认网络，也不在替换网络上重发旧指令。
+
+### 观测工作台、通知与画中画
+
+- `ObservationFeed` 由当前主页面持有，在主线程读取导星、连拍和温控快照。服务和小窗只通过弱引用访问它。`GuideHistory` 保留最近 90 个有效采样，断帧或丢星会断开曲线并清空当前读数。工作台复用相机位图，不开启第二路相同设备的采集。赤道仪指向按连接和时间配对，工作台仅在空闲时补读。
+- `GuideKeepAliveService` 共用原前台通知，显示内容变化时至多每秒更新一次。系统不接受提升时保留普通样式。`GuidePipActivity` 使用独立任务，关闭小窗不结束主任务。服务显式区分主任务和小窗的移除。
+- `CaptureRun` 按拍摄批次和操作序号校验暂停请求。通知额外校验 USB 会话。当前帧的曝光和保存完成后才等待，天文相机先结束旧采集流，再等待恢复，避免把缓存帧计入后续连拍。单张和最后一张曝光中不提供暂停。
+- `PhoneThermals` 监听系统热状态。`ThermalBudget` 只调整星图、显示位图、附加画质分析和部分动效。不可在相机原始帧、导星、调焦、录像编码、落盘或赤道仪控制路径上限帧。具体行为见[观测工作台说明](OBSERVING.md)。
 
 ### 线程模型、预览面与自愈机制
 - **串行引擎**：`UvcFragment` 直接驱动 libuvc 的 `USBMonitor` + `UVCCamera`，所有 native 开关、切换分辨率与切换传输格式均串行在一条专用线程执行，替代 AUSBC `CameraClient` 的异步 close/open 模型，消除连接与切档闪退。
-- **预览面与生命周期**：固定使用 `SurfaceView`（surface 销毁前同步停流，避免 native 持有失效窗口）；主界面切页与旋屏期间原地保活，不重复重建 `UvcFragment`。
+- **预览面与生命周期** 由 `UvcPreviewSink` 持有独立的 `ImageReader`，随取流创建和释放。切页、旋屏和锁屏无需重建 `UvcFragment`。
 - **尺寸探测与过滤**：调用 `getSupportedSizeList()` 前先调用 `getSupportedSize()` 获取描述符尺寸表；因 libuvc 3.2.3 预览复制限制，自动过滤**高度非 8 的倍数**或**宽度为奇数**的档位。
 - **默认分辨率与回退**：默认优先尝试 `1920×1080`，相机不支持或当前格式下不支持已保存分辨率时自动回退「自动（≤640×480）」。
 - **切档验证与崩溃避坑**：切换分辨率或传输格式（自动 / MJPEG / YUYV）时，在同一 USB 授权下串行释放旧预览并新建原生相机实例，**连续收到 3 帧完整画面后才保存设置**；6 秒内未通过验证自动恢复原设置（首次连接退回自动档）。若预览启动期间进程异常退出，重连时按 USB VID/PID 避开未完成档位并保存恢复成功的档位。

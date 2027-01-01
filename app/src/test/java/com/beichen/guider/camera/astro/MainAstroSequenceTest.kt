@@ -2,6 +2,9 @@ package com.beichen.guider.camera.astro
 
 import com.beichen.guider.guide.CaptureDither
 import com.beichen.guider.guide.DitherOptions
+import com.beichen.guider.observing.CaptureRun
+import com.beichen.guider.observing.CapturePause
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -27,7 +30,7 @@ class MainAstroSequenceTest {
     private suspend fun shoot(
         total: Int = 5, every: Int = 2, preview: Boolean = false,
         wait: suspend (Int) -> Unit = {}, save: (Int) -> Unit = {},
-        truncate: Boolean = false,
+        truncate: Boolean = false, run: CaptureRun? = null,
     ) {
         val settings = MainExposure(1_000, 1, total)
         val plan = CaptureDither(DitherOptions(enabled = every > 0, every = every.coerceAtLeast(1)), total,
@@ -37,7 +40,7 @@ class MainAstroSequenceTest {
                 stops += saved.size
                 wait(saved.size)
             })
-        captureMainSequence(settings, preview, plan,
+        captureMainSequence(settings, preview, plan, run,
             stream = { segment, start, receive ->
                 val inbox = AstroPhotoInbox()
                 val actual = segment.forCamera(caps)
@@ -80,6 +83,51 @@ class MainAstroSequenceTest {
         assertEquals(listOf(2, 4), stops)
         assertEquals(listOf(2, 4, 5), closedAt)
         assertEquals((1..5).toList(), saved)
+    }
+
+    @Test fun pauseDuringWriteReleasesInboxAndResumesWithoutExtraDither() = runBlocking {
+        val run = CaptureRun(5, 1)
+        val task = launch {
+            shoot(run = run, save = { index ->
+                if (index == 1) {
+                    assertTrue(run.toggle(run.current.id, run.current.revision))
+                    assertEquals(0, run.current.completed)
+                    assertEquals(CapturePause.REQUESTED, run.current.pause)
+                }
+            })
+        }
+        withTimeout(2000) { run.state.first { it.pause == CapturePause.PAUSED } }
+        assertFalse(inStream)
+        assertEquals(1, run.current.completed)
+        assertEquals(5L, run.current.exposureMs)
+        assertEquals(listOf(1), saved)
+        assertEquals(listOf(1), closedAt)
+        assertTrue(stops.isEmpty())
+        assertTrue(run.toggle(run.current.id, run.current.revision))
+        withTimeout(2000) { task.join() }
+        assertEquals(listOf(2, 4), stops)
+        assertEquals(listOf(1, 2, 3, 5), startedAt)
+        assertEquals((1..5).toList(), saved)
+        assertEquals(5, run.current.completed)
+    }
+
+    @Test fun lostGuideWhilePausedDoesNotExposeOrMoveOnResume() = runBlocking {
+        val run = CaptureRun(5, 1)
+        var error: String? = null
+        val task = launch {
+            error = runCatching {
+                shoot(run = run, save = { if (it == 2) run.toggle(run.current.id, run.current.revision) })
+            }.exceptionOrNull()?.message
+        }
+        withTimeout(2000) { run.state.first { it.pause == CapturePause.PAUSED } }
+        assertFalse(inStream)
+        connected = false
+        assertTrue(run.toggle(run.current.id, run.current.revision))
+        withTimeout(2000) { task.join() }
+        assertEquals("guide lost", error)
+        assertEquals(listOf(1, 2), saved)
+        assertTrue(stops.isEmpty())
+        assertEquals(listOf(2), opened)
     }
 
     @Test fun noMoveAfterFinalFrameAtAnExactBoundary() = runBlocking {

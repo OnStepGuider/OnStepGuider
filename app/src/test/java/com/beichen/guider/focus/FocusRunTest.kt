@@ -1,344 +1,318 @@
 package com.beichen.guider.focus
 
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import com.beichen.guider.onstep.FocusUnit
+import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
+import kotlin.math.hypot
 
+/** 电机只接收写指令。模拟相机看到的实际焦点是测试夹具的私有状态。 */
 class FocusRunTest {
-    private val sweep = listOf(850, 900, 950, 1000, 1050, 1100, 1150)
-
-    private class Rig {
-        val replies = mutableMapOf(":FT" to "S2#", ":FI" to "0#", ":FM" to "2000#", ":Fp" to "0", ":Fc" to "0")
-        val moves = mutableListOf<Int>()
+    private class Rig(val unit: FocusUnit = FocusUnit.STEPS) {
+        var online = true
+        var blocked = false
+        var reject = ""
+        var actual = 1000
+        val writes = mutableListOf<String>()
         val photos = mutableListOf<Int>()
-        val updates = mutableListOf<FocusProgress>()
-        val last get() = updates.last()
-        var position = 1000
-        var connected = true
-        var stuck = false
-        var roundTravel = 0
-        var ack = "1"
-        var stopAccepted = true
-        var stops = 0
-        var polls = 0
-        var onPoll: (() -> String)? = null
-
-        private fun query(command: String): String {
-            check(connected) { "调焦连接已更换" }
-            if (command.startsWith(":FS")) {
-                val target = command.removePrefix(":FS").toInt()
-                moves += target
-                if (!stuck && ack == "1") position = target + roundTravel
-                return ack
-            }
-            if (command == ":FT" && moves.isNotEmpty() && stops == 0) {
-                polls++
-                onPoll?.let { return it() }
-            }
-            return replies[command] ?: when (command) {
-                ":FG" -> " $position# "
-                else -> throw AssertionError("意外指令 $command")
-            }
-        }
-
-        fun run(timeoutMs: Long = 1000) = FocusRun(
-            query = { query(it) },
-            stop = { stops++; connected && stopAccepted },
-            update = { updates += it },
-            settleMs = 0, pollMs = 1, timeoutMs = timeoutMs,
+        var last = FocusProgress()
+        var afterWrite: suspend (String) -> Unit = {}
+        fun run(wait: Long = 0) = FocusRun(
+            write = {
+                check(online)
+                writes += it
+                if (it != ":FQ") {
+                    assertTrue("意外命令 $it", it.startsWith(if (unit == FocusUnit.STEPS) ":Fr" else ":FR"))
+                    if (!blocked && it != reject) actual += it.drop(3).toInt()
+                }
+                afterWrite(it)
+                it != reject
+            },
+            connected = { online },
+            update = { last = it },
+            stepWaitMs = wait,
+            settleMs = 0,
+            unit = unit,
         )
-
-        fun frame(at: Int): FocusSample {
-            val distance = (at - 1025) / 50.0
-            return FocusSample(at, 1.5 + 0.2 * distance * distance, 9)
-        }
-
+        fun stars() = FocusReading(hypot(1.5, (actual - 1025) / 55.0), 18)
+        fun scene() = FocusReading(60 / hypot(1.0, (actual - 973) / 80.0), 0, FocusSubject.OBJECT)
         suspend fun scan(
-            step: Int = 50, probe: Boolean = false, timeoutMs: Long = 1000,
-            subject: FocusSubject = FocusSubject.STARS, capture: suspend (Int) -> FocusSample = { frame(it) },
+            step: Int = 50, probe: Boolean = false, subject: FocusSubject = FocusSubject.STARS,
+            measure: suspend () -> FocusReading = { if (subject == FocusSubject.STARS) stars() else scene() },
         ) {
-            run(timeoutMs).scan(step, probe, subject) { at ->
-                assertEquals("只能在预期位置拍摄", at, position)
-                photos += at
-                capture(at)
+            run().scan(step, probe, subject) {
+                if (writes.isNotEmpty()) assertEquals(":FQ", writes.last())
+                photos += actual
+                measure()
             }
         }
     }
 
-    @Test fun readAndProbeNeverMoveTheFocuser() = runBlocking {
-        val rig = Rig()
-        rig.run().adjust(0)
-        assertEquals(0..2000, rig.last.range)
-        assertEquals(1000, rig.last.position)
-        rig.scan(probe = true)
-        assertFalse(rig.last.failure)
-        assertTrue(rig.last.message.contains("9 星"))
-        assertEquals(listOf(1000), rig.photos)
-        assertTrue(rig.moves.isEmpty())
-        assertEquals(0, rig.stops)
-    }
-
-    @Test fun fineAdjustmentWaitsForTwoConsecutiveIdlePollsAtAbsoluteTarget() = runBlocking {
+    @Test fun fineCommandsAreRelativeEvenWhenAbsoluteCoordinatesAreUnavailable() = runBlocking {
         for (delta in listOf(-100, -1, 1, 100)) {
             val rig = Rig()
-            rig.onPoll = { if (rig.polls == 2) "M2#" else "S2#" }
             rig.run().adjust(delta)
             assertFalse(rig.last.message, rig.last.failure)
-            assertEquals(listOf(1000 + delta), rig.moves)
-            assertEquals(1000 + delta, rig.last.position)
-            assertTrue(rig.polls >= 4)
-            assertEquals(0, rig.stops)
+            assertEquals(listOf(":Fr$delta"), rig.writes)
+            assertEquals(1000 + delta, rig.actual)
         }
     }
 
-    @Test fun scanProbesSweepsApproachesFromBelowAndVerifiesAtTheFit() = runBlocking {
-        val rig = Rig()
+    @Test fun explicitMicronsUsesUppercaseForFineScanAndBacklashApproach() = runBlocking {
+        val rig = Rig(FocusUnit.MICRONS)
+        rig.run().adjust(5)
+        assertEquals("已发细调 +5 μm", rig.last.message)
+        rig.run().adjust(-5)
+        assertEquals(listOf(":FR5", ":FR-5"), rig.writes)
+        rig.writes.clear()
         rig.scan()
         assertFalse(rig.last.message, rig.last.failure)
-        assertEquals(sweep + listOf(975, 1025), rig.moves)
-        assertEquals(listOf(1000) + sweep + 1025, rig.photos)
-        assertEquals(sweep.map(rig::frame), rig.last.samples)
-        assertEquals(1025, rig.last.fit?.target)
-        assertEquals(1025, rig.last.position)
-        assertEquals(0, rig.stops)
+        val deltas = listOf(-150, 50, 50, 50, 50, 50, 50, -175, 50)
+        assertEquals(deltas.flatMap { listOf(":FR$it", ":FQ") }, rig.writes)
+        assertEquals(1025, rig.actual)
     }
 
-    @Test fun usesRoundedActualPositionsOnlyForScansAndRequiresRealMotion() = runBlocking {
+    @Test fun failedRelativeWriteNeverRetriesInTheOtherUnit() = runBlocking {
+        for ((unit, command) in listOf(FocusUnit.STEPS to ":Fr1", FocusUnit.MICRONS to ":FR1")) {
+            val rig = Rig(unit)
+            rig.reject = command
+            rig.run().adjust(1)
+            assertTrue(rig.last.failure)
+            assertEquals(listOf(command, ":FQ"), rig.writes)
+        }
+    }
+
+    @Test fun probeOnlyWorksEvenWithoutAMountAndNeverMoves() = runBlocking {
         val rig = Rig()
-        rig.roundTravel = -1
+        rig.online = false
+        rig.scan(probe = true)
+        assertTrue(rig.last.message.startsWith("试拍成功"))
+        assertTrue(rig.writes.isEmpty())
+        assertEquals(listOf(1000), rig.photos)
         rig.scan()
-        assertFalse(rig.last.message, rig.last.failure)
-        assertEquals(sweep.map { it - 1 }, rig.last.samples.map { it.position })
-        assertEquals(1024, rig.last.position)
-        rig.run(timeoutMs = 40).adjust(1)
         assertTrue(rig.last.failure)
-        assertEquals(1, rig.stops)
+        assertEquals(1, rig.photos.size)
+        assertTrue(rig.writes.isEmpty())
     }
 
-    @Test fun changingCompensationDuringExposureBlocksNextMoveAndReturn() = runBlocking {
+    @Test fun samplesWithTheMotorStoppedAndApproachesFromTheSameSide() = runBlocking {
         val rig = Rig()
-        rig.scan { at ->
-            if (at == 850) rig.replies[":Fc"] = "1"
-            rig.frame(at)
+        rig.scan()
+        assertFalse(rig.last.message, rig.last.failure)
+        assertEquals(listOf(1000, 850, 900, 950, 1000, 1050, 1100, 1150, 1025), rig.photos)
+        assertEquals((-150..150 step 50).toList(), rig.last.samples.map { it.position })
+        assertEquals(25, rig.last.fit?.target)
+        val deltas = listOf(-150, 50, 50, 50, 50, 50, 50, -175, 50)
+        assertEquals(deltas.flatMap { listOf(":Fr$it", ":FQ") }, rig.writes)
+        assertEquals(1025, rig.actual)
+    }
+
+    @Test fun lostCameraBetweenPreloadAndFinalApproachPreventsFurtherMoves() = runBlocking {
+        val rig = Rig()
+        var cameraReady = true
+        rig.afterWrite = { if (it == ":Fr-175") cameraReady = false }
+        rig.run().scan(50, false, checkCamera = { check(cameraReady) { "相机断开" } }) {
+            rig.photos += rig.actual
+            rig.stars()
         }
         assertTrue(rig.last.failure)
-        assertEquals(listOf(850), rig.moves)
-        assertEquals(1, rig.stops)
+        assertTrue(rig.last.message.contains("相机断开"))
+        assertEquals(8, rig.photos.size)
+        assertEquals(":Fr-175", rig.writes.last { it.startsWith(":Fr") })
+        assertEquals(":FQ", rig.writes.last())
     }
 
-    @Test fun ordinarySceneNeedsNoStarsAndRejectsBadVerificationOrSubjectSwitch() = runBlocking {
-        for (failure in listOf("", "worse", "mixed", "blank")) {
+    @Test fun arbitraryOriginAndFocuserScaleDoNotAffectImageFeedback() = runBlocking {
+        val rig = Rig()
+        rig.actual = 15260
+        rig.afterWrite = { if (it.startsWith(":Fr")) rig.actual += it.drop(3).toInt() }
+        rig.scan { FocusReading(hypot(1.5, (rig.actual - 15180) / 100.0), 10) }
+        assertFalse(rig.last.message, rig.last.failure)
+        assertEquals(-40, rig.last.fit?.target)
+        assertEquals(15180, rig.actual)
+    }
+
+    @Test fun objectFocusFindsThePeakAndRejectsWeakerVerificationOrMixedFrames() = runBlocking {
+        for (mode in listOf("ok", "worse", "mixed", "blank")) {
             val rig = Rig()
-            rig.scan(subject = FocusSubject.OBJECT) { at ->
-                val score = 60 / kotlin.math.hypot(1.0, (at - 973) / 80.0)
-                val p = FocusSample(at, score, 0, FocusSubject.OBJECT)
+            rig.scan(subject = FocusSubject.OBJECT) {
                 when {
-                    failure == "worse" && rig.photos.size == 9 -> p.copy(value = 30.0)
-                    failure == "mixed" && rig.photos.size == 4 -> rig.frame(at)
-                    failure == "blank" -> error("目标缺少纹理")
-                    else -> p
+                    mode == "worse" && rig.photos.size == 9 -> rig.scene().copy(value = 30.0)
+                    mode == "mixed" && rig.photos.size == 4 -> rig.stars()
+                    mode == "blank" -> error("目标缺少纹理")
+                    else -> rig.scene()
                 }
             }
-            assertEquals(failure.isNotEmpty(), rig.last.failure)
-            if (failure.isEmpty()) {
-                assertTrue(rig.last.message.contains("清晰度"))
-                assertTrue(rig.position in 968..978)
-                assertEquals(9, rig.photos.size)
-            } else {
-                assertEquals(1000, rig.position)
-                if (failure == "blank") assertTrue(rig.moves.isEmpty())
+            assertEquals(mode != "ok", rig.last.failure)
+            when (mode) {
+                "ok" -> {
+                    assertTrue(rig.last.message.contains("清晰度"))
+                    assertTrue(rig.actual in 968..978)
+                    assertEquals(9, rig.photos.size)
+                }
+                "blank" -> assertTrue(rig.writes.isEmpty())
+                else -> assertEquals(":FQ", rig.writes.last())
             }
         }
     }
 
-    @Test fun refusesMotionWhenBusyPseudoAbsoluteCompensatedOrMissingReliableReadback() = runBlocking {
-        for ((command, reply) in listOf(
-            ":FT" to "M1#", ":FT" to "S?#", ":FT" to "", ":Fp" to "1", ":Fp" to "",
-            ":Fc" to "1", ":Fc" to "?", ":FG" to "--#", ":FI" to "1100#", ":FM" to "0#",
-        )) {
-            val rig = Rig()
-            rig.replies[command] = reply
-            rig.run().adjust(5)
-            assertTrue("$command $reply", rig.last.failure)
-            rig.scan()
-            assertTrue("$command $reply", rig.last.failure)
-            assertTrue(rig.moves.isEmpty())
-            assertTrue(rig.photos.isEmpty())
-            assertEquals(0, rig.stops)
-        }
-    }
-
-    @Test fun checksEntireTravelAndInputBoundsBeforeTheFirstExposure() = runBlocking {
-        for ((limit, value) in listOf(":FI" to "851#", ":FM" to "1149#")) {
-            val rig = Rig()
-            rig.replies[limit] = value
-            rig.scan()
-            assertTrue(rig.last.failure)
-            assertTrue(rig.moves.isEmpty())
-            assertTrue(rig.photos.isEmpty())
-        }
+    @Test fun invalidStepAndFineInputCannotMove() = runBlocking {
         val rig = Rig()
-        for (step in listOf(4, 201)) {
+        for (step in listOf(-1, 0, 4, 201, Int.MAX_VALUE)) {
             rig.scan(step)
             assertTrue(rig.last.failure)
         }
-        rig.run().adjust(101)
-        assertTrue(rig.last.failure)
-        rig.position = Int.MAX_VALUE - 2
-        rig.replies[":FM"] = Int.MAX_VALUE.toString()
-        rig.run().adjust(5)
-        assertTrue(rig.last.failure)
-        assertTrue(rig.moves.isEmpty())
+        for (delta in listOf(0, 101, Int.MIN_VALUE)) {
+            rig.run().adjust(delta)
+            assertTrue(rig.last.failure)
+        }
+        assertTrue(rig.writes.isEmpty())
         assertTrue(rig.photos.isEmpty())
     }
 
-    @Test fun noStarsAtProbePreventsAnyMove() = runBlocking {
+    @Test fun insufficientStarsAtProbeDoNotTriggerTravel() = runBlocking {
         val rig = Rig()
-        rig.scan { rig.frame(it).copy(stars = 2) }
+        rig.scan { rig.stars().copy(stars = 2) }
         assertTrue(rig.last.failure)
         assertEquals(listOf(1000), rig.photos)
-        assertTrue(rig.moves.isEmpty())
-        assertEquals(0, rig.stops)
+        assertTrue(rig.writes.isEmpty())
     }
 
-    @Test fun oneSidedCurveReturnsToOriginWithoutAnotherExposure() = runBlocking {
+    @Test fun unresponsiveFocuserCannotProduceFalseSuccess() = runBlocking {
         val rig = Rig()
-        rig.scan { FocusSample(it, it / 500.0, 5) }
+        rig.blocked = true
+        rig.scan()
         assertTrue(rig.last.failure)
         assertNull(rig.last.fit)
-        assertEquals(sweep + 1000, rig.moves)
-        assertEquals(listOf(1000) + sweep, rig.photos)
-        assertEquals(1000, rig.last.position)
-        assertEquals(0, rig.stops)
+        assertEquals(1000, rig.actual)
+        assertEquals(8, rig.photos.size)
+        assertEquals(":FQ", rig.writes.last())
     }
 
-    @Test fun badFrameOrCameraFailureAbortsSweepAndReturnsToOrigin() = runBlocking {
-        for (mode in listOf("stars", "position", "hfr", "camera")) {
+    @Test fun oneSidedCurveStopsWithoutBlindReturn() = runBlocking {
+        val rig = Rig()
+        rig.scan { FocusReading(rig.actual / 500.0, 5) }
+        assertTrue(rig.last.failure)
+        assertNull(rig.last.fit)
+        assertEquals(1150, rig.actual)
+        assertEquals(7, rig.writes.count { it.startsWith(":Fr") })
+    }
+
+    @Test fun badFrameOrCameraFailureStopsAtOnce() = runBlocking {
+        for (mode in listOf("stars", "hfr", "camera")) {
             val rig = Rig()
-            rig.scan { at ->
-                val frame = rig.frame(at)
-                if (at != 900) frame else when (mode) {
-                    "stars" -> frame.copy(stars = 2)
-                    "position" -> frame.copy(position = 850)
-                    "hfr" -> frame.copy(value = Double.NaN)
+            rig.scan {
+                if (rig.actual != 900) rig.stars() else when (mode) {
+                    "stars" -> rig.stars().copy(stars = 2)
+                    "hfr" -> rig.stars().copy(value = Double.NaN)
                     else -> error("取图失败")
                 }
             }
             assertTrue(rig.last.failure)
-            assertEquals(listOf(850, 900, 1000), rig.moves)
             assertEquals(listOf(1000, 850, 900), rig.photos)
-            assertEquals(1000, rig.last.position)
-            assertEquals(0, rig.stops)
+            assertEquals(900, rig.actual)
+            assertEquals(":FQ", rig.writes.last())
         }
     }
 
-    @Test fun finalExposureMustCompareWellWithBothScanAndStartingFrame() = runBlocking {
+    @Test fun verificationMustPassBothStartingAndBestFrame() = runBlocking {
         for (sharperStart in listOf(false, true)) {
             val rig = Rig()
-            rig.scan { at ->
-                val frame = rig.frame(at)
+            rig.scan {
                 when {
-                    sharperStart && rig.photos.size == 1 -> frame.copy(value = 1.2)
-                    !sharperStart && at == 1025 -> frame.copy(value = 2.1)
-                    else -> frame
+                    sharperStart && rig.photos.size == 1 -> rig.stars().copy(value = 1.2)
+                    !sharperStart && rig.photos.size == 9 -> rig.stars().copy(value = 2.1)
+                    else -> rig.stars()
                 }
             }
             assertTrue(rig.last.failure)
-            assertEquals(1025, rig.last.fit?.target)
-            assertEquals(sweep + listOf(975, 1025, 1000), rig.moves)
-            assertEquals(1000, rig.last.position)
+            assertTrue(rig.last.message.contains("复拍未通过"))
+            assertEquals(9, rig.photos.size)
+            assertEquals(1025, rig.actual)
         }
     }
 
-    @Test fun lostConnectionOrUnexpectedMovementPreventsFurtherTravelEvenOnBadFrames() = runBlocking {
-        for (disconnect in listOf(true, false)) {
-            val rig = Rig()
-            rig.scan { at ->
-                if (at == 850) {
-                    if (disconnect) rig.connected = false else rig.position++
-                }
-                rig.frame(at).copy(stars = if (at == 850) 0 else 10)
-            }
-            assertTrue(rig.last.failure)
-            assertEquals(listOf(850), rig.moves)
-            assertEquals(listOf(1000, 850), rig.photos)
-            assertEquals(1, rig.stops)
-            if (disconnect) assertNull(rig.last.position) else assertEquals(851, rig.last.position)
+    @Test fun disconnectDuringExposureStopsBeforeAnyFurtherCommand() = runBlocking {
+        val rig = Rig()
+        rig.scan {
+            if (rig.actual == 850) rig.online = false
+            rig.stars()
         }
+        assertTrue(rig.last.failure)
+        assertEquals(listOf(":Fr-150", ":FQ"), rig.writes)
+        assertTrue(rig.last.message.contains("未送达"))
     }
 
-    @Test fun stalePositionAndMovingStatusBothTimeOutWithoutMoreMoves() = runBlocking {
-        for (status in listOf("S#", "M#")) {
-            val rig = Rig()
-            rig.stuck = true
-            rig.onPoll = { status }
-            rig.scan(timeoutMs = 35)
-            assertTrue(rig.last.failure)
-            assertEquals(listOf(850), rig.moves)
-            assertEquals(listOf(1000), rig.photos)
-            assertEquals(1, rig.stops)
-            assertEquals(1000, rig.last.position)
-        }
-    }
-
-    @Test fun cancellingDuringExposureStopsAndNeverReturnsToOrigin() = runBlocking {
+    @Test fun cancellingDuringExposureStopsWithoutCompensating() = runBlocking {
         val rig = Rig()
         val exposing = CompletableDeferred<Unit>()
         val job = launch {
-            rig.scan { at ->
-                if (at == 850) {
+            rig.scan {
+                if (rig.actual == 850) {
                     exposing.complete(Unit)
                     awaitCancellation()
                 }
-                rig.frame(at)
+                rig.stars()
             }
         }
         withTimeout(2000) { exposing.await() }
         job.cancelAndJoin()
-        assertTrue(job.isCancelled)
-        assertEquals(listOf(850), rig.moves)
-        assertEquals(listOf(1000, 850), rig.photos)
-        assertEquals(1, rig.stops)
-        assertEquals(850, rig.last.position)
-        assertTrue(rig.last.message.contains("取消"))
+        assertEquals(listOf(":Fr-150", ":FQ", ":FQ"), rig.writes)
+        assertTrue(rig.last.message, rig.last.message.contains("取消"))
     }
 
-    @Test fun cancellationWhileMovingRequiresIdleReadbackEvenWhenStopIsAccepted() = runBlocking {
+    @Test fun cancellingDuringMotionStopsBeforeCapture() = runBlocking {
         val rig = Rig()
         val moving = CompletableDeferred<Unit>()
-        rig.onPoll = {
-            rig.replies[":FT"] = "M1#"
-            moving.complete(Unit)
-            "M1#"
+        rig.afterWrite = { moving.complete(Unit) }
+        val job = launch {
+            rig.run(1000).scan(50, false) { rig.photos += rig.actual; rig.stars() }
         }
-        val job = launch { rig.scan() }
         withTimeout(2000) { moving.await() }
         job.cancelAndJoin()
-        assertTrue(job.isCancelled)
-        assertEquals(listOf(850), rig.moves)
+        assertEquals(listOf(":Fr-150", ":FQ"), rig.writes)
         assertEquals(listOf(1000), rig.photos)
-        assertEquals(1, rig.stops)
-        assertNull(rig.last.position)
-        assertTrue(rig.last.message.contains("停机未确认"))
     }
 
-    @Test fun rejectedOrMissingTargetAckStopsAndUnconfirmedStopClearsPosition() = runBlocking {
-        for (ack in listOf("0", "")) {
+    @Test fun releaseDoesNotDropStopWhenTheSerialPortIsBusy() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val queue = CompletableDeferred<Unit>()
+        val warning = CompletableDeferred<Unit>()
+        val sent = mutableListOf<String>()
+        var last = FocusProgress()
+        val run = FocusRun(write = { cmd ->
+            if (cmd == ":FQ") queue.await()
+            sent += cmd
+            started.complete(Unit)
+            true
+        }, connected = { true }, update = {
+            last = it
+            if (it.failure) warning.complete(Unit)
+        })
+        val hold = launch { run.hold(true) }
+        try {
+            withTimeout(2000) { started.await() }
+            hold.cancel()
+            withTimeout(3000) { warning.await() }
+            assertEquals(listOf(":F+"), sent)
+        } finally {
+            queue.complete(Unit)
+            hold.cancelAndJoin()
+        }
+        assertEquals(listOf(":F+", ":FQ"), sent)
+        assertFalse(last.failure)
+        assertEquals("已发停止指令", last.message)
+    }
+
+    @Test fun failedWriteOrStopCannotAdvanceToNextFrame() = runBlocking {
+        for (command in listOf(":Fr-150", ":FQ")) {
             val rig = Rig()
-            rig.ack = ack
-            rig.stopAccepted = false
+            rig.reject = command
             rig.scan()
             assertTrue(rig.last.failure)
-            assertEquals(listOf(850), rig.moves)
             assertEquals(listOf(1000), rig.photos)
-            assertEquals(1, rig.stops)
-            assertNull(rig.last.position)
-            assertTrue(rig.last.message.contains("停机未确认"))
+            assertEquals(":FQ", rig.writes.last())
+            if (command == ":FQ") assertTrue(rig.last.message.contains("未送达"))
         }
     }
 }

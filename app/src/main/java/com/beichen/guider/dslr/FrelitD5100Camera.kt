@@ -63,6 +63,7 @@ private class D5100Sensor(private val camera: D5100) : FrelitSensor {
 class FrelitD5100Camera internal constructor(
     val deviceId: Int,
     private val camera: FrelitSensor,
+    private val stretch: () -> RawStretch = { RawStretch() },
 ) : Closeable {
 
     companion object {
@@ -100,7 +101,8 @@ class FrelitD5100Camera internal constructor(
                 throw IOException(friendlyOpenError(e), e)
             }
             Log.i(TAG, "D5100 FReLIT 1.3.0 open OK: 4928x3264 RGGB14, serial=${d.javaClass.simpleName}")
-            return FrelitD5100Camera(device.deviceId, D5100Sensor(d))
+            val prefs = com.beichen.guider.util.Prefs(context)
+            return FrelitD5100Camera(device.deviceId, D5100Sensor(d)) { prefs.rawStretch }
         }
 
         private fun friendlyOpenError(e: Throwable): String {
@@ -215,7 +217,8 @@ class FrelitD5100Camera internal constructor(
             val buf = readRaw(us, g, cancel) ?: return@Callable null
             var factor = 2
             while (WIDTH / factor > previewWidth && factor < 32) factor += 2
-            val argb = FrelitRaw.previewArgb(buf, WIDTH, HEIGHT, factor)
+            val levels = FrelitRaw.displayLevels(buf, WIDTH, HEIGHT, stretch())
+            val argb = FrelitRaw.previewArgb(buf, WIDTH, HEIGHT, factor, levels)
             Bitmap.createBitmap(argb, WIDTH / factor, HEIGHT / factor, Bitmap.Config.ARGB_8888)
         })
     }
@@ -244,7 +247,8 @@ class FrelitD5100Camera internal constructor(
             val buf = readRaw(us, g, cancel) ?: return@Callable null
             val captureMs = SystemClock.elapsedRealtime() - started
             val effectiveUs = effectiveUs(us)
-            val levels = FrelitRaw.analyzeLevels(buf, WIDTH, HEIGHT)
+            // 同一张的预览、全幅 JPEG 和低内存半幅 JPEG 使用同一份设置。
+            val levels = FrelitRaw.displayLevels(buf, WIDTH, HEIGHT, stretch())
             val preview = runCatching {
                 val argb = FrelitRaw.previewArgb(buf, WIDTH, HEIGHT, 4, levels)
                 Bitmap.createBitmap(argb, WIDTH / 4, HEIGHT / 4, Bitmap.Config.ARGB_8888)

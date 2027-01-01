@@ -37,6 +37,9 @@ jobs:
       - name: Test the CI result readers
         run: python -B -m unittest discover -s tools/ci -v
 
+      - name: Check sky rendering under thermal limits
+        run: node --test tools/ci/sky_frame_budget.test.cjs
+
       - name: Test the self-hosted feedback receiver
         run: python -B -m unittest discover -s tools/feedback -v
 

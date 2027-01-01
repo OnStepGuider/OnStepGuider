@@ -73,6 +73,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -100,6 +102,7 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.CenterStage
+import com.beichen.guider.observing.PhoneThermals
 import com.beichen.guider.onstep.Epoch
 import com.beichen.guider.onstep.GotoCenter
 import com.beichen.guider.onstep.GotoMotion
@@ -1445,6 +1448,10 @@ class StelSkyFragment : Fragment(), BeichenTabPage {
     @Composable
     private fun StelSkyScreen() {
         val c = Beichen.colors
+        val thermal by PhoneThermals.changes.collectAsState()
+        LaunchedEffect(engineReady, thermal.skyFps) {
+            if (engineReady) evalSky("if(window.beichenSkyFps) window.beichenSkyFps(${thermal.skyFps});")
+        }
         // 导览只暂时收起面板，保留首次进入星图时的位置设置与用户已有的搜索内容。
         val touring = (activity as? MainActivity)?.tourActive == true
         val showSearch = searchOpen && !touring

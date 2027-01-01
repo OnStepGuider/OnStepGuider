@@ -4,6 +4,12 @@ import com.beichen.guider.camera.astro.DepthMode
 import com.beichen.guider.guide.StarSaturation
 import com.beichen.guider.guide.GuideExposureOptions
 import com.beichen.guider.guide.DitherOptions
+import com.beichen.guider.link.BluetoothProtocol
+import com.beichen.guider.dslr.RawStretch
+import com.beichen.guider.observing.ObservingOptions
+import com.beichen.guider.observing.ThermalMode
+import com.beichen.guider.observing.WorkspaceMode
+import com.beichen.guider.onstep.FocusUnit
 
 import android.content.Context
 import androidx.core.content.edit
@@ -36,6 +42,49 @@ internal fun normalizeCalibrationPrefix(raw: String): String {
 class Prefs(context: Context) {
 
     private val sp = context.applicationContext.getSharedPreferences("guider_prefs", Context.MODE_PRIVATE)
+
+    internal var guideNotificationAsked: Boolean
+        get() = sp.getBoolean("guide_notification_asked", false)
+        set(value) = sp.edit { putBoolean("guide_notification_asked", value) }
+
+    private inline fun <reified T : Enum<T>> choice(key: String, default: T): T {
+        val name = sp.getString(key, null) ?: return default
+        return enumValues<T>().firstOrNull { it.name == name } ?: default
+    }
+
+    internal var focusUnit: FocusUnit
+        get() = choice("motor_focus_unit", FocusUnit.STEPS)
+        set(value) = sp.edit { putString("motor_focus_unit", value.name) }
+
+    internal val guideLiveUpdates get() = sp.getBoolean("guide_live_updates", true)
+    internal val rawStretch: RawStretch
+        get() {
+            val default = RawStretch()
+            return RawStretch(
+                choice("raw14_stretch", default.mode),
+                sp.getInt("raw14_black", default.black),
+                sp.getInt("raw14_white", default.white),
+                sp.getFloat("raw14_gamma", default.gamma),
+            ).validated()
+        }
+
+    internal var observing: ObservingOptions
+        get() = ObservingOptions(
+            guideLiveUpdates, sp.getBoolean("guide_auto_pip", false),
+            choice("phone_thermal", ThermalMode.AUTO), choice("guide_layout", WorkspaceMode.AUTO),
+            rawStretch,
+        )
+        set(value) = sp.edit {
+            putBoolean("guide_live_updates", value.liveUpdates)
+            putBoolean("guide_auto_pip", value.autoPip)
+            putString("phone_thermal", value.thermal.name)
+            putString("guide_layout", value.workspace.name)
+            val stretch = value.stretch.validated()
+            putString("raw14_stretch", stretch.mode.name)
+            putInt("raw14_black", stretch.black)
+            putInt("raw14_white", stretch.white)
+            putFloat("raw14_gamma", stretch.gamma)
+        }
 
     internal var developerMode: Boolean
         get() = sp.getBoolean("developer_mode", false)
@@ -70,9 +119,15 @@ class Prefs(context: Context) {
         get() = sp.getInt("baud", 9600)
         set(v) = sp.edit().putInt("baud", v).apply()
 
-    var bleAddress: String
-        get() = sp.getString("ble_addr", "") ?: ""
-        set(v) = sp.edit().putString("ble_addr", v).apply()
+    // 旧版 ble_addr 在握手前就写入，不作为成功记录。地址只用于本机匹配。
+    internal fun bluetoothProtocol(address: String): BluetoothProtocol? {
+        val value = sp.getString("mount_bt_${address.uppercase()}", null)
+        return BluetoothProtocol.entries.firstOrNull { it.name == value }
+    }
+
+    internal fun rememberBluetoothProtocol(address: String, protocol: BluetoothProtocol) {
+        sp.edit { putString("mount_bt_${address.uppercase()}", protocol.name) }
+    }
 
     // ---- 导星参数 ----
     /** 导星镜焦距（毫米） */

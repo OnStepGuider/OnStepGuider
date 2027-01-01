@@ -130,6 +130,7 @@ import com.beichen.guider.ui.theme.swatchNameForArgb
 class MainOverlayState {
     internal var developer: DeveloperTools? = null
     internal var updates: com.beichen.guider.update.AppUpdates? = null
+    internal var observing by mutableStateOf(com.beichen.guider.observing.ObservingOptions())
     internal var intro by mutableStateOf(GuideIntro())
     var assistantOpen by mutableStateOf(false)
     internal val assistant = AssistantUiState()
@@ -315,6 +316,8 @@ data class MainOverlayCallbacks(
     val onSaveSettings: (MainOverlayState) -> Unit,
     val onToggleDemoQuick: (Boolean) -> Unit,
     val onGuideIntro: () -> Unit = {},
+    val onObservationBoard: () -> Unit = {},
+    val onSaveObserving: () -> Unit = {},
     val onIntroAction: (demo: Boolean) -> Unit = {},
     val onChangeOrientationQuick: (Int) -> Unit = {},
     val onToggleTrackingFromMenu: (Boolean) -> Unit = {},

@@ -96,7 +96,7 @@ private fun ConsoleDashboardSample(nightRed: Boolean) {
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     BeichenCard(modifier = Modifier.weight(1f)) {
-                        SectionHeader("连接方式与光学参数", "支持 WiFi / USB / 蓝牙 SPP / BLE")
+                        SectionHeader("连接方式与光学参数", "支持 Wi-Fi / 蓝牙 / USB")
                         Spacer(Modifier.height(8.dp))
                         BeichenSegmentedControl(
                             items = listOf("WiFi", "USB", "SPP", "BLE"),

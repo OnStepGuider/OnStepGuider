@@ -1,32 +1,38 @@
 package com.beichen.guider.focus
 
+import com.beichen.guider.onstep.FocusUnit
 import com.beichen.guider.onstep.MountCmd
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+
+internal data class FocusReading(val value: Double, val stars: Int, val subject: FocusSubject = FocusSubject.STARS)
 
 internal data class FocusProgress(
     val message: String = "",
-    val position: Int? = null,
-    val range: IntRange? = null,
     val samples: List<FocusSample> = emptyList(),
     val fit: FocusFit? = null,
     val failure: Boolean = false,
 )
 
-/** OnStep 的大写 F 命令使用微米。仅对已确认可定位、已停止且温补关闭的调焦器发绝对目标。 */
+/**
+ * 调焦器只接收写指令。横坐标是本轮相对指令的累计量，绝不当作真实位置。
+ * 电机是否改善焦点只能由主相机的下一次测量判断。
+ */
 internal class FocusRun(
-    private val query: suspend (String) -> String,
-    private val stop: suspend () -> Boolean,
+    private val write: suspend (String) -> Boolean,
+    private val connected: () -> Boolean,
     private val update: (FocusProgress) -> Unit,
-    private val settleMs: Long = 450,
-    private val pollMs: Long = 160,
-    private val timeoutMs: Long = 15_000,
+    private val stepWaitMs: Long = 1_000,
+    private val settleMs: Long = 300,
+    // 创建任务时固定单位，七点采样、反向预移和最终接近都使用同一单位。
+    private val unit: FocusUnit = FocusUnit.STEPS,
 ) {
     private var state = FocusProgress()
     private var issued = false
@@ -36,189 +42,142 @@ internal class FocusRun(
         update(state)
     }
 
-    private suspend fun read(command: String): String {
+    private suspend fun checkConnection() {
         currentCoroutineContext().ensureActive()
-        return query(command).trim().removeSuffix("#").trim()
+        check(connected()) { "调焦连接已断开或更换" }
     }
 
-    private suspend fun position(command: String = MountCmd.GET_FOCUS_POS): Int =
-        read(command).toIntOrNull() ?: error("调焦位置无效，请检查固件支持和连接")
-
-    private suspend fun stopped(): Boolean {
-        val status = read(":FT")
-        check(status.matches(Regex("[SM][1-5]?"))) { "无法确认调焦器状态" }
-        return status.first() == 'S'
-    }
-
-    private suspend fun stableAt(expected: Int) {
-        check(stopped() && position() == expected) { "调焦位置发生变化，请检查调焦器" }
-    }
-
-    private suspend fun checkDrive() {
-        check(read(":Fp") == "0") { "仅支持绝对定位调焦器，请使用按住调焦" }
-        check(read(":Fc") == "0") { "请先在 OnStep 关闭调焦温度补偿" }
-    }
-
-    private suspend fun inspect(moving: Boolean): Int {
-        show("正在核对调焦器…")
-        check(stopped()) { "调焦器仍在移动，请先停稳" }
-        val lower = position(":FI")
-        val upper = position(":FM")
-        val start = position()
-        check(lower < upper && start in lower..upper) { "行程或位置异常，请检查 OnStep 限位" }
-        state = state.copy(position = start, range = lower..upper)
-        if (moving) {
-            checkDrive()
-            stableAt(start)
-        }
-        return start
-    }
-
-    private fun target(origin: Int, delta: Int): Int {
-        val value = origin.toLong() + delta
-        val bounds = checkNotNull(state.range)
-        require(value in bounds.first.toLong()..bounds.last.toLong()) { "超出调焦行程，请减小步长或先粗调" }
-        return value.toInt()
-    }
-
-    private suspend fun move(goal: Int, text: String, scanning: Boolean = false): Int {
-        val limits = checkNotNull(state.range)
-        require(goal in limits)
-        val previous = checkNotNull(state.position)
-        if (scanning || issued) checkDrive() // 曝光期间温补或控制模式可能被另一端修改。
-        stableAt(previous)
-        show(text)
-        if (goal == previous) return previous
+    private suspend fun send(command: String) {
+        checkConnection()
         issued = true
-        check(read(MountCmd.focusGoto(goal)) == "1") { "调焦目标未获确认" }
-        val actual = withTimeoutOrNull(timeoutMs) {
-            var last: Int? = null
-            var confirmed: Int? = null
-            while (confirmed == null) {
-                delay(pollMs)
-                if (!stopped()) {
-                    last = null
-                    continue
-                }
-                val current = position()
-                check(current in limits) { "调焦位置超出行程" }
-                // 步数与微米换算会取整。仅扫描时容许 1 µm 偏差，并只把稳定的实际位置传给拟合器。
-                val arrived = current != previous && (current == goal || scanning && abs(current.toLong() - goal) == 1L)
-                if (arrived && last == current) confirmed = current
-                last = current
-            }
-            confirmed
-        } ?: error("未确认到达 $goal µm，请检查行程或增大步长")
-        state = state.copy(position = actual)
-        update(state)
-        return actual
+        val written = write(command)
+        checkConnection()
+        check(written) { "调焦指令写入失败" }
     }
 
-    private suspend fun emergencyStop(): String = withContext(NonCancellable) {
-        val confirmed = runCatching {
-            withTimeoutOrNull(4000) {
-                if (!stop()) return@withTimeoutOrNull false
-                delay(pollMs)
-                if (!stopped()) return@withTimeoutOrNull false
-                val actual = position()
-                delay(pollMs)
-                stableAt(actual)
-                state = state.copy(position = actual)
-                true
-            }
-        }.getOrNull()
-        if (confirmed == true) "已确认停稳" else {
-            state = state.copy(position = null)
-            "停机未确认，请检查调焦器"
+    // 取消或失败时只给原连接发停机。不能依据累计指令量盲目回位。
+    private suspend fun requestStop() = coroutineScope {
+        // 半双工链路可能正在处理其他请求。提示写入延迟，但不让计时器丢弃排队中的停机指令。
+        val warning = launch {
+            delay(1_000)
+            show("停止指令仍在发送，请检查调焦器", true)
+        }
+        try {
+            connected() && write(MountCmd.FOCUS_STOP)
+        } catch (_: Exception) {
+            false
+        } finally {
+            warning.cancel()
         }
     }
 
-    private suspend fun runGuarded(block: suspend () -> Unit) {
+    private suspend fun guarded(holding: Boolean = false, block: suspend () -> Unit) {
         try {
             block()
-        } catch (e: CancellationException) {
-            val note = if (issued) " · " + emergencyStop() else ""
-            show("已取消调焦$note")
-            throw e
         } catch (e: Exception) {
-            val note = if (issued) " · " + emergencyStop() else ""
-            show((e.message ?: "调焦失败") + note, true)
+            val cancelled = e is CancellationException
+            // 停机与状态回报在同一清理区完成，避免协程取消吞掉最终提示。
+            withContext(NonCancellable) {
+                val reason = when {
+                    !cancelled -> e.message ?: "调焦失败"
+                    holding && issued -> ""
+                    else -> "已取消调焦"
+                }
+                if (!issued) {
+                    show(reason, !cancelled)
+                } else {
+                    val sent = requestStop()
+                    val note = if (sent) "已发停止指令" else "停止指令未送达，请检查调焦器"
+                    show(if (reason.isEmpty()) note else "$reason · $note", !cancelled || !sent)
+                }
+            }
+            if (cancelled) throw e
         }
     }
 
-    suspend fun adjust(delta: Int) = runGuarded {
-        require(delta in -100..100)
-        val start = inspect(delta != 0)
-        if (delta != 0) move(target(start, delta), "正在细调…")
-        show(if (delta == 0) "已读取位置与行程" else "细调完成")
+    /** 由松手、手势取消、退出界面或急停结束。只检查本地连接代次，不向设备轮询。 */
+    suspend fun hold(positive: Boolean) = guarded(holding = true) {
+        send(if (positive) MountCmd.FOCUS_IN else MountCmd.FOCUS_OUT)
+        show("粗调中 · 松手停止")
+        while (true) {
+            delay(200)
+            checkConnection()
+        }
+    }
+
+    suspend fun adjust(delta: Int) = guarded {
+        require(delta in -100..100 && delta != 0) { "细调量无效" }
+        send(MountCmd.focusRelative(delta, unit))
+        show("已发细调 ${signed(delta)} ${unit.symbol}")
+        delay(settleMs)
+        checkConnection()
     }
 
     suspend fun scan(
         step: Int, probeOnly: Boolean, subject: FocusSubject = FocusSubject.STARS,
-        capture: suspend (Int) -> FocusSample,
-    ) = runGuarded {
-        require(step in 5..200) { "扫描步长须在 5–200 µm 之间" }
-        val start = inspect(!probeOnly)
-        val positions = if (probeOnly) emptyList() else (-3..3).map { target(start, it * step) }
-
-        suspend fun sample(at: Int): FocusSample {
-            delay(settleMs)
-            stableAt(at)
-            val frame = try {
-                capture(at)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                throw BadSample(e.message ?: "取图失败")
+        checkCamera: () -> Unit = {},
+        capture: suspend () -> FocusReading,
+    ) = guarded {
+        require(step in 5..200) { "扫描步长须在 5–200 之间" }
+        var offset = 0
+        suspend fun sample(): FocusSample {
+            currentCoroutineContext().ensureActive()
+            if (!probeOnly) checkConnection()
+            val frame = capture()
+            currentCoroutineContext().ensureActive()
+            if (!probeOnly) checkConnection()
+            val point = FocusSample(offset, frame.value, frame.stars, frame.subject)
+            check(point.usableFor(subject)) {
+                if (subject == FocusSubject.STARS) "有效星点不足，请检查粗调和曝光"
+                else "测不到有效纹理，请固定曝光并对准有细节的目标"
             }
-            stableAt(at)
-            if (frame.position != at || !frame.usableFor(subject)) {
-                throw BadSample(if (subject == FocusSubject.STARS) "有效星点不足，请先粗调并检查曝光"
-                    else "测不到有效纹理，请检查曝光并对准有细节的目标")
-            }
-            return frame
+            return point
         }
 
-        show(if (subject == FocusSubject.STARS) "起点试拍 · 检查主相机星点" else "起点试拍 · 检查中央纹理")
-        val before = sample(start)
+        suspend fun moveTo(target: Int, label: String) {
+            check(target in -3 * step..3 * step)
+            val delta = target - offset
+            if (delta == 0) return
+            checkCamera()
+            show("$label · 相对移动 ${signed(delta)} ${unit.symbol}")
+            send(MountCmd.focusRelative(delta, unit))
+            // :Fr 和 :FR 自带有限目标。按指令量留出移动时间，拍摄前再发停并等振动衰减。
+            delay(stepWaitMs * maxOf(step, abs(delta)) / step)
+            send(MountCmd.FOCUS_STOP)
+            delay(settleMs)
+            offset = target
+        }
+
+        show(if (subject == FocusSubject.STARS) "原位试拍 · 检查主相机星点" else "原位试拍 · 检查中央纹理")
+        val before = sample()
         if (probeOnly) {
             show("试拍成功 · ${before.summary()}")
-            return@runGuarded
+            return@guarded
         }
-        try {
-            positions.forEachIndexed { i, p ->
-                val actual = move(p, "第 ${i + 1} / 7 点 · 移动至 $p µm", scanning = true)
-                show("第 ${i + 1} / 7 点 · 停稳后测焦")
-                val point = sample(actual)
-                state = state.copy(samples = state.samples + point)
-                update(state)
-            }
-            val fit = try {
-                FocusCurve.fit(state.samples)
-            } catch (e: IllegalArgumentException) {
-                throw BadSample(e.message ?: "曲线不可靠，请调整步长")
-            }
-            check(fit.target in positions.first()..positions.last())
-            state = state.copy(fit = fit)
-            // 和扫描相同，从较小位置接近焦点，避免反向间隙偏置。
-            move(maxOf(positions.first(), fit.target - step), "反向预移 · 准备从同侧接近焦点", scanning = true)
-            val actual = move(fit.target, "前往拟合焦点 ${fit.target} µm", scanning = true)
-            show("复拍验证焦点…")
-            val result = sample(actual)
-            val stars = subject == FocusSubject.STARS
-            val worse = if (stars) result.value > before.value * 1.10 else result.value < before.value * .95
-            if (!FocusCurve.verify(state.samples, fit, result) || worse) {
-                throw BadSample(if (stars) "复拍未通过，星点变大或数量不足" else "复拍未通过，清晰度下降")
-            }
-            show(if (stars) "调焦完成 · HFR %.2f → %.2f px · %d 星".format(before.value, result.value, result.stars)
-                else "调焦完成 · 清晰度 %.2f → %.2f".format(before.value, result.value))
-        } catch (e: BadSample) {
-            // 只有图像/拟合失败且同一连接仍然可控时回位。断线、运动异常或用户取消均不追加移动。
-            currentCoroutineContext().ensureActive()
-            move(start, "测焦未通过，正在回到起点")
-            show("${e.message} · 已回到起点 $start µm", true)
+        for (i in -3..3) {
+            val label = "第 ${i + 4} / 7 点"
+            moveTo(i * step, label)
+            show("$label · 正在测焦")
+            val point = sample()
+            state = state.copy(samples = state.samples + point)
+            show("$label · ${point.summary()}")
         }
-    }
 
-    private class BadSample(message: String) : Exception(message)
+        val fit = FocusCurve.fit(state.samples)
+        state = state.copy(fit = fit)
+        // 与扫描同向接近焦点，减少齿隙对最后一次移动的影响。
+        moveTo(fit.target - step, "反向预移")
+        moveTo(fit.target, "同向接近焦点")
+        show("复拍验证焦点…")
+        val result = sample()
+        val stars = subject == FocusSubject.STARS
+        val worse = if (stars) result.value > before.value * 1.10 else result.value < before.value * .95
+        check(!worse && FocusCurve.verify(state.samples, fit, result)) {
+            "复拍未通过 · ${result.summary()}，请检查回差或延长每步等待"
+        }
+        show(if (stars) "调焦完成 · HFR %.2f → %.2f px · %d 星".format(before.value, result.value, result.stars)
+            else "调焦完成 · 清晰度 %.2f → %.2f".format(before.value, result.value))
+    }
 }
+
+private fun signed(delta: Int) = if (delta > 0) "+$delta" else delta.toString()

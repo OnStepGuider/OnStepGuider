@@ -8,6 +8,7 @@ import com.beichen.guider.camera.astro.AstroFrameConverter
 import com.beichen.guider.camera.astro.AstroImageAnalyzer
 import com.beichen.guider.camera.astro.AstroPhoto
 import com.beichen.guider.camera.astro.AstroVendor
+import com.beichen.guider.focus.FocusReading
 import com.beichen.guider.focus.FocusSubject
 import com.beichen.guider.focus.ObjectSharpness
 import com.beichen.guider.guide.StarDetector
@@ -20,8 +21,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-
-internal data class FocusReading(val value: Double, val stars: Int, val subject: FocusSubject = FocusSubject.STARS)
 
 /** 只复制中央原图。拜耳对齐到完整 2×2 单元，避免把滤色阵列当作物体的纹理。 */
 internal fun AstroPhoto.focusLuma(color: Boolean): AstroFrameConverter.LumaResult {
@@ -118,6 +117,11 @@ internal class FocusSampler(
             dslr?.connected != false) { "主相机已断开或更换，请重新开始调焦" }
     }
 
+    fun checkActive() {
+        checkSession()
+        check(uvc == null || uvc.focusReady(stream, true)) { "UVC 视频流已中断或变更" }
+    }
+
     fun checkReady() {
         checkSession()
         check(listOfNotNull(astro, uvc, dslr).size == 1) { "请先在主相机页连接一台主相机" }
@@ -146,12 +150,11 @@ internal class FocusSampler(
                 return block {
                     check(open && !reading) { "调焦取图已结束或正在读取上一帧" }
                     currentCoroutineContext().ensureActive()
-                    checkSession()
+                    checkActive()
                     reading = true
                     try {
                         val value = withTimeout(timeoutMs) { sample() }
-                        checkSession()
-                        check(uvc == null || uvc.focusReady(stream, true)) { "UVC 视频流已中断或变更" }
+                        checkActive()
                         value
                     } catch (e: TimeoutCancellationException) {
                         currentCoroutineContext().ensureActive()

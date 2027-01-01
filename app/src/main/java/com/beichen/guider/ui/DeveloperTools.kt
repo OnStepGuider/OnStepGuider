@@ -192,6 +192,7 @@ internal class DeveloperTools(
         recording = true
         previousConfig = ""
         GuideDiagnostics.sink = log.guide
+        com.beichen.guider.observing.PhoneThermals.logCurrent()
         ConnectionDiagnostics.sink = log.link
         FrameHub.recorder = recorder
         notice = "记录中，可以关闭面板去复现问题。"

@@ -53,6 +53,11 @@ internal data class UvcMainState(
     val error: Boolean = false,
 ) {
     val busy get() = capture != UvcCapture.IDLE
+    val activityLabel get() = when (capture) {
+        UvcCapture.IDLE -> null
+        UvcCapture.RECORDING -> "UVC 录像 %02d:%02d".format(elapsed / 60, elapsed % 60)
+        else -> status
+    }
 }
 
 /** 独立于导星 FrameHub 的彩色帧通道。媒体文件、编码器与 UI 状态只在同一工作线程更新。 */
@@ -242,7 +247,8 @@ internal class UvcMainSession(
         }
         nextFrameUs = timeUs + if (video == null) 90_000L else 30_000L
         if (timeUs >= nextPreviewUs) {
-            nextPreviewUs = timeUs + 90_000L
+            val previewMs = com.beichen.guider.observing.PhoneThermals.current.previewGapMs
+            nextPreviewUs = timeUs + maxOf(90L, previewMs) * 1000
             val step = ((maxOf(w, h) + 767) / 768).coerceAtMost(minOf(w, h))
             image.value = Bitmap.createBitmap(UvcPixels.preview(buffer, w, h, step),
                 w / step, h / step, Bitmap.Config.ARGB_8888)

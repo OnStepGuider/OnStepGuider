@@ -21,6 +21,9 @@ object PolarExposure {
         return us.takeIf { it.isFinite() && it > 0 && it in minimumUs..maximumUs }
     }
 
+    /** 三点极轴的曝光与 UVC 采样间隔都以秒输入，内部使用毫秒。 */
+    fun parseMs(seconds: String): Int? = parseUs(seconds, 100_000f, 30_000_000f)?.let { (it / 1000).toInt() }
+
     /** 微秒 → 秒数字符串（去尾零）。 */
     fun secondsText(us: Float): String =
         BigDecimal.valueOf(us.toDouble() / 1_000_000).stripTrailingZeros().toPlainString()

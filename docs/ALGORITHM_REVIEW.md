@@ -138,15 +138,25 @@
 
 - **解算**　[N.I.N.A. ASTAP](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Platesolving/Solvers/ASTAPSolver.cs#L60-L108) 和 [App 的 ASTAP 解析](../app/src/main/java/com/beichen/guider/polar/astap/AstapFormat.kt) 均读取 PLTSOLVD、CRVAL、CRPIX 和 CD 矩阵。保留本地坐标基准转换、退化矩阵拒绝及 [WCS 回归](../app/src/test/java/com/beichen/guider/polar/astap/AstapTest.kt)。此项未比对两端解算引擎识别同一天区的成功率。
 
+## D5100 RAW14 自动拉伸
+
+FReLIT 的取景和 JPEG 参考 N.I.N.A. 的 [GetStretchMap](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Image/ImageAnalysis/ImageUtility.cs#L75-L133) 和 [ImageSettings 默认值](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.Profile/ImageSettings.cs)。红、绿、蓝独立估计中位数和中位绝对偏差（MAD），按 1.4826 × MAD 估计噪声，阴影裁剪系数取 −2.8。中间调传递函数（MTF）将背景中位数映射到 0.20，超过半量程时使用高亮端分支。
+
+手机端每 4×4 取一个 RGGB 单元做直方图统计，噪声下限为 8 ADU，固定黑白端点。宽动态日景和接近饱和时平滑混入原有的白平衡和伽马曲线。缩略图在线性域合并同色像素后查表，避免漏掉小星点。FITS 与解算始终直接使用原始数据。
+
+`FrelitRawTest` 覆盖两种中位数分支、半刻度统计、暗星、高光、固定色阶和线性输出。`FrelitTransferTest` 用模拟传感器检查预览、JPEG、FITS 和曝光请求。操作见[应用设置](OBSERVING.md#应用设置)。
+
 ## 电调焦
 
-[扫描流程](../app/src/main/java/com/beichen/guider/focus/FocusRun.kt)只使用当前 OnStep 连接与主相机。原位试拍后，从低到高采集 7 点。每个位置先确认电机停稳且连续两次位置一致，曝光前后再核对位置。只有扫描允许 ±1 µm 取整误差，拟合使用实际读回值。从小坐标一侧接近拟合位置后复拍，避免用拟合替代实测。不会校零或修改固件的温补、回差及行程配置。
+[扫描流程](../app/src/main/java/com/beichen/guider/focus/FocusRun.kt)参考 [N.I.N.A. 的测焦、拟合和复拍](https://nighttime-imaging.eu/docs/master/site/advanced/autofocus/)。[PHD2 的星点轮廓](https://openphdguiding.org/man/Visualization.htm)可用 HFD 辅助手动调焦。本应用只使用主相机画面判断调焦成败，不占用导星图像。
 
+- **电机控制**　按住粗调发一次 `:F+` 或 `:F-`，松手、取消手势或退出时发 `:FQ`。点按细调与自动扫描使用 [OnStepX 相对移动](https://github.com/tifisht/OnStepX/blob/685c681d7734a83e56f08a84cb037e8d29ac4576/src/telescope/focuser/Focuser.command.cpp#L290-L295)。默认用小写 `:Fr` 按步移动，选微米时用大写 `:FR` 交给[固件换算](https://github.com/tifisht/OnStepX/blob/685c681d7734a83e56f08a84cb037e8d29ac4576/src/telescope/focuser/Focuser.command.cpp#L99-L109)。每轮开始时固定单位，反向预移和最终接近也沿用该单位。这些指令不等应答，也不会切换单位重发。调焦期间不查询位置、限位或温补，不改动固件配置。连接切换后旧任务不能控制新设备。
+- **相机闭环**　原位试拍通过后，以起点为零依次扫描 −3 至 +3 倍步长。横坐标只累计相对指令量，电机实际位移未知。按移动量留出时间，每段至少等一个步长的时间，再发停并等 300 ms。拟合后先退到目标前一个步长，再沿扫描方向接近，最后用独立的第 9 帧验焦。单独试拍不需要连接赤道仪。
 - **星点模式**　与 [N.I.N.A. 自动调焦](https://github.com/isbeorn/nina/blob/217bd4c91c3a87a5ea3bbce76006c3bccbc66912/NINA.WPF.Base/ViewModel/AutoFocus/AutoFocusVM.cs#L676-L727) 使用同类测量思路。每帧至少 3 颗有效星，[本项目的曲线拟合](../app/src/main/java/com/beichen/guider/focus/FocusCurve.kt)比较抛物线与双曲线，要求焦点两侧都有采样支持，R² ≥ 0.92。复拍 HFR 不得比扫描最佳帧或原位试拍大 10% 以上。
 - **普通物体**　[清晰度](../app/src/main/java/com/beichen/guider/focus/ObjectSharpness.kt)在中央最多 384 × 384 的灰度图上比较相邻行和列的多尺度梯度，拒绝纹理不足、纯噪声与明显曝光异常。分数只用于比较同一目标、相同取景和曝光的帧。要求两端均比峰值低至少 8%，排除多峰、孤立尖峰及平顶，在峰顶附近用三点插值。复拍至少达到扫描最佳值和起点值各自的 95%。
-- **边界**　UVC 使用到帧时间，停稳后额外丢弃两帧并等至少 250 ms，无法确认传感器的曝光起始时刻。测焦或拟合失败时若仍能确认原连接、位置及运动状态则尝试回位。取消、失去电机连接或移动超时不会发起补偿移动。模拟通过不代表真机可以立即停机，机械回差和安全行程需要实测。
+- **边界**　UVC 使用到帧时间，发停后额外丢弃两帧并等至少 250 ms，无法确认传感器的曝光起始时刻。写指令无法保证电机到位。若电机卡住、回差过大或等待时间太短，曲线和复拍可能不合格。失败、取消或断线后不按估算偏移回位。需要在真机确认安全行程、运动耗时和停机效果。
 
-[测焦测试](../app/src/test/java/com/beichen/guider/focus)覆盖带噪星场曲线、不同模糊程度的地面图案、回读取整、拒绝回位和取消。Android 测试另用虚拟串口和内存图像验证协议、JPEG 解码及设备占用释放。GUI 的 `mount` 流程使用模拟测量值验证操作路径。
+[测焦测试](../app/src/test/java/com/beichen/guider/focus)覆盖带噪星场、不同模糊程度的地面图案、任意电机原点与比例、堵转、换机、取消及验焦失败。[Android 协议测试](../app/src/androidTest/java/com/beichen/guider/onstep/FocusProtocolDeviceTest.kt)用无回复的虚拟串口驱动模拟电机，按离焦程度生成带噪星图，经正式星点检测器测量并完成 9 帧验焦。另有相机测试检查 JPEG 解码及设备占用释放。GUI 测试用模拟电机实际状态生成测量值，检查触摸和扫描流程。
 
 ## 仍有差距的场景
 

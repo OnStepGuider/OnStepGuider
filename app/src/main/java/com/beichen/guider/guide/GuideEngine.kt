@@ -366,6 +366,11 @@ class GuideEngine(
     var monitor: StarMonitor? = null
         private set
 
+    /** 只读副本。等待相机回帧不计为一次丢星。 */
+    @Volatile
+    var consecutiveLostFrames: Int = 0
+        private set
+
     /** 星点历史（HFD / SNR 曲线用），只保留最近 150 帧 */
     private val starHistory = ArrayList<StarPoint>(160)
 
@@ -777,6 +782,7 @@ class GuideEngine(
 
     @Synchronized
     private fun setState(s: GuideState) {
+        if (s != GuideState.STAR_LOST) consecutiveLostFrames = 0
         pendingReselect = null
         val previous = state
         state = s
@@ -1989,6 +1995,7 @@ class GuideEngine(
                         exposureControl.reset()
                         polarEstimate = polar.reset("等待主星回捕")
                         lostFrames++
+                        consecutiveLostFrames = lostFrames
                         if (lostFrames == 1) {
                             if (state != GuideState.STAR_LOST) setState(GuideState.STAR_LOST)
                             onMessage(if (recoveringUvc) "画面已恢复，尚未确认原主星。继续等待或手动重新选星"

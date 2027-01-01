@@ -124,7 +124,6 @@ import com.beichen.guider.ui.components.BeichenSideSheet
 import com.beichen.guider.ui.components.BeichenTab
 import com.beichen.guider.ui.components.BeichenTabPage
 import com.beichen.guider.ui.components.BeichenTopBar
-import com.beichen.guider.ui.components.HoldActionButton
 import com.beichen.guider.ui.components.IconChipButton
 import com.beichen.guider.ui.components.KeypadValueField
 import com.beichen.guider.ui.components.MetricTile
@@ -249,7 +248,6 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     private val limitBusy get() = limitProgress.isNotEmpty()
 
     // 电调焦与电旋转
-    private var focusPos by mutableStateOf("—")
     private var rotAngle by mutableStateOf("—")
 
     // ---- 一级主界面连接与实时读数状态 ----
@@ -563,7 +561,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
 
     private fun openConnectActivity() {
         val ctx = context ?: return
-        startActivity(Intent(ctx, ConnectActivity::class.java))
+        startActivity(Intent(ctx, ConnectActivity::class.java).putExtra(ConnectActivity.EXTRA_TRANSPORT, transportMode))
     }
 
     private fun formatSiteCoordinateBadge(): String {
@@ -890,7 +888,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                             modifier = Modifier.size(17.dp),
                         )
                         Text(
-                            text = if (transportMode == 1) "扫描经典蓝牙 / BLE 低功耗赤道仪" else "扫描 OTG USB 串口赤道仪",
+                            text = if (transportMode == 1) "搜索附近的蓝牙赤道仪" else "扫描 OTG USB 串口赤道仪",
                             color = c.textSecondary,
                             fontSize = 12.sp,
                             modifier = Modifier.weight(1f),
@@ -1669,21 +1667,12 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                             }
 
                             NavTab.FOCUSER_ROTATOR -> {
-                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(12.dp)) {
-                                    SectionHeader(title = "电动调焦器", subtitle = "长按粗调，松手停止") {
-                                        val pos = focusPos.trim().toIntOrNull()
-                                        Text(pos?.let { "位置 $it µm" } ?: "位置 —",
-                                            color = if (pos != null) c.accent else c.textMuted, fontSize = 14.sp)
+                                BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+                                    SectionHeader(title = "电动调焦器") {
+                                        Text("请留意行程", color = Beichen.colors.textSecondary, fontSize = 11.sp)
                                     }
-                                    Spacer(Modifier.height(8.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        HoldActionButton("缩回 −", { fire(":F-") }, { fire(":FQ"); pollFocus() }, Modifier.weight(1f), height = 46.dp)
-                                        HoldActionButton("伸出 +", { fire(":F+") }, { fire(":FQ"); pollFocus() }, Modifier.weight(1f), height = 46.dp)
-                                        BeichenButton("停止调焦", { fire(":FQ", "已发 :FQ#：调焦停"); pollFocus() },
-                                            Modifier.weight(1f), BeichenButtonVariant.Danger, height = 46.dp, horizontalPadding = 2.dp)
-                                    }
-                                    Spacer(Modifier.height(8.dp))
-                                    MotorFocusActions { pollFocus() }
+                                    Spacer(Modifier.height(4.dp))
+                                    MotorFocusActions()
                                 }
                                 BeichenCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
                                     SectionHeader(title = "电动旋转器")
@@ -2171,37 +2160,9 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                     .weight(1f)
                     .fillMaxHeight(),
             ) {
-                SectionHeader(title = "电动调焦器（Focuser）", subtitle = "按住移动、松手自动停并回读位置")
-                Spacer(Modifier.height(12.dp))
-                MetricTile("当前调焦位置 (:FG#)", focusPos, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HoldActionButton(
-                        text = "缩回 −",
-                        icon = Icons.Rounded.Remove,
-                        height = 46.dp,
-                        modifier = Modifier.weight(1f),
-                        onHoldStart = { fire(":F-") },
-                        onHoldEnd = { fire(":FQ"); pollFocus() },
-                    )
-                    HoldActionButton(
-                        text = "伸出 +",
-                        icon = Icons.Rounded.Add,
-                        height = 46.dp,
-                        modifier = Modifier.weight(1f),
-                        onHoldStart = { fire(":F+") },
-                        onHoldEnd = { fire(":FQ"); pollFocus() },
-                    )
-                }
+                SectionHeader(title = "电动调焦器（Focuser）", subtitle = "粗调按住，细调点按")
                 Spacer(Modifier.height(8.dp))
-                BeichenButton(
-                    text = "紧急停止调焦 (:FQ#)",
-                    icon = Icons.Rounded.Stop,
-                    variant = BeichenButtonVariant.Danger,
-                    height = 38.dp,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = { fire(":FQ", "已发 :FQ#：调焦停"); pollFocus() },
-                )
+                MotorFocusActions()
             }
 
             BeichenCard(
@@ -2256,7 +2217,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
-                    text = "若固件未启用电调焦或电旋转，连续 2 次无应答会自动跳过轮询，避免阻塞其它控制命令。",
+                    text = "调焦使用相对指令，请留意机械行程。",
                     color = c.textMuted,
                     fontSize = 10.sp,
                     lineHeight = 14.sp,
@@ -2543,19 +2504,6 @@ class MountControlFragment : Fragment(), BeichenTabPage {
         }
     }
 
-    private fun pollFocus() {
-        lifecycleScope.launch {
-            delay(500)
-            repeat(3) { i ->
-                cmdOrNull(":FG", 900)?.let { raw ->
-                    focusPos = raw
-                    if (i > 0) return@launch
-                }
-                delay(600)
-            }
-        }
-    }
-
     private fun flipNow() {
         confirm("立即中天翻转", "发送 :MN#：就地转到同一坐标的另一侧，镜筒将大幅转动。", danger = true) {
             fire(":MN", "已发 :MN#：立即翻转")
@@ -2715,7 +2663,8 @@ class MountControlFragment : Fragment(), BeichenTabPage {
     private suspend fun refreshStatus(full: Boolean) {
         val ready = Core.client.isReady()
         connected = ready
-        if (!ready) return
+        // 按住粗调时，避免状态轮询占用半双工串口，延误松手停止。
+        if (!ready || (activity as? MainActivity)?.motorFocus?.holding != null) return
 
         cmdOrNull(OnStepCmd.STATUS, 700)?.let { raw ->
             runCatching { OnStepCmd.parseStatus(raw) }.getOrNull()?.let { st ->
@@ -2727,7 +2676,7 @@ class MountControlFragment : Fragment(), BeichenTabPage {
                 (activity as? BeichenMainHost)?.onMountStatusObserved(st)
             }
         }
-        if (!full) return
+        if (!full || (activity as? MainActivity)?.motorFocus?.holding != null) return
 
         cmdOrNull(OnStepCmd.RA)?.let { raText = it }
         cmdOrNull(OnStepCmd.DEC)?.let { decText = it }
@@ -2739,7 +2688,6 @@ class MountControlFragment : Fragment(), BeichenTabPage {
             autoFlipKnown = true
         }
         refreshSpeed()
-        cmdOrNull(":FG")?.let { focusPos = it }
         cmdOrNull(":rG")?.let { rotAngle = it }
         val gLat = cmdOrNull(":Gt") ?: "—"
         val gLon = cmdOrNull(":Gg") ?: "—"

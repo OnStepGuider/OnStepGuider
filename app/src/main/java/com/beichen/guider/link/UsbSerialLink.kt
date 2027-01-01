@@ -19,6 +19,7 @@ class UsbSerialLink(
     private val baudRate: Int,
     private val wantedVendorId: Int = -1,
     private val wantedProductId: Int = -1,
+    private val wantedDeviceId: Int? = null,
 ) : OnStepLink {
 
     override val displayName: String get() = "USB 串口 @$baudRate"
@@ -50,8 +51,8 @@ class UsbSerialLink(
         val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
         val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(manager)
         val driver = drivers.firstOrNull { d ->
-            if (wantedVendorId < 0) true
-            else d.device.vendorId == wantedVendorId && d.device.productId == wantedProductId
+            (wantedDeviceId == null || d.device.deviceId == wantedDeviceId) &&
+                (wantedVendorId < 0 || d.device.vendorId == wantedVendorId && d.device.productId == wantedProductId)
         } ?: throw IllegalIOException("没有找到可用的 USB 串口设备（检查 OTG 线与驱动芯片）")
 
         if (!manager.hasPermission(driver.device)) {

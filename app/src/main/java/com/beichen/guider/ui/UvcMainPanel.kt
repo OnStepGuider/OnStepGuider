@@ -100,13 +100,13 @@ internal fun UvcMainPanel(
                     enabled = recording || ready && !state.busy, height = 46.dp, fontSize = 14.sp,
                     horizontalPadding = 4.dp)
             }
-            MotorFocusActions(enabled = !state.busy)
             if (!ready && !state.busy) {
                 BeichenButton("重新连接", retry, Modifier.fillMaxWidth(), BeichenButtonVariant.Outlined)
             } else {
                 Text(state.status, color = if (state.error) c.warn else if (recording) c.danger else c.ok,
                     fontSize = 13.sp)
             }
+            MotorFocusActions(enabled = !state.busy)
             PhotoSlotButton(enabled = !state.busy, modifier = Modifier.fillMaxWidth())
             Column(Modifier.tourTarget("camera.sequence"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("仅手机 · JPEG 照片 · MP4 无声视频", color = c.textSecondary, fontSize = 12.sp)

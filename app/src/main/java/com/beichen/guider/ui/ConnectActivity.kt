@@ -2,12 +2,6 @@ package com.beichen.guider.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.PendingIntent
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothManager
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanResult
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -94,8 +88,13 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.beichen.guider.camera.UsbScan
 import com.beichen.guider.link.BleUartLink
+import com.beichen.guider.link.BluetoothMount
+import com.beichen.guider.link.BluetoothMountScanner
+import com.beichen.guider.link.BluetoothProtocol
 import com.beichen.guider.link.BtSppLink
+import com.beichen.guider.link.connectBluetoothMount
 import com.beichen.guider.link.OnStepLink
 import com.beichen.guider.link.TcpLink
 import com.beichen.guider.link.UsbSerialLink
@@ -118,35 +117,40 @@ import com.beichen.guider.ui.theme.BeichenThemeState
 import com.beichen.guider.ui.theme.applyOrientationPreference
 import com.beichen.guider.ui.theme.configureAstroWindow
 import com.beichen.guider.util.Prefs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+// 仅使用权限名称常量，调用处传入 SDK_INT，旧系统不会申请 Android 12 的权限。
+@SuppressLint("InlinedApi")
+internal fun bluetoothScanPermissions(api: Int) = if (api >= 31) {
+    listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+} else {
+    listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+}
 
 class ConnectActivity : AppCompatActivity() {
 
     private lateinit var prefs: Prefs
 
-    private sealed class Target {
-        data class Usb(val device: UsbDevice) : Target()
-        data class Spp(val address: String, val name: String) : Target()
-        data class Ble(val address: String, val name: String) : Target()
-        object None : Target()
-    }
-
     private data class DevItem(
         val badge: String,
         val title: String,
         val sub: String,
+        val bluetooth: BluetoothMount? = null,
+        val usb: UsbDevice? = null,
     )
 
-    private val transportNames = listOf("WiFi", "USB 串口", "蓝牙 SPP", "BLE")
+    private val transportNames = listOf("WiFi", "蓝牙", "USB 串口")
+    private val shortTransports = listOf("WiFi", "蓝牙", "USB")
     private val transportIcons = listOf(
         Icons.Rounded.Wifi,
-        Icons.Rounded.Usb,
         Icons.Rounded.Bluetooth,
-        Icons.Rounded.BluetoothSearching,
+        Icons.Rounded.Usb,
     )
     private val bauds = listOf(9600, 19200, 38400, 57600, 115200)
 
@@ -165,27 +169,28 @@ class ConnectActivity : AppCompatActivity() {
     private var demoMode by mutableStateOf(false)
 
     private val devs = mutableStateListOf<DevItem>()
-    private val usbDevices = ArrayList<UsbDevice>()
-    private val bleAddresses = ArrayList<String>()
-    private val sppAddresses = ArrayList<String>()
-    private var target: Target = Target.None
-    private var pendingBleScan = false
+    private var pendingBtScan = false
+    private var btConnection: Job? = null
+    private var btScanner: BluetoothMountScanner? = null
+    private var pendingUsbId: Int? = null
 
     private val btPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { granted ->
-        if (granted.values.all { it }) {
-            if (pendingBleScan) startBleScan() else startClassicDiscovery()
-        } else {
-            tip("蓝牙权限被拒绝，无法扫描或连接", error = true)
+    ) {
+        if (pendingBtScan) {
+            pendingBtScan = false
+            startAuthorizedScan()
         }
     }
 
     private val usbPermissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != ACTION_USB_PERMISSION) return
-            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-            if (granted) {
+            if (intent.action != ACTION_USB_PERMISSION || transportIdx != USB || connecting) return
+            val selected = devs.getOrNull(selectedDevIdx)?.usb ?: return
+            val device = UsbScan.permissionDevice(context, intent) ?: return
+            if (selected.deviceId != device.deviceId || pendingUsbId != device.deviceId) return
+            pendingUsbId = null
+            if (UsbScan.hasPermission(context, device)) {
                 doConnect()
             } else {
                 tip("USB 权限被拒绝，无法打开串口", error = true)
@@ -194,7 +199,10 @@ class ConnectActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val ACTION_USB_PERMISSION = "com.beichen.guider.USB_PERMISSION"
+        internal const val EXTRA_TRANSPORT = "mount_transport"
+        internal const val BLUETOOTH = 1
+        internal const val USB = 2
+        private const val ACTION_USB_PERMISSION = "com.beichen.guider.MOUNT_USB_PERMISSION"
         /** 连接页切换了演示模式；MainActivity.onResume 消费此标志并重新应用演示模式。 */
         var demoModeChanged = false
     }
@@ -206,6 +214,7 @@ class ConnectActivity : AppCompatActivity() {
         configureAstroWindow(keepScreenOn = true)
 
         prefs = Prefs(this)
+        transportIdx = intent.getIntExtra(EXTRA_TRANSPORT, 0).takeIf { it in transportNames.indices } ?: 0
         hostInput = prefs.host
         portInput = prefs.port.toString()
         selectedBaudIdx = bauds.indexOf(prefs.baud).coerceAtLeast(0)
@@ -226,9 +235,15 @@ class ConnectActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStop() {
+        if (scanning) finishSearch()
+        if (isFinishing) cancelBtConnection()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        cancelBtConnection()
         super.onDestroy()
-        stopScan()
         try {
             unregisterReceiver(usbPermissionReceiver)
         } catch (_: Exception) {
@@ -260,7 +275,7 @@ class ConnectActivity : AppCompatActivity() {
                     },
                     statusPulsing = connecting || connectedLabel.isNotEmpty(),
                     actions = {
-                        if (connectedLabel.isNotEmpty()) {
+                        if (connectedLabel.isNotEmpty() && !connecting) {
                             IconChipButton(
                                 icon = Icons.Rounded.LinkOff,
                                 contentDescription = "断开连接",
@@ -309,6 +324,7 @@ class ConnectActivity : AppCompatActivity() {
 
     /** 演示模式开关：从设置弹窗迁到连接页顶栏，点击即可切换；返回主界面后由 MainActivity 应用。 */
     private fun toggleDemoMode() {
+        if (connecting) return
         val next = !demoMode
         demoMode = next
         prefs.demoMode = next
@@ -325,11 +341,14 @@ class ConnectActivity : AppCompatActivity() {
 
     private fun switchTransport(idx: Int) {
         if (idx != transportIdx) {
+            cancelBtConnection()
+            if (connecting) return
             stopScan()
+            pendingBtScan = false
+            pendingUsbId = null
             transportIdx = idx
             devs.clear()
             selectedDevIdx = -1
-            target = Target.None
             tipText = ""
             tipIsError = false
         }
@@ -338,7 +357,7 @@ class ConnectActivity : AppCompatActivity() {
     @Composable
     private fun ConnectLandscapeBody(compactW: Boolean = false) {
         val c = Beichen.colors
-        val labels = if (compactW) listOf("WiFi", "USB", "SPP", "BLE") else transportNames
+        val labels = if (compactW) shortTransports else transportNames
         Row(
             modifier = Modifier.fillMaxSize(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -375,9 +394,8 @@ class ConnectActivity : AppCompatActivity() {
                     ) { idx ->
                         when (idx) {
                             0 -> WifiForm()
-                            1 -> UsbForm()
-                            2 -> BtForm(isBle = false)
-                            else -> BtForm(isBle = true)
+                            BLUETOOTH -> BtForm()
+                            USB -> UsbForm()
                         }
                     }
 
@@ -410,7 +428,6 @@ class ConnectActivity : AppCompatActivity() {
     @Composable
     private fun ConnectPortraitBody(compactH: Boolean, showSummary: Boolean) {
         val c = Beichen.colors
-        val shortTransports = listOf("WiFi", "USB", "SPP", "BLE")
         val mountConnected = connectedLabel.isNotEmpty()
         val cardPad = if (compactH) 12.dp else 16.dp
         val gap = if (compactH) 8.dp else 12.dp
@@ -492,9 +509,8 @@ class ConnectActivity : AppCompatActivity() {
                     ) { idx ->
                         when (idx) {
                             0 -> WifiForm()
-                            1 -> UsbForm()
-                            2 -> BtForm(isBle = false)
-                            else -> BtForm(isBle = true)
+                            BLUETOOTH -> BtForm()
+                            USB -> UsbForm()
                         }
                     }
                     if (tipText.isNotEmpty()) {
@@ -543,20 +559,22 @@ class ConnectActivity : AppCompatActivity() {
 
     @Composable
     private fun ConnectPrimaryButton(height: androidx.compose.ui.unit.Dp) {
+        val cancellable = connecting && transportIdx == BLUETOOTH
         BeichenButton(
             text = when {
+                cancellable -> "取消连接"
                 connecting -> "正在握手…"
                 connectedLabel.isNotEmpty() -> "重新连接"
                 else -> "连接赤道仪"
             },
-            icon = Icons.Rounded.Link,
+            icon = if (cancellable) Icons.Rounded.LinkOff else Icons.Rounded.Link,
             variant = BeichenButtonVariant.Primary,
-            loading = connecting,
-            enabled = !connecting,
+            loading = connecting && !cancellable,
+            enabled = !connecting || cancellable,
             height = height,
             fontSize = 14.sp,
             modifier = Modifier.fillMaxWidth(),
-            onClick = { doConnect() },
+            onClick = { if (cancellable) cancelBtConnection() else doConnect() },
         )
     }
 
@@ -679,22 +697,16 @@ class ConnectActivity : AppCompatActivity() {
     }
 
     @Composable
-    private fun BtForm(isBle: Boolean) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            BeichenButton(
-                text = if (isBle) {
-                    if (scanning) "正在扫描 BLE…" else "扫描 BLE 设备"
-                } else {
-                    if (scanning) "正在搜索蓝牙…" else "搜索已配对 / 附近蓝牙"
-                },
-                icon = if (isBle) Icons.Rounded.BluetoothSearching else Icons.Rounded.Search,
-                variant = BeichenButtonVariant.Tonal,
-                loading = scanning,
-                height = 38.dp,
-                modifier = Modifier.fillMaxWidth(),
-                onClick = { requestBtAndScan(ble = isBle) },
-            )
-        }
+    private fun BtForm() {
+        BeichenButton(
+            text = if (scanning) "停止搜索" else "搜索附近设备",
+            icon = if (scanning) Icons.Rounded.BluetoothSearching else Icons.Rounded.Search,
+            variant = BeichenButtonVariant.Tonal,
+            enabled = !connecting,
+            height = 38.dp,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = { if (scanning) finishSearch() else requestBtAndScan() },
+        )
     }
 
     @Composable
@@ -861,8 +873,8 @@ class ConnectActivity : AppCompatActivity() {
                 ) {
                     Text("连接指引", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     GuideStepRow("1", "WiFi：先连赤道仪热点（如 ONSTEP），AP 默认 192.168.0.1:9999，应用自动绑定 WiFi 防止切到流量。")
-                    GuideStepRow("2", "USB OTG：支持 CH340 / CP210x / FTDI / ESP32 CDC，默认波特率 9600。")
-                    GuideStepRow("3", "蓝牙：经典 SPP 需先在系统蓝牙配对；BLE 自动匹配 Nordic UART。")
+                    GuideStepRow("2", "选择蓝牙，搜索附近设备，按名称选中赤道仪后连接。若提示配对，请在系统蓝牙设置中完成。")
+                    GuideStepRow("3", "USB OTG：支持 CH340 / CP210x / FTDI / ESP32 CDC，默认波特率 9600。")
                     GuideStepRow("4", "握手时会发送 :GU# 探测固件在线应答。")
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         BeichenButton("知道了", variant = BeichenButtonVariant.Primary, onClick = onDismiss)
@@ -940,7 +952,11 @@ class ConnectActivity : AppCompatActivity() {
                         modifier = Modifier.size(34.dp),
                     )
                     Text(
-                        text = if (scanning) "正在扫描周围设备…" else "请点击左侧扫描按钮查找设备",
+                        text = when {
+                            scanning -> "正在搜索附近设备…"
+                            transportIdx == BLUETOOTH -> "点击「搜索附近设备」查找赤道仪"
+                            else -> "请点击扫描按钮查找设备"
+                        },
                         color = c.textMuted,
                         fontSize = 12.sp,
                     )
@@ -964,7 +980,7 @@ class ConnectActivity : AppCompatActivity() {
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .clickable { onDeviceClicked(index) },
+                            .clickable(enabled = !connecting) { onDeviceClicked(index) },
                         shape = RoundedCornerShape(12.dp),
                         color = bg,
                     ) {
@@ -1022,34 +1038,26 @@ class ConnectActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ 交互与硬件逻辑（100% 保留原有能力）
 
     private fun onDeviceClicked(position: Int) {
+        if (connecting) return
         selectedDevIdx = position
         when (transportIdx) {
-            1 -> {
-                val d = usbDevices.getOrNull(position) ?: return
-                target = Target.Usb(d)
+            USB -> {
+                val d = devs.getOrNull(position)?.usb ?: return
                 tip("已选：${d.productName ?: d.deviceName}")
                 requestUsbPermission(d)
             }
-            2 -> {
-                val addr = sppAddresses.getOrNull(position) ?: return
-                val name = devs.getOrNull(position)?.title ?: addr
-                target = Target.Spp(addr, name)
-                tip("已选：$name（点击左下角「连接赤道仪」）")
-            }
-            3 -> {
-                val addr = bleAddresses.getOrNull(position) ?: return
-                val name = devs.getOrNull(position)?.title ?: addr
-                target = Target.Ble(addr, name)
-                tip("已选：$name（点击左下角「连接赤道仪」）")
+            BLUETOOTH -> {
+                val device = devs.getOrNull(position)?.bluetooth ?: return
+                tip("已选 ${device.title}，点击「连接赤道仪」")
             }
         }
     }
 
     private fun scanUsb() {
+        if (connecting || transportIdx != USB) return
+        pendingUsbId = null
         devs.clear()
-        usbDevices.clear()
         selectedDevIdx = -1
-        target = Target.None
 
         val devices = UsbSerialLink.listDevices(applicationContext)
         if (devices.isEmpty()) {
@@ -1057,146 +1065,141 @@ class ConnectActivity : AppCompatActivity() {
             return
         }
         devices.forEach { d ->
-            usbDevices.add(d)
             val name = d.productName ?: d.deviceName
-            devs.add(DevItem("USB", name, "VID:PID ${d.vendorId}:${d.productId}  ${d.deviceName}"))
+            devs.add(DevItem("USB", name, "VID:PID ${d.vendorId}:${d.productId}  ${d.deviceName}", usb = d))
         }
         tip("找到 ${devices.size} 个 USB 串口设备，请点击选中并授予 USB 权限")
     }
 
-    private fun requestBtAndScan(ble: Boolean) {
-        pendingBleScan = ble
-        val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-        val missing = needed.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
+    private fun missingBtPermissions() = bluetoothScanPermissions(Build.VERSION.SDK_INT).filter {
+        ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestBtAndScan() {
+        if (transportIdx != BLUETOOTH || connecting || pendingBtScan) return
+        val missing = missingBtPermissions()
         if (missing.isEmpty()) {
-            if (ble) startBleScan() else startClassicDiscovery()
+            startAuthorizedScan()
         } else {
+            pendingBtScan = true
+            tipText = ""
             btPermissionLauncher.launch(missing.toTypedArray())
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startBleScan() {
-        stopScan()
-        devs.clear()
-        bleAddresses.clear()
-        selectedDevIdx = -1
-        target = Target.None
-
-        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val scanner = manager?.adapter?.bluetoothLeScanner
-        if (scanner == null) {
-            tip("这台手机没有可用的 BLE 扫描器", error = true)
+    private fun startAuthorizedScan() {
+        if (transportIdx != BLUETOOTH || isFinishing || connecting) return
+        if (missingBtPermissions().isNotEmpty()) {
+            val permission = if (Build.VERSION.SDK_INT >= 31) "附近的设备" else "定位"
+            tip("扫描蓝牙需要「$permission」权限，请授权后重试", error = true)
             return
         }
-        scanning = true
-        tip("BLE 扫描中（约 8 秒）…")
-        scanner.startScan(leScanCallback)
-        lifecycleScope.launch {
-            delay(8000)
-            stopScan()
-            if (devs.isEmpty()) tip("未扫到 BLE 设备，请确认模块已上电", error = true)
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun startClassicDiscovery() {
         stopScan()
         devs.clear()
-        sppAddresses.clear()
         selectedDevIdx = -1
-        target = Target.None
-
-        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val adapterBt = manager?.adapter
-        if (adapterBt == null) {
-            tip("本机没有蓝牙模块", error = true); return
-        }
-        if (!adapterBt.isEnabled) {
-            tip("请先打开手机系统蓝牙", error = true); return
-        }
-
-        adapterBt.bondedDevices?.forEach { d ->
-            if (d.bondState == BluetoothDevice.BOND_BONDED) {
-                sppAddresses.add(d.address)
-                devs.add(DevItem("已配对", d.name ?: "未知设备", d.address))
-            }
-        }
-
-        val filter = IntentFilter().apply {
-            addAction(BluetoothDevice.ACTION_FOUND)
-            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
-        }
-        ContextCompat.registerReceiver(this, discoveryReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         scanning = true
-        adapterBt.startDiscovery()
-        tip("搜索中…（HC-05 / HC-06 需先在系统设置里配对）")
+        tip("正在搜索附近设备，已配对的赤道仪可直接选择")
+        btScanner = BluetoothMountScanner(this, lifecycleScope, ::showBluetoothDevice, ::finishSearch)
+        btScanner?.start()
     }
 
-    @SuppressLint("MissingPermission")
+    private fun showBluetoothDevice(device: BluetoothMount) {
+        val badge = if (device.paired) "已配对" else "附近"
+        val item = DevItem(badge, device.title, device.address, bluetooth = device)
+        // 搜索期间只追加或原位更新，选中后仍可补全同一设备支持的另一种连接方式。
+        val index = devs.indexOfFirst { it.bluetooth?.address == device.address }
+        if (index < 0) devs.add(item) else if (devs[index] != item) devs[index] = item
+    }
+
     private fun stopScan() {
+        btScanner?.stop()
+        btScanner = null
         scanning = false
-        try {
-            val manager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            manager?.adapter?.bluetoothLeScanner?.stopScan(leScanCallback)
-            manager?.adapter?.cancelDiscovery()
-        } catch (_: Exception) {
-        }
-        try {
-            unregisterReceiver(discoveryReceiver)
-        } catch (_: Exception) {
+    }
+
+    private fun finishSearch(error: String? = null) {
+        stopScan()
+        when {
+            error != null -> tip(error, error = true)
+            devs.isEmpty() -> tip("未找到蓝牙设备，请确认赤道仪已开机并可被发现", error = true)
+            selectedDevIdx < 0 -> tip("找到 ${devs.size} 个设备，请选择赤道仪")
         }
     }
 
-    private val discoveryReceiver = object : BroadcastReceiver() {
-        @SuppressLint("MissingPermission")
-        override fun onReceive(context: Context, intent: Intent) {
-            when (intent.action) {
-                BluetoothDevice.ACTION_FOUND -> {
-                    val device: BluetoothDevice? =
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-                        }
-                    device ?: return
-                    if (sppAddresses.contains(device.address)) return
-                    sppAddresses.add(device.address)
-                    devs.add(DevItem("未配对", device.name ?: "未知设备", device.address))
+    private fun cancelBtConnection() {
+        val job = btConnection ?: return
+        btConnection = null
+        job.cancel()
+        connecting = false
+        tip("已取消连接")
+    }
+
+    private fun connectBluetooth(device: BluetoothMount) {
+        stopScan()
+        if (demoMode) {
+            tip("请先关闭演示模式，再连接真实赤道仪", error = true)
+            return
+        }
+        if (missingBtPermissions().isNotEmpty()) {
+            tip("蓝牙权限已失效，请重新搜索并允许访问", error = true)
+            return
+        }
+        // 同一串口不能被两条连接同时占用，用户点「重新连接」时先释放原会话。
+        if (Core.client.connected) {
+            Core.disconnect()
+            connectedLabel = ""
+        }
+        connecting = true
+        tip("正在连接 ${device.title}，等待赤道仪应答…")
+        // 先登记任务，确保快速失败或用户立即切换标签时能准确取消本次连接。
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                var retry = false
+                val protocol = connectBluetoothMount(device, prefs.bluetoothProtocol(device.address), { mode ->
+                    if (missingBtPermissions().isNotEmpty()) throw SecurityException()
+                    if (retry) tip("正在尝试另一种蓝牙连接方式…")
+                    retry = true
+                    when (mode) {
+                        BluetoothProtocol.SPP -> BtSppLink(device.address, device.title)
+                        BluetoothProtocol.BLE -> BleUartLink(applicationContext, device.address, device.title)
+                    }
+                }) { link ->
+                    if (isFinishing || isDestroyed) throw CancellationException()
+                    // 刚退出演示模式时 MainActivity 尚未恢复，不能让后续指令交给模拟赤道仪。
+                    Core.client.demoMode = false
+                    try {
+                        Core.connect(link)
+                    } catch (e: Exception) {
+                        Core.disconnect()
+                        throw e
+                    }
                 }
-                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
-                    scanning = false
-                    tip("搜索结束，共找到 ${devs.size} 个设备")
+                prefs.rememberBluetoothProtocol(device.address, protocol)
+                connectedLabel = Core.activeLinkName
+                Toast.makeText(this@ConnectActivity, "已连接：$connectedLabel", Toast.LENGTH_SHORT).show()
+                finish()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: SecurityException) {
+                tip("蓝牙权限已失效，请重新搜索并允许访问", error = true)
+            } catch (_: java.net.SocketTimeoutException) {
+                tip("未收到赤道仪应答，请检查设备选择和固件的串口设置。", error = true)
+            } catch (_: Exception) {
+                tip("未能连接 ${device.title}，请确认赤道仪已开机、未被其他设备占用。需要配对时请先在系统蓝牙设置中配对。", error = true)
+            } finally {
+                if (btConnection === coroutineContext[Job]) {
+                    btConnection = null
+                    connecting = false
+                    connectedLabel = if (Core.client.isReady()) Core.client.linkName else ""
                 }
             }
         }
-    }
-
-    private val leScanCallback = object : ScanCallback() {
-        @SuppressLint("MissingPermission")
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val device = result.device ?: return
-            val address = device.address ?: return
-            if (bleAddresses.contains(address)) return
-            bleAddresses.add(address)
-            val name = result.scanRecord?.deviceName ?: device.name ?: "(无名设备)"
-            devs.add(DevItem("BLE", name, address))
-        }
-
-        override fun onScanFailed(errorCode: Int) {
-            scanning = false
-            tip("BLE 扫描失败，错误码 $errorCode", error = true)
-        }
+        btConnection = job
+        job.start()
     }
 
     private fun doConnect() {
+        if (connecting) return
         when (transportIdx) {
             0 -> {
                 val host = hostInput.trim()
@@ -1208,46 +1211,46 @@ class ConnectActivity : AppCompatActivity() {
                 prefs.port = port
                 connectLink(TcpLink(host, port, applicationContext))
             }
-            1 -> {
-                val t = target
-                if (t !is Target.Usb) {
-                    tip("请先在右侧列表选一个 USB 串口设备", error = true); return
+            USB -> {
+                val device = devs.getOrNull(selectedDevIdx)?.usb
+                if (device == null) {
+                    tip("请先选中一个 USB 串口设备", error = true); return
                 }
                 prefs.baud = bauds.getOrElse(selectedBaudIdx) { 9600 }
                 val manager = getSystemService(Context.USB_SERVICE) as UsbManager
-                if (!manager.hasPermission(t.device)) {
-                    requestUsbPermission(t.device)
+                if (!manager.hasPermission(device)) {
+                    requestUsbPermission(device)
                     return
                 }
                 connectLink(
                     UsbSerialLink(
                         applicationContext,
                         prefs.baud,
-                        t.device.vendorId,
-                        t.device.productId,
+                        device.vendorId,
+                        device.productId,
+                        device.deviceId,
                     )
                 )
             }
-            2, 3 -> {
-                val t = target
-                if (t is Target.Spp) connectLink(BtSppLink(t.address, t.name))
-                else if (t is Target.Ble) {
-                    prefs.bleAddress = t.address
-                    connectLink(BleUartLink(applicationContext, t.address, t.name))
-                } else tip("请先在右侧列表选一个蓝牙设备", error = true)
+            BLUETOOTH -> {
+                val device = devs.getOrNull(selectedDevIdx)?.bluetooth
+                if (device != null) connectBluetooth(device)
+                else tip("请先选中一个蓝牙设备", error = true)
             }
         }
     }
 
     private fun requestUsbPermission(device: UsbDevice) {
-        val manager = getSystemService(Context.USB_SERVICE) as UsbManager
-        val intent = Intent(ACTION_USB_PERMISSION).setPackage(packageName)
-        val pi = PendingIntent.getBroadcast(
-            this, 0, intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        manager.requestPermission(device, pi)
-        tip("等待系统 USB 授权…")
+        if (connecting) return
+        pendingUsbId = null
+        if (UsbScan.hasPermission(this, device)) {
+            doConnect()
+        } else if (UsbScan.requestPermission(this, device, ACTION_USB_PERMISSION)) {
+            pendingUsbId = device.deviceId
+            tip("等待系统 USB 授权…")
+        } else {
+            tip("无法请求 USB 授权，请重新扫描串口设备", error = true)
+        }
     }
 
     private fun connectLink(link: OnStepLink) {

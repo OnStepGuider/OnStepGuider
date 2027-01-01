@@ -20,6 +20,7 @@ import com.beichen.guider.camera.astro.*
 import com.beichen.guider.ui.AstroMainPanel
 import com.beichen.guider.ui.AstroRoleDialog
 import com.beichen.guider.ui.MainAstroSession
+import com.beichen.guider.ui.LimitLockoutActivity
 import com.beichen.guider.ui.theme.BeichenTheme
 import com.beichen.guider.ui.theme.BeichenThemeState
 import com.beichen.guider.ui.theme.HorizonThemeScheduleMode
@@ -48,6 +49,7 @@ import com.beichen.guider.guide.StarSaturation
 import com.beichen.guider.link.OnStepLink
 import com.beichen.guider.link.PhotoDestination
 import com.beichen.guider.link.PhotoStorage
+import com.beichen.guider.onstep.FocusUnit
 import com.beichen.guider.ui.PhotoStorageDialog
 import com.beichen.guider.ui.PtpCameraRow
 import com.beichen.guider.ui.Core
@@ -94,7 +96,7 @@ class GuiFlowsTest {
         check(edit.commit())
     }
 
-    private val files = listOf("guider_prefs", "sky_site", "app_updates", "main_photo_folders")
+    private val files = listOf("guider_prefs", "sky_site", "app_updates", "main_photo_folders", "polar_solver")
     private val session get() = store("ci_gui_session")
 
     @Test fun prepare() {
@@ -235,11 +237,31 @@ class GuiFlowsTest {
         expect("连接指引")
         back()
         gone("连接指引")
+        check(!has("SPP") && !has("BLE") && !has("蓝牙 SPP"))
+        click("蓝牙")
+        expect("搜索附近设备")
+        checkNearbyDevicesCancellation()
+        click(if (has("USB 串口")) "USB 串口" else "USB")
+        expect("扫描 USB 设备")
+        click("WiFi")
+        gone("扫描 USB 设备")
         back()
         expect("@btnGuide")
         click("赤道仪")
         page(main, R.id.pageMountHost)
         expect("连接配置")
+        click("蓝牙")
+        click("搜索附近的蓝牙赤道仪")
+        expect("搜索附近设备")
+        back()
+        expect("连接配置")
+        click("USB")
+        click("扫描 OTG USB 串口赤道仪")
+        expect("扫描 USB 设备")
+        back()
+        expect("连接配置")
+        click("Wi-Fi")
+        step("蓝牙入口已合并，赤道仪页带入蓝牙或 USB 选择")
         click("指令日志")
         expect("暂无指令记录")
         click("关闭")
@@ -254,57 +276,150 @@ class GuiFlowsTest {
         expect("机械零位 (Home)")
         click("调焦/旋转")
         expect("电动调焦器")
-        expect("长按粗调，松手停止")
-        expect("缩回 −")
-        expect("伸出 +")
-        expect("停止调焦")
-        expect("自动调焦")
-        focusDemoMount()
+        expect("粗调 −")
+        expect("粗调 +")
+        expect("细调 −5 步")
+        expect("细调 +5 步")
+        expect("细调量")
+        focusDemoMount(main)
         click("关闭")
         gone("赤道仪高级设置")
         expect("连接配置")
         back()
         page(main, R.id.mainBody)
         step("连接帮助、赤道仪、指令日志及高级设置返回成功")
+        check(!Core.client.isReady() && !Core.client.connected)
+        val lockout = inst.startActivitySync(Intent(context, LimitLockoutActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as LimitLockoutActivity
+        try {
+            expect("长按 5 秒确认")
+            click("一键脱困（回零 Home）")
+            expect("确认脱困")
+            back()
+            gone("确认脱困")
+            back()
+            inst.waitForIdleSync()
+            inst.runOnMainSync { check(!lockout.isFinishing && !lockout.isDestroyed) }
+            expect("长按 5 秒确认")
+            step("系统返回只取消脱困确认，无法退出未确认的限位锁定页")
+        } finally {
+            inst.runOnMainSync { lockout.finish() }
+        }
+        expect("@btnGuide")
     }
 
-    private fun GuiDriver.focusDemoMount() {
+    /** 专用模拟器上只取消授权，不扫描附近设备，不更改已授予的权限。 */
+    private fun GuiDriver.checkNearbyDevicesCancellation() {
+        if (Build.VERSION.SDK_INT < 31 || Build.HARDWARE !in setOf("ranchu", "goldfish") ||
+            context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        val ui = inst.uiAutomation
+        val search = "搜索附近设备"
+        repeat(2) {
+            click(search)
+            inst.waitForIdleSync()
+            var dismissed = false
+            waitFor("取消蓝牙授权后保持可重试") {
+                if (!dismissed && ui.rootInActiveWindow?.packageName?.toString() in
+                    setOf("com.android.permissioncontroller", "com.google.android.permissioncontroller")) {
+                    dismissed = ui.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+                }
+                dismissed && hasTextStartingWith("扫描蓝牙需要") && has(search)
+            }
+        }
+        step("同一蓝牙入口连续两次取消授权后均可重试")
+    }
+
+    private fun GuiDriver.focusDemoMount(main: MainActivity) {
         val client = Core.client
         check(!client.connected && !client.isReady() && client.linkName == "未连接" && !DemoHarness.running)
         DemoHarness.reset()
         client.demoMode = true
         try {
-            click("细调焦")
-            for ((action, position) in listOf(
-                "读取位置" to 10_000, "伸出 5 µm" to 10_005, "缩回 5 µm" to 10_000
-            )) {
-                check(client.demoMode && !client.connected)
-                click(action)
-                expect("位置 $position µm")
-                check(DemoHarness.handle(":FG") == position.toString()) { "$action 后模拟调焦器位置不符" }
+            val writes = CopyOnWriteArrayList<String>()
+            val old = client.onIo
+            client.onIo = { line ->
+                if (line.startsWith("→ :F")) writes.add(line.substringAfter("→ ").substringBefore(" "))
+                old?.invoke(line)
             }
-            click("自动调焦")
-            for ((mode, target) in listOf("星点" to 10_025, "普通物体" to 9_980)) {
-                click(mode)
-                check(client.demoMode && !client.connected)
-                val start = checkNotNull(DemoHarness.handle(":FG")?.toIntOrNull())
-                click("试拍测焦")
-                waitFor("$mode 原位试拍成功") { hasTextStartingWith("试拍成功") }
-                check(DemoHarness.handle(":FG") == start.toString()) { "$mode 试拍移动了调焦器" }
-                check(client.demoMode && !client.connected)
-                click("开始扫描")
-                waitFor("$mode 自动调焦完成", 30_000) {
+            try {
+                holdButton("粗调 +") {
+                    waitFor("收到正向指令") { writes.firstOrNull() == ":F+" }
+                    inst.runOnMainSync { main.motorFocus.selectUnit(FocusUnit.MICRONS) }
+                    check(main.motorFocus.unit == FocusUnit.STEPS)
+                    SystemClock.sleep(3300)
+                    check(writes.toList() == listOf(":F+")) { "长按中途停止或重复移动 $writes" }
+                }
+                waitFor("松手立即停") { writes.lastOrNull() == ":FQ" && !main.motorFocus.busy }
+                holdButton("粗调 −", cancel = true) {
+                    waitFor("收到反向指令") { writes.lastOrNull() == ":F-" }
+                }
+                waitFor("手势取消立即停") { writes.lastOrNull() == ":FQ" && !main.motorFocus.busy }
+                check(writes.toList() == listOf(":F+", ":FQ", ":F-", ":FQ"))
+                for ((action, expected) in listOf("细调 +5 步" to 10005, "细调 −5 步" to 10000)) {
+                    click(action)
+                    waitFor("$action 模拟相对移动") { DemoHarness.simFocus == expected && !main.motorFocus.busy }
+                }
+                check(writes.takeLast(2) == listOf(":Fr5", ":Fr-5"))
+                click("25")
+                expect("细调 +25 步")
+                expect("细调 −25 步")
+                val beforeSwitch = writes.size
+                click("微米")
+                expect("细调 +5 μm")
+                check(prefs.focusUnit == FocusUnit.MICRONS && writes.size == beforeSwitch)
+                for ((action, expected) in listOf("细调 +5 μm" to 10010, "细调 −5 μm" to 10000)) {
+                    click(action)
+                    waitFor("$action 使用固件模拟比例") { DemoHarness.simFocus == expected && !main.motorFocus.busy }
+                }
+                check(writes.takeLast(2) == listOf(":FR5", ":FR-5"))
+                click("步数")
+                expect("细调 +25 步")
+                check(prefs.focusUnit == FocusUnit.STEPS && writes.size == beforeSwitch + 2)
+                click("5")
+                expect("细调 +5 步")
+                scrollTo("自动调焦")
+                expect("停止调焦")
+                snapshot()
+                click("自动调焦")
+                for ((mode, target, unit) in listOf(
+                    Triple("星点", 10025, FocusUnit.STEPS),
+                    Triple("普通物体", 9980, FocusUnit.MICRONS),
+                    Triple("星点", 10025, FocusUnit.STEPS),
+                )) {
+                    click(mode)
+                    if (main.motorFocus.unit != unit) {
+                        scrollTo(unit.label)
+                        click(unit.label)
+                    }
+                    waitFor("$mode 使用 ${unit.label}") { main.motorFocus.unit == unit && prefs.focusUnit == unit }
                     check(client.demoMode && !client.connected)
-                    hasTextStartingWith("调焦完成")
+                    val start = DemoHarness.simFocus
+                    val count = writes.size
+                    click("试拍测焦")
+                    waitFor("$mode 原位试拍成功") { hasTextStartingWith("试拍成功") }
+                    check(writes.size == count && DemoHarness.simFocus == start)
+                    click("开始扫描")
+                    waitFor("$mode 自动调焦完成", 30_000) {
+                        check(client.demoMode && !client.connected)
+                        hasTextStartingWith("调焦完成")
+                    }
+                    val best = DemoHarness.simFocus
+                    check(best != start && best in (target - 5)..(target + 5)) {
+                        "$mode 模拟电机从 $start 移至 $best，预期约 $target"
+                    }
+                    val prefix = if (unit == FocusUnit.STEPS) ":Fr" else ":FR"
+                    val scan = writes.drop(count)
+                    check(scan.first() == "${prefix}-150" && scan.all { it == ":FQ" || it.startsWith(prefix) })
+                    step("$mode · ${unit.label} · 相机验焦通过，模拟电机最终 $best，全程未查询位置")
+                    expect("开始扫描")
+                    inst.waitForIdleSync()
+                    snapshot()
                 }
-                val best = checkNotNull(DemoHarness.handle(":FG")?.toIntOrNull())
-                check(best != start && best in (target - 5)..(target + 5)) {
-                    "$mode 模拟调焦器从 $start µm 移至 $best µm，预期约 $target µm"
-                }
-                expect("位置 $best µm")
-                step("$mode 原位试拍成功，自动扫描后停在 $best µm")
+                click("完成")
+            } finally {
+                client.onIo = old
             }
-            click("完成")
             expect("电动调焦器")
         } finally {
             client.demoMode = false
@@ -367,10 +482,15 @@ class GuiFlowsTest {
         val caps = AstroCameraCapabilities(AstroVendor.TOUPTEK, "Test CMOS", 64, 48, 3.75, false,
             1000, 30_000_000, 0, 300, sensorBitDepth = 14, supportsWide = true)
         val opens = AtomicInteger()
+        val holdPair = AtomicBoolean()
+        val releaseFirst = kotlinx.coroutines.CompletableDeferred<Unit>()
         val camera = MainAstroSession(1, caps.modelName) { _, _, params, preview, started, received ->
             opens.incrementAndGet()
-            check(preview || params.frames == 1) { "未导星时不应启动抖动连拍" }
+            check(preview || params.frames == 1 || (params.frames == 2 && holdPair.get())) {
+                "未导星时不应启动抖动连拍"
+            }
             started(caps, params)
+            if (params.frames == 2) releaseFirst.await()
             val wide = params.depthMode.requestWide(true, caps.supportsWide, 64L * 48, params.exposureUs)
             val format = toupFormat(wide, true, intArrayOf(3, 14, 0), 1)
             val pixels = ByteArray(64 * 48 * (if (wide) 2 else 1))
@@ -468,6 +588,50 @@ class GuiFlowsTest {
         } finally {
             resolver.delete(uri, null, null)
         }
+        step("两张连拍，在第一张曝光中请求暂停，确认保存后再恢复")
+        val beforePair = opens.get()
+        val savedPair = linkedSetOf<String>()
+        val previousPath = camera.lastSaved
+        try {
+            prefs.ditherOptions = original.copy(enabled = false)
+            holdPair.set(true)
+            inst.runOnMainSync { camera.settings = camera.settings.copy(frames = 2) }
+            scrollTo("连拍 2 张")
+            click("连拍 2 张")
+            waitFor("第一张正在曝光") { opens.get() == beforePair + 1 && camera.captureRun?.current?.frameStartMs != null }
+            scrollTo("暂停连拍")
+            click("暂停连拍")
+            expect("取消暂停")
+            check(camera.lastSaved == previousPath)
+            releaseFirst.complete(Unit)
+            expect("继续连拍")
+            check(camera.busy && camera.captureRun?.current?.completed == 1 && camera.lastSaved != previousPath)
+            check(opens.get() == beforePair + 1)
+            savedPair.add(camera.lastSaved)
+            click("继续连拍")
+            waitFor("第二张已保存并关闭采集") { !camera.busy && camera.status == "已保存 2 张" }
+            check(!camera.failed && camera.captureRun == null && opens.get() == beforePair + 2)
+            check(savedPair.add(camera.lastSaved)) { "恢复后必须得到第二张独立照片" }
+        } finally {
+            inst.runOnMainSync { camera.stop() }
+            releaseFirst.complete(Unit)
+            prefs.ditherOptions = original
+            waitFor("释放天文相机") { !camera.busy }
+            if (camera.lastSaved != previousPath) savedPair.add(camera.lastSaved)
+            for (path in savedPair) {
+                val photo = resolver.query(downloads, arrayOf("_id"),
+                    "_display_name = ? AND owner_package_name = ? AND is_pending = 0",
+                    arrayOf(path.substringAfterLast('/'), context.packageName), null)!!.use {
+                    check(it.count == 1 && it.moveToFirst())
+                    ContentUris.withAppendedId(downloads, it.getLong(0))
+                }
+                try {
+                    check(resolver.openInputStream(photo)!!.use { it.readBytes().size } == 11520)
+                } finally {
+                    resolver.delete(photo, null, null)
+                }
+            }
+        }
         scrollTo("重新选择用途")
         click("重新选择用途")
         expect("作为导星相机")
@@ -505,12 +669,14 @@ class GuiFlowsTest {
         click("主相机")
         page(main, R.id.pageDslrHost)
         click(if (has("对焦")) "对焦" else "镜头或望远镜对焦")
-        expect("按住 −")
-        expect("按住 +")
-        expect("细调焦")
+        expect("粗调 −")
+        expect("粗调 +")
+        expect("细调 −5 步")
+        expect("细调 +5 步")
         expect("自动调焦")
+        snapshot()
         click("完成")
-        gone("按住 +")
+        gone("粗调 +")
         click("存储")
         expect("照片保存位置")
         click("保存目录 · 默认")
@@ -903,12 +1069,74 @@ class GuiFlowsTest {
         if (marker != label) gone(marker)
         expect("工具中心")
         expect(label)
+        awaitMainFocus()
         step("从 $label 返回工具中心，原入口仍可见")
     }
 
     @Test fun preparationTools() = flow {
         click("@btnTools")
-        visitTool("三点极轴", "三点极轴对准")
+        val running = AtomicBoolean(true)
+        val input = FrameHub.UvcInput(darkSource = "test-polar-uvc")
+        val source = kotlin.concurrent.thread(name = "test-polar-uvc") {
+            val pixels = ByteArray(320 * 240) { 18 }
+            var k = 0
+            while (running.get()) {
+                pixels.fill((18 + (k++ / 6) % 32).toByte())
+                input.push(pixels, 320, 240) { running.get() }
+                SystemClock.sleep(33)
+            }
+        }
+        try {
+            waitFor("模拟 UVC 导星相机出图") { (FrameHub.latest?.uvcSamples ?: 0) > 0 }
+            visitTool("三点极轴", "三点极轴对准") {
+                val column = columnX("三点极轴参数")
+                scrollTo("0.3", columnX = column)
+                expect("采样间隔（秒）")
+                click("0.3")
+                click("清空")
+                click("2")
+                click("确定")
+                gone("清空")
+                expect("UVC · 间隔 2 秒")
+                fun preview(): String? {
+                    if (Build.VERSION.SDK_INT >= 34) inst.uiAutomation.clearCache()
+                    return textStartingWith("帧序号 ")
+                }
+                waitFor("极轴预览首帧") { preview() != null }
+                val first = preview()
+                val seq = checkNotNull(FrameHub.latest).seq
+                SystemClock.sleep(900)
+                check(checkNotNull(FrameHub.latest).seq > seq) { "UVC 源停止了" }
+                check(preview() == first) { "设为 2 秒后仅过 900 ms 就刷新，$first → ${preview()}" }
+                waitFor("2 秒间隔切到新帧", 2_500) { preview()?.let { it != first } == true }
+                val second = checkNotNull(preview())
+                val started = SystemClock.elapsedRealtime()
+                waitFor("下一次 2 秒刷新", 3_500) { preview()?.let { it != second } == true }
+                val elapsed = SystemClock.elapsedRealtime() - started
+                check(elapsed in 1_600L..3_000L) { "连续两次刷新间隔 $elapsed ms" }
+                snapshot()
+                step("UVC 连续送帧，极轴预览 $second → ${preview()}，间隔 $elapsed ms")
+                click("2")
+                click("清空")
+                click("5")
+                click("确定")
+                gone("清空")
+                expect("UVC · 间隔 5 秒")
+                val before = checkNotNull(preview())
+                val changed = SystemClock.elapsedRealtime()
+                waitFor("改为 5 秒后刷新", 6_500) { preview()?.let { it != before } == true }
+                val afterEdit = SystemClock.elapsedRealtime() - changed
+                check(afterEdit in 4_300L..6_000L) { "5 秒设置实际等待 $afterEdit ms" }
+                step("改为 5 秒，$before → ${preview()}，等待 $afterEdit ms")
+            }
+            check(prefs.exposureMs == 300)
+            visitTool("三点极轴", "三点极轴对准") { expect("UVC · 间隔 5 秒") }
+        } finally {
+            running.set(false)
+            source.join(2_000)
+            input.detach()
+            FrameHub.reset()
+        }
         visitTool("相机来源", "相机来源与识别")
         visitTool("设备档案", "新建设备")
         click("关闭")
@@ -1423,6 +1651,10 @@ class GuiFlowsTest {
         syntheticUvc(soak) { main -> verifyBackgroundGuide(main, soak) }
     }
 
+    @Test fun observationBoard() = syntheticUvc(soak = false) { main ->
+        verifyBackgroundGuide(main, soak = false, observing = true)
+    }
+
     @Test fun uvcSampling() = syntheticUvc(soak = false) { main -> verifyUvcSampling(main) }
 
     @Test fun uvcMain() = syntheticUvc(soak = false) { main -> verifyUvcMain(main) }
@@ -1447,7 +1679,8 @@ class GuiFlowsTest {
                 autoLoadCalibration = true
                 calibrationRecord = calibrationFingerprint() + ",0.002,0,0,0.002,750,25,25,25,0,10,10,0,0,1"
             }
-            flow(block = verify)
+            // 急停键在平板竖屏和普通横屏共有，工具中心在竖屏移到了底栏。
+            flow(marker = "@btnPadStop", block = verify)
         } finally {
             copy(saved, active)
             check(saved.edit().clear().commit())

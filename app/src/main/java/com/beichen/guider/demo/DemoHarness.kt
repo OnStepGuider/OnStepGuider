@@ -3,6 +3,8 @@ package com.beichen.guider.demo
 import android.graphics.Bitmap
 import com.beichen.guider.camera.FrameGate
 import com.beichen.guider.camera.FrameHub
+import com.beichen.guider.focus.FocusReading
+import com.beichen.guider.focus.FocusSubject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -93,12 +95,18 @@ object DemoHarness {
     @Volatile
     private var simRateChar = ""
 
-    /** 演示里记住的中天自动翻转 / 调焦位置（控制页回读要用） */
+    /** 演示里记住的中天自动翻转状态 */
     @Volatile
     private var simAutoFlip = true
 
-    @Volatile
-    private var simFocus = 10_000
+    @Volatile internal var simFocus = 10_000
+        private set
+
+    /** 模拟相机从模拟电机的实际状态生成读数。即使调焦指令没有生效，也不会生成理想曲线。 */
+    internal fun focusReading(subject: FocusSubject): FocusReading = when (subject) {
+        FocusSubject.STARS -> FocusReading(kotlin.math.hypot(1.5, (simFocus - 10025) / 55.0), 18)
+        FocusSubject.OBJECT -> FocusReading(60 / kotlin.math.hypot(1.0, (simFocus - 9980) / 80.0), 0, subject)
+    }
 
     /** 只在当前演示会话内保存。中天东/西的协议单位为分钟。 */
     private data class Limits(val overhead: Int = 80, val horizon: Int = -20, val east: Int = 15, val west: Int = 15)
@@ -224,13 +232,12 @@ object DemoHarness {
         if (c == ":GC") return "12/09/26"
         if (c.startsWith(":St") || c.startsWith(":Sg") || c.startsWith(":SG") || c.startsWith(":SC")) return "1"
         // 电调焦 / 电旋转
-        if (c == ":FG") return simFocus.toString()
-        if (c == ":FT") return "S3"
-        if (c == ":Fp" || c == ":Fc" || c == ":FI") return "0"
-        if (c == ":FM") return "20000"
-        if (c.startsWith(":FS") && c.length > 3) {
-            simFocus = c.drop(3).toIntOrNull()?.takeIf { it in 0..20_000 } ?: return "0"
-            return "1"
+        if (c.startsWith(":Fr") || c.startsWith(":FR")) {
+            val delta = c.drop(3).toIntOrNull() ?: return null
+            // 演示电机用步计数，模拟每微米 2 步。真实设备的换算由固件负责。
+            val steps = if (c.startsWith(":Fr")) delta else delta * 2
+            simFocus = (simFocus + steps).coerceIn(0, 20_000)
+            return null
         }
         if (c == ":F+") { simFocus = (simFocus + 50).coerceAtMost(20_000); return null }
         if (c == ":F-") { simFocus = (simFocus - 50).coerceAtLeast(0); return null }

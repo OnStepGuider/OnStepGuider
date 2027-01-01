@@ -28,7 +28,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.interpolator.view.animation.FastOutSlowInInterpolator
+import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.withResumed
 import com.beichen.guider.diagnostics.BugReportLog
 import com.beichen.guider.diagnostics.EquipmentUsage
@@ -37,6 +39,7 @@ import com.beichen.guider.camera.CameraModes
 import com.beichen.guider.camera.ExtCam
 import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.camera.UsbScan
+import com.beichen.guider.camera.UsbPermissionTarget
 import com.beichen.guider.camera.UvcFormats
 import com.beichen.guider.camera.UvcFragment
 import com.beichen.guider.camera.UvcMainSession
@@ -85,6 +88,13 @@ import com.beichen.guider.guide.GuideExposureOptions
 import com.beichen.guider.guide.GuideSample
 import com.beichen.guider.guide.GuideServer
 import com.beichen.guider.guide.GuideState
+import com.beichen.guider.observing.CaptureRun
+import com.beichen.guider.observing.GuideHistory
+import com.beichen.guider.observing.ObservationReading
+import com.beichen.guider.observing.PhoneThermals
+import com.beichen.guider.observing.WorkspaceMode
+import com.beichen.guider.observing.remainingLabel
+import com.beichen.guider.observing.observing
 import com.beichen.guider.guide.parseAssistantReport
 import com.beichen.guider.guide.addAssistantReport
 import com.beichen.guider.guide.assistantHistory
@@ -144,6 +154,44 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private lateinit var b: ActivityMainBinding
     private lateinit var prefs: Prefs
     private lateinit var engine: GuideEngine
+    private val guideHistory = GuideHistory()
+    private val observationFeed = ObservationFeed(::observationReading, ::currentRun)
+
+    private fun currentRun(): CaptureRun? =
+        mainAstro?.captureRun ?: (tabFragment(BeichenTab.DSLR) as? DslrControlFragment)?.captureRun
+
+    private fun observationReading(): ObservationReading {
+        val now = android.os.SystemClock.elapsedRealtime()
+        guideHistory.transition(engine.state, now)
+        val reading = guideHistory.read(
+            now, prefs.exposureMs, prefs.demoMode || FrameHub.isStreamFresh(),
+            engine.consecutiveLostFrames, engine.calibStatus, !prefs.guideOutput,
+        )
+        return ObservationReading(reading, currentRun()?.current, PhoneThermals.current, useAstroCam,
+            mainUvc?.state?.value?.activityLabel)
+    }
+
+    private fun watchThermalStatus() {
+        lifecycleScope.launch {
+            var previous: Int? = null
+            var limited = false
+            repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                PhoneThermals.changes.collect { budget ->
+                    if (previous != budget.status || limited != budget.limitEffects) {
+                        previous = budget.status
+                        limited = budget.limitEffects
+                        setGotoBlink(Core.client.isReady() && mountGoto)
+                        refreshTrackingDotBlink(mountTracking, Core.client.isReady() && lastStatus != null)
+                        if (budget.severe) {
+                            appendLog("手机${budget.label} · ${budget.advice}")
+                            android.widget.Toast.makeText(this@MainActivity, budget.advice,
+                                android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
     private lateinit var server: GuideServer
 
     private var lastStatus: OnStepCmd.Status? = null
@@ -223,7 +271,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 uvcResWindowPrompted = false
                 stopAndClearGuide()
                 engine.detachUvc()
-                syncUvcBackground()
+                syncGuideBackground()
             }
             if (!value) guideUvcId = null
             uvcFragment()?.setCameraEnabled(value, guideUvcId)
@@ -231,7 +279,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private data class UvcStreamId(val deviceKey: String, val width: Int, val height: Int)
     @Volatile private var uvcStream: UvcStreamId? = null
-    private var backgroundGuiding = false
+    private val guideSession = UsbGuideSession()
+    private val backgroundGuiding get() = guideSession.current?.source == UsbGuideSession.Source.UVC
+    private val guideNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) appendLog("未允许导星通知，仍可导星，状态请在应用内查看")
+    }
 
     /** 一键连接导星相机：正在等待授权+等待真实出帧的协程（避免与后台兜底重试打架） */
     private var oneTapWatchJob: kotlinx.coroutines.Job? = null
@@ -419,6 +471,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val contentTopPad = topSafe + topBarH + dp(8)
         val contentBotPad = if (portrait) botSafe + dockH + dp(8) else botSafe
         b.pageMountHost.setPadding(minH, contentTopPad, minH, contentBotPad)
+        b.observationBoard.setPadding(safeL, contentTopPad, safeR, contentBotPad + dp(6))
         b.pageDslrHost.setPadding(0, 0, 0, 0)
         b.pageSkyHost.setPadding(0, 0, 0, 0)
         b.mainBody.setPadding(0, 0, 0, 0)
@@ -714,6 +767,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             forceImmersive = activeTab == BeichenTab.SKYCHART,
         )
         applyOrientationLayout()
+        syncBoard()
         b.root.requestApplyInsets()
     }
 
@@ -745,6 +799,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         setContentView(b.root)
         b.previewBox.clipToOutline = true
         prefs = Prefs(this)
+        overlayState.observing = prefs.observing
         // V1.5.15：UVC 默认分辨率 1920×1080（老版本存的「自动 0×0」一次性迁移过来）
         prefs.ensureUvcDefault1080()
         // 限位全局告警：初始化并启动后台 :GU 轮询（限位错误码 1/2/6 会拉起全屏锁定页）
@@ -796,8 +851,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         syncActiveCameraProfile()
                     } else if (!opened && useAstroCam) {
                         useAstroCam = false
+                        stopAndClearGuide()
                         syncActiveCameraProfile()
                     }
+                    if (::engine.isInitialized) syncGuideBackground()
                     updateCameraHint()
                     updateButtons()
                 }
@@ -855,6 +912,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             onCalibrationAlert = { alert -> runOnUiThread { showCalibAlert(alert) } },
         )
         Core.engine = engine
+        observationFeed.attach()
+        watchThermalStatus()
 
         // 开机把上次存盘的校准读回来（PHD2 的「自动使用上一次校准数据」）；设备变过就自动作废
         if (engine.restoreCalibration()) {
@@ -986,7 +1045,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 GuideDiagnostics.emit("uvc_session") {
                     "event=ready\tsame=${previous == next}\twidth=$w\theight=$h\tvisible=$activityStarted"
                 }
-                runOnUiThread { syncUvcBackground() }
+                runOnUiThread { syncGuideBackground() }
             }
         }
         UvcFragment.onCameraStateChanged = { opened, msg ->
@@ -1035,6 +1094,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             !intent.hasExtra(EXTRA_TARGET_TAB) && initialTab == BeichenTab.GUIDER &&
             (intent.action == null || intent.action == Intent.ACTION_MAIN)
         installBackNavigation()
+        installBoard(savedInstanceState)
         initPageStage(initialTab)
         // 只接管从桌面正常进入、尚未接入设备的会话。USB 交接和指定工作区优先。
         fromLauncher = savedInstanceState?.getBoolean("home.launcher")
@@ -1101,9 +1161,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         // 插上尼康等 PTP 单反时，系统选择「地平线上」后直接进单反控制页
         handlePtpAttached(intent)
 
-        // 插拔相机：UVC 走的是「USB 设备」，不是「系统外部相机」，
-        // 系统不会主动把它交给 AUSBC 的 USBMonitor（那个只在初始化时枚举一次 deviceList），
-        // 所以开机后插相机必须自己听着 ATTACHED 再重建一次 UVC Fragment。
+        // 统一监听 USB 插拔。先由用户分配用途，授权后再让对应的 worker 打开设备。
         runCatching {
             val filter = android.content.IntentFilter().apply {
                 addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED)
@@ -1156,8 +1214,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
-    @Suppress("DEPRECATION")
+    private var usbPermissionJob: kotlinx.coroutines.Job? = null
+
     private fun requestUsbPermission(dev: android.hardware.usb.UsbDevice) {
+        usbPermissionJob?.cancel()
+        deniedDevice = null
         overlayState.developer?.usb("request", dev)
         if (UsbScan.hasPermission(this, dev)) {
             afterUsbGranted()
@@ -1169,8 +1230,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             showUsbPermissionHint()
             return
         }
-        lifecycleScope.launch {
+        usbPermissionJob = lifecycleScope.launch {
             if (waitGranted(dev, 16)) return@launch
+            if (!activityStarted || deniedDevice == dev.deviceId) return@launch
             // 第二招：Activity 式 PendingIntent，少数 ROM 只认这一种
             val sent2 = UsbScan.requestPermissionViaActivity(this@MainActivity, dev, MainActivity::class.java)
             appendLog(if (sent2) "换一种方式再请求一次授权" else "备用授权方式也发不出去")
@@ -1182,12 +1244,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 等系统授权，最长 [tries] × 500ms；拿到就重开界面 */
     private suspend fun waitGranted(dev: android.hardware.usb.UsbDevice, tries: Int): Boolean {
+        val expected = UsbPermissionTarget(dev)
         var waited = 0
         while (waited < tries) {
-            // FX2 已重新枚举，旧地址的授权轮询必须结束。
-            if (dev.vendorId == Qhy5Protocol.VID &&
-                UsbScan.scan(this).none { it.device.deviceId == dev.deviceId }) return true
-            if (UsbScan.hasPermission(this, dev)) {
+            if (deniedDevice == dev.deviceId) return true
+            val current = UsbScan.currentDevice(this, expected) ?: return true
+            if (UsbScan.hasPermission(this, current)) {
                 afterUsbGranted()
                 return true
             }
@@ -1359,6 +1421,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         outState.putBoolean("home.launcher", fromLauncher)
         outState.putBoolean("home.visible", restoreHome)
         outState.putInt("home.module", homeModule.index)
+        outState.putString("observation.mode", workspaceMode.name)
         outState.putBoolean("home.locationPending", homeLocationPending)
         tourSession?.let { outState.putBoolean("tour.directory", it.directory) }
     }
@@ -1396,6 +1459,145 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             .commitNowAllowingStateLoss()
     }
 
+    private var workspaceMode = WorkspaceMode.AUTO
+    private var renderBoard by mutableStateOf(false)
+    private val boardShown get() = activeTab == BeichenTab.GUIDER && b.observationBoard.isVisible
+
+    private fun installBoard(saved: Bundle?) {
+        workspaceMode = WorkspaceMode.entries.firstOrNull { it.name == saved?.getString("observation.mode") }
+            ?: overlayState.observing.workspace
+        val actions = BoardActions(
+            fullGuide = ::fullGuide,
+            mainCamera = { selectTab(BeichenTab.DSLR) },
+            mount = { selectTab(BeichenTab.MOUNT) },
+            guideCamera = { if (currentIntro().camera || prefs.demoMode) fullGuide() else showUsbScan() },
+            pip = if (canShowGuidePip()) ::openGuidePip else null,
+            toggle = observationFeed::toggle,
+        )
+        b.observationBoard.setContent {
+            if (renderBoard && (!homeVisible || homeSliding)) {
+                com.beichen.guider.ui.theme.BeichenTheme(manageWindow = false) {
+                    ObservationBoard(::boardReading, actions)
+                }
+            }
+        }
+    }
+
+    private fun syncBoard() {
+        val config = resources.configuration
+        val show = activeTab == BeichenTab.GUIDER &&
+            (workspaceMode.showBoard(config.screenWidthDp, config.screenHeightDp, tourActive) ||
+                (boardShown && mainUvc?.state?.value?.busy == true))
+        if (b.observationBoard.isVisible != show) {
+            b.observationBoard.isVisible = show
+            // 原 HUD 保持挂载，但无障碍焦点不能穿透到下面的控制按钮。
+            for (index in 0 until b.mainBody.childCount) {
+                val child = b.mainBody.getChildAt(index)
+                if (child !== b.observationBoard) child.importantForAccessibility =
+                    if (show) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            }
+        }
+        renderBoard = show && activityStarted
+        if (activityStarted) mainUvc?.setVisible(show || activeTab == BeichenTab.DSLR)
+    }
+
+    private fun openObservationBoard() {
+        if (tourActive || siteCheckDialogShowing || solarWarningDialogShowing) return
+        workspaceMode = WorkspaceMode.OVERVIEW
+        selectTab(BeichenTab.GUIDER, animate = false)
+    }
+
+    private fun fullGuide() {
+        if (mainUvc?.state?.value?.busy == true) {
+            toast("请先在主相机页完成拍摄")
+            return
+        }
+        workspaceMode = WorkspaceMode.GUIDE
+        selectTab(BeichenTab.GUIDER, animate = false)
+    }
+
+    private fun saveObserving() {
+        val previous = prefs.observing
+        val next = overlayState.observing
+        prefs.observing = next
+        PhoneThermals.setMode(next.thermal)
+        if (previous.workspace != next.workspace) {
+            workspaceMode = next.workspace
+            syncBoard()
+        }
+        if (!previous.liveUpdates && next.liveUpdates && guideSession.current != null) {
+            offerGuideNotification()
+        }
+    }
+
+    private fun openGuidePip() = launchGuidePip(automatic = false)
+
+    private fun launchGuidePip(automatic: Boolean) {
+        val blocked = when {
+            !canShowGuidePip() -> "此设备不支持系统画中画"
+            !engine.state.observing -> "启动导星或校准后再打开小窗"
+            !prefs.demoMode && guideSession.current == null -> "当前相机没有后台导星保护，请留在前台"
+            mainUvc?.state?.value?.busy == true -> "请先完成 UVC 主相机拍摄"
+            motorFocus.busy -> "请先完成电动调焦"
+            else -> null
+        }
+        if (blocked != null) {
+            if (!automatic) toast(blocked)
+            return
+        }
+        runCatching { GuidePipActivity.launch(this, automatic) }
+            .onFailure { if (!automatic) toast("未能开启导星小窗，请检查系统画中画权限") }
+    }
+
+    // 本应用主动打开的子页面、权限与文件选择器不算用户切到桌面。
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+        if (overlayState.observing.autoPip) intent.addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+        super.startActivityForResult(intent, requestCode, options)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (overlayState.observing.autoPip && activityStarted && !tourActive &&
+            !isFinishing && !isChangingConfigurations && guideSession.current != null) {
+            launchGuidePip(automatic = true)
+        }
+    }
+
+    private fun boardReading(): BoardReading {
+        val reading = observationReading()
+        val dslr = tabFragment(BeichenTab.DSLR) as? DslrControlFragment
+        val astro = mainAstro
+        val uvc = mainUvc
+        val main = when {
+            astro != null -> BoardCamera(astro.preview, astro.name,
+                if (astro.preview == null) astro.status else "最近一帧", astro.busy && astro.preview != null && astro.captureRun == null)
+            uvc != null -> BoardCamera(uvc.preview.value, uvc.name, uvc.state.value.status,
+                uvc.state.value.stream != null && uvc.preview.value != null)
+            dslr?.monitorCamera != null -> BoardCamera(dslr.monitorPreview, dslr.monitorCamera,
+                if (dslr.monitorPreview == null) "开启取景或拍摄" else "最近一张", dslr.monitorLive)
+            else -> BoardCamera(null, null, "连接主相机", false)
+        }
+        val fresh = prefs.demoMode || FrameHub.isStreamFresh()
+        val image = if (prefs.demoMode) demoImage else b.liveFrame
+        val guideBitmap = (image?.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.takeIf { fresh }
+        val profile = overlayState.activeCameraProfile
+        val connected = prefs.demoMode || useAstroCam || useUvc || cam?.isRunning == true
+        val guider = BoardCamera(guideBitmap, if (connected) profile.viewfinderBadgeText(lastActualW, lastActualH) else null,
+            if (connected) "等待相机画面" else "连接导星相机", guideBitmap != null)
+        val status = lastStatus?.takeIf { Core.client.isReady() }
+        val mount = BoardMount(when {
+            !Core.client.isReady() -> "未连接"
+            status == null -> "读取中"
+            status.slewing -> "转动中"
+            status.parked -> "已停泊"
+            status.tracking -> "跟踪中"
+            else -> "未跟踪"
+        }, status?.tracking == true, Core.client.lastPointing())
+        val remaining = reading.capture?.remainingMs(System.nanoTime() / 1_000_000L)?.let(::remainingLabel)
+        return BoardReading(reading, main, guider, mount, remaining, prefs.demoMode)
+    }
+
     private fun initPageStage(initial: BeichenTab) {
         activeTab = initial
         ensureTabFragment(initial)
@@ -1406,6 +1608,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             v.visibility = if (tab == initial) View.VISIBLE else View.INVISIBLE
             tabFragment(tab)?.onTabVisibilityChanged(tab == initial)
         }
+        syncBoard()
         syncMainStatusPoll()
         syncFullscreenForActiveTab()
     }
@@ -1442,6 +1645,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     fun selectTab(target: BeichenTab, animate: Boolean = true) {
+        // 只有主相机和工作台持有 UVC 主画面。避免从工作台点赤道仪卡片等操作意外截断录像。
+        if (boardShown && target != BeichenTab.GUIDER && target != BeichenTab.DSLR && mainUvc?.state?.value?.busy == true) {
+            toast("请先在主相机页完成拍摄")
+            return
+        }
         // 主动跳转工作区（如三点极轴的「前往主相机」）才退出工具中心。
         overlayState.toolsOpen = false
         if (!tourActive && target != BeichenTab.SKYCHART) homeModule = target
@@ -1456,11 +1664,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
      * - 立即通知新旧页面可见性变化，确保赤道仪轮询与罗盘传感器严格互斥。
      */
     private fun showWorkspace(target: BeichenTab, animate: Boolean) {
-        if (target == activeTab) return
+        if (target == activeTab) {
+            syncBoard()
+            return
+        }
         val prev = activeTab
         ensureTabFragment(target)
         activeTab = target
-        mainUvc?.setVisible(target == BeichenTab.DSLR)
+        syncBoard()
 
         tabFragment(prev)?.onTabVisibilityChanged(false)
         tabFragment(target)?.onTabVisibilityChanged(true)
@@ -1552,7 +1763,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         fun hit(view: View) = view.isShown && view.getGlobalVisibleRect(bounds) &&
             bounds.contains(event.rawX.toInt(), event.rawY.toInt())
         if (hit(b.btnPadStop)) return false
-        if (activeTab == BeichenTab.GUIDER) {
+        if (activeTab == BeichenTab.GUIDER && !boardShown) {
             if (hit(b.padBox)) return false
             if (isPortraitMode() && (hit(b.hudHandlePortrait) || hit(b.graphPanel))) return false
         }
@@ -1574,6 +1785,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         if (showHome && activeTab != BeichenTab.SKYCHART) {
             homeVisible = true
             homeSliding = true
+            return true
+        }
+        if (boardShown) {
+            fullGuide()
             return true
         }
         if (activeTab == BeichenTab.GUIDER) return false
@@ -1668,6 +1883,13 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             endTour()
         }
         setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OBSERVATION, false)) {
+            intent.removeExtra(EXTRA_OBSERVATION)
+            // 从后台点通知时 onNewIntent 可能早于 onResume，等待原任务恢复后再切换面板。
+            lifecycleScope.launch {
+                lifecycle.withResumed { if (engine.state.observing) openObservationBoard() }
+            }
+        }
         val targetIdx = intent.getIntExtra(EXTRA_TARGET_TAB, -1)
         if (targetIdx >= 0) {
             intent.removeExtra(EXTRA_TARGET_TAB)
@@ -1697,13 +1919,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     b.cameraHost.postDelayed({ autoOpenCamera() }, 2000)
                 }
             }
-            UsbScan.ACTION_USB_PERMISSION -> {
-                val granted = intent.getBooleanExtra(
-                    android.hardware.usb.UsbManager.EXTRA_PERMISSION_GRANTED, false
-                )
-                appendLog(if (granted) "USB 授权已允许" else "USB 授权被拒绝")
-                handleCameraPermission(intent, granted)
-            }
+            UsbScan.ACTION_USB_PERMISSION -> handleCameraPermission(intent)
         }
     }
 
@@ -1746,6 +1962,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                         roleDialog = roles.next
                         if (roles.active?.device?.deviceId == id && !bootingQhy) roleJob?.cancel()
                         if (mainUvc?.deviceId == id) {
+                            mainUvcFragment()?.deviceDetached(id)
                             releaseMainUvc()
                             appendLog("UVC 主相机已拔出：$name")
                             toast("UVC 主相机已断开")
@@ -1777,6 +1994,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                             stopAndClearGuide()
                             refreshExpoChip()
                         } else {
+                            dev?.let { uvcFragment()?.deviceDetached(it.deviceId) }
                             useUvc = false
                             appendLog("$name 已拔出")
                         }
@@ -1789,7 +2007,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
-    /** 重建 UVC Fragment：让 AUSBC 重新注册 USB 广播并重新扫设备表 */
+    /** 仅在相机页面缺失时重建，USB 插拔由主界面独立接收。 */
     private fun rebuildUvcFragment() {
         runCatching {
             val old = uvcFragment() ?: return@runCatching
@@ -1873,12 +2091,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     internal val motorFocus by lazy { MotorFocusController(this) }
 
-    internal fun focusConflict(): String? = when {
-        !Core.client.isReady() -> "请先连接 OnStep 赤道仪"
+    internal fun focusConflict(manual: Boolean, probe: Boolean): String? = when {
+        !probe && !Core.client.isReady() -> "请先连接 OnStep 赤道仪"
         mountGoto || (tabFragment(BeichenTab.SKYCHART) as? StelSkyFragment)?.observationActive == true ->
             "请等待 GOTO 或居中结束"
         darkCapturing || server.remoteCaptureActive || roles.busy -> "请等待当前设备任务结束"
-        mainAstro?.busy == true -> "请先停止主相机预览或拍摄"
+        mainAstro?.busy == true && !(manual && mainAstro?.previewing == true) -> "请先停止主相机预览或拍摄"
         mainUvc?.state?.value?.busy == true ||
             (tabFragment(BeichenTab.DSLR) as? DslrControlFragment)?.blocksMotorFocus == true ->
             "请先停止拍摄、定时任务或手动调焦"
@@ -1953,6 +2171,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val session = TourSession(plan, activeTab.index, guiderHudLevel, plan.resume(prefs.tourProgress),
             directory, returnHome, returnTools)
         tourSession = session
+        syncBoard()
         if (!directory) visitTourStep(session.index)
     }
 
@@ -1997,6 +2216,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             hudGesture.restore(tour.returnHud)
         }
         tourSession = null
+        syncBoard()
         if (tour.returnHome && readyForHome()) homeVisible = true
         if (restoreTools && tour.returnTools) showTools()
     }
@@ -2924,7 +3144,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             // 原厂相机已经按硬件曝光出帧；其余相机按设置的间隔更新显示。
             val gap = if (useAstroCam) 50L else prefs.exposureMs.toLong()
             val now = android.os.SystemClock.elapsedRealtime()
-            if (lastMs == 0L || now - lastMs >= gap) {
+            if (PhoneThermals.current.allowPreview(lastMs, now, gap)) {
                 lastMs = now
                 renderLiveFrame(f, generation)
             }
@@ -3242,9 +3462,10 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 只等待所选设备授权，不能拿集线器上的其他已授权相机代替。 */
     private suspend fun awaitCameraPermission(target: UsbCamera) {
+        usbPermissionJob?.cancel()
         val dev = target.device
-        check(UsbScan.scan(this).any { it.device.deviceId == dev.deviceId }) { "相机已拔出" }
-        if (UsbScan.hasPermission(this, dev)) return
+        val expected = UsbPermissionTarget(dev)
+        check(UsbScan.currentDevice(this, expected) != null) { "相机已拔出" }
         if (target.astro == null && android.os.Build.VERSION.SDK_INT >= 28 && !hasCameraPermission()) {
             val permission = kotlinx.coroutines.CompletableDeferred<Boolean>()
             uvcPermission = permission
@@ -3254,32 +3475,39 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             } finally {
                 uvcPermission = null
             }
-            if (UsbScan.hasPermission(this, dev)) return
         }
+        if (UsbScan.hasPermission(this, dev)) return
         deniedDevice = null
         overlayState.developer?.usb("request", dev)
         appendLog("请允许 ${target.productName} 的 USB 授权")
         repeat(2) { attempt ->
+            lifecycle.withResumed { check(UsbScan.currentDevice(this, expected) != null) { "相机已拔出" } }
+            check(deniedDevice != dev.deviceId) { "相机 USB 授权被拒绝，可从相机来源重试" }
+            if (UsbScan.hasPermission(this, dev)) return
             val sent = if (attempt == 0) UsbScan.requestPermission(this, dev) else
                 UsbScan.requestPermissionViaActivity(this, dev, MainActivity::class.java)
             if (sent) repeat(40) {
                 check(deniedDevice != dev.deviceId) { "相机 USB 授权被拒绝，可从相机来源重试" }
-                if (UsbScan.hasPermission(this, dev)) return
+                val current = checkNotNull(UsbScan.currentDevice(this, expected)) { "相机已拔出" }
+                if (UsbScan.hasPermission(this, current)) return
                 delay(250)
             }
         }
         error("未获得相机 USB 授权，请从相机来源重试")
     }
 
-    @Suppress("DEPRECATION")
-    private fun handleCameraPermission(intent: Intent, granted: Boolean) {
-        val dev = intent.getParcelableExtra<android.hardware.usb.UsbDevice>(android.hardware.usb.UsbManager.EXTRA_DEVICE)
+    private fun handleCameraPermission(intent: Intent) {
+        val dev = UsbScan.permissionDevice(this, intent) ?: return
+        val granted = UsbScan.hasPermission(this, dev)
+        appendLog(if (granted) "USB 授权已允许" else "USB 授权被拒绝")
+        if (overlayState.cameraSourceOpen) refreshCameraScan()
         overlayState.developer?.usb("permission", dev, granted)
-        if (dev != null && (roles.known(dev.deviceId) || AstroVendorRegistry.isSupportedAstroCamera(dev))) {
-            if (!granted && roles.active?.device?.deviceId == dev.deviceId) deniedDevice = dev.deviceId
+        if (!granted && (roles.active?.device?.deviceId == dev.deviceId || usbPermissionJob?.isActive == true)) {
+            deniedDevice = dev.deviceId
+        }
+        if (roles.known(dev.deviceId) || AstroVendorRegistry.isSupportedAstroCamera(dev)) {
             return
         }
-        if (dev == null) return
         if (granted) afterUsbGranted() else showUsbPermissionHint()
     }
 
@@ -3375,7 +3603,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         syncActiveCameraProfile()
     }
 
-    /** 切到 UVC（AUSBC）出画面：这条路用的是 USB 设备权限，不是相机权限 */
+    /** 角色选择和权限核验完成后，只打开用户选中的设备。 */
     internal fun useUvcPreview(deviceId: Int? = null) {
         if (useUvc && !prefs.demoMode && engine.state != GuideState.IDLE && engine.state != GuideState.ERROR) {
             uvcFragment()?.retryPreview()
@@ -3407,7 +3635,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         ) {
             maybeShowDeviceWizard()
         }
-        // 选中 UVC 后由现有 Fragment 注册 USBMonitor，只有页面丢失时才需要重建。
+        // 选中 UVC 后由现有 Fragment 打开已授权的设备，只有页面丢失时才需要重建。
         // 旧逻辑「没出帧就重建」会在授权弹窗还没点确定时把旧 Fragment/旧 Monitor 销毁重建，
         // 授权广播和重开交错，是连接瞬间闪退的来源之一。
         if (uvcFragment() == null) rebuildUvcFragment()
@@ -4067,6 +4295,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     }
 
     override fun onDestroy() {
+        observationFeed.detach()
         UvcFragment.onBeforeModeChange = null
         UvcFragment.onSamplingModeReady = null
         if (::engine.isInitialized) engine.uvcSampling.clear()
@@ -4074,7 +4303,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         UvcFragment.onStreamReady = null
         UvcFragment.onCameraStateChanged = null
         UvcFragment.onFrameSizeChanged = null
-        syncUvcBackground(shutdown = true)
+        syncGuideBackground(shutdown = true)
         overlayState.developer?.dispose()
         roleJob?.cancel()
         releaseMainAstro()
@@ -4454,6 +4683,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         val dangerBorder = p.dangerBorder.toAndroidInt()
 
         b.root.setBackgroundColor(bgCanvas)
+        b.observationBoard.setBackgroundColor(p.bgDeep.toAndroidInt())
         b.ivBrandIcon.imageTintList = ColorStateList.valueOf(accent)
         b.tvBrandName.setTextColor(textPri)
         b.tvRms.setTextColor(textPri)
@@ -4620,10 +4850,24 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun startStatusPoll() {
         if (statusPollJob?.isActive == true) return
         statusPollJob = lifecycleScope.launch {
+            var nextPointingAt = 0L
             while (true) {
-                if (Core.client.isReady()) {
+                // 长按粗调时给松手停机让出串口，独立的限位监测仍然运行。
+                if (Core.client.isReady() && motorFocus.holding == null) {
                     val r = runCatching { Core.client.quietCmd(OnStepCmd.STATUS) }.getOrNull()
                     if (!r.isNullOrBlank()) applyMountStatus(r)
+                    // 工作台仅在空闲时补读指向。导星、校准、转轴或温度过高时只复用已有应答。
+                    fun canRead() = isActive && boardShown && !homeVisible && !mountGoto &&
+                        !engine.state.observing && !PhoneThermals.current.severe && !tourActive
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (!r.isNullOrBlank() && canRead() && now >= nextPointingAt) {
+                        nextPointingAt = now + 6_000
+                        val session = Core.client.CommandSession()
+                        runCatching {
+                            session.quietCmd(OnStepCmd.RA, 800)
+                            if (canRead() && session.ready()) session.quietCmd(OnStepCmd.DEC, 800)
+                        }
+                    }
                 }
                 kotlinx.coroutines.delay(1500)
             }
@@ -4651,30 +4895,57 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
-    /** 仅在前台已确认 UVC 出帧且有活动任务时申请保活。锁屏期间不重新申请权限。 */
-    private fun syncUvcBackground(shutdown: Boolean = false) {
-        val needed = !shutdown && !isDestroyed && !isFinishing && useUvc && uvcStream != null &&
-            !prefs.demoMode && engine.state != GuideState.IDLE && engine.state != GuideState.ERROR
-        if (needed == backgroundGuiding) return
-        if (needed) {
-            if (!activityStarted) return
-            if (!GuideKeepAliveService.start(this)) {
-                toast("无法保持后台导星，请让应用留在前台并保持亮屏")
-                return
-            }
-        } else {
-            GuideKeepAliveService.stop(this)
-        }
-        backgroundGuiding = needed
-        uvcFragment()?.setBackgroundGuiding(needed)
+    private fun usbGuideSource(): UsbGuideSession.Source? = when {
+        prefs.demoMode -> null
+        useUvc && uvcStream != null -> UsbGuideSession.Source.UVC
+        useAstroCam && astroCam?.isRunning == true -> UsbGuideSession.Source.ASTRO
+        else -> null
+    }
+
+    /** 仅保持用户在前台发起的 USB 导星。退到后台后既不申请权限也不重新开设备。 */
+    private fun syncGuideBackground(shutdown: Boolean = false) {
+        val source = if (shutdown || isDestroyed || isFinishing) null else usbGuideSource()
+        guideSession.sync(source, engine.state, activityStarted,
+            start = { GuideKeepAliveService.start(this, it) },
+            stop = { GuideKeepAliveService.stop(this) },
+            unavailable = {
+                uvcFragment()?.setBackgroundGuiding(false)
+                if (!isDestroyed && !isFinishing && engine.state != GuideState.IDLE && engine.state != GuideState.ERROR) {
+                    appendLog("系统未能保持后台导星，请留在前台并保持亮屏")
+                    if (activityStarted) toast("无法保持后台导星，请留在前台并保持亮屏")
+                    else stopUnprotectedGuide()
+                }
+            },
+        )
+        uvcFragment()?.setBackgroundGuiding(backgroundGuiding)
+        if (guideSession.current != null && activityStarted) offerGuideNotification()
+    }
+
+    private fun stopUnprotectedGuide() {
+        if (usbGuideSource() == null || guideSession.current != null ||
+            engine.state == GuideState.IDLE || engine.state == GuideState.ERROR) return
+        stopAndClearGuide()
+        appendLog("后台保护不可用，已停止导星，请返回前台重新开始")
+    }
+
+    private fun offerGuideNotification() {
+        if (!prefs.guideLiveUpdates || android.os.Build.VERSION.SDK_INT < 33 || prefs.guideNotificationAsked ||
+            !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        // 只询问一次，拒绝或系统关闭通知都不影响导星和唤醒锁。
+        prefs.guideNotificationAsked = true
+        guideNotifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     }
 
     override fun onStart() {
         super.onStart()
+        GuidePipActivity.dismissAutomatic()
         BugReportLog.current?.record("activity", "visible=true")
         activityStarted = true
-        mainUvc?.setVisible(activeTab == BeichenTab.DSLR)
-        syncUvcBackground()
+        syncBoard()
+        guideSession.foreground()
+        syncGuideBackground()
         if (backgroundGuiding) GuideDiagnostics.emit("uvc_session") { "event=foreground\tguide=${engine.state}" }
         syncMainStatusPoll()
         syncFullscreenForActiveTab()
@@ -4695,6 +4966,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         hudGesture.reset()
         BugReportLog.current?.record("activity", "visible=false")
         activityStarted = false
+        renderBoard = false
+        stopUnprotectedGuide()
         mainUvc?.setVisible(false)
         if (backgroundGuiding) GuideDiagnostics.emit("uvc_session") { "event=background\tguide=${engine.state}" }
         syncMainStatusPoll()
@@ -4740,7 +5013,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** GOTO 进行中让「停GOTO」闪起来：不闪的话真机上根本注意不到还能停 */
     private fun setGotoBlink(on: Boolean) {
-        if (on) {
+        if (on && !PhoneThermals.current.limitEffects) {
             if (gotoBlink?.isRunning == true) return
             gotoBlink = android.animation.ValueAnimator.ofFloat(1f, 0.25f).apply {
                 duration = 620
@@ -4850,7 +5123,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
      * 未连接或追踪停止时停闪烁，常亮（未连接灰、停止红）。
      */
     private fun refreshTrackingDotBlink(on: Boolean, connected: Boolean = Core.client.isReady()) {
-        if (!connected || !on) {
+        if (!connected || !on || PhoneThermals.current.limitEffects) {
             trackDotBlinkJob?.cancel()
             trackDotBlinkJob = null
             trackDotAlpha = 1.0f
@@ -5082,6 +5355,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         lastErr = doubleArrayOf(s.raErrorPx, s.decErrorPx)
 
         val scale = s.arcsecPerPixel.takeIf { it > 0 } ?: engine.arcsecPerPixel()
+        guideHistory.add(s, scale)
         val raArc = s.raErrorPx * scale
         val decArc = s.decErrorPx * scale
         applyRmsSize(false)
@@ -5274,7 +5548,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private fun updateGuideState(st: GuideState) {
         if (isDestroyed) return
-        syncUvcBackground()
+        guideHistory.transition(st, android.os.SystemClock.elapsedRealtime())
+        syncGuideBackground()
         val p = BeichenThemeState.currentPalette()
         if (st != GuideState.ASSISTANT) {
             assistantTickerJob?.cancel()
@@ -5546,7 +5821,6 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     internal fun stopMount() {
         motorFocus.cancel()
-        (tabFragment(BeichenTab.DSLR) as? DslrControlFragment)?.stopFocuser()
         (tabFragment(BeichenTab.SKYCHART) as? StelSkyFragment)?.cancelPendingGoto()
         (tabFragment(BeichenTab.MOUNT) as? MountControlFragment)?.cancelPendingGoto()
         if (!Core.client.isReady()) {
@@ -5633,6 +5907,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
         val callbacks = MainOverlayCallbacks(
             onCameraSource = { showUsbScan() },
+            onObservationBoard = ::openObservationBoard,
+            onSaveObserving = ::saveObserving,
             onStarMonitor = { showStarMonitor() },
             onCalibData = { showCalibrationData() },
             onLinkSummary = ::showLinkSummary,
@@ -6294,6 +6570,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /** 星点侦测面板：主星读数 + SNR/HFD 曲线 + 星点表 + 检测参数 */
     private fun openGuideAction(action: GuideMenuAction) {
         when (action) {
+            GuideMenuAction.WORKSPACE -> openObservationBoard()
+            GuideMenuAction.PIP -> openGuidePip()
             GuideMenuAction.SETTINGS -> showSettings()
             GuideMenuAction.STARS -> showStarMonitor()
             GuideMenuAction.CALIBRATION -> showCalibrationData()
@@ -6330,13 +6608,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     /** USB 授权结果广播：授权后重扫一遍，并把结果写进日志 */
     private val usbPermReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
-            if (intent.action != UsbScan.ACTION_USB_PERMISSION) return
-            val granted = intent.getBooleanExtra(
-                android.hardware.usb.UsbManager.EXTRA_PERMISSION_GRANTED, false
-            )
-            appendLog(if (granted) "OTG 相机已授权" else "OTG 相机授权被拒绝")
-            if (overlayState.cameraSourceOpen) refreshCameraScan()
-            handleCameraPermission(intent, granted)
+            if (intent.action == UsbScan.ACTION_USB_PERMISSION) handleCameraPermission(intent)
         }
     }
 

@@ -5,6 +5,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -54,11 +55,11 @@ internal class ToolsLayout(width: Dp, height: Dp, fontScale: Float) {
     val rowHeight = ((height - gap * 2 - 3.dp) / 3 - headingHeight)
         .coerceIn(if (verticalIcons) 32.dp + 18.dp * scale else 48.dp, (86.dp * scale).coerceAtLeast(48.dp))
     val contentHeight = (rowHeight + headingHeight) * 3 + gap * 2
-    val featureHeight = if (stacked) 154.dp else contentHeight - rowHeight - gap
+    val featureHeight = if (stacked) 154.dp else (contentHeight - (rowHeight + gap) * 2).coerceAtLeast(78.dp)
 }
 
 internal enum class ToolsPage(val title: String) {
-    TOOLS("工具中心"), ABOUT("关于"), FEEDBACK("问题反馈"), WALLPAPER("选择壁纸")
+    TOOLS("工具中心"), ABOUT("关于"), FEEDBACK("问题反馈"), WALLPAPER("选择壁纸"), SETTINGS("应用设置")
 }
 
 @Composable
@@ -78,16 +79,20 @@ internal fun MainToolsSheet(state: MainOverlayState, cb: MainOverlayCallbacks) {
     ) {
         ToolsSurface(ink, if (atRoot) state.wallpaper else null, covered) {
             val scale = LocalDensity.current.fontScale
-            val narrow = maxWidth < 530.dp * scale
+            val narrow = maxWidth < 640.dp * scale
             val pad = if (maxWidth < 660.dp || maxHeight < 355.dp) 12.dp else 26.dp
-            val showDeveloperText = maxWidth > 790.dp * scale
+            val showDeveloperText = maxWidth > 850.dp * scale
             val smallStop = maxWidth < 390.dp
             Column(Modifier.fillMaxSize().padding(horizontal = pad, vertical = pad / 2)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     HorizonButton(Icons.AutoMirrored.Outlined.ArrowBack, if (atRoot) "关闭" else "返回", ink, onClick = state::backTool)
                     Text(page.title, Modifier.weight(1f).semantics { heading() },
                         color = ink.primary, fontSize = if (narrow) 17.sp else 21.sp, fontWeight = FontWeight.Bold)
-                    if (atRoot) {
+                    if (atRoot) Row(Modifier.widthIn(max = (this@ToolsSurface.maxWidth - 210.dp).coerceAtLeast(48.dp))
+                        .horizontalScroll(rememberScrollState())) {
+                        HorizonButton(Icons.Outlined.Settings, "应用设置", ink, !narrow) {
+                            state.pushTool(ToolsPage.SETTINGS)
+                        }
                         state.developer?.takeIf { it.enabled }?.let { dev ->
                             HorizonButton(Icons.Outlined.Terminal, "开发者工具", ink, showDeveloperText) {
                                 dev.open()
@@ -115,6 +120,11 @@ internal fun MainToolsSheet(state: MainOverlayState, cb: MainOverlayCallbacks) {
                         ToolsPage.ABOUT -> AppAboutPage(state.updates?.local?.name) { state.pushTool(ToolsPage.FEEDBACK) }
                         ToolsPage.FEEDBACK -> FeedbackPage()
                         ToolsPage.WALLPAPER -> WallpaperPage(state) { state.openTools() }
+                        ToolsPage.SETTINGS -> AppSettingsPage(state.observing, ink) { change ->
+                            // 同一帧内连续操作也要以最新值为准，不能用上一帧的设置覆盖其它开关。
+                            state.observing = change(state.observing)
+                            cb.onSaveObserving()
+                        }
                     }
                 }
             }
@@ -221,6 +231,9 @@ private fun ToolsContent(state: MainOverlayState, cb: MainOverlayCallbacks, ink:
                     item(camera, ink.accent, Modifier.weight(1f), true)
                     item(profile, ink.accent, Modifier.weight(1f), true)
                 }
+                val budget by com.beichen.guider.observing.PhoneThermals.changes.collectAsState()
+                item(Tool("观测工作台", "手机温控 · ${budget.label}", Icons.Outlined.Dashboard, cb.onObservationBoard),
+                    ink.accent, Modifier.fillMaxWidth(), true)
             }
         }
 

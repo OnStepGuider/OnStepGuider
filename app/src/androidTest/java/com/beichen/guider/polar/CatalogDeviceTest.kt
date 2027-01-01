@@ -2,6 +2,7 @@ package com.beichen.guider.polar
 
 import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
+import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.dslr.FrelitD5100Camera
 import com.beichen.guider.dslr.FrelitRaw
 import com.beichen.guider.dslr.FrelitSensor
@@ -16,6 +17,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -50,11 +52,15 @@ class CatalogDeviceTest {
         return output.toByteArray()
     }
 
-    @Test fun packagedStarsSolveManualCaptureWithoutMount() = runBlocking { solveFrames(live = false) }
+    private enum class Source { JPEG, LIVE, RAW, UVC }
 
-    @Test fun liveViewSolvesWithoutShutterOrGuideCamera() = runBlocking { solveFrames(live = true) }
+    @Test fun packagedStarsSolveManualCaptureWithoutMount() = runBlocking { solveFrames(Source.JPEG) }
 
-    @Test fun d5100RawSolvesAllThreePointsWithoutJpeg() = runBlocking { solveFrames(live = false, raw = true) }
+    @Test fun liveViewSolvesWithoutShutterOrGuideCamera() = runBlocking { solveFrames(Source.LIVE) }
+
+    @Test fun d5100RawSolvesAllThreePointsWithoutJpeg() = runBlocking { solveFrames(Source.RAW) }
+
+    @Test fun uvcSolvesThreeFieldsWithTwoSecondSampling() = runBlocking { solveFrames(Source.UVC) }
 
     /** 保持参考星场的角尺度，居中放到 1232 × 816 的解算视场，再扩展回全幅 Bayer。 */
     private class RawStars(val images: List<ByteArray>) : FrelitSensor {
@@ -97,7 +103,10 @@ class CatalogDeviceTest {
         preview.recycle()
     }
 
-    private suspend fun solveFrames(live: Boolean, raw: Boolean = false) = coroutineScope {
+    private suspend fun solveFrames(source: Source) = coroutineScope {
+        val live = source == Source.LIVE
+        val raw = source == Source.RAW
+        val uvc = source == Source.UVC
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val status = CatalogPlateSolver.prepare(context, useCustom = false)
         assertTrue(status.note, status.ready && status.count > 110_000)
@@ -124,12 +133,32 @@ class CatalogDeviceTest {
         controller.latitudeDeg = 32.0
         controller.longitudeDeg = 118.0
         controller.focalMm = if (raw) 400.0 else 200.0
-        controller.pixelUm = 3.75
-        controller.exposureMs = if (live) 0 else 100
+        // UVC 直接输入 960 × 540 的亮度帧，不经过 JPEG 的 2 倍缩图。
+        controller.pixelUm = if (uvc) 7.5 else 3.75
+        controller.uvcGuide = uvc
+        controller.exposureMs = when (source) {
+            Source.LIVE -> 0
+            Source.UVC -> 2000
+            else -> 100
+        }
         controller.prepareGuideCamera = { error("不应操作导星相机") }
         val sensor = RawStars(images)
         val camera = if (raw) FrelitD5100Camera(5, sensor) else null
         val session = camera?.let { FrelitPolarSession(it, { false }, { false }) { 100 } }
+        fun fieldIndex() = controller.sampleSession.samples.value.take(3).count {
+            it.phase == PolarSamplePhase.COMPLETE
+        }.coerceAtMost(2)
+        val input = if (uvc) FrameHub.UvcInput(darkSource = "polar-test") else null
+        val stream = input?.let {
+            controller.automaticRefresh = false
+            FrameHub.reset()
+            launch {
+                while (true) {
+                    input.push(images[fieldIndex()], 960, 540) { true }
+                    delay(33)
+                }
+            }
+        }
         try {
             if (session != null) {
                 check(Core.polarDslr.compareAndSet(null, session))
@@ -137,17 +166,16 @@ class CatalogDeviceTest {
                 controller.frameProvider = {
                     session.sample(context.contentResolver, controller.exposureMs, null) {}
                 }
-            } else {
+            } else if (!uvc) {
                 val jpegs = images.map { jpeg(it, fullSize = !live) }
                 controller.frameProvider = {
                     val started = System.currentTimeMillis()
                     delay(120)
-                    val image = jpegs[controller.sampleSession.samples.value.take(3).count {
-                        it.phase == PolarSamplePhase.COMPLETE
-                    }.coerceAtMost(2)]
+                    val image = jpegs[fieldIndex()]
                     decodePolarJpeg(image, started, controller.exposureMs, if (live) 1920 else null)
                 }
             }
+            var previous = System.currentTimeMillis()
             controller.start(80.35, 44.88)
             val finished = withTimeout(30_000) {
                 state.first { it.result != null || it.action == PolarAlignController.Action.RETRY ||
@@ -156,13 +184,22 @@ class CatalogDeviceTest {
             assertEquals(finished.message, status.name, finished.result?.solverLabel)
             if (raw) assertEquals(3, sensor.taken)
             controller.sampleSession.samples.value.take(3).forEachIndexed { i, sample ->
+                if (uvc) {
+                    val taken = checkNotNull(sample.capturedAt)
+                    assertTrue("第 $i 点采样太早", taken - previous >= controller.exposureMs)
+                    previous = taken
+                }
                 val result = checkNotNull(sample.result)
                 assertTrue(result.note, result.note.contains(status.name))
                 assertEquals(80.0 - 15 * i, result.center.raDeg, 0.004)
                 assertEquals(45.0, result.center.decDeg, 0.004)
             }
+            if (uvc) assertEquals(previous, controller.previewFrame?.timestampMs)
         } finally {
             controller.stop()
+            stream?.cancel()
+            input?.detach()
+            if (uvc) FrameHub.reset()
             if (session != null) {
                 Core.polarDslr.compareAndSet(session, null)
                 session.release()

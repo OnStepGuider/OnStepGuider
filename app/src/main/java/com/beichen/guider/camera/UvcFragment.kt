@@ -24,6 +24,21 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+/**
+ * 只借用 3.2.3 的 USB 句柄管理。不能调用 register/requestPermission，旧库会创建不合规的
+ * PendingIntent 和广播接收器。插拔和授权统一交给 Activity，关闭句柄仍会同步回调 onDisconnect。
+ */
+internal fun createUvcMonitor(context: Context, disconnected: (UsbDevice, USBMonitor.UsbControlBlock) -> Unit) =
+    USBMonitor(context, object : USBMonitor.OnDeviceConnectListener {
+        override fun onAttach(device: UsbDevice?) = Unit
+        override fun onDetach(device: UsbDevice?) = Unit
+        override fun onCancel(device: UsbDevice?) = Unit
+        override fun onConnect(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?, createNew: Boolean) = Unit
+        override fun onDisconnect(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
+            if (device != null && ctrlBlock != null) disconnected(device, ctrlBlock)
+        }
+    })
+
 /** 绑定一次物理接入。无序列号的相机仅重开 USB 句柄时沿用暗场，拔出后即使地址复用也须更换。 */
 internal class UvcAttachment {
     private var deviceId: Int? = null
@@ -135,11 +150,6 @@ class UvcFragment : Fragment() {
     @Volatile private var sizesYuyv: List<Pair<Int, Int>> = emptyList()
     @Volatile private var sizesMjpeg: List<Pair<Int, Int>> = emptyList()
 
-    // 自动请求授权节流
-    private var lastPermDevId = -1
-    private var lastPermAt = 0L
-    private var permBlockedUntil = 0L
-
     private lateinit var prefs: Prefs
     private lateinit var appContext: Context
 
@@ -200,77 +210,14 @@ class UvcFragment : Fragment() {
         }
     }
 
-    // ------------------------------------------------------------------ USB 监听（USBMonitor 异步线程）
-
-    private val usbListener = object : USBMonitor.OnDeviceConnectListener {
-        override fun onAttach(device: UsbDevice?) {
-            if (device == null || !isVideoDevice(device)) return
-            postWorker {
-                if (!canOpen) return@postWorker
-                if (cam == null && ctrlBlock == null) ensurePermission(device, userInitiated = false)
-            }
-        }
-
-        override fun onDetach(device: UsbDevice?) {
-            if (device == null) return
-            postWorker {
-                // onDisconnect 可能先到并清掉 openedDevice，但设备真正拔出时仍要使临时身份失效。
-                attachment.forget(device.deviceId)
-                if (device.deviceId == openedDeviceId) {
-                    recordInterruption()
-                    ConnectionDiagnostics.uvc(CameraState.UNPLUGGED, confirmed)
-                    closeCameraInternal(notify = true, reason = "UVC 相机已拔出")
-                    releaseControlBlock()
-                    lastPermDevId = -1
-                }
-            }
-        }
-
-        override fun onConnect(
-            device: UsbDevice?,
-            ctrlBlock: USBMonitor.UsbControlBlock?,
-            createNew: Boolean,
-        ) {
-            if (device == null || ctrlBlock == null || !isVideoDevice(device)) return
-            postWorker {
-                if (!canOpen || ctrlBlock.getUSBMonitor() !== monitor || !ownsDevice(device.deviceId)) {
-                    if (ctrlBlock !== this@UvcFragment.ctrlBlock) runCatching { ctrlBlock.close() }
-                    return@postWorker
-                }
-                if (cam != null && openedDeviceId == device.deviceId) return@postWorker
-                if (cam != null) closeCameraInternal(notify = true, reason = "切换 UVC 相机")
-                if (openedDeviceId != device.deviceId) {
-                    releaseControlBlock()
-                    blocked = false
-                }
-                attachment.connect(device.deviceId, device.vendorId, device.productId,
-                    runCatching { device.serialNumber }.getOrNull())
-                this@UvcFragment.ctrlBlock = ctrlBlock
-                openedDevice = device
-                openCameraInternal()
-            }
-        }
-
-        override fun onDisconnect(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
-            // 自己 destroy 相机时 clone 的 ctrlBlock.close() 会同步回调到这里，忽略即可
-            if (closingSelf) return
-            if (device == null) return
-            postWorker {
-                if (device.deviceId == openedDeviceId && ctrlBlock === this@UvcFragment.ctrlBlock) {
-                    recordInterruption()
-                    ConnectionDiagnostics.uvc(CameraState.IO_ERROR, confirmed)
-                    closeCameraInternal(notify = true, reason = "UVC 连接已断开")
-                    releaseControlBlock()
-                }
-            }
-        }
-
-        override fun onCancel(device: UsbDevice?) {
-            postWorker {
-                if (!canOpen || (device != null && !ownsDevice(device.deviceId))) return@postWorker
-                ConnectionDiagnostics.uvc(CameraState.PERMISSION_DENIED)
-                permBlockedUntil = SystemClock.elapsedRealtime() + 30_000L
-                notifyUi("USB 相机授权被拒绝")
+    private fun onControlBlockClosed(device: UsbDevice, block: USBMonitor.UsbControlBlock) {
+        if (closingSelf) return
+        postWorker {
+            if (device.deviceId == openedDeviceId && block === ctrlBlock) {
+                recordInterruption()
+                ConnectionDiagnostics.uvc(CameraState.IO_ERROR, confirmed)
+                closeCameraInternal(notify = true, reason = "UVC 连接已断开")
+                releaseControlBlock()
             }
         }
     }
@@ -347,7 +294,6 @@ class UvcFragment : Fragment() {
                 !next.started -> ConnectionDiagnostics.uvc(CameraState.SOFT_PAUSE, confirmed)
                 else -> {
                     if (!old.started && active != null) ConnectionDiagnostics.uvc(CameraState.RESUMED, confirmed)
-                    registerMonitor()
                     startFlow(userInitiated = false)
                 }
             }
@@ -362,8 +308,9 @@ class UvcFragment : Fragment() {
             closeCameraInternal(notify = false)
         } finally {
             releaseControlBlock()
-            unregisterMonitor()
-            lastPermDevId = -1
+            val previous = monitor
+            monitor = null
+            runCatching { previous?.destroy() }
             // 待机释放句柄时 Activity 仍监听拔出广播，真正拔出时会取消选择 UVC。
             if (!cameraState.selected || destroyed) {
                 attachment.forget()
@@ -371,19 +318,15 @@ class UvcFragment : Fragment() {
         }
     }
 
-    private fun registerMonitor() {
-        val m = monitor ?: runCatching { USBMonitor(appContext, usbListener) }.getOrNull()?.also { monitor = it }
-        if (m != null && !m.isRegistered) {
-            runCatching { m.register() }.onFailure { notifyUi("USB 监听注册失败：${it.message}") }
-        }
-    }
-
-    private fun unregisterMonitor() {
-        val m = monitor
-        monitor = null
-        if (m != null) {
-            runCatching { m.unregister() }
-            runCatching { m.destroy() }
+    /** 拔出后即使很快重新选中同一 USB 地址，也不能沿用旧的临时暗场。 */
+    internal fun deviceDetached(id: Int) {
+        postWorker {
+            attachment.forget(id)
+            if (id == openedDeviceId) {
+                recordInterruption()
+                ConnectionDiagnostics.uvc(CameraState.UNPLUGGED, confirmed)
+                releaseSession()
+            }
         }
     }
 
@@ -486,36 +429,35 @@ class UvcFragment : Fragment() {
             openCameraInternal()
             return
         }
-        val m = monitor ?: return
-        val devs = runCatching { m.deviceList }.getOrNull() ?: emptyList()
-        val video = devs.filter { isVideoDevice(it) }
-        val dev = video.firstOrNull { runCatching { m.hasPermission(it) }.getOrDefault(false) }
-            ?: video.firstOrNull()
+        // 角色选择已经申请过 CAMERA 和 USB 权限。仅在前台复核所选设备，不在重试时再弹系统框。
+        val dev = UsbScan.currentDevice(appContext, cameraState.deviceId)?.takeIf(::isVideoDevice)
         if (dev == null) {
-            if (userInitiated) notifyUi("没检测到 UVC 相机，请检查 OTG 线和相机供电")
+            if (userInitiated) notifyUi("没检测到所选 UVC 相机，请检查 OTG 线和相机供电")
             return
         }
-        ensurePermission(dev, userInitiated)
-    }
-
-    private fun ensurePermission(dev: UsbDevice, userInitiated: Boolean) {
-        val m = monitor ?: return
-        if (!canOpen || cam != null || !ownsDevice(dev.deviceId)) return
-        val now = SystemClock.elapsedRealtime()
-        if (!userInitiated) {
-            if (now < permBlockedUntil) return
-            if (dev.deviceId == lastPermDevId && now - lastPermAt < 8_000L) return
+        if (!UsbScan.hasPermission(appContext, dev)) {
+            ConnectionDiagnostics.uvc(CameraState.PERMISSION_DENIED)
+            notifyUi("UVC 授权失效，请在相机来源重新选择设备并授权")
+            return
         }
-        val has = runCatching { m.hasPermission(dev) }.getOrDefault(false)
-        lastPermDevId = dev.deviceId
-        lastPermAt = now
-        if (!has) notifyUi("等待 USB 相机授权（请在系统弹窗点「确定」）…")
-        // USBMonitor 3.2.3 用 true 表示失败，已授权直接 processConnect 也返回 false。
-        val failed = runCatching { m.requestPermission(dev) }.getOrDefault(true)
-        if (failed) {
+        // USBMonitor.register/requestPermission 会走旧版 PendingIntent。openDevice 本身只需要系统授权。
+        val block = try {
+            val m = monitor ?: createUvcMonitor(appContext, ::onControlBlockClosed).also { monitor = it }
+            m.openDevice(dev) ?: error("未取得 USB 句柄")
+        } catch (e: Exception) {
             ConnectionDiagnostics.uvc(CameraState.USB_FAILED)
-            notifyUi("USB 授权请求发送失败，请重新插拔相机")
+            notifyUi("打开 UVC 相机失败，请检查授权和设备占用（${e.javaClass.simpleName}）")
+            return
         }
+        if (!canOpen || !ownsDevice(dev.deviceId)) {
+            runCatching { block.close() }
+            return
+        }
+        blocked = false
+        attachment.connect(dev.deviceId, dev.vendorId, dev.productId, runCatching { dev.serialNumber }.getOrNull())
+        openedDevice = dev
+        ctrlBlock = block
+        openCameraInternal()
     }
 
     private fun openCameraInternal() {

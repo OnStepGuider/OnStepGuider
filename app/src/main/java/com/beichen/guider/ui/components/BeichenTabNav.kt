@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material3.DropdownMenu
@@ -61,9 +63,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
 import com.beichen.guider.R
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.ui.MainActivity
+import com.beichen.guider.ui.canShowGuidePip
 import com.beichen.guider.ui.tourTarget
 import com.beichen.guider.ui.theme.Beichen
 import com.beichen.guider.ui.theme.BeichenTheme
@@ -88,6 +92,8 @@ enum class BeichenTab(
 }
 
 enum class GuideMenuAction(val title: String, val icon: ImageVector) {
+    WORKSPACE("观测工作台", Icons.Rounded.Dashboard),
+    PIP("导星小窗", Icons.Rounded.PictureInPictureAlt),
     SETTINGS("导星设置", Icons.Rounded.Settings),
     STARS("星点侦测", Icons.Rounded.StarOutline),
     CALIBRATION("校准数据", Icons.Rounded.GpsFixed),
@@ -103,7 +109,9 @@ private fun GuideMenu(expanded: Boolean, dismiss: () -> Unit, onAction: (GuideMe
         containerColor = c.surfaceElevated, shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, c.borderSubtle),
     ) {
+        val pip = LocalContext.current.canShowGuidePip()
         GuideMenuAction.entries.forEach { item ->
+            if (item == GuideMenuAction.PIP && !pip) return@forEach
             DropdownMenuItem(
                 text = { Text(item.title, color = c.textPrimary, fontSize = 14.sp) },
                 leadingIcon = { Icon(item.icon, null, tint = c.accent, modifier = Modifier.size(19.dp)) },
@@ -232,7 +240,9 @@ fun BeichenLandscapeTabBar(
                             .fillMaxHeight()
                             .clip(RoundedCornerShape(999.dp))
                             .semantics { this.selected = selected }
-                            .clickable(role = Role.Tab, onClickLabel = if (menu != null) "展开导星菜单" else null) {
+                            // 已选中的 Tab 通常不再暴露无障碍点击。此时导星仍可展开菜单。
+                            .clickable(role = if (menu != null) Role.Button else Role.Tab,
+                                onClickLabel = if (menu != null) "展开导星菜单" else null) {
                                 if (menu != null) menuOpen = true else if (!selected) onSelect(tab)
                             },
                         verticalAlignment = Alignment.CenterVertically,
@@ -361,7 +371,8 @@ private fun DockNavItem(
             .fillMaxHeight()
             .clip(RoundedCornerShape(12.dp))
             .semantics { this.selected = selected }
-            .clickable(role = Role.Tab, onClickLabel = if (guideMenu != null) "展开导星菜单" else null) {
+            .clickable(role = if (guideMenu != null) Role.Button else Role.Tab,
+                onClickLabel = if (guideMenu != null) "展开导星菜单" else null) {
                 if (guideMenu != null) open = true else onClick()
             },
         contentAlignment = Alignment.Center,

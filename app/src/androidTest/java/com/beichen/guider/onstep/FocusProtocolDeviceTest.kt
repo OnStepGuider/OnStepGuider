@@ -1,113 +1,161 @@
 package com.beichen.guider.onstep
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.beichen.guider.camera.FrameHub
 import com.beichen.guider.focus.FocusProgress
+import com.beichen.guider.focus.FocusReading
 import com.beichen.guider.focus.FocusRun
 import com.beichen.guider.link.OnStepLink
+import com.beichen.guider.ui.FocusMeter
 import kotlinx.coroutines.runBlocking
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
+import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.IOException
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.random.Random
 
-/** 仅替代串口设备，实际运行 OnStepClient 的收发、断帧与连接检查。 */
+/** 不提供任何调焦应答的串口。出现一次查询即失败，不给驱动模拟位置或停稳状态。 */
 @RunWith(AndroidJUnit4::class)
 class FocusProtocolDeviceTest {
-    private class FocusLink(val rejectTarget: Boolean = false) : OnStepLink {
-        override val displayName = "模拟调焦串口"
+    private class FocusLink : OnStepLink {
+        override val displayName = "单向调焦串口"
         override var callback: OnStepLink.Callback? = null
         override fun open() { callback?.onState(true, null) }
         override fun close() = Unit
-
         val sent = mutableListOf<String>()
-        var position = 10_000
-        var afterReply: (String) -> Unit = {}
-
+        var afterWrite: (String) -> Unit = {}
+        var actual = 10000
         override fun write(data: ByteArray) {
             val command = String(data, Charsets.US_ASCII)
             sent += command
-            val reply = when {
-                command == ":FT#" -> "S3#"
-                command == ":Fp#" || command == ":Fc#" -> "0"
-                command == ":FI#" -> "0#"
-                command == ":FM#" -> "20000#"
-                command == ":FG#" -> "$position#"
-                command.startsWith(":FS") && command.endsWith("#") -> {
-                    val target = command.substring(3, command.lastIndex).toInt()
-                    if (rejectTarget) "0" else {
-                        position = target
-                        "1"
-                    }
-                }
-                command == ":FQ#" -> return
+            when {
+                command == ":FQ#" -> Unit
+                command.startsWith(":Fr") && command.endsWith("#") ->
+                    actual += command.substring(3, command.lastIndex).toInt()
+                // 对照固件每微米 0.5 步的配置，故意使 1 微米不足一步。
+                command.startsWith(":FR") && command.endsWith("#") ->
+                    actual += command.substring(3, command.lastIndex).toInt() / 2
                 else -> throw AssertionError("意外调焦指令 $command")
             }
-            // 数字查询可以分包到第一位单独到达。定位应答和模式位则没有结束符。
-            val reader = checkNotNull(callback)
-            if (command == ":FG#" || command == ":FM#") {
-                reader.onData(reply.take(1).toByteArray(Charsets.US_ASCII))
-                reader.onData(reply.drop(1).toByteArray(Charsets.US_ASCII))
-            } else {
-                reader.onData(reply.toByteArray(Charsets.US_ASCII))
-            }
-            afterReply(command)
+            afterWrite(command)
         }
     }
 
-    private suspend fun OnStepClient.adjust(delta: Int): FocusProgress {
-        assertFalse(demoMode)
-        val session = this.CommandSession()
+    private suspend fun OnStepClient.operate(
+        unit: FocusUnit = FocusUnit.STEPS, block: suspend FocusRun.() -> Unit,
+    ): FocusProgress {
+        val session = CommandSession()
         var result = FocusProgress()
-        FocusRun(
-            query = { session.cmd(it, 1_000) },
-            stop = { session.stopFocus() },
-            update = { result = it },
-            pollMs = 1, timeoutMs = 3_000,
-        ).adjust(delta)
+        FocusRun(session::write, session::ready, { result = it }, 0, 0, unit).block()
         return result
     }
 
-    @Test fun fineMovesParseBareAcksAndFragmentedPositions() = runBlocking {
-        val link = FocusLink()
+    @Test fun aSingleStepSurvivesFractionalMicronCalibration() = runBlocking {
+        val port = FocusLink()
         val client = OnStepClient()
-        client.attach(link)
+        client.attach(port)
         try {
-            link.open()
-            for ((delta, goal) in listOf(5 to 10_005, -5 to 10_000)) {
-                val result = client.adjust(delta)
-                assertFalse(result.message, result.failure)
-                assertEquals(0..20_000, result.range)
-                assertEquals(goal, result.position)
-                assertEquals(goal, link.position)
-                val target = ":FS$goal#"
-                val before = link.sent.takeWhile { it != target }
-                assertTrue(before.containsAll(listOf(":FT#", ":Fp#", ":Fc#", ":FI#", ":FM#", ":FG#")))
-                assertEquals(listOf(target), link.sent.filter { it.startsWith(":FS") })
-                val after = link.sent.drop(before.size + 1)
-                assertTrue(after.count { it == ":FT#" } >= 2 && after.count { it == ":FG#" } >= 2)
-                assertFalse(":FQ#" in link.sent)
-                link.sent.clear()
-            }
+            port.open()
+            client.operate(FocusUnit.MICRONS) { adjust(1) }
+            assertEquals(10000, port.actual)
+            client.operate { adjust(1) }
+            assertEquals(10001, port.actual)
+            client.operate { adjust(-1) }
+            assertEquals(10000, port.actual)
+            assertEquals(listOf(":FR1#", ":Fr1#", ":Fr-1#"), port.sent)
+            assertEquals(0L, client.rxCount)
             assertEquals(0L, client.timeoutCount)
         } finally {
             client.detach()
         }
     }
 
-    @Test fun bareRejectionStopsAndChecksTheOriginalDevice() = runBlocking {
-        val link = FocusLink(rejectTarget = true)
+    @Test fun silentPortHandlesRelativeBothWaysAndImageVerifiedScan() = runBlocking {
+        val port = FocusLink()
         val client = OnStepClient()
-        client.attach(link)
+        client.attach(port)
         try {
-            link.open()
-            val result = client.adjust(5)
-            assertTrue(result.failure)
-            assertEquals(10_000, result.position)
-            assertEquals(listOf(":FS10005#", ":FQ#"), link.sent.filter { it.startsWith(":FS") || it == ":FQ#" })
-            assertTrue(link.sent.lastIndexOf(":FG#") > link.sent.indexOf(":FQ#"))
+            port.open()
+            assertFalse(client.operate { adjust(5) }.failure)
+            assertFalse(client.operate { adjust(-5) }.failure)
+            assertEquals(listOf(":Fr5#", ":Fr-5#"), port.sent)
+            var photos = 0
+            val result = client.operate {
+                scan(50, false) {
+                    photos++
+                    FocusReading(hypot(1.5, (port.actual - 10025) / 55.0), 12)
+                }
+            }
+            assertFalse(result.message, result.failure)
+            assertEquals(10025, port.actual)
+            assertEquals(9, photos)
             assertEquals(0L, client.timeoutCount)
+            assertEquals(0L, client.rxCount)
+            assertEquals(":FQ#", port.sent.last())
+        } finally {
+            client.detach()
+        }
+    }
+
+    @Test fun noisyStarImagesDriveTheFullScanThroughTheProductionDetector() = runBlocking {
+        val port = FocusLink()
+        val client = OnStepClient()
+        client.attach(port)
+        val meter = FocusMeter()
+        val best = 10035
+        var frames = 0L
+        // 相机固定曝光和星场，失焦使星点变宽、峰值降低。测焦器只看像素，不接收模拟的 HFR。
+        fun expose(): FrameHub.Frame {
+            val w = 384
+            val h = 288
+            val noise = Random(++frames)
+            val pixels = ByteArray(w * h) { (22 + noise.nextInt(-1, 2)).toByte() }
+            val sigma = hypot(1.32, (port.actual - best) / 80.0)
+            val variance = sigma * sigma
+            val positions = Random(1042)
+            for (y in 36 until h step 72) for (x in 32 until w step 64) {
+                val x0 = positions.nextDouble(-.5, .5)
+                val y0 = positions.nextDouble(-.5, .5)
+                val peak = positions.nextDouble(260.0, 335.0) / variance
+                for (j in -10..10) for (i in -10..10) {
+                    val k = (y + j) * w + x + i
+                    val r2 = (i - x0) * (i - x0) + (j - y0) * (j - y0)
+                    pixels[k] = (pixels[k] + peak * exp(-r2 / (2 * variance))).roundToInt().toByte()
+                }
+            }
+            return FrameHub.Frame(pixels, w, h, frames * 1000, frames)
+        }
+        try {
+            port.open()
+            val result = client.operate {
+                scan(50, false) {
+                    if (frames != 0L) assertEquals(":FQ#", port.sent.last())
+                    meter.measure(expose(), uvc = true)
+                }
+            }
+            assertFalse("${result.message} · ${result.samples}", result.failure)
+            assertEquals(9L, frames)
+            assertTrue(result.samples.all { it.stars >= 3 })
+            assertTrue("最佳点 $best，实际 ${port.actual}", abs(port.actual - best) <= 10)
+            assertEquals(0L, client.rxCount)
+        } finally {
+            client.detach()
+        }
+    }
+
+    @Test fun failureAfterWritingStopsWithoutAnyRead() = runBlocking {
+        val port = FocusLink()
+        val client = OnStepClient()
+        client.attach(port)
+        try {
+            port.open()
+            port.afterWrite = { if (it.startsWith(":Fr")) throw IOException("模拟写入异常") }
+            assertTrue(client.operate { adjust(5) }.failure)
+            assertEquals(listOf(":Fr5#", ":FQ#"), port.sent)
         } finally {
             client.detach()
         }
@@ -124,37 +172,37 @@ class FocusProtocolDeviceTest {
             port.open()
             assertTrue(client.isReady())
             assertFalse(session.ready())
-            assertFalse(session.stopFocus())
-            assertTrue(runCatching { session.cmd(":FS10020", 500) }.isFailure)
+            assertFalse(session.write(":FQ"))
+            assertFalse(session.write(":Fr20"))
             assertTrue(port.sent.isEmpty())
         } finally {
             client.detach()
         }
     }
 
-    @Test fun reconnectBeforeOrAfterMotionNeverSendsOldCommandsToNewLink() = runBlocking {
-        for (disconnectAfter in listOf(":FG#", ":FS10005#")) {
+    @Test fun reconnectDuringMotionNeverSendsOldCommandsToNewLink() = runBlocking {
+        for (cut in listOf(":Fr-150#", ":FQ#")) {
+            val client = OnStepClient()
             val first = FocusLink()
             val replacement = FocusLink()
-            val client = OnStepClient()
             client.attach(first)
             try {
                 first.open()
-                first.afterReply = { command ->
-                    if (command == disconnectAfter) {
+                first.afterWrite = { command ->
+                    if (command == cut) {
                         first.callback?.onState(false, null)
                         client.attach(replacement)
                         replacement.open()
                     }
                 }
-                val result = client.adjust(5)
+                var photos = 0
+                val result = client.operate { scan(50, false) { photos++; FocusReading(1.5, 18) } }
                 assertTrue(result.failure)
-                assertEquals(disconnectAfter, first.sent.last())
+                assertEquals(1, photos)
+                assertEquals(cut, first.sent.last())
                 assertNull(first.callback)
                 assertTrue(client.isReady())
                 assertTrue("旧会话向新串口发送了 ${replacement.sent}", replacement.sent.isEmpty())
-                if (disconnectAfter == ":FS10005#") assertNull(result.position)
-                assertEquals(0L, client.timeoutCount)
             } finally {
                 client.detach()
             }

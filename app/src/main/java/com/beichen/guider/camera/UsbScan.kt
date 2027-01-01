@@ -6,22 +6,29 @@ import android.content.Intent
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
-import android.os.Build
 import com.beichen.guider.camera.astro.AstroVendor
 import com.beichen.guider.camera.astro.AstroVendorRegistry
 import com.beichen.guider.link.NikonZ30
 import com.beichen.guider.link.PtpCameraLink
 
+/** 标识本次插入的设备，包含总线地址以区分同一 Hub 上型号相同的两台相机。 */
+internal data class UsbPermissionTarget(val id: Int, val vid: Int, val pid: Int) {
+    constructor(dev: UsbDevice) : this(dev.deviceId, dev.vendorId, dev.productId)
+
+    fun fill(intent: Intent): Intent = intent.putExtra("usbId", id)
+        .putExtra("usbVid", vid).putExtra("usbPid", pid)
+
+    companion object {
+        fun read(intent: Intent) = UsbPermissionTarget(intent.getIntExtra("usbId", -1),
+            intent.getIntExtra("usbVid", -1), intent.getIntExtra("usbPid", -1))
+    }
+}
+
 /**
  * OTG 相机扫描与自检。
  *
- * 本机预览走 AUSBC（libausbc 3.2.3），它只看「设备类 == 14」或
- * 「设备类 == 239 且任一接口类为 14」，再叠加一张 VID/PID 白名单
- * （CameraUvcStrategy 里的 CameraUtils.isUsbCamera / isFilterDevice）。
- * 很多 UVC 相机在描述符里把设备类写成 0（类信息只放在接口上），
- * 于是被它直接跳过 —— 这就是「别的 OTG 相机 App 有画面、本机没有」的典型原因。
- *
- * 这里把真实设备和「本机预览是否可见」一并列出来，便于定位：
+ * 预览直接使用 libuvc，旧版 AUSBC 的设备判定只保留作诊断对照。
+ * 这里把真实设备和接口一并列出来，便于定位：
  *   1. 设备根本没枚举到  → OTG/线/供电问题
  *   2. 枚举到但不满足上面两条 → 本机预览跳过的原因，可据此加白名单/改判定
  *   3. 满足条件但没画面 → 授权、被占用、分辨率/格式不支持
@@ -107,23 +114,35 @@ object UsbScan {
     /** 系统是否已对该设备授权 */
     fun hasPermission(ctx: Context, dev: UsbDevice): Boolean {
         val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
-        return manager.hasPermission(dev)
+        return runCatching { manager.hasPermission(dev) }.getOrDefault(false)
     }
 
-    /** 主动申请 USB 授权（系统弹窗）。授权结果通过 ACTION_USB_PERMISSION 广播回来 */
-    fun requestPermission(ctx: Context, dev: UsbDevice): Boolean {
-        val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
-        val intent = Intent(ACTION_USB_PERMISSION).setPackage(ctx.packageName)
-        val flags = if (Build.VERSION.SDK_INT >= 31) {
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
-        }
-        val pi = PendingIntent.getBroadcast(ctx, dev.deviceId, intent, flags)
+    internal fun currentDevice(ctx: Context, id: Int?): UsbDevice? {
+        if (id == null) return null
+        val manager = ctx.getSystemService(UsbManager::class.java) ?: return null
+        return runCatching { manager.deviceList.values.firstOrNull { it.deviceId == id } }.getOrNull()
+    }
+
+    // 不可变 PendingIntent 不依赖系统补写 EXTRA_PERMISSION_GRANTED。回调只唤醒复查，
+    // 设备必须仍在总线上且身份一致，授权始终以 UsbManager.hasPermission 的实时读数为准。
+    internal fun permissionDevice(ctx: Context, result: Intent): UsbDevice? =
+        currentDevice(ctx, UsbPermissionTarget.read(result))
+
+    internal fun currentDevice(ctx: Context, expected: UsbPermissionTarget): UsbDevice? =
+        currentDevice(ctx, expected.id)?.takeIf { UsbPermissionTarget(it) == expected }
+
+    private const val PERMISSION_FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_CANCEL_CURRENT or
+        PendingIntent.FLAG_ONE_SHOT
+
+    internal fun permissionBroadcast(ctx: Context, target: UsbPermissionTarget, action: String): PendingIntent =
+        PendingIntent.getBroadcast(ctx, target.id, target.fill(Intent(action).setPackage(ctx.packageName)), PERMISSION_FLAGS)
+
+    fun requestPermission(ctx: Context, dev: UsbDevice, action: String = ACTION_USB_PERMISSION): Boolean {
+        val manager = ctx.getSystemService(UsbManager::class.java) ?: return false
         return runCatching {
-            manager.requestPermission(dev, pi)
+            manager.requestPermission(dev, permissionBroadcast(ctx, UsbPermissionTarget(dev), action))
             true
-        }.getOrElse { false }
+        }.getOrDefault(false)
     }
 
     /**
@@ -136,14 +155,9 @@ object UsbScan {
         target: Class<*>,
     ): Boolean {
         val manager = activity.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
-        val intent = Intent(activity, target).setAction(ACTION_USB_PERMISSION)
-        val flags = if (Build.VERSION.SDK_INT >= 31) {
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
-        }
+        val intent = UsbPermissionTarget(dev).fill(Intent(activity, target).setAction(ACTION_USB_PERMISSION))
         return runCatching {
-            val pi = PendingIntent.getActivity(activity, dev.deviceId + 9000, intent, flags)
+            val pi = PendingIntent.getActivity(activity, dev.deviceId + 9000, intent, PERMISSION_FLAGS)
             manager.requestPermission(dev, pi)
             true
         }.getOrElse { false }

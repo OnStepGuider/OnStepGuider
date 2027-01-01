@@ -70,6 +70,8 @@ internal fun GuiDriver.verifyUvcMain(main: MainActivity) {
     val files = mutableSetOf<UvcSaved>()
     try {
         expect("实时预览")
+        expect("粗调 −")
+        expect("细调 +5 步")
         click("640 × 480  ▾")
         expect("320 × 240")
         back()
@@ -80,6 +82,18 @@ internal fun GuiDriver.verifyUvcMain(main: MainActivity) {
         expect("停止录像")
         waitFor("录像计时") { camera.state.value.elapsed > 0 }
         snapshot()
+        step("录像进行中打开工作台，检查切页保护和录像进度")
+        click(if (has("@btnTools")) "@btnTools" else "更多")
+        click("观测工作台")
+        expect("完整导星")
+        waitFor("工作台显示 UVC 录像时长") { hasTextStartingWith("UVC 录像") }
+        val elapsed = camera.state.value.elapsed
+        inst.runOnMainSync { main.selectTab(BeichenTab.MOUNT, animate = false) }
+        waitFor("切走未打断录像") {
+            camera.state.value.capture == UvcCapture.RECORDING && camera.state.value.elapsed > elapsed && has("完整导星")
+        }
+        click("拍摄序列")
+        expect("停止录像")
         click("停止录像")
         expect("视频已保存")
         files.add(checkNotNull(camera.state.value.lastSaved))

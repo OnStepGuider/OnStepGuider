@@ -26,6 +26,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.beichen.guider.camera.astro.*
 import com.beichen.guider.diagnostics.EquipmentUsage.Stage
+import com.beichen.guider.focus.FocusReading
+import com.beichen.guider.observing.CaptureRun
+import com.beichen.guider.observing.CapturePause
+import com.beichen.guider.observing.PhoneThermals
 import com.beichen.guider.storage.PhotoFolders
 import com.beichen.guider.ui.components.*
 import com.beichen.guider.ui.theme.Beichen
@@ -71,11 +75,15 @@ internal class MainAstroSession<T>(
 ) {
     var settings by mutableStateOf(MainExposure(1_000_000, 100, 1))
     var preview by mutableStateOf<Bitmap?>(null)
+    var captureRun by mutableStateOf<CaptureRun?>(null)
+        private set
     var quality by mutableStateOf<AstroImageQuality?>(null)
         private set
     var status by mutableStateOf("已就绪，预览时不保存照片")
     var detail by mutableStateOf("Bin 1 · FITS · 仅预览自动拉伸")
     var lastSaved by mutableStateOf("")
+    var previewing by mutableStateOf(false)
+        private set
     var busy by mutableStateOf(false)
     var failed by mutableStateOf(false)
     var capability by mutableStateOf<AstroCameraCapabilities?>(null)
@@ -119,9 +127,12 @@ internal class MainAstroSession<T>(
         val selection = runCatching { if (previewOnly) null else PhotoFolders.current(context) }
         failed = false
         busy = true
+        previewing = previewOnly
         preview = null
         quality = null
         status = "正在打开主相机…"
+        val run = if (previewOnly) null else CaptureRun(params.frames, (params.exposureUs / 1000).coerceAtLeast(1))
+        captureRun = run
         job = scope.launch {
             var saved = 0
             try {
@@ -131,7 +142,8 @@ internal class MainAstroSession<T>(
                 withContext(Dispatchers.IO) {
                     destination?.checkWritable()
                     val analyzer = AstroImageAnalyzer()
-                    captureMainSequence(params, previewOnly, dither,
+                    var lastPreview = 0L
+                    captureMainSequence(params, previewOnly, dither, run,
                         stream = { segment, started, received ->
                             capture(context, target, segment, previewOnly, started, received)
                         },
@@ -144,13 +156,21 @@ internal class MainAstroSession<T>(
                             }
                         },
                     ) { index, frame, caps, actual ->
-                        val bitmap = frame.previewBitmap()
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val budget = PhoneThermals.current
+                        // 高温下只跳过中间帧的显示和测星，实际拍摄逐张写入，最后一张始终可见。
+                        val render = budget.allowPreview(lastPreview, now) || (!previewOnly && index == actual.frames)
+                        if (previewOnly && !render) return@captureMainSequence
                         currentCoroutineContext().ensureActive()
                         val path = if (previewOnly) null else frame.saveFits(context, caps.modelName, actual, destination)
                         if (path != null) saved++
+                        val bitmap = if (render) {
+                            lastPreview = now
+                            frame.previewBitmap()
+                        } else null
                         // 不持有额外的原图队列。先完成 FITS，再测量同帧的中央区域。
                         val colorRaw = frame.bayer != null || (caps.isColor && caps.vendor == AstroVendor.QHY)
-                        val measured = withContext(Dispatchers.Default) {
+                        val measured = if (!render || budget.severe) null else withContext(Dispatchers.Default) {
                             try {
                                 analyzer.measure(frame, colorRaw)
                             } catch (e: CancellationException) {
@@ -161,8 +181,10 @@ internal class MainAstroSession<T>(
                             }
                         }
                         withContext(Dispatchers.Main) {
-                            preview = bitmap
-                            quality = measured
+                            if (bitmap != null) {
+                                preview = bitmap
+                                quality = measured
+                            }
                             val kind = frame.bayer ?: if (colorRaw) "RAW" else "灰度"
                             val depth = frame.format?.description ?: if (frame.wide) "16 位容器" else "8 位"
                             detail = "${frame.width} × ${frame.height} · $kind · $depth"
@@ -188,6 +210,8 @@ internal class MainAstroSession<T>(
                 val progress = if (previewOnly) "" else " · 已保存 $saved 张"
                 status = "主相机失败 · ${e.message ?: e.javaClass.simpleName}$progress"
             } finally {
+                captureRun = null
+                previewing = false
                 busy = false
                 // 抖动后会重新打开驱动，每组实拍只按已成功保存的 FITS 统计一次。
                 if (!previewOnly && saved > 0 && target is AstroDeviceCandidate) {
@@ -268,10 +292,15 @@ internal fun AstroMainPanel(
                         fontSize = 12.sp, horizontalPadding = 2.dp, height = 34.dp)
                 }
             }
-            Text(error.ifEmpty { camera.status }, Modifier.tourTarget("camera.sequence"),
+            val paused = camera.captureRun?.state?.collectAsState()?.value?.takeUnless { it.pause == CapturePause.RUNNING }
+            val status = paused?.let { "${it.stageLabel} · ${it.countLabel}" } ?: camera.status
+            Text(error.ifEmpty { status }, Modifier.tourTarget("camera.sequence"),
                 color = if (error.isNotEmpty() || camera.failed) c.warn else c.ok, fontSize = 12.sp)
             if (camera.busy) {
-                BeichenButton("停止", camera::stop, Modifier.fillMaxWidth(), BeichenButtonVariant.Danger, height = 44.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    camera.captureRun?.let { SequencePauseButton(it, Modifier.weight(1.3f)) }
+                    BeichenButton("停止", camera::stop, Modifier.weight(1f), BeichenButtonVariant.Danger, height = 44.dp)
+                }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BeichenButton("实时预览", { error = ""; start(true) },
@@ -281,7 +310,7 @@ internal fun AstroMainPanel(
                         icon = Icons.Rounded.PhotoCamera, height = 44.dp)
                 }
             }
-            MotorFocusActions(enabled = !camera.busy)
+            MotorFocusActions(enabled = !camera.busy || camera.previewing, autoEnabled = !camera.busy)
             if (params.frames > 1) CaptureDitherControl(enabled = !camera.busy, modifier = Modifier.fillMaxWidth())
             PhotoSlotButton(enabled = !camera.busy, modifier = Modifier.fillMaxWidth())
             if (camera.lastSaved.isNotEmpty()) Text(camera.lastSaved, color = c.textSecondary, fontSize = 11.sp)

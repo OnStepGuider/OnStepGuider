@@ -1,7 +1,6 @@
 package com.beichen.guider.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -10,22 +9,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.beichen.guider.ui.components.BeichenButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
-import com.beichen.guider.ui.components.HoldActionButton
 import com.beichen.guider.ui.theme.Beichen
 
 /** 镜头半按与 OnStep 调焦必须各自显式触发，不能靠有没有光圈猜测对焦设备。 */
 @Composable
 internal fun FocusPanel(
-    zoom: Int, position: String, canAf: Boolean, canMove: Boolean, live: Boolean, connected: Boolean, hasFrame: Boolean,
+    zoom: Int, canAf: Boolean, canMove: Boolean, live: Boolean, connected: Boolean, hasFrame: Boolean,
     canPreview: Boolean,
     onZoom: (Int) -> Unit, onClose: () -> Unit, onLive: () -> Unit, onAf: () -> Unit,
-    onRead: () -> Unit, onMove: (Boolean) -> Unit, onRelease: () -> Unit, onStop: () -> Unit,
 ) {
     val c = Beichen.colors
     val glass = c.surface.copy(alpha = 0.86f)
@@ -42,21 +38,7 @@ internal fun FocusPanel(
                 Text("望远镜", Modifier.weight(1f), color = c.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Text("OnStep", fontSize = 12.sp, color = c.accent)
             }
-            Row(Modifier.fillMaxWidth().clip(shape).background(c.surfaceElevated)
-                .clickable { onRead() }.padding(horizontal = 8.dp, vertical = gap),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(position, Modifier.weight(1f), color = c.textSecondary, fontSize = 12.sp, maxLines = 1)
-                Text("刷新", color = c.accent, fontSize = 11.sp)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (positive in listOf(false, true)) {
-                    HoldActionButton(if (positive) "按住 +" else "按住 −", { onMove(positive) },
-                        onRelease, Modifier.weight(1f), height = 44.dp, enabled = canMove)
-                }
-            }
-            MotorFocusActions(enabled = canMove, onDismiss = onRead)
-            BeichenButton("停止调焦", onStop, Modifier.fillMaxWidth(), BeichenButtonVariant.Danger)
-            if (!small) Text("松手即停，单次最长 3 秒", fontSize = 11.sp, color = c.textSecondary)
+            MotorFocusActions(enabled = canMove)
         }
         Column(
             Modifier.align(Alignment.CenterEnd).width(if (small) 128.dp else 146.dp)

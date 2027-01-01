@@ -35,6 +35,7 @@
 | 选不上星 | 按 `seq` 和 `id` 对应 `selection` 与 `candidate`。自动选星记录 `mode=psf`，`bin` 是找峰倍率，`crowded`、`nearEdge`、`lowContrast` 分别统计近邻混淆、边缘和无法稳定检出的候选。核对候选的 `psf` 分数、原始峰值与 `rawThreshold`、平顶、信噪比、星点直径。`pass=1` 为首选亮度，`pass=2` 为较亮的未饱和星，`pass=0` 为未选中。手动点选看 `tap` |
 | 导几帧就丢 | 沿 `guide` 核对实际主星、偏移、总亮度突变、搜索半径、副星和回捕。扩大范围回捕时同一帧可能先 lost 再 recovered，按该帧最后一次跟踪结果判断。检查 `correction` 计算量、`pulse` 发送结果和 `mount_io` 往返耗时，写出成功不保证机械动作完成 |
 | 丢星后附近仍有星却不恢复 | `reason=field_mismatch` 表示窄窗候选与已登记的星群位置不符，继续等待。结合 `previousLosses`、`wide` 和后续回捕结果判断。若为 `reason=saturated`，检查原始峰值和饱和设置 |
+| 切后台、画中画或发热后卡顿 | 在 `timeline.tsv` 对照 `guide_service` 和 `thermal`。开始记录时写入当前热状态，之后按等级或热负荷档位变化记录。`level` 为系统等级 0–6，`headroom` 为相对热负荷，缺失值用 -1。`skyFps` 为星图上限，`previewGapMs` 为显示刷新最短间隔，0 表示温控不额外限制。两者均不能当作导星采样频率 |
 | 还锁着星却暂停修正 | `guide` 中 `status=clipped`、`reason=clipped_core` 表示原本正常的星心出现连片满量程采样。此时保留参考点，暂停脉冲，适当缩短曝光或降低增益。只有 `clip=threshold` 时可能只是越过用户设定的上限，仍可测量 |
 | 自动曝光不符合预期 | `auto_exposure` 的 `seq`、`snr`、`fromMs`、`toMs` 和 `accepted` 记录主星读数、曝光调整和相机接口返回。接口接受请求后丢弃过渡帧。启用暗场库时核对「暗场」中可用档与自动曝光范围的交集，再查脉冲输出、抖动稳定状态和后续实际帧间隔 |
 | 画面周期性变暗 | 比较 `health` 的 `mean8` 和 `processed8`、暗场匹配、UVC 降噪与预览白点。亮度按 8 位尺度抽样，天文相机合并像素时前者可取格内峰值，两者的差不能直接当作暗场扣除量。图谱相机另查 `toup_brightness` 与 `toup_stream` |

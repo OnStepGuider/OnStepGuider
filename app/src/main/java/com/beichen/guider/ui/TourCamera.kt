@@ -28,7 +28,7 @@ internal val cameraTour = listOf(
     TourStop("camera.preview", "实时取景",
         "点摄像机图标开始或停止取景。机身不支持 USB 取景时，先试拍检查构图。点空白处隐藏控件，再点空白处或「参数」恢复。"),
     TourStop("camera.focus", "放大星点调焦",
-        "点「对焦」，按住 ＋ 或 − 粗调，再用「细调焦」按微米移动。OnStep 自动调焦要用手动对焦模式和照片回传。使用相机镜头时可单独试「镜头 AF」。"),
+        "点「对焦」，按住粗调键移动，松手停止。选好细调量，点按细调键微调。OnStep 自动调焦要用手动对焦模式和照片回传。使用相机镜头时可单独试「镜头 AF」。"),
     TourStop("camera.exposure", "设置快门和 ISO",
         "点快门或 ISO 后滑动刻度尺。长曝光需要机身支持 B 门。佳能有独立 B 档时，先转到 B 档，点刷新再选时长。"),
     TourStop("camera.format", "选择保存位置",

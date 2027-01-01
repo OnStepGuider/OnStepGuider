@@ -4,6 +4,12 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
+/** OnStep 与 OnStepX 用命令大小写区分相对位移单位。 */
+enum class FocusUnit(val label: String, val symbol: String) {
+    STEPS("步数", "步"),
+    MICRONS("微米", "μm"),
+}
+
 /**
  * 官方 OnStep App 那套控制指令，全部对着 MAXESP4 固件源码核过（file:line 见每处注释）。
  * 所有命令都不带结尾的 '#'，由 OnStepClient 统一补。
@@ -188,14 +194,17 @@ object MountCmd {
     const val GET_ROT_ANGLE = ":rG"
     fun setRotRate(n: Int) = ":r$n"
 
-    // :F+# 收、:F-# 放、:FQ# 停、:FS[n]# 到位置、:FG# 读位置、:F[n]# 速率
-    //   → Focuser.command.cpp:239-304
+    // OnStep / OnStepX：连续移动、停止、有限相对移动均无应答。禁止因没有回执再换一个单位重发。
     const val FOCUS_IN = ":F+"
     const val FOCUS_OUT = ":F-"
     const val FOCUS_STOP = ":FQ"
-    const val GET_FOCUS_POS = ":FG"
-    fun setFocusRate(n: Int) = ":F$n"
-    fun focusGoto(pos: Int) = ":FS$pos"
+    fun focusRelative(delta: Int, unit: FocusUnit = FocusUnit.STEPS): String {
+        require(delta in -1200..1200 && delta != 0)
+        return when (unit) {
+            FocusUnit.STEPS -> ":Fr$delta"
+            FocusUnit.MICRONS -> ":FR$delta"
+        }
+    }
 
     // ------------------------------------------------------------------ 状态
     const val STATUS = ":GU"

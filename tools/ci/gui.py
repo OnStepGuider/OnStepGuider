@@ -25,6 +25,7 @@ FLOWS = {
     "reopenSettings": "重启后读回与恢复设置",
     "developer": "开发者十连点、抓帧、选星与诊断包",
     "backgroundGuide": "UVC 后台与熄屏导星、锁星保持、前台服务和唤醒锁释放",
+    "observationBoard": "双相机工作台、导星小窗、导星丢失与恢复、通知和温控",
     "uvcSampling": "UVC 切换分辨率、星场倍率、搜索范围与旧校准失效",
     "guide": "演示选星、校准、导星和停止",
 }
@@ -57,8 +58,10 @@ def run_case(adb, package, out: Path, name):
     path = out / f"gui-{name}.log"
     print(f"[GUI] {name} · {FLOWS.get(name, name)}", flush=True)
     soak = name == "backgroundGuide" and os.environ.get("ONSTEP_UVC_SOAK") == "1"
+    expand = name == "observationBoard" and os.environ.get("ONSTEP_PIP_EXPAND") == "1"
     command = [*adb, "shell", "am", "instrument", "-w", "-r", "-e", "ciGui", "1",
                *(["-e", "uvcSoak", "1"] if soak else []),
+               *(["-e", "ciPipExpand", "1"] if expand else []),
                "-e", "class", f"{GUI_PACKAGE}.GuiFlowsTest#{name}",
                f"{package}.test/androidx.test.runner.AndroidJUnitRunner"]
     with path.open("wb") as log:
@@ -90,7 +93,8 @@ def run_gui(adb, package, out: Path, report, scenario=None):
             start = time.monotonic()
             try:
                 run_case(adb, package, out, name)
-                if name in ("guide", "astroMain", "uvcMain", "shortcuts", "cameraPanels", "reopenSettings", "developer"):
+                if name in ("guide", "astroMain", "uvcMain", "shortcuts", "cameraPanels", "reopenSettings", "developer",
+                            "observationBoard"):
                     capture(adb, package, out, name, failed=False)
                 suite["passed"] += 1
                 case["status"] = "通过"

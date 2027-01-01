@@ -7,6 +7,7 @@ import com.beichen.guider.camera.astro.AstroVendor
 import com.beichen.guider.camera.astro.DepthMode
 import com.beichen.guider.camera.astro.FrameBrightness
 import com.beichen.guider.link.BleUartLink
+import com.beichen.guider.link.BluetoothMountLink
 import com.beichen.guider.link.BtSppLink
 import com.beichen.guider.link.OnStepLink
 import com.beichen.guider.link.TcpLink
@@ -59,6 +60,7 @@ internal object ConnectionDiagnostics {
     fun transport(link: OnStepLink?) = when (link) {
         is TcpLink -> "TCP"
         is UsbSerialLink -> "USB"
+        is BluetoothMountLink -> link.protocol.name
         is BleUartLink -> "BLE"
         is BtSppLink -> "SPP"
         null -> "NONE"

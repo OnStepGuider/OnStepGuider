@@ -10,12 +10,13 @@ class ToolsLayoutTest {
             val layout = ToolsLayout(820.dp, height.dp, 1f)
             val used = (layout.headingHeight + layout.rowHeight) * 3 + layout.gap * 2
             assertTrue(height.dp - used in 0.dp..4.dp)
-            assertEquals(used, layout.featureHeight + layout.gap + layout.rowHeight)
+            // 主功能卡下面是相机/档案和观测工作台两排，仍要和右边的三组工具等高。
+            assertEquals(used.value, (layout.featureHeight + (layout.gap + layout.rowHeight) * 2).value, .01f)
             assertEquals(820.dp, layout.featureWidth + layout.gap + layout.groupWidth)
         }
     }
 
-    @Test fun landscapeIncludesAllTwelveToolsWithoutScrolling() {
+    @Test fun landscapeIncludesTheBoardAndAllToolsWithoutScrolling() {
         // 全屏工具页去除安全区和顶栏之后的宽高。
         for ((width, height, scale) in listOf(
             Triple(862, 332, 1f), // 1600 × 720，280 dpi
@@ -28,6 +29,7 @@ class ToolsLayoutTest {
             assertFalse(layout.onePerLine)
             assertTrue(layout.rowHeight >= 48.dp)
             assertTrue(layout.contentHeight <= height.dp)
+            assertTrue(layout.featureHeight + (layout.gap + layout.rowHeight) * 2 <= height.dp)
             assertTrue(layout.featureHeight >= 96.dp)
             assertEquals(width == 862, layout.hints)
             assertEquals(width == 509, layout.verticalIcons)

@@ -4,6 +4,11 @@ project(beichen_astro_jni LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# 本工程仍使用 NDK r25。让自己编译的 ARM64 相机桥同时支持 4 KB 和 16 KB 内存页。
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    add_link_options("-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
+endif()
+
 set(TOUPCAM_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libtoupcam.so")
 
 if(EXISTS "${TOUPCAM_LIB}")

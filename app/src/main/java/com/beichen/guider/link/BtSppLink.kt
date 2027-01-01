@@ -4,8 +4,8 @@ import android.annotation.SuppressLint
 import com.beichen.guider.diagnostics.ConnectionDiagnostics
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothSocket
-import java.io.InputStream
-import java.io.OutputStream
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 import java.util.UUID
 import kotlin.concurrent.thread
 
@@ -25,16 +25,11 @@ class BtSppLink(
         val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     }
 
-    override val displayName: String get() = "蓝牙SPP $deviceName"
-    override var callback: OnStepLink.Callback? = null
+    override val displayName: String get() = "蓝牙 $deviceName"
+    @Volatile override var callback: OnStepLink.Callback? = null
 
-    private var socket: BluetoothSocket? = null
-    private var input: InputStream? = null
-    private var output: OutputStream? = null
-    private var reader: Thread? = null
-
-    @Volatile
-    private var running = false
+    private val socket = AtomicReference<BluetoothSocket?>()
+    @Volatile private var closed = false
 
     @SuppressLint("MissingPermission")
     override fun open() = ConnectionDiagnostics.opening(this) {
@@ -47,51 +42,58 @@ class BtSppLink(
         adapter.cancelDiscovery()
 
         val s = device.createRfcommSocketToServiceRecord(SPP_UUID)
-        s.connect()
-        socket = s
-        input = s.inputStream
-        output = s.outputStream
-        running = true
+        // connect() 是阻塞调用。先登记 socket，取消连接时 close() 才能立即中断配对等待。
+        socket.set(s)
+        val input = try {
+            if (closed) throw IOException("已取消蓝牙连接")
+            s.connect()
+            if (closed || socket.get() !== s) throw IOException("已取消蓝牙连接")
+            s.inputStream
+        } catch (e: Exception) {
+            socket.compareAndSet(s, null)
+            runCatching { s.close() }
+            throw e
+        }
         callback?.onState(true, "蓝牙 SPP 已连接")
 
-        reader = thread(name = "spp-reader", isDaemon = true) {
+        thread(name = "spp-reader", isDaemon = true) {
             val buf = ByteArray(512)
             try {
-                while (running) {
-                    val n = input!!.read(buf)
-                    if (n <= 0) break
+                while (socket.get() === s) {
+                    val n = input.read(buf)
+                    if (n <= 0 || socket.get() !== s) break
                     callback?.onData(buf.copyOf(n))
                 }
-            } catch (e: Exception) {
-                // 断开
+            } catch (_: Exception) {
+                // 主动断开和权限撤销均可能使 read 抛出，统一释放本次连接。
             } finally {
-                if (running) {
-                    running = false
-                    callback?.onState(false, "蓝牙连接断开")
-                }
+                disconnect(s, "蓝牙连接断开")
             }
         }
     }
 
     override fun write(data: ByteArray) {
+        val s = socket.get() ?: throw IOException("蓝牙 SPP 未连接")
         try {
-            output?.write(data)
-            output?.flush()
+            val stream = s.outputStream
+            stream.write(data)
+            stream.flush()
+            if (socket.get() !== s) throw IOException("蓝牙连接已变更")
         } catch (e: Exception) {
-            callback?.onState(false, "蓝牙写入失败：${e.message}")
+            disconnect(s, "蓝牙写入失败：${e.message}")
+            throw e
         }
     }
 
+    private fun disconnect(s: BluetoothSocket, message: String?) {
+        if (!socket.compareAndSet(s, null)) return
+        runCatching { s.close() }
+        callback?.onState(false, message)
+    }
+
     override fun close() {
-        running = false
-        try {
-            socket?.close()
-        } catch (_: Exception) {
-        }
-        socket = null
-        input = null
-        output = null
-        callback?.onState(false, null)
+        closed = true
+        socket.get()?.let { disconnect(it, null) }
     }
 
     class IllegalIOException(message: String) : Exception(message)

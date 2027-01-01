@@ -449,6 +449,14 @@
                 </LinearLayout>
                 </com.beichen.guider.ui.GuiderHudContent>
             </LinearLayout>
+
+            <!-- 独立覆盖层，保留相机预览的 Surface、原有 HUD 和顶栏急停。 -->
+            <androidx.compose.ui.platform.ComposeView
+                android:id="@+id/observationBoard"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:clickable="true"
+                android:visibility="gone" />
         </FrameLayout>
 
         <androidx.fragment.app.FragmentContainerView

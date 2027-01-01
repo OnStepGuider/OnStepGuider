@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -37,18 +38,18 @@ class BleUartLink(
         private const val CHUNK = 20
     }
 
-    override val displayName: String get() = "蓝牙BLE $deviceName"
-    override var callback: OnStepLink.Callback? = null
+    override val displayName: String get() = "蓝牙 $deviceName"
+    @Volatile override var callback: OnStepLink.Callback? = null
 
-    private var gatt: BluetoothGatt? = null
-    private var txChar: BluetoothGattCharacteristic? = null
-    private var rxChar: BluetoothGattCharacteristic? = null
+    @Volatile private var gatt: BluetoothGatt? = null
+    @Volatile private var failure: String? = null
+    @Volatile private var txChar: BluetoothGattCharacteristic? = null
+    @Volatile private var rxChar: BluetoothGattCharacteristic? = null
 
     private val serviceLatch = CountDownLatch(1)
     private val outQueue = ArrayDeque<ByteArray>()
     private var writing = false
-    /** 最近一次 writeCharacteristic 的时间：某些 BLE 栈在断连时不会回调 onCharacteristicWrite，
-     *  没有这个时间戳 writing 会永远卡在 true，之后所有命令都发不出去。 */
+    // 一条命令写入状态未知时不能把旧队列当成新指令重发。
     private var writePendingAt = 0L
 
     @Volatile
@@ -64,78 +65,79 @@ class BleUartLink(
         val device: BluetoothDevice = adapter.getRemoteDevice(address)
         adapter.cancelDiscovery()
 
-        val g = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-        } else {
-            device.connectGatt(context, false, gattCallback)
+        synchronized(this) {
+            if (serviceLatch.count == 0L) throw IllegalIOException("已取消蓝牙连接")
+            gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                ?: throw IllegalIOException("无法创建 BLE 连接")
         }
-        gatt = g
-
         if (!serviceLatch.await(12, TimeUnit.SECONDS)) {
             close()
             throw IllegalIOException("BLE 连接超时（确认设备在广播范围内）")
         }
-        if (!running) throw IllegalIOException("BLE 连接失败")
-        callback?.onState(true, "BLE 已连接")
+        synchronized(this) {
+            if (!running) throw IllegalIOException(failure ?: "BLE 连接失败")
+            callback?.onState(true, "BLE 已连接")
+        }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
 
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                g.discoverServices()
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                running = false
-                serviceLatch.countDown()
-                callback?.onState(false, "BLE 已断开")
+            if (!current(g)) return
+            if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                disconnect(g, "BLE 已断开（$status）")
+            } else if (newState == BluetoothProfile.STATE_CONNECTED && !runCatching { g.discoverServices() }.getOrDefault(false)) {
+                disconnect(g, "无法发现 BLE 服务，请检查附近设备权限")
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (!current(g)) return
+            if (status != BluetoothGatt.GATT_SUCCESS) return disconnect(g, "BLE 服务发现失败（$status）")
+            try {
+                val chars = g.services.flatMap { it.characteristics }
+                val tx = chars.firstOrNull { it.uuid == NUS_TX && bleWriteMode(it.properties) != null }
+                    ?: chars.firstOrNull { bleWriteMode(it.properties) != null &&
+                        it.service?.characteristics?.any { c -> bleIndications(c.properties) != null } == true }
+                    ?: chars.firstOrNull { bleWriteMode(it.properties) != null }
+                val rx = chars.firstOrNull { it.uuid == NUS_RX && bleIndications(it.properties) != null }
+                    ?: tx?.service?.characteristics?.firstOrNull { bleIndications(it.properties) != null }
+                    ?: chars.firstOrNull { bleIndications(it.properties) != null }
+                if (tx == null || rx == null) return disconnect(g, "未找到 BLE 串口收发通道")
+                txChar = tx
+                rxChar = rx
+                if (!subscribe(g, rx)) disconnect(g, "BLE 接收通道订阅失败")
+            } catch (e: RuntimeException) {
+                disconnect(g, "BLE 服务不可用（${e.javaClass.simpleName}）")
             }
         }
 
         @SuppressLint("MissingPermission")
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                serviceLatch.countDown()
-                return
-            }
-            val chars = g.services.flatMap { it.characteristics }
-            val tx = chars.firstOrNull { it.uuid == NUS_TX }
-                ?: chars.firstOrNull {
-                    it.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or
-                        BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-                }
-            val rx = chars.firstOrNull { it.uuid == NUS_RX }
-                ?: chars.firstOrNull {
-                    it.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or
-                        BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
-                }
-
-            if (tx == null || rx == null) {
-                serviceLatch.countDown()
-                return
-            }
-            txChar = tx
-            rxChar = rx
-            g.setCharacteristicNotification(rx, true)
-
+        @Suppress("DEPRECATION")
+        private fun subscribe(g: BluetoothGatt, rx: BluetoothGattCharacteristic): Boolean {
+            if (!g.setCharacteristicNotification(rx, true)) return false
             val descriptor = rx.getDescriptor(CCCD)
-            if (descriptor != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                } else {
-                    @Suppress("DEPRECATION")
-                    descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    @Suppress("DEPRECATION")
-                    g.writeDescriptor(descriptor)
-                }
+            // 少数旧串口模块没有 CCCD，沿用本地订阅，由连接页的 :GU# 探测确认实际通信。
+            if (descriptor == null) {
+                ready(g)
+                return true
             }
-            running = true
-            serviceLatch.countDown()
+            val value = if (bleIndications(rx.properties) == true) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            return if (Build.VERSION.SDK_INT >= 33) {
+                g.writeDescriptor(descriptor, value) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+            } else {
+                descriptor.value = value
+                g.writeDescriptor(descriptor)
+            }
         }
 
+        // 写入 CCCD 是异步操作，提前放行 :GU# 会与订阅抢占同一 GATT 操作。
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            // 通知通道就绪，可以把积压的命令放出去了
-            pump()
+            if (d.uuid != CCCD || d.characteristic !== rxChar) return
+            if (status == BluetoothGatt.GATT_SUCCESS) ready(g)
+            else disconnect(g, "BLE 通知订阅失败（$status）")
         }
 
         @Suppress("DEPRECATION")
@@ -144,7 +146,7 @@ class BleUartLink(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            callback?.onData(value)
+            if (running && current(g) && characteristic === rxChar) callback?.onData(value)
         }
 
         @Deprecated("兼容 Android 12 及以下")
@@ -154,7 +156,7 @@ class BleUartLink(
         ) {
             @Suppress("DEPRECATION")
             val v = characteristic.value ?: return
-            callback?.onData(v)
+            if (running && current(g) && characteristic === rxChar) callback?.onData(v)
         }
 
         override fun onCharacteristicWrite(
@@ -162,6 +164,8 @@ class BleUartLink(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
+            if (!current(g) || characteristic !== txChar) return
+            if (status != BluetoothGatt.GATT_SUCCESS) return disconnect(g, "BLE 指令写入失败（$status）")
             synchronized(outQueue) {
                 writing = false
                 writePendingAt = 0L
@@ -170,11 +174,10 @@ class BleUartLink(
         }
     }
 
-    @SuppressLint("MissingPermission")
     override fun write(data: ByteArray) {
-        if (!running) return
         var i = 0
         synchronized(outQueue) {
+            if (!running) throw IllegalIOException("BLE 未连接")
             while (i < data.size) {
                 val end = minOf(i + CHUNK, data.size)
                 outQueue.add(data.copyOfRange(i, end))
@@ -182,56 +185,90 @@ class BleUartLink(
             }
         }
         pump()
+        if (!running) throw IllegalIOException(failure ?: "BLE 已断开")
     }
 
     @SuppressLint("MissingPermission")
     private fun pump() {
         val g = gatt ?: return
         val ch = txChar ?: return
-        val chunk: ByteArray
-        synchronized(outQueue) {
-            // 超时兜底：5s 没等到写回调就认定这一包丢失，解锁继续发下一包。
-            // 正常 20 字节包几毫秒内就回调，5s 只可能是链路异常。
+        val chunk = synchronized(outQueue) {
             if (writing) {
-                if (writePendingAt > 0L && System.currentTimeMillis() - writePendingAt > 5000L) {
-                    writing = false
-                } else return
+                if (SystemClock.elapsedRealtime() - writePendingAt <= 5000L) return
+                null
+            } else {
+                val next = outQueue.poll() ?: return
+                writing = true
+                writePendingAt = SystemClock.elapsedRealtime()
+                next
             }
-            if (outQueue.isEmpty()) return
-            chunk = outQueue.poll() ?: return
-            writing = true
-            writePendingAt = System.currentTimeMillis()
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeCharacteristic(ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-        } else {
-            @Suppress("DEPRECATION")
-            ch.value = chunk
-            @Suppress("DEPRECATION")
-            ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            @Suppress("DEPRECATION")
-            g.writeCharacteristic(ch)
-        }
+        } ?: return disconnect(g, "BLE 写入超时，请重新连接")
+        val mode = bleWriteMode(ch.properties) ?: return disconnect(g, "BLE 串口不可写")
+        @Suppress("DEPRECATION")
+        val submitted = runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                g.writeCharacteristic(ch, chunk, mode) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+            } else {
+                ch.value = chunk
+                ch.writeType = mode
+                g.writeCharacteristic(ch)
+            }
+        }.getOrDefault(false)
+        if (!submitted) disconnect(g, "BLE 指令未发出，请检查权限和连接")
+    }
+
+    @Synchronized
+    private fun current(g: BluetoothGatt) = gatt === g
+
+    @Synchronized
+    private fun ready(g: BluetoothGatt) {
+        if (gatt !== g) return
+        running = true
+        serviceLatch.countDown()
     }
 
     @SuppressLint("MissingPermission")
-    override fun close() {
-        running = false
+    private fun disconnect(g: BluetoothGatt, reason: String?) {
+        val notify: Boolean
+        synchronized(this) {
+            if (gatt !== g) return
+            gatt = null
+            notify = running
+            running = false
+            failure = reason
+            txChar = null
+            rxChar = null
+            serviceLatch.countDown()
+        }
         synchronized(outQueue) {
             outQueue.clear()
             writing = false
             writePendingAt = 0L
         }
-        try {
-            gatt?.disconnect()
-            gatt?.close()
-        } catch (_: Exception) {
-        }
-        gatt = null
-        txChar = null
-        rxChar = null
-        callback?.onState(false, null)
+        runCatching { g.disconnect() }
+        runCatching { g.close() }
+        if (notify) callback?.onState(false, reason)
+    }
+
+    override fun close() {
+        synchronized(this) {
+            serviceLatch.countDown()
+            gatt
+        }?.let { disconnect(it, null) }
     }
 
     class IllegalIOException(message: String) : Exception(message)
+}
+
+internal fun bleWriteMode(properties: Int): Int? = when {
+    properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0 -> BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+    properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0 -> BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+    else -> null
+}
+
+/** false 表示 Notify，true 表示 Indicate，null 表示不能订阅。 */
+internal fun bleIndications(properties: Int): Boolean? = when {
+    properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0 -> false
+    properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0 -> true
+    else -> null
 }

@@ -15,14 +15,12 @@ android {
         applicationId = "com.beichen.guider"
         minSdk = 24
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // AUSBC 3.2.x USBMonitor builds a PendingIntent without FLAG_IMMUTABLE.
-        // With targetSdk >= 31 that throws IllegalArgumentException while registering the camera,
-        // so keep this at 30. Sideload installs are unaffected.
-        targetSdk = 30
+        // USB 授权与插拔由应用接管，不能调用 AUSBC 3.2.3 的 USBMonitor.register()。
+        targetSdk = 36
         val propVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull()
         val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 189
-        versionName = propVersionName ?: "0.2.5"
+        versionCode = propVersionCode ?: 191
+        versionName = propVersionName ?: "0.2.6"
         // 与 tools/cnb/versioning.py 共享。仅在明确放弃覆盖安装、重建两份清单时递增。
         resValue("integer", "update_generation", "0")
         val defaultChannel = if (versionName!!.startsWith("0.") || '-' in versionName!!) "beta" else "stable"
@@ -108,7 +106,7 @@ android {
     packaging {
         resources.excludes += setOf("META-INF/LICENSE*", "META-INF/NOTICE*")
         jniLibs {
-            // 压缩打包 .so（显著减小含 libtoupcam.so 后的 APK 下载体积，且完全兼容 targetSdk 30）
+            // 压缩打包 .so，减小含 libtoupcam.so 的 APK 下载体积。
             useLegacyPackaging = true
             // 保留 ZWO 依赖的定制 libusb-1.0.so 原始 ELF 节表（避免 strip 破坏符号）
             keepDebugSymbols += "**/libusb-1.0.so"

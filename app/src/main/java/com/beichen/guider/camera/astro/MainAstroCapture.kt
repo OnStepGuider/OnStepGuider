@@ -96,6 +96,8 @@ internal suspend fun captureMain(
             if (preview) delay(120)
             inbox.requestNext()
         }
+    } catch (e: EndPausedStream) {
+        throw e // Deliberate stream boundary, not a failed or cancelled capture.
     } catch (e: Exception) {
         val state = when (e) {
             is kotlinx.coroutines.TimeoutCancellationException -> CameraState.TIMEOUT

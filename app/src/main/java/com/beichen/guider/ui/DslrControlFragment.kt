@@ -87,6 +87,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -99,7 +100,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
-import com.beichen.guider.onstep.MountCmd
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -128,6 +128,9 @@ import com.beichen.guider.dslr.FrelitD5100Camera
 import com.beichen.guider.dslr.FrelitRaw
 import com.beichen.guider.dslr.FujiLiveResume
 import com.beichen.guider.guide.CaptureDither
+import com.beichen.guider.observing.CapturePause
+import com.beichen.guider.observing.CaptureRun
+import com.beichen.guider.observing.PhoneThermals
 import com.beichen.guider.link.PtpCameraLink
 import com.beichen.guider.link.NikonZ30
 import com.beichen.guider.link.PtpPhotoFiles
@@ -333,6 +336,20 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var liveJob: Job? = null
     private var timerJob: Job? = null
     private var burstJob: Job? = null
+    internal var captureRun by mutableStateOf<CaptureRun?>(null)
+        private set
+    internal val monitorPreview get() = previewBitmap.takeIf { connected }
+    internal val monitorCamera get() = when {
+        !connected -> null
+        frelit != null -> "D5100 · RAW14"
+        sonyConnected -> "索尼"
+        tetherConnected -> ptp.tetherBrand
+        else -> "单反 / 微单"
+    }
+    internal val monitorLive get() = connected && liveRunning
+    private fun plannedExposureMs(): Long? =
+        shutterInput.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { (it * 1000).toLong().coerceAtLeast(1L) }
     private var singleCaptureJob: Job? = null
     private var keepAliveJob: Job? = null
     private var previewLoadJob: Job? = null
@@ -426,16 +443,13 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
     private var previewBitmap by mutableStateOf<Bitmap?>(null)
     private var focusOpen by mutableStateOf(false)
     private var focusZoom by mutableIntStateOf(1)
-    private var focusPosition by mutableStateOf("未读取")
-    private var focusRead: Job? = null
-    private var focusMotor: Job? = null
     private val shooting get() = captureInFlight || singleCapturing || burstRunning || bulbExposing
     private val focusBusy get() = shooting || polarSession?.reading == true
     private val storageBusy get() = focusBusy || connecting || timerRunning || tetherSettingsBusy ||
         (::ptp.isInitialized && ptp.isCaptureActive)
-    internal val blocksMotorFocus get() = storageBusy || focusMotor?.isCompleted == false
+    internal val blocksMotorFocus get() = storageBusy
     internal val observationActive get() = focusBusy || liveRunning || timerRunning || connecting ||
-        focusMotor?.isActive == true || (::ptp.isInitialized && ptp.isCaptureActive)
+        (::ptp.isInitialized && ptp.isCaptureActive)
     private var panel by mutableStateOf(PreviewPanel.FULL)
     private var previewFault by mutableStateOf<String?>(null)
     private var previewHint by mutableStateOf("未开启预览")
@@ -592,6 +606,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         keepAliveJob?.cancel(); keepAliveJob = null
         liveJob?.cancel(); liveJob = null
         burstJob?.cancel(); burstJob = null
+        captureRun = null
         singleCaptureJob?.cancel(); singleCaptureJob = null
         previewLoadJob?.cancel(); previewLoadJob = null
         captureInFlight = false
@@ -836,15 +851,13 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     ) {
                         val height = maxHeight
                         if (focusOpen) FocusPanel(
-                            zoom = focusZoom, position = focusPosition,
+                            zoom = focusZoom,
                             canAf = connected && frelit == null && !tetherConnected && (ptp.isNikonCamera || sonyConnected) && !focusBusy,
                             canMove = !focusBusy, live = liveRunning, connected = connected, hasFrame = previewBitmap != null,
                             canPreview = canPreview,
                             onZoom = { focusZoom = it }, onClose = ::closeFocus,
                             onLive = { guard { toggleLive() } },
                             onAf = { guard { runOp("镜头自动对焦", "已发送镜头对焦请求") { ptp.autoFocus() } } },
-                            onRead = ::readFocus, onMove = ::moveFocus, onRelease = ::releaseFocus,
-                            onStop = { stopFocuser(force = true) },
                         ) else AnimatedContent(
                             // 回看引导时临时展示全套控件，保留用户选择的净屏/快捷模式。
                             targetState = if (host?.tourActive == true) PreviewPanel.FULL else panel,
@@ -1374,12 +1387,16 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
 
                 if (!bulbExposing && (previewFault != null || singleCapturing || burstRunning || timerRunning)) {
                     val timed = timerRunning && !singleCapturing && !burstRunning
-                    Text(if (timed) timerButtonLabel else previewFault ?: statusText,
+                    val paused = captureRun?.state?.collectAsState()?.value?.takeIf { it.pause != CapturePause.RUNNING }
+                    Text(if (timed) timerButtonLabel else previewFault ?: paused?.stageLabel ?: statusText,
                         fontSize = 12.sp, lineHeight = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
                         color = if (previewFault != null) c.warn else c.textPrimary,
                         modifier = Modifier.align(Alignment.BottomCenter)
                             .clip(RoundedCornerShape(10.dp)).background(glassBg)
                             .clickable(enabled = timed) { toggleTimer() }.padding(8.dp))
+                }
+                captureRun?.let { run ->
+                    SequencePauseButton(run, Modifier.align(Alignment.TopCenter).padding(top = 6.dp))
                 }
                 if (bulbExposing) {
                     Surface(
@@ -3229,6 +3246,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             }
             keepAliveJob?.cancel(); timerJob?.cancel(); burstJob?.cancel(); singleCaptureJob?.cancel(); previewLoadJob?.cancel()
             keepAliveJob = null; timerJob = null; burstJob = null; singleCaptureJob = null; previewLoadJob = null
+            captureRun = null
             timerRunning = false; burstRunning = false; captureInFlight = false; singleCapturing = false; bulbExposing = false
             bulbProgressText = ""
             timerButtonLabel = "开始定时"
@@ -3911,6 +3929,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 }
                 var frames = 0
                 var missingFrames = 0
+                var lastPreview = 0L
                 var consecutiveTransportErr = 0
                 var lastEventDrainMs = System.currentTimeMillis()
                 while (isActive && ptp.isConnected && polarSession === owner) {
@@ -3935,6 +3954,14 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     when {
                         frameRes.ok -> {
                             consecutiveTransportErr = 0
+                            // 始终读取 PTP 数据并保活。解算、调焦使用的帧不受预览节流影响。
+                            val presentedAt = android.os.SystemClock.elapsedRealtime()
+                            if (!focusBusy && owner?.reading != true &&
+                                !PhoneThermals.current.allowPreview(lastPreview, presentedAt)) {
+                                missingFrames = 0
+                                delay(100)
+                                continue
+                            }
                             val decoded = withContext(Dispatchers.IO) {
                                 val jpg = ptp.extractJpeg(frameRes.data)
                                 if (jpg == null) null else {
@@ -3947,6 +3974,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                                 val (bmp, jpg) = decoded
                                 if (polarSession !== owner) break
                                 owner?.live?.value = PolarLiveImage(jpg, bmp, requestedAt)
+                                lastPreview = presentedAt
                                 previewBitmap = bmp
                                 previewFault = null
                                 missingFrames = 0
@@ -4029,6 +4057,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
             .coerceIn(FrelitD5100Camera.MIN_GAIN, FrelitD5100Camera.MAX_GAIN)
         liveJob = lifecycleScope.launch {
             var frames = 0
+            var lastPreview = 0L
             try {
                 while (isActive && frelit === cam && connected) {
                     val cancel = AtomicBoolean(false)
@@ -4046,6 +4075,9 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                     }
                     val bmp = result.getOrNull()
                     if (bmp != null) {
+                        val presentedAt = android.os.SystemClock.elapsedRealtime()
+                        if (!focusBusy && !PhoneThermals.current.allowPreview(lastPreview, presentedAt)) continue
+                        lastPreview = presentedAt
                         previewBitmap = bmp
                         previewFault = null
                         frames++
@@ -4346,6 +4378,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         // 首张前若导星未就绪可能同步返回，先登记任务再启动，避免残留已结束的 Job。
         burstJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             val burst = DslrBurst(target)
+            val run = CaptureRun(target, plannedExposureMs(), (gap * 1000).toLong())
+            captureRun = run
             // 首张前可能等待导星，此间用户仍可主动关闭取景。实际开始拍摄时才记录状态。
             val resume by lazy(LazyThreadSafetyMode.NONE) { rememberFujiLive() }
             var failure: String? = null
@@ -4353,17 +4387,22 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 val dither = captureDither(appCtx, target) { statusText = it }
                 val result = burst.run(
                     connected = { connected && linkAlive },
-                    beforeNext = dither::beforeNext,
+                    beforeNext = { completed ->
+                        run.awaitReady()
+                        dither.beforeNext(completed)
+                        run.beginFrame(plannedExposureMs())
+                        dither.checkReady()
+                    },
                     shoot = { n ->
                         statusText = if (target > 0) "连拍第 $n/$target 张 · 剩 ${target - n + 1} 张" else "连拍第 $n 张…"
                         resume.shot {
                             doCapture(loadPreview = false, dither = dither, confirmClosed = dither.due(n))
-                        }
+                        }.also { if (it == DslrShot.SUCCESS) run.saved(n) }
                     },
                     interval = { completed ->
                         log(if (sonyConnected) "第 $completed 张快门已释放" else "连拍第 $completed 张成功")
                         statusText = if (target > 0) "剩 ${target - completed} 张 · 间隔 ${gap}s…" else "连拍间隔 ${gap}s…"
-                        delay((gap * 1000).toLong())
+                        run.waitInterval()
                     },
                 )
                 when (result) {
@@ -4382,6 +4421,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 failure = e.message ?: e.javaClass.simpleName
             } finally {
                 if (burstJob === coroutineContext[Job]) {
+                    captureRun = null
                     burstJob = null
                     burstRunning = false
                     bulbExposing = false
@@ -4408,10 +4448,12 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         singleCaptureJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             val resume = rememberFujiLive()
             try {
+                captureRun = CaptureRun(1, plannedExposureMs()).also { it.beginFrame() }
                 val shot = resume.shot { doCapture(loadPreview = resume.showPhoto) }
                 if (shot == DslrShot.SUCCESS && !sonyConnected) log("拍摄完成")
             } finally {
                 if (singleCaptureJob === coroutineContext[Job]) {
+                    captureRun = null
                     singleCaptureJob = null
                     singleCapturing = false
                     resumeFujiLive(resume)
@@ -4861,49 +4903,13 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         // FReLIT 没有镜头 AF，但仍能调节 OnStep 主镜调焦器和测量 RAW14。
         if (focusBusy) { toast("拍摄期间请勿调焦"); return }
         focusOpen = true
-        focusPosition = if (Core.client.isReady()) "点按读取" else "未连接 OnStep"
     }
 
     private fun closeFocus() {
         if (!focusOpen) return
         focusOpen = false
         focusZoom = 1
-        focusRead?.cancel()
-        stopFocuser()
-    }
-
-    private fun readFocus() {
-        if (!focusOpen || focusMotor?.isCompleted == false) return
-        if (!Core.client.isReady()) { focusPosition = "请连接 OnStep"; return }
-        focusRead?.cancel()
-        focusRead = lifecycleScope.launch {
-            focusPosition = "读取中…"
-            val value = Core.client.safeCmd(MountCmd.GET_FOCUS_POS, 900)?.trim()
-            if (isActive) focusPosition = if (value?.toIntOrNull() != null) "位置 $value" else "未读到位置"
-        }
-    }
-
-    private fun moveFocus(positive: Boolean) {
-        if (!focusOpen || focusBusy || focusMotor?.isCompleted == false) return
-        if (!Core.client.isReady()) { focusPosition = "请连接 OnStep"; return }
-        focusRead?.cancel()
-        focusPosition = if (positive) "调焦 +" else "调焦 −"
-        focusMotor = lifecycleScope.launch {
-            Core.client.holdFocuser(positive)
-        }.apply {
-            invokeOnCompletion { lifecycleScope.launch { if (focusMotor === this@apply) readFocus() } }
-        }
-    }
-
-    private fun releaseFocus() = stopFocuser()
-
-    internal fun stopFocuser(force: Boolean = false) {
-        val motor = focusMotor
-        if (motor != null && !motor.isCompleted) motor.cancel()
-        else if (force && Core.client.isReady()) lifecycleScope.launch {
-            Core.client.fire(MountCmd.FOCUS_STOP)
-            readFocus()
-        }
+        (activity as? MainActivity)?.motorFocus?.cancel()
     }
 
     private fun runOp(name: String, successMsg: String, op: () -> PtpCameraLink.Response) {

@@ -23,6 +23,7 @@ internal class GuiDriver {
     val inst: Instrumentation = InstrumentationRegistry.getInstrumentation()
     val context = inst.targetContext
     private val ui = inst.uiAutomation
+    private lateinit var main: MainActivity
     private var lastStep = "启动"
     private val screenshot = File(context.cacheDir, "ci-gui-screen.png")
 
@@ -60,8 +61,16 @@ internal class GuiDriver {
                 inst.removeMonitor(monitor)
             }
         } else inst.startActivitySync(intent) as MainActivity
+        main = activity
         expect(marker, 20_000)
         return activity
+    }
+
+    // 原生对话框退出时，读屏可能比输入焦点先回到主窗口。此时再发返回键会落到旧窗口。
+    fun awaitMainFocus() = waitFor("主窗口重新接收按键") {
+        var focused = false
+        inst.runOnMainSync { focused = main.hasWindowFocus() }
+        focused
     }
 
     fun waitFor(what: String, timeout: Long = 10_000, condition: () -> Boolean) {
@@ -93,11 +102,19 @@ internal class GuiDriver {
 
     fun has(key: String) = find(key) != null
 
-    /** Compose 的选中语义挂在标签父节点，图标或文字本身不一定有标志。 */
+    /** Compose 将 selected 映射为 Tab 的选中或可展开菜单按钮的勾选状态。两者都要读到真实标志。 */
+    @Suppress("DEPRECATION")
     fun expectSelectedTab(label: String) = waitFor("导航栏选中 $label") {
         var node = find(label)
-        while (node != null && !node.isSelected) node = node.parent
-        node != null
+        while (node != null) {
+            if (node.isSelected) return@waitFor true
+            if (label == "导星" && node.isCheckable && node.isChecked &&
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK && it.label == "展开导星菜单" }) {
+                return@waitFor true
+            }
+            node = node.parent
+        }
+        false
     }
 
     fun expectReadOnly(key: String) {
@@ -124,6 +141,49 @@ internal class GuiDriver {
             var node = find(key)
             while (node != null && !node.isClickable) node = node.parent
             node?.isEnabled == true && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+    }
+
+    /** 直接点中当前选中的标签，覆盖图标的触摸命中和下拉菜单手势。 */
+    fun tapSelectedTab(key: String) {
+        step("触摸选中的 $key 标签")
+        expectSelectedTab(key)
+        tapBounds(Rect().also(checkNotNull(find(key))::getBoundsInScreen))
+    }
+
+    /** 启动独立任务时使用真实触摸。无障碍 ACTION_CLICK 的异步聚焦可能把旧任务重新推到前台。 */
+    fun tapLauncher(key: String) {
+        step("触摸 $key")
+        awaitMainFocus()
+        expect(key)
+        tapBounds(Rect().also(checkNotNull(find(key))::getBoundsInScreen))
+    }
+
+    /** 长按与取消要走真实触摸，不能用无障碍的单击替代。 */
+    fun holdButton(key: String, cancel: Boolean = false, whileDown: () -> Unit) {
+        step("按住 $key")
+        expect(key)
+        val bounds = Rect().also(checkNotNull(find(key))::getBoundsInScreen)
+        check(!bounds.isEmpty)
+        val start = SystemClock.uptimeMillis()
+        fun send(action: Int) {
+            val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                bounds.exactCenterX(), bounds.exactCenterY(), 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { check(ui.injectInputEvent(event, true)) } finally { event.recycle() }
+        }
+        send(MotionEvent.ACTION_DOWN)
+        try { whileDown() } finally { send(if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP) }
+    }
+
+    fun tapBounds(bounds: Rect) {
+        check(!bounds.isEmpty)
+        val start = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                bounds.exactCenterX(), bounds.exactCenterY(), 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { check(ui.injectInputEvent(event, true)) } finally { event.recycle() }
         }
     }
 

@@ -1,5 +1,6 @@
 package com.beichen.guider.dslr
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.provider.DocumentsContract
@@ -28,7 +29,12 @@ class FrelitTransferTest {
         val requests = mutableListOf<Pair<Long, Int>>()
         var buffer: ByteArray? = null
         var expose: (AtomicBoolean, ByteArray) -> Boolean = { _, dst ->
-            dst.fill(0)
+            // 非零天光 0x0808 和一个小亮斑，足以在 JPEG 缩图里取样。
+            dst.fill(0x08)
+            for (y in 400 until 432) {
+                val start = (y * FrelitRaw.WIDTH + 400) * 2
+                dst.fill(0x18, start, start + 32 * 2)
+            }
             // 右下角的 Bayer 单元，每一帧都不同。
             dst[dst.lastIndex - 1] = requests.size.toByte()
             dst[dst.lastIndex] = 0x20
@@ -49,15 +55,23 @@ class FrelitTransferTest {
     @Test fun previewThenSaveNewExposureWithoutCameraJpeg() {
         val sensor = Sensor()
         val dir = File(app.cacheDir, "raw-test-${System.nanoTime()}")
+        fun checkPreview(bitmap: Bitmap) {
+            try {
+                assertEquals(1232, bitmap.width)
+                assertEquals(816, bitmap.height)
+                assertTrue((bitmap.getPixel(50, 50) and 255) in 15..65)
+                assertTrue((bitmap.getPixel(104, 104) and 255) > 180)
+            } finally {
+                bitmap.recycle()
+            }
+        }
         try {
             FrelitD5100Camera(1, sensor).use { cam ->
-                cam.previewFrame(100000, 20, AtomicBoolean())!!.recycle()
+                checkPreview(cam.previewFrame(100000, 20, AtomicBoolean())!!)
                 var previewed = false
                 val photo = cam.capturePhoto(2000000, 115, dir, AtomicBoolean()) { bitmap ->
-                    assertEquals(1232, bitmap.width)
-                    assertEquals(816, bitmap.height)
                     assertFalse(dir.exists())
-                    bitmap.recycle()
+                    checkPreview(bitmap)
                     previewed = true
                 }!!
                 assertTrue(previewed)
@@ -66,12 +80,18 @@ class FrelitTransferTest {
                 photo.jpegFile.open().use { BitmapFactory.decodeStream(it, null, jpeg) }
                 assertEquals(4928, jpeg.outWidth)
                 assertEquals(3264, jpeg.outHeight)
+                photo.jpegFile.open().use {
+                    val options = BitmapFactory.Options().apply { inSampleSize = 4 }
+                    checkPreview(checkNotNull(BitmapFactory.decodeStream(it, null, options)))
+                }
                 val raw = checkNotNull(photo.fitsFile)
                 assertEquals(photo.jpegFile.name.removeSuffix(".jpg"), raw.name.removeSuffix(".fits"))
                 assertEquals(0L, raw.size % FrelitFits.BLOCK)
                 DataInputStream(raw.open()).use { fits ->
                     // FITS 自底向上存放，核对新曝光的最后一个像素和 BZERO。
-                    val offset = FrelitFits.BLOCK + (4928 - 1) * 2
+                    assertEquals(FrelitFits.BLOCK, fits.skipBytes(FrelitFits.BLOCK))
+                    assertEquals(0x0808, fits.readShort().toInt() + 32768)
+                    val offset = (4928 - 2) * 2
                     assertEquals(offset, fits.skipBytes(offset))
                     assertEquals(0x2002, fits.readShort().toInt() + 32768)
                 }
@@ -107,6 +127,24 @@ class FrelitTransferTest {
             }
         } finally {
             invalidDir.delete()
+        }
+    }
+
+    @Test fun changingStretchAppliesToNextFrameWithoutReopeningOrChangingExposure() {
+        val sensor = Sensor()
+        var stretch = RawStretch()
+        FrelitD5100Camera(7, sensor) { stretch }.use { cam ->
+            fun level(): Int {
+                val bitmap = checkNotNull(cam.previewFrame(100000, 20, AtomicBoolean()))
+                return try { bitmap.getPixel(50, 50) and 255 } finally { bitmap.recycle() }
+            }
+            assertEquals(51, level())
+            stretch = RawStretch(StretchMode.LINEAR)
+            assertEquals(32, level())
+            stretch = RawStretch(StretchMode.MANUAL, black = 1800, white = 2824, gamma = 1f)
+            assertEquals(64, level())
+            assertTrue(cam.usable)
+            assertEquals(List(3) { 100000L to 20 }, sensor.requests)
         }
     }
 

@@ -140,21 +140,30 @@ class MainOverlayState {
 
     /** 主页可以直达反馈。系统返回和页内返回都沿用户实际经过的页面退回。 */
     internal fun openTools(page: ToolsPage = ToolsPage.TOOLS) {
+        wallpaperSlideshowPanel = false
         toolsPath = listOf(page)
         toolsOpen = true
     }
 
     internal fun pushTool(page: ToolsPage) {
-        if (toolsOpen && toolsPath.last() != page) toolsPath = toolsPath + page
+        if (toolsOpen && toolsPath.last() != page) {
+            wallpaperSlideshowPanel = false
+            toolsPath = toolsPath + page
+        }
     }
 
     internal fun backTool() {
         if (savingWallpaper) return
+        if (wallpaperSlideshowPanel) {
+            wallpaperSlideshowPanel = false
+            return
+        }
         if (toolsPath.size > 1) toolsPath = toolsPath.dropLast(1) else toolsOpen = false
     }
 
     internal var wallpaper by mutableStateOf<WallpaperStyle?>(null)
     internal var savingWallpaper by mutableStateOf(false)
+    internal var wallpaperSlideshowPanel by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
     var cameraSourceOpen by mutableStateOf(false)
     /** 工具中心 → 外观配色 */

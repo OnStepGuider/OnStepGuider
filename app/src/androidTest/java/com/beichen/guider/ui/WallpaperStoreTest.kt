@@ -124,12 +124,108 @@ class WallpaperStoreTest {
         assertEquals(WallpaperStyle(), WallpaperStyle.load(context))
     }
 
-    private fun source(width: Int = 96, height: Int = 48, jpeg: Boolean = false): File {
+    private fun slideUris() = listOf(Uri.fromFile(source(color = Color.RED)), Uri.fromFile(source(color = Color.GREEN)))
+
+    private fun albumDraft(): WallpaperStyle {
+        val batch = WallpaperSlides(UUID.randomUUID(), 2)
+        val first = WallpaperStore.importSlides(context, batch, slideUris())
+        return WallpaperStyle(first, dim = 20, tools = true, offsetX = -.4f, offsetY = .25f,
+            slideshow = true, slideshowSeconds = 10, slides = batch)
+    }
+
+    @Test fun slideshowStagingIsCommittedOnApplyAndSurvivesSpeedEdits() {
+        val draft = albumDraft()
+        val batch = checkNotNull(draft.slides)
+        assertTrue(batch.staging(context).exists())
+        assertFalse(batch.saved(context).exists())
+        draft.persist(context, WallpaperStyle())
+        assertFalse(batch.staging(context).exists())
+        val loaded = WallpaperStyle.load(context)
+        assertTrue(loaded.slideshow)
+        assertEquals(10, loaded.slideshowSeconds)
+        assertEquals(2, loaded.slideCount)
+        assertEquals(-.4f, loaded.offsetX, .0001f)
+        assertEquals(.25f, loaded.offsetY, .0001f)
+        val slower = loaded.copy(slideshowSeconds = 60)
+        slower.persist(context, loaded)
+        assertEquals(2, batch.saved(context).listFiles()!!.size)
+        assertEquals(60, WallpaperStyle.load(context).slideshowSeconds)
+        WallpaperStyle().persist(context, slower)
+        assertFalse(batch.saved(context).exists())
+        assertEquals(WallpaperStyle(), WallpaperStyle.load(context))
+        assertTrue(context.cacheDir.listFiles()!!.isEmpty())
+    }
+
+    @Test fun slideAccentTracksPhotoAndPauseKeepsPositionAndAlbumAfterRestart() {
+        val first = albumDraft()
+        first.persist(context, WallpaperStyle())
+        val next = checkNotNull(first.nextSlide(context))
+        assertEquals(Color.GREEN, next.photo!!.getPixel(0, 0))
+        assertNotEquals(first.accentArgb, next.accentArgb)
+        assertEquals(WallpaperStore.accent(checkNotNull(next.photo)), next.accentArgb)
+        assertEquals(first.accentArgb, WallpaperStyle.cachedAccent(context))
+        next.copy(slideshow = false).persist(context, next)
+        val paused = WallpaperStyle.load(context)
+        assertFalse(paused.slideshow)
+        assertNull(paused.nextSlide(context))
+        assertEquals(next.slides, paused.slides)
+        assertEquals(1, paused.slideIndex)
+        assertEquals(next.accentArgb, WallpaperStyle.cachedAccent(context))
+        assertEquals(Color.GREEN, paused.photo!!.getPixel(0, 0))
+        paused.copy(slideshow = true).persist(context, paused)
+        val resumed = WallpaperStyle.load(context)
+        val wrapped = checkNotNull(resumed.nextSlide(context))
+        assertEquals(first.accentArgb, wrapped.accentArgb)
+        assertEquals(Color.RED, wrapped.photo!!.getPixel(0, 0))
+    }
+
+    @Test fun brokenOrCancelledBatchDoesNotReplacePendingOrSavedPictures() {
+        val saved = albumDraft()
+        saved.persist(context, WallpaperStyle())
+        val pending = albumDraft()
+        val bad = Uri.fromFile(sandbox.newFile().apply { writeText("broken") })
+        val batch = WallpaperSlides(UUID.randomUUID(), 2)
+        expectFailure { WallpaperStore.importSlides(context, batch, listOf(slideUris().first(), bad)) }
+        assertFalse(batch.staging(context).exists())
+        var reads = 0
+        try {
+            WallpaperStore.importSlides(context, batch, slideUris()) {
+                if (++reads == 2) throw java.util.concurrent.CancellationException()
+            }
+            fail("取消后应立即停止导入")
+        } catch (_: java.util.concurrent.CancellationException) {
+            assertFalse(batch.staging(context).exists())
+        }
+        assertEquals(saved.slides, WallpaperStyle.load(context).slides)
+        assertEquals(2, pending.slides!!.staging(context).listFiles()!!.size)
+        pending.persist(context, saved)
+        assertFalse(saved.slides!!.saved(context).exists())
+        assertEquals(pending.slides, WallpaperStyle.load(context).slides)
+    }
+
+    @Test fun evictedStagingPreservesAppliedAlbumAndSinglePhotoReplacesIt() {
+        val saved = albumDraft()
+        saved.persist(context, WallpaperStyle())
+        val replacement = albumDraft()
+        assertTrue(replacement.slides!!.staging(context).listFiles()!!.last().delete())
+        expectFailure { replacement.persist(context, saved) }
+        assertEquals(saved.slides, WallpaperStyle.load(context).slides)
+        assertNotNull(saved.nextSlide(context))
+        val single = WallpaperStyle(WallpaperStore.importImage(context, Uri.fromFile(source())))
+        single.persist(context, saved)
+        assertFalse(saved.slides!!.saved(context).exists())
+        val loaded = WallpaperStyle.load(context)
+        assertFalse(loaded.slideshow)
+        assertEquals(0, loaded.slideCount)
+        assertNotNull(loaded.photo)
+    }
+
+    private fun source(width: Int = 96, height: Int = 48, jpeg: Boolean = false, color: Int? = null): File {
         val image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val file = sandbox.newFile()
         try {
-            image.eraseColor(Color.RED)
-            Canvas(image).drawRect(width / 2f, 0f, width.toFloat(), height.toFloat(), Paint().apply { color = Color.BLUE })
+            image.eraseColor(color ?: Color.RED)
+            if (color == null) Canvas(image).drawRect(width / 2f, 0f, width.toFloat(), height.toFloat(), Paint().apply { this.color = Color.BLUE })
             val format = if (jpeg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
             file.outputStream().use { assertTrue(image.compress(format, 95, it)) }
         } finally {

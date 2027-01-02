@@ -96,7 +96,7 @@ class GuiFlowsTest {
         check(edit.commit())
     }
 
-    private val files = listOf("guider_prefs", "sky_site", "app_updates", "main_photo_folders", "polar_solver")
+    private val files = listOf("guider_prefs", "sky_site", "app_updates", "main_photo_folders", "polar_solver", "home_appearance")
     private val session get() = store("ci_gui_session")
 
     @Test fun prepare() {
@@ -871,6 +871,22 @@ class GuiFlowsTest {
             expect("相册")
             expect("文件")
             expect("恢复默认")
+            scrollTo("壁纸自动播放")
+            click("壁纸自动播放")
+            expect("开启自动播放")
+            click("开启自动播放")
+            scrollTo("10 秒")
+            click("10 秒")
+            expect("每 10 秒")
+            scrollTo("相册多选")
+            expect("文件多选")
+            scrollTo("应用壁纸")
+            click("应用壁纸")
+            expect("请先选择至少 2 张轮播照片")
+            back()
+            gone("开启自动播放")
+            expect("选择壁纸")
+            step("轮播需至少两张照片，系统返回只退出轮播设置")
             scrollTo("同时用于工具中心")
             click("同时用于工具中心")
             scrollTo("应用壁纸")

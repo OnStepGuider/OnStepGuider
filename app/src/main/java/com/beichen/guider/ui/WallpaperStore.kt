@@ -17,7 +17,16 @@ import com.beichen.guider.ui.theme.WallpaperAccent
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.util.UUID
 import java.util.concurrent.CancellationException
+
+/** 不同批次拥有独立目录，取消或导入失败时只需丢弃本批次。 */
+internal data class WallpaperSlides(val id: UUID, val count: Int) {
+    init { require(count in 2..WallpaperStore.MAX_SLIDES) }
+
+    fun staging(context: Context) = File(context.cacheDir, "wallpaper-staging-$id")
+    fun saved(context: Context) = File(context.noBackupFilesDir, "home-wallpapers-$id")
+}
 
 /**
  * 同步 IO。导入、保存、清除失败抛带中文提示的 IOException；取消照常传播。
@@ -38,6 +47,7 @@ internal object WallpaperStore {
         }
     }
 
+    internal const val MAX_SLIDES = 20
     private const val MAX_BYTES = 32L * 1024 * 1024
     private const val MAX_EDGE = 2560
     private const val MAX_PIXELS = 3L * 1024 * 1024
@@ -45,6 +55,7 @@ internal object WallpaperStore {
     private class Failure(message: String, cause: Throwable? = null) : IOException(message, cause)
 
     private fun image(context: Context) = File(context.noBackupFilesDir, "home-wallpaper.png")
+    private fun slideFile(dir: File, index: Int) = File(dir, "slide-$index.png")
 
     private inline fun <T> guarded(message: String, action: () -> T): T = try {
         action()
@@ -193,6 +204,63 @@ internal object WallpaperStore {
         guarded(INVALID) { image(context).takeIf { it.isFile && completePng(it) }?.let(::decode) }
     } catch (_: IOException) {
         null
+    }
+
+    private fun writeSlide(dir: File, index: Int, bitmap: Bitmap): Unit = guarded("保存壁纸失败，请检查存储空间") {
+        val dest = slideFile(dir, index)
+        val temp = File.createTempFile("slide-", ".tmp", dir)
+        try {
+            temp.outputStream().use { output ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) throw Failure("壁纸编码失败")
+                output.fd.sync()
+            }
+            if (!completePng(temp) || !temp.renameTo(dest)) throw Failure("无法保存壁纸，原壁纸已保留")
+        } finally {
+            temp.delete()
+        }
+    }
+
+    /** 每次仅解码一张。任何一张失败都不向设置页交付半套照片。 */
+    fun importSlides(context: Context, slides: WallpaperSlides, uris: List<Uri>, checkActive: () -> Unit = {}): Bitmap =
+        guarded("无法读取这些图片，请检查权限和存储空间后重新选择") {
+            val dir = slides.staging(context)
+            if (!dir.mkdir()) throw Failure("无法创建临时目录，请检查存储空间")
+            var ready = false
+            try {
+                for (index in 0 until slides.count) {
+                    checkActive()
+                    val bitmap = importImage(context, uris[index])
+                    try {
+                        writeSlide(dir, index, bitmap)
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+                checkActive()
+                val preview = decode(slideFile(dir, 0))
+                ready = true
+                preview
+            } finally {
+                if (!ready) dir.deleteRecursively()
+            }
+        }
+
+    fun loadSlide(context: Context, slides: WallpaperSlides, index: Int): Bitmap? = try {
+        guarded(INVALID) {
+            slideFile(slides.saved(context), index).takeIf { it.isFile && completePng(it) }?.let(::decode)
+        }
+    } catch (_: IOException) {
+        null
+    }
+
+    /** 只在所有文件都存在时发布，旧相册在设置写入成功之后才清理。 */
+    fun commitSlides(context: Context, slides: WallpaperSlides): Unit = guarded("保存轮播失败，请重新选择照片") {
+        val dir = slides.staging(context)
+        for (index in 0 until slides.count) {
+            val file = slideFile(dir, index)
+            if (!file.isFile || !completePng(file)) throw Failure("暂存照片已失效，请重新选择")
+        }
+        if (!dir.renameTo(slides.saved(context))) throw Failure("无法保存轮播，原壁纸已保留")
     }
 
     @Synchronized

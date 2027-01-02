@@ -1,6 +1,8 @@
 """Write-only feedback WSGI app and local SQLite administration."""
 import argparse
+import base64
 from contextlib import closing
+from datetime import date, timedelta
 import hashlib
 from http import HTTPStatus
 import json
@@ -10,14 +12,27 @@ import re
 import sqlite3
 import time
 
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
 
 MAX_BODY = 65536
 MAX_DIAGNOSTICS = 32768
 MAX_EVENTS = 160
 # Shared by all workers, across process restarts. Leave space for receipts, indexes and cleanup.
-WRITE_LIMITS = {"bugs": (90, 600), "usage": (500, 4000)}
+WRITE_LIMITS = {"bugs": (90, 600), "usage": (500, 4000), "signed": (500, 4000)}
 BUG_SPACE = (768 * 1024, 3 * 1024 * 1024)
 MAX_COUNTERS = 80000
+MAX_DAILY_ROWS = 150000
+MAX_INCREMENT = 1000
+MAX_INSTALL_BATCHES = 720
+MAX_INSTALL_DEVICES = 48
+MAX_DAILY_OPENS = 1440
+MAX_DAILY_SHOTS = 86400
+SIGNING_CONTEXT = b"OnStepGuider /v1/usage schema=3\n"
+DAY = 86400
+USAGE_DAYS = 30
 EVENTS = frozenset("""
     activity settings health device camera2 usb uvc_link uvc_session uvc_sampling uvc_interrupted
     ptp_link astro_link astro_settings astro_frame toup_stream toup_brightness mount_io mount_status
@@ -35,10 +50,14 @@ USB_CAMERAS = ("UVC", "ZWO", "PLAYER_ONE", "TOUPTEK", "QHY")
 MOUNTS = ("TCP", "BLE", "USB", "SPP")
 COMMON_STAGES = {"OPEN", "CONNECTED", "FAILED", "LOST"}
 CAMERA_STAGES = COMMON_STAGES | {"CAPTURED", "CAPTURE_FAILED"}
+LIVE_METRICS = {"LIVE_RESUMED", "LIVE_RESUME_FAILED"}
+METRICS = ("OPEN", "CONNECTED", "FAILED", "LOST", "CAPTURED", "CAPTURE_FAILED",
+           "LIVE_RESUMED", "LIVE_RESUME_FAILED")
 # Hints only. The app's NikonZ30, FrelitD5100Camera and Qhy5Protocol identify these USB pairs.
 MODELS = {
     "04B0:0452": "Nikon Z30",
     "04B0:0429": "Nikon D5100",
+    "04CB:02DD": "Fujifilm X-T3",
     "1618:0920": "QHY5-II/5L-II (boot)",
     "1618:0921": "QHY5-II/5L-II",
 }
@@ -88,8 +107,9 @@ def device_key(device):
     return device["driver"], device["role"], device["vid"], device["pid"]
 
 
-def validate_device(device):
-    require(isinstance(device, dict) and device.keys() == {"driver", "role", "vid", "pid", "stages"})
+def validate_device(device, daily=False):
+    values = "counts" if daily else "stages"
+    require(isinstance(device, dict) and device.keys() == {"driver", "role", "vid", "pid", values})
     driver, role, vid, pid = device_key(device)
     require(type(vid) is int and type(pid) is int)
     if driver in USB_CAMERAS or driver in ("PTP", "FRELIT"):
@@ -98,24 +118,62 @@ def validate_device(device):
     else:
         require((driver == "CAMERA2" and role == "GUIDE") or (driver in MOUNTS and role == "MOUNT"))
         require(vid == pid == 0)
-    stages = device["stages"]
     allowed = COMMON_STAGES if role == "MOUNT" else CAMERA_STAGES
+    if daily:
+        if driver == "PTP" and vid == 0x04cb:
+            allowed = allowed | LIVE_METRICS
+        counts = device["counts"]
+        require(isinstance(counts, dict) and counts and counts.keys() <= allowed)
+        require(all(type(n) is int and 1 <= n <= MAX_INCREMENT for n in counts.values()))
+        return
+    stages = device["stages"]
     require(isinstance(stages, list) and 1 <= len(stages) <= len(allowed))
     require(all(isinstance(stage, str) and stage in allowed for stage in stages))
     require(len(stages) == len(set(stages)))
     stages.sort()
 
 
-def parse(kind, raw):
-    """Validate exact fields before deriving a stable representation for retries."""
+def decode_json(text):
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+        return json.loads(text, object_pairs_hook=unique_fields)
     except RecursionError:
         raise ValueError() from None
+
+
+def verify_usage(envelope):
+    """The installation is the verified key, never a caller-chosen account or device ID."""
+    require(envelope.keys() == {"schema", "publicKey", "payload", "signature"})
+    payload = envelope["payload"]
+    require(isinstance(payload, str) and 1 <= len(payload) <= 24576 and payload.isascii())
+    for name, limit in (("publicKey", 124), ("signature", 96)):
+        require(isinstance(envelope[name], str) and 0 < len(envelope[name]) <= limit)
+    der = base64.b64decode(envelope["publicKey"], validate=True)
+    signature = base64.b64decode(envelope["signature"], validate=True)
+    require(len(der) == 91 and 8 <= len(signature) <= 72)
+    try:
+        key = serialization.load_der_public_key(der)
+        require(isinstance(key, ec.EllipticCurvePublicKey) and isinstance(key.curve, ec.SECP256R1))
+        require(key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) == der)
+        key.verify(signature, SIGNING_CONTEXT + payload.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    except (InvalidSignature, UnsupportedAlgorithm):
+        raise ValueError() from None
+    data = decode_json(payload)
+    require(isinstance(data, dict) and type(data.get("schema")) is int and data["schema"] == 3)
+    tag = hashlib.sha256(b"onstep-feedback/v3/" + der).hexdigest()
+    return data, tag
+
+
+def parse(kind, raw):
+    """Validate exact fields before deriving a stable representation for retries."""
+    data = decode_json(raw.decode("utf-8"))
     require(kind in ("usage", "bugs") and isinstance(data, dict))
     keys = {"schema", "id", "version", "api", "devices"}
     schema = data.get("schema")
-    require(type(schema) is int and (schema == 1 or (kind == "bugs" and schema == 2)))
+    require(type(schema) is int and schema in ((1, 2) if kind == "bugs" else (1, 3)))
+    daily = schema == 3
+    if daily:
+        data, tag = verify_usage(data)
+        keys.add("day")
     if kind == "bugs":
         keys.update(("category", "description"))
         if schema == 2:
@@ -124,6 +182,9 @@ def parse(kind, raw):
     require(type(data["api"]) is int and 21 <= data["api"] <= 99)
     require(isinstance(data["id"], str) and UUID4.fullmatch(data["id"]))
     require(isinstance(data["version"], str) and VERSION.fullmatch(data["version"]))
+    if daily:
+        require(type(data["day"]) is int)
+        data["tag"] = tag
     if kind == "bugs":
         require(data["category"] in CATEGORIES)
         description = data["description"]
@@ -134,9 +195,9 @@ def parse(kind, raw):
         if schema == 2:
             validate_diagnostics(data["diagnostics"], data["category"])
     devices = data["devices"]
-    require(isinstance(devices, list) and len(devices) <= 48 and (devices or kind == "bugs"))
+    require(isinstance(devices, list) and len(devices) <= 48 and (devices or kind == "bugs" or daily))
     for device in devices:
-        validate_device(device)
+        validate_device(device, daily)
     require(len(set(map(device_key, devices))) == len(devices))
     devices.sort(key=device_key)
     return data
@@ -175,6 +236,18 @@ def initialize(path):
                 stage TEXT, total INTEGER NOT NULL,
                 PRIMARY KEY(version, api, driver, role, vid, pid, stage)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS activity(
+                day INTEGER, tag BLOB, version TEXT, api INTEGER, batches INTEGER,
+                PRIMARY KEY(day, tag, version, api)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS daily_devices(
+                day INTEGER, tag BLOB, version TEXT, api INTEGER,
+                driver TEXT, role TEXT, vid INTEGER, pid INTEGER,
+                opened INTEGER, connected INTEGER, failed INTEGER, lost INTEGER,
+                captured INTEGER, capture_failed INTEGER, live_resumed INTEGER, live_resume_failed INTEGER,
+                PRIMARY KEY(day, tag, version, api, driver, role, vid, pid),
+                FOREIGN KEY(day, tag, version, api) REFERENCES activity ON DELETE CASCADE
+            ) WITHOUT ROWID;
         """)
 
 
@@ -206,6 +279,41 @@ def reserve(db, kind, now, length):
     """, (kind, minute, charge))
 
 
+def day_at(now):
+    """Match the Android client's UTC+8 day even if the container uses UTC."""
+    return (now + 8 * 3600) // DAY
+
+
+def record_daily(db, data):
+    # The receipt digest includes the verified tag but excludes the randomized ECDSA signature.
+    tag = bytes.fromhex(data["tag"])
+    activity = data["day"], tag, data["version"], data["api"]
+    db.execute("""INSERT INTO activity VALUES (?, ?, ?, ?, 1)
+                  ON CONFLICT DO UPDATE SET batches=batches+1""", activity)
+    db.executemany("""
+        INSERT INTO daily_devices VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT DO UPDATE SET
+            opened=opened+excluded.opened, connected=connected+excluded.connected,
+            failed=failed+excluded.failed, lost=lost+excluded.lost,
+            captured=captured+excluded.captured, capture_failed=capture_failed+excluded.capture_failed,
+            live_resumed=live_resumed+excluded.live_resumed,
+            live_resume_failed=live_resume_failed+excluded.live_resume_failed
+        """, ((*activity, *device_key(device), *(device["counts"].get(m, 0) for m in METRICS))
+              for device in data["devices"]))
+    batches = db.execute("SELECT sum(batches) FROM activity WHERE day=? AND tag=?", activity[:2]).fetchone()[0]
+    # A batch can finish an attempt sent earlier. Check totals *after* merging, in the same transaction.
+    devices, opens, shots, invalid = db.execute("""
+        SELECT count(*), coalesce(sum(opened),0), coalesce(sum(captured+capture_failed),0),
+               max(connected + failed > opened OR lost > connected + 1)
+        FROM daily_devices WHERE day=? AND tag=?""", activity[:2]).fetchone()
+    require(not invalid and opens <= MAX_DAILY_OPENS and shots <= MAX_DAILY_SHOTS)
+    if batches > MAX_INSTALL_BATCHES or devices > MAX_INSTALL_DEVICES:
+        raise WriteLimited()
+    rows = db.execute("SELECT (SELECT count(*) FROM activity) + (SELECT count(*) FROM daily_devices)").fetchone()[0]
+    if rows > MAX_DAILY_ROWS:
+        raise WriteLimited()
+
+
 def record(path, kind, data):
     body = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(body.encode("utf-8")).digest()
@@ -216,10 +324,15 @@ def record(path, kind, data):
         if old:
             return old[0] == digest
         now = int(time.time())
-        reserve(db, kind, now, len(body.encode("utf-8")))
+        if data["schema"] == 3:
+            # Check new data after the retry lookup so a previously accepted receipt stays valid.
+            require(day_at(now) - 7 <= data["day"] <= day_at(now))
+        reserve(db, "signed" if data["schema"] == 3 else kind, now, len(body.encode("utf-8")))
         db.execute("INSERT INTO receipts VALUES (?, ?, ?)", (data["id"], digest, now))
         if kind == "bugs":
             db.execute("INSERT INTO bugs VALUES (?, ?)", (data["id"], body))
+        elif data["schema"] == 3:
+            record_daily(db, data)
         else:
             db.executemany("""
                 INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, 1)
@@ -276,6 +389,8 @@ def create_app(path=None):
                 return reply(409)
         except WriteLimited:
             return reply(429)
+        except ValueError:
+            return reply(400)
         except sqlite3.Error:
             return reply(503)
         return reply(200, {"id": data["id"]})
@@ -295,6 +410,47 @@ def serve(path, port):
         httpd.serve_forever()
 
 
+def stats(db, today, days=30, version=None, usb=None):
+    """Local-only aggregate report. Only verified schema 3 data belongs in this view."""
+    def day_name(day):
+        return (date(1970, 1, 1) + timedelta(days=day)).isoformat()
+
+    def output(*fields):
+        print(*fields, sep="\t")
+
+    where = "day BETWEEN ? AND ? AND (? IS NULL OR version=?)"
+    params = (today - days + 1, today, version, version)
+    output("period_utc+8", day_name(params[0]), day_name(today), "version", version or "all")
+    active = db.execute("""
+        SELECT count(DISTINCT CASE WHEN day=? THEN tag END),
+               count(DISTINCT CASE WHEN day>=? THEN tag END), count(DISTINCT tag)
+        FROM activity WHERE """ + where, (today, today - 6, today - 29, *params[1:])).fetchone()
+    output("active_installs", "today", active[0], "7d", active[1], "30d", active[2])
+    for column in ("day", "version", "api"):
+        output(column, "active_installs")
+        for value, total in db.execute(f"""
+                SELECT {column}, count(DISTINCT tag) FROM activity WHERE {where}
+                GROUP BY 1 ORDER BY 1 DESC""", params):
+            output(day_name(value) if column == "day" else value, total)
+    output("role", "driver", "VID:PID", "installs", "connected_installs", "failed_installs", "lost_installs",
+           "attempts", "connected", "failed", "success_known", "lost", "captured", "capture_failed",
+           "live_resumed", "live_resume_failed", "model_hint")
+    for row in db.execute(f"""
+            SELECT role, driver, printf('%04X:%04X', vid, pid), count(DISTINCT tag),
+                   count(DISTINCT CASE WHEN connected>0 THEN tag END),
+                   count(DISTINCT CASE WHEN failed>0 THEN tag END),
+                   count(DISTINCT CASE WHEN lost>0 THEN tag END),
+                   sum(opened), sum(connected), sum(failed), sum(lost), sum(captured), sum(capture_failed),
+                   sum(live_resumed), sum(live_resume_failed)
+            FROM daily_devices WHERE {where} GROUP BY role, driver, vid, pid ORDER BY 4 DESC, 1, 2, 3""", params):
+        if usb and usb != row[2]:
+            continue
+        connected, failed = row[8:10]
+        known = connected + failed
+        rate = f"{connected / known:.1%}" if known else "-"
+        output(*row[:10], rate, *row[10:], MODELS.get(row[2], "-"))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=os.getenv("FEEDBACK_DB", Path(__file__).with_name("feedback.sqlite3")))
@@ -302,6 +458,10 @@ def main(argv=None):
     commands.add_parser("serve").add_argument("--port", type=int, default=18764)
     commands.add_parser("init")
     commands.add_parser("summary").add_argument("--usb", metavar="VID:PID", type=str.upper)
+    report = commands.add_parser("stats", help="Signed usage, unique installations and connection results")
+    report.add_argument("--days", type=int, choices=range(1, USAGE_DAYS + 1), default=USAGE_DAYS, metavar="1..30")
+    report.add_argument("--version")
+    report.add_argument("--usb", metavar="VID:PID", type=str.upper)
     commands.add_parser("bugs").add_argument("id", nargs="?")
     commands.add_parser("delete").add_argument("id")
     commands.add_parser("purge").add_argument("--clear-usage", action="store_true")
@@ -314,7 +474,10 @@ def main(argv=None):
         parser.error("Database missing, run init first")
 
     with closing(connect(args.db)) as db, db:
-        if args.command == "summary":
+        if args.command == "stats":
+            db.execute("BEGIN")
+            stats(db, day_at(int(time.time())), args.days, args.version, args.usb)
+        elif args.command == "summary":
             print("version\tapi\tdriver\trole\tVID:PID\tstage\ttotal\tmodel_hint")
             for version, api, driver, role, vid, pid, stage, count in db.execute(
                     "SELECT * FROM usage ORDER BY 1,2,3,4,5,6,7"):
@@ -335,8 +498,12 @@ def main(argv=None):
             # Keep the receipt so a delayed retry cannot restore a deleted bug.
             print("Deleted bugs:", db.execute("DELETE FROM bugs WHERE id=?", (args.id,)).rowcount)
         elif args.command == "purge":
-            deleted = db.execute("DELETE FROM receipts WHERE received <= ?", (int(time.time()) - RETENTION,))
+            now = int(time.time())
+            deleted = db.execute("DELETE FROM receipts WHERE received <= ?", (now - RETENTION,))
             print("Expired receipts (also removes associated bugs):", deleted.rowcount)
+            cutoff = day_at(now) - USAGE_DAYS
+            expired = db.execute("DELETE FROM activity WHERE day<=? OR ?", (cutoff, args.clear_usage))
+            print("Deleted activity rows (also removes daily devices):", expired.rowcount)
             if args.clear_usage:
                 print("Deleted counters:", db.execute("DELETE FROM usage").rowcount)
 

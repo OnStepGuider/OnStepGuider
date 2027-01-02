@@ -125,6 +125,11 @@ object NinaPolarMath {
         return AlignmentResult(azimuthDeg, altitudeDeg, altErr, azErr, hypot(altErr, azErr))
     }
 
+    /** TPPA 的架台赤纬检查只用于提示。OnStep 低精度回包还须排除一个量化步长。 */
+    data class MountDeclination(val spreadArcsec: Double, val resolutionArcsec: Double) {
+        val exceedsThreshold: Boolean get() = spreadArcsec > maxOf(2.0, resolutionArcsec) + 1e-6
+    }
+
     /**
      * 极轴测定：由三点确定轴向量 + 初始误差。忠实移植 polar.rs::determine_axis。
      * @param correctForRefraction true=以真极为参考；false=以折射极为参考
@@ -138,7 +143,7 @@ object NinaPolarMath {
         val refraction: NinaAstro.RefractionParams,
         val correctForRefraction: Boolean,
         val referenceFrame: SolvePoint,
-        val declinationSpreadArcsec: Double,
+        val mountDeclination: MountDeclination?,
     ) {
         /** 轴向量 → 误差（给定地平高度/方位） */
         fun errorFor(altitudeDeg: Double, azimuthDeg: Double): AlignmentResult {
@@ -159,8 +164,6 @@ object NinaPolarMath {
             return correctionFieldInfoForTopo(topo.altitudeDeg, topo.azimuthDeg)
         }
 
-        /** 修正视场距离正东/正西多少度 */
-        val declinationSpreadLarge: Boolean get() = declinationSpreadArcsec > 2.0
         val initialErrorLarge: Boolean get() = initial.totalErrorDeg > 2.0 && initial.totalErrorDeg <= 10.0
         val initialErrorHuge: Boolean get() = initial.totalErrorDeg > 10.0
     }
@@ -174,6 +177,7 @@ object NinaPolarMath {
     /**
      * 由三个解析点（J2000）求极轴测定。
      * @param points 恰好三个，顺序任意（算法对顺序不敏感）
+     * @param mountDeclination 仅附带架台回读的检查结果，不参与拟合。缺失时不能用解算赤纬代替。
      */
     fun determine(
         points: List<SolvePoint>,
@@ -181,6 +185,7 @@ object NinaPolarMath {
         refraction: NinaAstro.RefractionParams = NinaAstro.RefractionParams.STANDARD,
         correctForRefraction: Boolean = true,
         referenceFrame: SolvePoint? = null,
+        mountDeclination: MountDeclination? = null,
     ): Determination? {
         if (points.size != 3 || points.any { !it.raDeg.isFinite() || it.decDeg !in -90.0..90.0 } ||
             site.latitudeDeg !in -90.0..90.0 || !site.longitudeDeg.isFinite()) return null
@@ -204,10 +209,9 @@ object NinaPolarMath {
         val axisTopo = axis.toTopo()
         val poleAlt = poleAltitude(site.latitudeDeg, refraction, correctForRefraction)
         val initial = alignmentResult(northern, poleAlt, axisTopo.altitudeDeg, axisTopo.azimuthDeg)
-        val spread = (points.maxOf { it.decDeg } - points.minOf { it.decDeg }) * 3600.0
         return Determination(
             axis, initial, poleAlt, northern, site.latitudeDeg, refraction, correctForRefraction,
-            referenceFrame ?: points.last(), spread,
+            referenceFrame ?: points.last(), mountDeclination,
         )
     }
 
@@ -284,7 +288,4 @@ object NinaPolarMath {
         )
         return rotated.toTopo()
     }
-
-    fun declinationSpreadArcsec(decDegrees: List<Double>): Double =
-        ((decDegrees.maxOrNull() ?: 0.0) - (decDegrees.minOrNull() ?: 0.0)) * 3600.0
 }

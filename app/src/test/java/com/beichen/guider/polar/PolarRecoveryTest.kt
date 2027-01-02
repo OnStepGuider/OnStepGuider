@@ -19,6 +19,7 @@ class PolarRecoveryTest {
         var ra: () -> String = { if (started) "00:40:48" else "00:00:00" }
         var dec = "+30*00:00"
         val commands = mutableListOf<String>()
+        val logs = mutableListOf<String>()
         val sweep = PolarSweep(
             read = { cmd ->
                 when (cmd) {
@@ -38,9 +39,10 @@ class PolarRecoveryTest {
                 }
             },
             now = { now }, pause = { now += it },
+            log = { logs.add(it) },
         )
 
-        suspend fun move() = sweep.move(SweepDirection.EAST, 10.0, 8) {}
+        suspend fun move(gear: Int = 8) = sweep.move(SweepDirection.EAST, 10.0, gear) {}
     }
 
     @Test fun slowReadingsCannotExtendTheNoProgressLimit() = runBlocking {
@@ -73,6 +75,110 @@ class PolarRecoveryTest {
         val pos = rig.sweep.settled(move = motion)
         assertEquals(10.2, pos.raDeg, 1e-6)
         assertTrue(rig.now - rig.stopAt >= 3900)
+    }
+
+    @Test fun fastSweepCanBrakeForMoreThanFiveSecondsBeforeStabilityCheck() = runBlocking {
+        val rig = Rig().apply {
+            stopReply = { elapsed -> if (elapsed < 6_400) "NpgEW180#" else "NpEW1${gear}0#" }
+            ra = { when {
+                !started -> "00:00:00"
+                stopAt < 0 -> "00:40:00"
+                now - stopAt < 6_000 -> "00:41:00"
+                else -> "00:41:12"
+            } }
+        }
+        val motion = rig.move()
+        assertTrue(rig.now - rig.stopAt in 6_400L..6_650L)
+        assertEquals(listOf(":R8", ":Me", ":Qe", ":Q", ":R4"), rig.commands)
+        assertEquals(1, rig.logs.count { "继续核对" in it })
+        val cleared = rig.now
+        val position = rig.sweep.settled(move = motion)
+        assertTrue(rig.now - cleared >= 3_000L)
+        assertEquals(10.3, position.raDeg, 1e-6)
+    }
+
+    @Test fun slowSweepClearsAsSoonAsTheMountReportsIdle() = runBlocking {
+        val rig = Rig().apply {
+            stopReply = { elapsed -> if (elapsed < 2_869) "NpgEW170" else "NpEW170" }
+        }
+        rig.move(gear = 7)
+        assertTrue(rig.now - rig.stopAt in 2_869L..3_119L)
+        assertEquals(listOf(":R7", ":Me", ":Qe", ":Q", ":R4"), rig.commands)
+    }
+
+    @Test fun validBrakeReplyStraddlingFiveSecondsIsNotCutOff() = runBlocking {
+        val rig = Rig().apply {
+            stopReply = { elapsed ->
+                now += 11 // 第 19 次状态查询在 4998ms 发出，5009ms 到达。
+                if (elapsed < 5_800) "NpgEW180" else "NpEW180"
+            }
+        }
+        rig.move()
+        assertTrue(rig.now - rig.stopAt in 5_800L..6_100L)
+        assertEquals(listOf(":R8", ":Me", ":Qe", ":Q", ":R4"), rig.commands)
+    }
+
+    @Test fun extendedBrakeCheckHasAHardLimitAndStillRestoresTheGear() = runBlocking {
+        val rig = Rig().apply { stopReply = { "NpgEW180" } }
+        val failure = runCatching { rig.move() }.exceptionOrNull()
+        assertTrue(failure?.message, failure?.message?.contains("仍报告移动") == true)
+        assertTrue(rig.now - rig.stopAt in 15_000L..15_250L)
+        assertEquals(listOf(":R8", ":Me", ":Qe", ":Q", ":R4"), rig.commands)
+    }
+
+    @Test fun extensionRequiresTheFastGearAndBothStopWrites() = runBlocking {
+        for ((gear, badWrite) in listOf(7 to "", 8 to ":Qe", 8 to ":Q", 8 to ":Me")) {
+            val rig = Rig().apply {
+                stopReply = { "NpgEW1${gear}0" }
+                writeOk = { it != badWrite }
+            }
+            assertTrue(runCatching { rig.move(gear) }.isFailure)
+            assertTrue(rig.now - rig.stopAt <= 5_250L)
+            assertTrue(rig.logs.none { "继续核对" in it })
+            assertEquals(4, rig.gear)
+        }
+    }
+
+    @Test fun cancellationEndsExtraWaitWithoutStartingAnotherMove() = runBlocking {
+        val rig = Rig()
+        var failure: Throwable? = null
+        val task = launch {
+            rig.stopReply = { elapsed ->
+                if (elapsed >= 5_600L) cancel()
+                "NpgEW180"
+            }
+            failure = runCatching { rig.move() }.exceptionOrNull()
+        }
+        task.join()
+        assertTrue(task.isCancelled)
+        assertNotNull(failure)
+        assertTrue(rig.now - rig.stopAt in 5_600L..5_850L)
+        assertEquals(listOf(":R8", ":Me", ":Qe", ":Q", ":R4"), rig.commands)
+    }
+
+    @Test fun invalidStatusOrUnexpectedTravelDuringExtendedWaitStopsTheSweep() = runBlocking {
+        for ((reply, position, reason) in listOf(
+            Triple(null, "00:40:48", "无回包"),
+            Triple("NpEW181", "00:40:48", "错误码 1"),
+            Triple("nNpEW180", "00:40:48", "跟踪已关闭"),
+            Triple("NpGEW180", "00:40:48", "仍报告移动"),
+            Triple("NpgEW180", "?", "无法读取赤经"),
+            Triple("NpgEW180", "00:55:00", "减速期间赤经位移"),
+            Triple("NpgEW180", "23:59:00", "减速期间赤经位移"),
+        )) {
+            val rig = Rig().apply {
+                stopReply = { if (it < 5_600) "NpgEW180" else reply }
+                ra = { when {
+                    !started -> "00:00:00"
+                    stopAt < 0 || now - stopAt < 5_600 -> "00:40:48"
+                    else -> position
+                } }
+            }
+            val failure = runCatching { rig.move() }.exceptionOrNull()
+            assertTrue(failure?.message, failure?.message?.contains(reason) == true)
+            assertTrue(rig.now - rig.stopAt in 5_600L..5_850L)
+            assertEquals(listOf(":R8", ":Me", ":Qe", ":Q", ":R4"), rig.commands)
+        }
     }
 
     @Test fun customSpeedCanReadStatusButCannotBeOverwrittenByAutomaticSweep() = runBlocking {
@@ -130,7 +236,7 @@ class PolarRecoveryTest {
 
     @Test fun motionLostRepliesAndTrackingFaultsAreDistinctAndBlockCapture() = runBlocking {
         for ((reply, reason) in listOf(
-            "NpETg080" to "仍报告移动", "NpETG080" to "仍报告移动",
+            "NpETg070" to "仍报告移动", "NpETG080" to "仍报告移动",
             "nNpET080" to "跟踪已关闭", "NpET081" to "错误码 1",
             "00:40:48" to "回包无效", "NpET08" to "回包无效", null to "无回包"
         )) {
@@ -218,11 +324,48 @@ class PolarRecoveryTest {
         run.confirm(0, p)
         run.confirm(1, p.copy(decDeg = 30.001))
         run.confirm(2, null)
-        assertNull(run.declinationWarning())
+        assertNull(run.mountDeclination())
         run.confirm(2, p)
-        assertNotNull(run.declinationWarning())
+        assertNotNull(run.mountDeclination()?.warningText())
         run.confirm(2, p, 60.0)
-        assertNull(run.declinationWarning())
+        assertNull(run.mountDeclination()!!.warningText())
+        run.confirm(2, p, 1.0)
+        assertNotNull(run.mountDeclination()?.warningText())
+    }
+
+    @Test fun declinationCheckSkipsDisconnectedOrInvalidReadings() {
+        val p = PolarAlignSolver.SkyPoint(100.0, 45.0)
+        val site = NinaAstro.Site(30.0, 110.0)
+        val manual = PolarMeasurement(p, false, site, null)
+        val connected = PolarMeasurement(p, false, site, "OnStep")
+        repeat(3) { index ->
+            manual.confirm(index, p.copy(decDeg = 45.0 + index))
+            connected.confirm(index, p)
+        }
+        assertNull(manual.mountDeclination())
+        connected.confirm(1, p.copy(decDeg = Double.NaN))
+        assertNull(connected.mountDeclination())
+        connected.confirm(1, p, Double.NaN)
+        assertNull(connected.mountDeclination())
+    }
+
+    @Test fun declinationWarningDescribesReadingsWithoutDiagnosingLooseHardware() {
+        val p = PolarAlignSolver.SkyPoint(100.0, 45.0)
+        val run = PolarMeasurement(p, false, NinaAstro.Site(30.0, 110.0), "OnStep")
+        fun warning(vararg offsets: Int): String? {
+            offsets.forEachIndexed { i, seconds ->
+                run.confirm(i, p.copy(decDeg = p.decDeg + seconds / 3600.0))
+            }
+            return run.mountDeclination()?.warningText()
+        }
+        assertNull(warning(0, 1, 2))
+        assertNotNull(warning(0, 1, 3))
+        // 模拟固定赤纬轴时包含折射修正的回读，以及现场 19″ 的提示。
+        for ((message, delta) in listOf(warning(12, 6, -4) to "16.0″", warning(0, 19, 4) to "19.0″")) {
+            val text = checkNotNull(message)
+            assertTrue(text, text.contains(delta) && text.contains("读数") && text.contains("精度"))
+            assertFalse(text, text.contains("锁紧") || text.contains("重测"))
+        }
     }
 
     @Test fun onDemandCorrectionTakesExactlyOneAdditionalFrame() = runBlocking {

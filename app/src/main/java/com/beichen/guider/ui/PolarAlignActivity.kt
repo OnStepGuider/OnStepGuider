@@ -102,6 +102,7 @@ import com.beichen.guider.polar.adviceFor
 import com.beichen.guider.polar.adviceText
 import com.beichen.guider.polar.diagnosePolarFailure
 import com.beichen.guider.ui.components.BeichenButton
+import com.beichen.guider.ui.components.HoldActionButton
 import com.beichen.guider.ui.components.BeichenButtonVariant
 import com.beichen.guider.ui.components.KeypadInput
 import com.beichen.guider.ui.components.SectionHeader
@@ -627,11 +628,30 @@ private fun PolarAlignScreen(
         @Composable
         fun measurementStatus() {
             if (state.phase == PolarAlignController.Phase.MEASURING) ProgressCard(state)
+            if (state.canJog) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (toward in SweepDirection.entries) {
+                        HoldActionButton(
+                            text = "按住${toward.label}",
+                            onHoldStart = { controller.beginJog(toward) },
+                            onHoldEnd = { controller.endJog(toward) },
+                            enabled = state.jogging == null || state.jogging == toward,
+                            modifier = Modifier.weight(1f), height = 44.dp,
+                        )
+                        if (toward == SweepDirection.EAST) BeichenButton(
+                            "停轴", { controller.endJog() }, variant = BeichenButtonVariant.Danger,
+                            enabled = state.jogging != null,
+                        )
+                    }
+                }
+                Text("48× · 松手停轴，每次最多约 8 秒。可多次按住，到位后再采点。",
+                    color = c.textSecondary, fontSize = 12.sp)
+            }
             if (state.action != null) {
                 BeichenButton(
                     text = if (state.action == PolarAlignController.Action.RETRY) "原位重拍第 ${state.step + 1} 点"
                         else "已停稳，采集第 ${state.step + 1} 点",
-                    onClick = { controller.advance() }, modifier = Modifier.fillMaxWidth(),
+                    onClick = { controller.advance() }, enabled = state.jogging == null, modifier = Modifier.fillMaxWidth(),
                 )
             }
             if (state.message.isNotBlank() && state.phase != PolarAlignController.Phase.MEASURING) {
@@ -762,6 +782,7 @@ private fun PolarAlignScreen(
                     }
                 } else {
                     choice("慢速 48×", "半速 ½ MAX", gear == 8) { gear = if (it) 8 else 7 }
+                    if (gear == 7) Text("慢速会分段转轴，短暂停稳后继续，到达目标再拍照。", color = c.textSecondary, fontSize = 12.sp)
                     Text(
                         "起点坐标（可选）：赤道仪未校准或指向读数无效（如回报 +90°）时留空即可，" +
                             "首点自动全天盲解；也可填当前视场大致坐标加快解析。",
@@ -996,7 +1017,8 @@ private fun PolarAlignScreen(
             text = {
                 Text(
                     (if (isDemo) "将使用模拟赤道仪和合成星场演示三点测量，不会操作真实设备。"
-                    else if (manual) "请自行保持恒星跟踪。每次只转赤经轴，按提示确认停稳。应用不会发出移动指令。"
+                    else if (manual && Core.client.isReady()) "请保持恒星跟踪，锁定赤纬。第 1 点完成后，可按住本页方向键转赤经轴，松手停轴。请确认路径避开限位和碰撞。"
+                    else if (manual) "请自行保持恒星跟踪。每次只转赤经轴，按提示确认停稳。"
                     else "将开启恒星跟踪，从当前视场拍第 1 点，再沿赤经轴${direction.label}移动两次，每次 ${spacingText}°。请确认全程避开中天翻转、限位和碰撞，随时准备在架台上停机。") +
                         (when {
                             directRaw -> "\n\n每次采样会触发 D5100 快门，直接读取 RAW14，不保存照片。" +

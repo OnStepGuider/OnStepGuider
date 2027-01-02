@@ -6,10 +6,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.DropdownMenu
@@ -77,7 +75,7 @@ internal fun ObservationBoard(read: () -> BoardReading, actions: BoardActions) {
         }
         val spaces = Arrangement.spacedBy(if (short) 7.dp else 12.dp)
         val height = maxHeight.coerceAtLeast(minHeight)
-        val scroll = if (maxHeight < minHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier
+        val scroll = if (maxHeight < minHeight) Modifier.workspaceVerticalScroll() else Modifier
         Column(Modifier.fillMaxWidth().then(scroll).height(height), verticalArrangement = spaces) {
             BoardHeader(data, actions, compact = short || cramped, narrow = narrowHeader)
             if (landscape) {

@@ -966,8 +966,11 @@ class GuiFlowsTest {
                     0.80f
                 }
                 BeichenTab.DSLR -> {
-                    // 快门刻度尺在横屏取景区右侧。滑动刻度不能触发主页。
-                    check(dragWorkspace(main, .71f).all { it == 0f })
+                    // 刻度尺和底部自定义按钮同列，列宽固定，不能按屏幕比例猜位置。
+                    val bounds = android.graphics.Rect()
+                    inst.runOnMainSync { check(main.findViewById<View>(R.id.root).getGlobalVisibleRect(bounds)) }
+                    val dialX = (columnX(if (has("自定·B")) "自定·B" else "自定义") - bounds.left) / bounds.width().toFloat()
+                    check(dragWorkspace(main, dialX).all { it == 0f })
                     expect("定时")
                     0.32f
                 }
@@ -1037,21 +1040,27 @@ class GuiFlowsTest {
         step("手势期间接入待机主相机，松手后仍在赤道仪工作区")
         inst.runOnMainSync { main.selectTab(BeichenTab.DSLR, animate = false) }
         expect("拍照")
-        check(dragWorkspace(main, .32f).all { it == 0f })
+        val camera = checkNotNull(main.mainUvc)
+        assertFollowing(dragWorkspace(main, .32f))
+        checkHomeSelection(BeichenTab.DSLR)
+        click("问题反馈")
+        expect("报告故障")
         back()
-        // 顶栏在两个工作区都存在，不能用它判断异步的系统返回事件已经处理。
-        page(main, R.id.mainBody)
-        expect("@btnGuide")
-        expect("@btnTools")
-        check(!has("观测准备"))
-        check(!has("主页"))
+        checkHomeSelection(BeichenTab.DSLR)
+        assertFollowing(dragIntoModule())
+        awaitSettled("拍照")
+        check(main.mainUvc === camera)
+        back()
+        checkHomeSelection(BeichenTab.DSLR)
+        click(BeichenTab.GUIDER.label)
+        awaitSettled("@btnGuide")
         inst.runOnMainSync { main.releaseMainUvc() }
         SystemClock.sleep(2200) // 跨过一次前台状态刷新，确保断开不会打断当前工作区。
         expect("@btnTools")
         check(!has("主页"))
         back()
         expect("观测准备")
-        step("待机主相机仍视为在线，释放后仅手动返回首页")
+        step("在线主相机可下滑或返回到首页，打开反馈并回到原会话，断开不强制切页")
 
         // 连接页在前台时模拟链路就绪。只验证返回页与安全提示，不确认提示或使用真实硬件。
         click("连接赤道仪")

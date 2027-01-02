@@ -3,9 +3,7 @@ package com.beichen.guider.ui
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Stop
@@ -64,7 +62,7 @@ internal fun UvcMainPanel(
     }
 
     @Composable fun controls(mod: Modifier) {
-        Column(mod.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(mod.workspaceVerticalScroll(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("${camera.name} · USB #${camera.deviceId}", Modifier.tourTarget("camera.connect"),
                 color = c.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)

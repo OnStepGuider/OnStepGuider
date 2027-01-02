@@ -215,11 +215,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 当前可见工作区页（单窗口四页横向切换：0 导星 / 1 赤道仪 / 2 单反 / 3 星图） */
     private var activeTab by mutableStateOf(BeichenTab.GUIDER)
-    // 主页下方会停放导星页，不因预选模块而创建相机页面或启动赤道仪轮询。
+    // 空闲时主页下方停放导星页。观测中主动返回则保留原工作区和相机会话。
     private var homeModule by mutableStateOf(BeichenTab.GUIDER)
     private val navigationTab get() = if (homeVisible) homeModule else activeTab
     private var fromLauncher = false
     private var homeVisible by mutableStateOf(false)
+    private var keepWorkspaceOnHome = false
     // 仅普通冷启动等待主页渐入。相机初始化和 USB 交接不等动画。
     private var afterHomeReveal by mutableStateOf<(() -> Unit)?>(null)
     private val launchLogo = LaunchLogo()
@@ -233,12 +234,14 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             eligible = ::canNavigateBySwipe,
             start = {
                 if (homeVisible) showWorkspace(homeModule, animate = false)
+                else keepWorkspaceOnHome = !workspaceIdle()
                 homeSlideByGesture = true
                 homeSliding = true
             },
             switchModule = { dx, velocity ->
                 val rtl = b.root.layoutDirection == View.LAYOUT_DIRECTION_RTL
-                homeModule = HomeSwipePolicy.neighbor(homeModule, dx, velocity, rtl)
+                val next = HomeSwipePolicy.neighbor(homeModule, dx, velocity, rtl)
+                if (canShowWorkspace(next)) homeModule = next
             },
             release = { toHome -> homeVisible = toHome },
         )
@@ -1100,8 +1103,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         fromLauncher = savedInstanceState?.getBoolean("home.launcher")
             ?: (intent.action == Intent.ACTION_MAIN && !intent.hasExtra(EXTRA_TARGET_TAB) &&
                 !intent.hasExtra(EXTRA_OPEN_TOOLS))
-        homeVisible = fromLauncher && initialTab == BeichenTab.GUIDER &&
-            savedInstanceState?.getBoolean("home.visible") != false && readyForHome()
+        keepWorkspaceOnHome = savedInstanceState?.getBoolean("home.keepWorkspace") == true
+        homeVisible = keepWorkspaceOnHome || (fromLauncher && initialTab == BeichenTab.GUIDER &&
+            savedInstanceState?.getBoolean("home.visible") != false && workspaceIdle())
         if (intent.getBooleanExtra(EXTRA_OPEN_TOOLS, false)) {
             intent.removeExtra(EXTRA_OPEN_TOOLS)
             b.root.post { showTools() }
@@ -1200,11 +1204,12 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                     // UVC 兜底重试：只看「有没有真的出帧」，不看 AUSBC 那个会撒谎的 isCameraOpened()。
                     // 一键连接的 Watch 协程正在接管时跳过，避免两路同时 rebuild 打架。
                     tick++
-                    if (tick % 2 == 0 && !prefs.demoMode && !readyForHome()) {
+                    if (tick % 2 == 0 && !prefs.demoMode && !workspaceIdle()) {
                         overlayState.developer?.sampleForReport()
                     }
-                    if (tick % 10 == 0 && EquipmentUsage.status.value.pending > 0 && !observationBusy()) {
-                        EquipmentUsage.flushIfIdle()
+                    if (tick % 10 == 0 && EquipmentUsage.status.value.enabled) {
+                        EquipmentUsage.foreground()
+                        if (EquipmentUsage.status.value.pending > 0 && !observationBusy()) EquipmentUsage.flushIfIdle()
                     }
                     if (tick % 5 == 0) discoverUsbCameras()
                     if (!prefs.demoMode && useUvc && !FrameHub.isCameraFresh() && tick % 5 == 0 &&
@@ -1422,7 +1427,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         super.onSaveInstanceState(outState)
         // 重建时先恢复用户原来的页面，导览画面由进度重新打开。
         val restoreHome = tourSession?.returnHome ?: homeVisible
-        outState.putInt(STATE_ACTIVE_TAB, if (restoreHome) BeichenTab.GUIDER.index else tourSession?.returnTab ?: activeTab.index)
+        outState.putInt(STATE_ACTIVE_TAB, if (restoreHome && !keepWorkspaceOnHome) BeichenTab.GUIDER.index else tourSession?.returnTab ?: activeTab.index)
+        outState.putBoolean("home.keepWorkspace", restoreHome && keepWorkspaceOnHome)
         outState.putBoolean("home.launcher", fromLauncher)
         outState.putBoolean("home.visible", restoreHome)
         outState.putInt("home.module", homeModule.index)
@@ -1488,11 +1494,15 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
-    private fun syncBoard() {
+    private fun showsBoard(tab: BeichenTab): Boolean {
+        if (tab != BeichenTab.GUIDER) return false
         val config = resources.configuration
-        val show = activeTab == BeichenTab.GUIDER &&
-            (workspaceMode.showBoard(config.screenWidthDp, config.screenHeightDp, tourActive) ||
-                (boardShown && mainUvc?.state?.value?.busy == true))
+        return workspaceMode.showBoard(config.screenWidthDp, config.screenHeightDp, tourActive) ||
+            (boardShown && mainUvc?.state?.value?.busy == true)
+    }
+
+    private fun syncBoard() {
+        val show = showsBoard(activeTab)
         if (b.observationBoard.isVisible != show) {
             b.observationBoard.isVisible = show
             // 原 HUD 保持挂载，但无障碍焦点不能穿透到下面的控制按钮。
@@ -1634,9 +1644,8 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
     private fun openHomeTab(target: BeichenTab) {
         if (!homeVisible || homeSliding) return
         if (target == BeichenTab.SKYCHART) return selectTab(target)
-        val slide = readyForHome()
         selectTab(target, animate = false)
-        homeSliding = slide
+        homeSliding = !homeVisible
     }
 
     private fun finishHomeSlide() {
@@ -1645,13 +1654,16 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         homeSliding = false
         homeSlideByGesture = false
         b.root.translationY = 0f
-        // 回程期间保留用户刚才看到的工作区，等首页完全盖住后才复位导星页。
-        if (homeVisible) showWorkspace(BeichenTab.GUIDER, animate = false)
+        // 切换工作区会影响轮询和 UVC 录像。仅在空闲首页复位底层页面。
+        if (homeVisible && !keepWorkspaceOnHome) showWorkspace(BeichenTab.GUIDER, animate = false)
     }
 
+    // 录像时仅允许进入仍会显示 UVC 主画面的工作区，主页预选也须遵守此限制。
+    private fun canShowWorkspace(target: BeichenTab) =
+        mainUvc?.state?.value?.busy != true || target == BeichenTab.DSLR || showsBoard(target)
+
     fun selectTab(target: BeichenTab, animate: Boolean = true) {
-        // 只有主相机和工作台持有 UVC 主画面。避免从工作台点赤道仪卡片等操作意外截断录像。
-        if (boardShown && target != BeichenTab.GUIDER && target != BeichenTab.DSLR && mainUvc?.state?.value?.busy == true) {
+        if (!canShowWorkspace(target)) {
             toast("请先在主相机页完成拍摄")
             return
         }
@@ -1753,16 +1765,19 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
     }
 
-    private fun canNavigateBySwipe(): Boolean = fromLauncher && activeTab != BeichenTab.SKYCHART &&
+    private fun canNavigateBySwipe(): Boolean = activeTab != BeichenTab.SKYCHART &&
         activityStarted && !supportFragmentManager.isStateSaved && !tourActive && !roles.busy &&
         !homeLocationPending && usagePromptOrigin == null && afterHomeReveal == null &&
         roleDialog == null && !showUvcNoise && consoleNumber == null && !solarWarningDialogShowing &&
         !siteCheckDialogShowing && !overlayState.blocksHomeGesture &&
-        tabFragment(activeTab)?.blocksHomeGesture != true && readyForHome()
+        !motorFocus.busy && tabFragment(activeTab)?.blocksHomeGesture != true &&
+        (homeVisible || fromLauncher || !workspaceIdle()) &&
+        // 空闲时起手，松手前才接入设备，仍应让设备接管当前页面。
+        (!homeSliding || keepWorkspaceOnHome || workspaceIdle())
 
     private fun canStartHomeSwipe(event: MotionEvent): Boolean {
-        if (!fromLauncher || homeSliding || activeTab == BeichenTab.SKYCHART || b.root.height <= 0) return false
-        if (homeVisible) return true
+        if (homeSliding || activeTab == BeichenTab.SKYCHART || b.root.height <= 0) return false
+        if (homeVisible) return canShowWorkspace(homeModule)
         if (pageView(activeTab).translationX != 0f) return false
         val bounds = android.graphics.Rect()
         fun hit(view: View) = view.isShown && view.getGlobalVisibleRect(bounds) &&
@@ -1782,12 +1797,18 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         return super.dispatchTouchEvent(event)
     }
 
-    /** 无设备时一次返回准备页。运行中或外部直达时沿用原有的导星页导航。 */
+    /** 主动返回只显示首页，不切换观测中的底层工作区。星图保留原有关闭逻辑。 */
     internal fun returnToStart(): Boolean {
         if (homeSliding && homeSlideByGesture) return true
-        val showHome = fromLauncher && !tourActive && readyForHome()
-        if (homeVisible) return homeSliding
-        if (showHome && activeTab != BeichenTab.SKYCHART) {
+        if (homeVisible) {
+            if (homeSliding) return true
+            if (!observationBusy()) return false
+            openHomeTab(activeTab)
+            return true
+        }
+        val idle = workspaceIdle()
+        if (!tourActive && (fromLauncher || !idle) && activeTab != BeichenTab.SKYCHART) {
+            keepWorkspaceOnHome = !idle
             homeVisible = true
             homeSliding = true
             return true
@@ -1797,8 +1818,9 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             return true
         }
         if (activeTab == BeichenTab.GUIDER) return false
-        if (showHome) {
+        if (fromLauncher && !tourActive && idle) {
             // 关闭全屏星图时复位底层页面，保留进星图前的主页选择。
+            keepWorkspaceOnHome = false
             homeVisible = true
             showWorkspace(BeichenTab.GUIDER, animate = false)
         } else selectTab(BeichenTab.GUIDER)
@@ -1813,7 +1835,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
                 // 1) 优先关闭主控台抽屉/弹窗
                 if (overlayState.dismissTopOverlay()) return
                 // 2) 其次关闭当前嵌入页内部浮层（指令日志抽屉 / 星图搜索与图层抽屉 / 选中目标卡）
-                if (tabFragment(activeTab)?.handleBackPress() == true) return
+                if (!homeVisible && tabFragment(activeTab)?.handleBackPress() == true) return
                 if (returnToStart()) return
                 // 已在起始页且无浮层，交给系统退出。
                 isEnabled = false
@@ -1835,7 +1857,11 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     /** 从首页挑选设备也要走原有的角色确认和 USB 授权，不抢占已分配的设备。 */
     private fun pickHomeCamera(selected: UsbScan.DevInfo) {
-        if (!homeVisible || roles.busy || !readyForHome()) return
+        if (!homeVisible || roles.busy) return
+        if (mainCameraInUse()) {
+            openHomeTab(BeichenTab.DSLR)
+            return
+        }
         val info = homeCameras().firstOrNull {
             it.device == selected.device && it.vid == selected.vid && it.pid == selected.pid
         } ?: return toast("相机已拔出，请重新选择")
@@ -2056,21 +2082,23 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     private var renderedEntry: GuideEntry? = null
 
-    // 主相机即使没有拍摄也占用设备。USB 用途对话框本身不算连接，取消后应留在原页。
-    private fun readyForHome(status: GuideIntro = currentIntro()) =
+    // 主相机即使没有拍摄也占用设备。
+    private fun mainCameraInUse() = mainAstro != null || mainUvc != null ||
+        (tabFragment(BeichenTab.DSLR) as? DslrControlFragment)?.mainCameraInUse == true
+
+    // USB 用途对话框本身不算连接，取消后应留在原页。
+    private fun workspaceIdle(status: GuideIntro = currentIntro()) =
         !status.camera && !status.mount && !status.demo && status.state == GuideState.IDLE && !FrameHub.remoteStopped &&
             !useAstroCam && !useUvc && cam?.isRunning != true && astroCam?.isRunning != true &&
-            mainAstro == null && mainUvc == null &&
-            (tabFragment(BeichenTab.DSLR) as? DslrControlFragment)?.mainCameraInUse != true &&
-            !observationBusy(includeRoleSelection = false)
+            !mainCameraInUse() && !observationBusy(includeRoleSelection = false)
 
     private fun refreshGuideIntro() {
         if (!::engine.isInitialized) return
         val status = currentIntro()
-        val ready = readyForHome(status)
-        // 刷新只可收起首页。拔线或短暂丢帧时保留现场，不能把用户拉回首页。
+        // 仅自动显示的空闲首页随接入收起。用户主动回到首页时，状态刷新不能打断反馈。
         // ConnectActivity 连接时本页通常已保存状态，回到前台的 updateButtons 再切换工作区。
-        if ((homeVisible || homeSliding) && !supportFragmentManager.isStateSaved && !ready) {
+        if ((homeVisible || homeSliding) && !keepWorkspaceOnHome &&
+            !supportFragmentManager.isStateSaved && !workspaceIdle(status)) {
             if (!homeSlideByGesture && status.mount && !status.demo && !status.camera && !observationBusy() && !FrameHub.remoteStopped) {
                 selectTab(BeichenTab.MOUNT, animate = false)
             } else {
@@ -2138,7 +2166,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
             EquipmentUsage.status.first { it.ready }
             lifecycle.withResumed {
                 if (!homeVisible || homeSliding || homeLocationPending || tourActive ||
-                    overlayState.blocksHomeGesture || roleDialog != null || !readyForHome() ||
+                    overlayState.blocksHomeGesture || roleDialog != null || !workspaceIdle() ||
                     roles.busy || hasUsbDevices()) return@withResumed
                 if (EquipmentUsage.status.value.needsPrompt(origin, prefs.usagePromptAnswered)) {
                     usagePromptOrigin = origin
@@ -2222,7 +2250,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
         }
         tourSession = null
         syncBoard()
-        if (tour.returnHome && readyForHome()) homeVisible = true
+        if (tour.returnHome && (keepWorkspaceOnHome || workspaceIdle())) homeVisible = true
         if (restoreTools && tour.returnTools) showTools()
     }
 
@@ -4266,6 +4294,7 @@ class MainActivity : AppCompatActivity(), BeichenMainHost {
 
     override fun onResume() {
         super.onResume()
+        EquipmentUsage.foreground()
         homeLocationAllowed = hasSiteLocationPermission()
         syncMainStatusPoll()
         BeichenThemeState.refreshClock()

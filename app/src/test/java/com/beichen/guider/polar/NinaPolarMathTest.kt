@@ -3,6 +3,7 @@ package com.beichen.guider.polar
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -36,6 +37,22 @@ class NinaPolarMathTest {
         assertNotNull(d)
         assertEquals(1.0, d!!.initial.altitudeErrorDeg, arcsec)
         assertEquals(1.0, d.initial.azimuthErrorDeg, arcsec)
+        // 照片解算的赤纬差了约 0.4°，但这里没有架台回读。
+        assertNull(d.mountDeclination)
+    }
+
+    @Test
+    fun mountDeclinationAdvisoryDoesNotChangeTheFit() {
+        val points = listOf(
+            NinaPolarMath.SolvePoint(186.4193401, 27.75369312, epoch),
+            NinaPolarMath.SolvePoint(156.6798968, 27.40124463, epoch),
+            NinaPolarMath.SolvePoint(127.00972423, 27.34989335, epoch),
+        )
+        val reference = checkNotNull(NinaPolarMath.determine(points, site, refr))
+        val check = NinaPolarMath.MountDeclination(19.0, 1.0)
+        val withWarning = checkNotNull(NinaPolarMath.determine(points, site, refr, mountDeclination = check))
+        assertTrue(withWarning.mountDeclination!!.exceedsThreshold)
+        assertEquals(reference.copy(mountDeclination = check), withWarning)
     }
 
     @Test

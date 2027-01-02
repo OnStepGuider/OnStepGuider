@@ -71,8 +71,7 @@ internal fun UsageConsentDialog(origin: String, answer: (Boolean) -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("帮助我们优先适配大家常用的相机和赤道仪。不开启也能使用全部功能。",
                         color = c.textPrimary, fontSize = 14.sp, lineHeight = 21.sp)
-                    Hint("开启后，应用会在前台空闲时发送应用与 Android 版本、USB 型号编号、驱动、连接方式、设备用途及连接和拍摄结果。")
-                    Hint("不发送照片、位置、序列号或日志。故障报告仍需手动确认。可随时在「问题反馈」中关闭。")
+                    UsageDisclosure()
                     Hint("接收方  $origin")
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -110,6 +109,13 @@ private fun Hint(text: String) {
     Text(text, color = Beichen.colors.textSecondary, fontSize = 12.sp, lineHeight = 18.sp)
 }
 
+@Composable
+private fun UsageDisclosure() {
+    Hint("同意后，本机生成随机密钥，用公钥作为安装编号发送，跨重启和升级去重。即使未连接设备，也会统计活跃日期、应用和 Android 版本。")
+    Hint("连接设备后，另汇总 USB 型号编号、驱动、用途、连接方式及连接、断联、拍照和取景恢复次数。前台空闲时发送，不含位置、序列号、照片或日志。")
+    Hint("服务端用编号摘要去重，按日保留 30 天。可在「问题反馈」随时关闭，清除本机编号和待发记录。故障报告需单独确认，不带安装编号。")
+}
+
 private fun DeviceStages.summary() = entries.joinToString("\n") { (key, stages) ->
     key.label() + "\n" + stages.joinToString(" · ") { it.title }
 }
@@ -128,8 +134,8 @@ private fun UsagePanel(status: EquipmentUsage.Status, modifier: Modifier) {
         } else if (status.ready) {
             Hint("接收方  $origin")
             if (status.enabled || explaining) {
-                Hint("自动发送应用版本、Android API、驱动与用途、USB 型号编号、连接与拍照结果。每次运行每个型号和用途的每种结果只记一次。")
-                Hint("不采集位置、序列号、照片或日志。每批用随机编号去重。空闲时发送，超过 7 天不再发送，下次启动清理。关闭会清除待发记录，已汇总的计数保留。")
+                UsageDisclosure()
+                Hint("离线记录最多保留 7 天。已提交的统计到期清理，重新开启会生成新编号。")
             }
             if (explaining && !status.enabled) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

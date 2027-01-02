@@ -43,7 +43,7 @@ class PolarMotionDeviceTest {
                 ":GU#" -> "NpET" + (if (braking || stall && moves > 0) "g" else "") + "0${gear}0#"
                 ":GR#" -> raReadings[index]
                 ":GD#" -> decReading ?: if (index == 2) "+50*00:04#" else "+50*00:00#"
-                ":R8#", ":R4#" -> { gear = cmd[2].digitToInt(); return }
+                ":R7#", ":R8#", ":R4#" -> { gear = cmd[2].digitToInt(); return }
                 ":Me#" -> { index++; moves++; return }
                 ":Qe#" -> { stoppedAt = SystemClock.elapsedRealtime(); return }
                 ":Q#" -> { stops++; return }
@@ -102,7 +102,7 @@ class PolarMotionDeviceTest {
         c.automaticRefresh = false
         c.frameProvider = {
             assertFalse(mount.braking)
-            if (mount.index > 0) assertTrue(SystemClock.elapsedRealtime() - mount.stoppedAt >= 3900)
+            if (mount.index > 0) assertTrue(SystemClock.elapsedRealtime() - mount.stoppedAt >= mount.brakeMs + 3_000L)
             shots.add(mount.index)
             if (shots.size == 2) null else FrameHub.Frame(
                 byteArrayOf(mount.index.toByte()), 1, 1, System.currentTimeMillis(), shots.size.toLong())
@@ -143,7 +143,7 @@ class PolarMotionDeviceTest {
                 assertNull(state.value.resumePlan)
             } else {
                 assertEquals(state.value.message, PolarAlignController.Phase.RESULT, state.value.phase)
-                assertNotNull(state.value.declinationWarning)
+                assertTrue(checkNotNull(state.value.declinationWarning).contains("4.0″"))
                 assertEquals(3, state.value.measuredPoints.size)
                 assertEquals(listOf(0, 1, 1, 2), shots)
                 assertEquals(2, mount.moves)
@@ -195,11 +195,14 @@ class PolarMotionDeviceTest {
     }
 
     @Test fun resumeRefusesChangedPosition() = runBlocking { exercise(false, true) }
+    @Test fun longBrakingFinishesBeforeExposureAndSamePointRetry() = runBlocking {
+        exercise(false, false, Mount().apply { brakeMs = 6_400L })
+    }
     @Test fun stuckMotionBlocksCaptureAndResume() = runBlocking { exercise(true, false) }
 
     // 现场记录中停轴后约 1.8 秒才首次读到运动标志清除。后两点为合成值，
     // 从截图首点绕偏轴转 15° 两次，第二点解算赤经仅变 1.60°。
-    private suspend fun nearPole(manual: Boolean, jump: Boolean = false) = coroutineScope {
+    private suspend fun nearPole(manual: Boolean, jump: Boolean = false, jog: Boolean = false) = coroutineScope {
         val mount = Mount().apply {
             brakeMs = 1_802L
             raReadings = listOf("23:30:00#", "00:30:00#", "01:30:00#")
@@ -219,7 +222,14 @@ class PolarMotionDeviceTest {
         val solver = Solver(fields).apply { repeatLocal = manual }
         c = PolarAlignController(client, solver, this, {
             states.value = it
-            if (manual && it.action == PolarAlignController.Action.NEXT_POINT) {
+            if (jog && it.canJog) {
+                if (it.jogging == null) {
+                    if (mount.index < it.step) c.beginJog(SweepDirection.EAST) else c.advance()
+                } else {
+                    c.advance() // 按住时误触采点，必须等停轴并再次确认
+                    if (mount.index == it.step) c.endJog()
+                }
+            } else if (manual && it.action == PolarAlignController.Action.NEXT_POINT) {
                 // 第一次误按确认，架台尚未动，不应曝光或丢掉第 1 点。
                 if (++prompts > 1) mount.index = it.step
                 c.advance()
@@ -229,7 +239,7 @@ class PolarMotionDeviceTest {
         c.exposureMs = 0
         c.automaticRefresh = false
         c.frameProvider = {
-            if (!manual && mount.index > 0) {
+            if ((!manual || jog) && mount.index > 0) {
                 assertTrue(SystemClock.elapsedRealtime() - mount.stoppedAt >= mount.brakeMs + 3_000)
             }
             shots.add(mount.index)
@@ -245,7 +255,7 @@ class PolarMotionDeviceTest {
                     it.action == PolarAlignController.Action.RETRY }
             }
             assertEquals(listOf(0, 1, 2), shots)
-            assertEquals(if (manual) 0 else 2, mount.moves)
+            assertEquals(if (manual && !jog) 0 else 2, mount.moves)
             assertTrue(logs.any { "解算赤经" in it && "架台" in it })
             assertNull(c.sampleSession.adviceFor(1))
             val events = journal.snapshot().events.filter { it.event == "polar_point" }.map { it.values() }
@@ -263,8 +273,14 @@ class PolarMotionDeviceTest {
             assertEquals(end.message, PolarAlignController.Phase.RESULT, end.phase)
             assertEquals(fields, end.measuredPoints)
             assertEquals("COMPLETE", events.last()["stage"])
+            assertNull(end.declinationWarning)
+            assertEquals(0.0, events.last().getValue("dec_spread_arcsec").toDouble(), 1e-6)
+            assertEquals("false", events.last()["dec_warning"])
             assertEquals(if (manual) 1 else 0, solver.blindCount)
-            if (manual) {
+            if (jog) {
+                assertEquals(2, mount.writes.count { it == ":Qe#" })
+                assertEquals(4, mount.gear)
+            } else if (manual) {
                 assertEquals(3, prompts)
                 assertTrue(mount.writes.all { it.startsWith(":G") })
             }
@@ -277,5 +293,6 @@ class PolarMotionDeviceTest {
 
     @Test fun automaticNearPoleTrustsSettledMountTravel() = runBlocking { nearPole(false) }
     @Test fun manualNearPoleChecksConnectedMountBeforeExposure() = runBlocking { nearPole(true) }
+    @Test fun manualJogKeepsFirstPointAndNeedsConfirmationBeforeEachShot() = runBlocking { nearPole(true, jog = true) }
     @Test fun impossibleFieldJumpRejectedAfterAllThreeExposures() = runBlocking { nearPole(true, jump = true) }
 }

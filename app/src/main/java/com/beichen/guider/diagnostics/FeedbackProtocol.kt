@@ -9,7 +9,7 @@ import java.util.Locale
 import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 
-/** 只接受型号级信息。无设备名、序列号、主机地址、账号或稳定安装 ID。 */
+/** 设备键只标识型号和用途，不含设备名、序列号或主机地址。 */
 internal data class EquipmentKey(val driver: String, val role: String, val vid: Int = 0, val pid: Int = 0) {
     fun valid(): Boolean {
         val usb = vid in 1..65535 && pid in 0..65535
@@ -33,6 +33,7 @@ internal data class EquipmentKey(val driver: String, val role: String, val vid: 
         val model = when {
             vid == 0x04b0 && pid == 0x0452 -> "尼康 Z30 · $driver"
             vid == 0x04b0 && pid == 0x0429 -> "尼康 D5100 · $driver"
+            vid == 0x04cb && pid == 0x02dd -> "富士 X-T3 · $driver"
             driver == "CAMERA2" -> "系统相机（Camera2）"
             else -> driver
         }
@@ -48,16 +49,21 @@ internal enum class BugCategory(val title: String) {
     POLAR("极轴"), GOTO("GOTO"), CRASH("闪退"), OTHER("其他")
 }
 
+internal sealed interface FeedbackRequest {
+    val id: String
+    fun json(): JSONObject
+}
+
 internal data class FeedbackPacket(
     val version: String,
     val api: Int,
     val devices: DeviceStages,
     val category: BugCategory? = null,
     val description: String = "",
-    val id: String = UUID.randomUUID().toString(),
+    override val id: String = UUID.randomUUID().toString(),
     val log: String = "",
     val crashId: String? = null,
-) {
+) : FeedbackRequest {
     val timeline get() = if (crashId != null) "【诊断日志 · 距上次闪退时间】\n$log" else "${BugReportLog.HEADER}\n$log"
 
     init {
@@ -74,7 +80,7 @@ internal data class FeedbackPacket(
             log.count { it == '\n' } < BugReportLog.MAX_LINES)
     }
 
-    fun json(): JSONObject = JSONObject().apply {
+    override fun json(): JSONObject = JSONObject().apply {
         put("schema", if (log.isEmpty()) 1 else 2)
         put("id", id)
         put("version", version)
@@ -151,11 +157,11 @@ internal class FeedbackClient(
 
     enum class Delivery { ACCEPTED, REJECTED, RETRY, LIMITED }
 
-    fun send(packet: FeedbackPacket, allowed: () -> Boolean = { true }) =
+    fun send(packet: FeedbackRequest, allowed: () -> Boolean = { true }) =
         deliver(packet, allowed) == Delivery.ACCEPTED
 
-    fun deliver(packet: FeedbackPacket, allowed: () -> Boolean): Delivery = runCatching {
-        val path = if (packet.category == null) "/v1/usage" else "/v1/bugs"
+    fun deliver(packet: FeedbackRequest, allowed: () -> Boolean): Delivery = runCatching {
+        val path = if (packet is FeedbackPacket && packet.category != null) "/v1/bugs" else "/v1/usage"
         val bytes = packet.json().toString().toByteArray()
         val conn = openConnection(URI(origin + path).toURL())
         try {

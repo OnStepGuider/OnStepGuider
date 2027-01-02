@@ -1,6 +1,7 @@
 """Offline WSGI, SQLite and administrator CLI checks."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
+import base64
 import io
 import json
 from pathlib import Path
@@ -8,6 +9,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import uuid
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 import server
 
@@ -38,9 +42,114 @@ class ServerTests(unittest.TestCase):
         statuses = []
         body = b"".join(self.app(env, lambda status, headers: statuses.append(int(status[:3]))))
         self.assertEqual(len(statuses), 1)
-        expected = {"id": json.loads(raw)["id"]} if statuses == [200] else {}
+        expected = {}
+        if statuses == [200]:
+            parsed = json.loads(raw)
+            expected = {"id": (json.loads(parsed["payload"]) if parsed["schema"] == 3 else parsed)["id"]}
         self.assertEqual(json.loads(body), expected)
         return statuses[0]
+
+    def signed(self, key, devices=None, **params):
+        if devices is None:
+            devices = [dict(driver="PTP", role="MAIN", vid=0x04cb, pid=0x02dd,
+                            counts={"OPEN": 2, "CONNECTED": 1, "FAILED": 1, "LIVE_RESUMED": 1})]
+        payload = dict(schema=3, id=str(uuid.uuid4()), version="0.2.8", api=35,
+                       day=server.day_at(int(server.time.time())), devices=devices)
+        payload.update(params)
+        text = json.dumps(payload, separators=(",", ":"))
+        der = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        signature = key.sign(b"OnStepGuider /v1/usage schema=3\n" + text.encode(), ec.ECDSA(hashes.SHA256()))
+        return dict(schema=3, payload=text, publicKey=base64.b64encode(der).decode(),
+                    signature=base64.b64encode(signature).decode())
+
+    def test_signed_activity_deduplicates_across_restart_versions_and_days(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        other = ec.generate_private_key(ec.SECP256R1())
+        today = server.day_at(int(server.time.time()))
+        first = self.signed(key, day=today - 1)
+        same_id = json.loads(first["payload"])["id"]
+        again = self.signed(key, day=today - 1, id=same_id)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            self.assertEqual(list(pool.map(self.post, [first, first, again])), [200] * 3)
+        self.app = server.create_app(self.path)
+        self.assertEqual(self.post(self.signed(other, day=today - 1, id=same_id)), 409)
+        self.assertEqual(self.post(self.signed(key, id=same_id)), 409)
+        self.assertEqual(self.post(self.signed(key, version="0.2.9", api=36)), 200)
+        self.assertEqual(self.post(self.signed(key, devices=[])), 200)
+        self.assertEqual(self.post(self.signed(other, devices=[], day=today - 7)), 200)
+        self.assertEqual(self.post(self.usage), 200)
+        self.assertEqual(self.post(self.bug, "/v1/bugs"), 200)
+        stats = self.cli("stats")
+        self.assertIn("active_installs\ttoday\t1\t7d\t1\t30d\t2", stats)
+        self.assertIn("MAIN\tPTP\t04CB:02DD\t1\t1\t1\t0\t4\t2\t2\t50.0%\t0\t0\t0\t2\t0\tFujifilm X-T3", stats)
+        self.assertIn("04CB:02DD\t1\t1\t1\t0\t2\t1\t1\t50.0%", self.cli("stats", "--days", "1"))
+        self.assertNotIn("04CB:02DD", self.cli("stats", "--usb", "04b0:0452"))
+        self.assertNotIn("04B0:0452", stats)
+        self.assertNotIn("04CB:02DD", self.cli("summary"))
+        self.assertIn("today\t1\t7d\t1\t30d\t1", self.cli("stats", "--version", "0.2.9"))
+        for field in ("publicKey", "payload", "signature"):
+            self.assertNotIn(first[field].encode(), self.path.read_bytes())
+            self.assertNotIn(first[field], stats)
+        self.assertNotIn(server.parse("usage", json.dumps(first).encode())["tag"], stats)
+
+    def test_signature_required_and_strictly_bound_to_install_and_contents(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        first = self.signed(key)
+        other = self.signed(ec.generate_private_key(ec.SECP256R1()))
+        for invalid in (json.loads(first["payload"]), dict(first, payload=first["payload"].replace("0.2.8", "0.3.0")),
+                        dict(first, publicKey=other["publicKey"]), dict(first, signature=other["signature"]),
+                        dict(first, publicKey="!"), dict(first, signature="A" * 1024), dict(first, signature=False),
+                        dict(first, schema=3.0), dict(first, install="fake"), self.signed(key, schema=1),
+                        self.signed(key, tag="forged"), self.signed(key, install=str(uuid.uuid4())),
+                        self.signed(key, day=True), self.signed(key, devices=[DEVICE]), self.signed(key, devices=[{}]),
+                        self.signed(ec.generate_private_key(ec.SECP384R1()))):
+            self.assertEqual(self.post(invalid), 400)
+        self.assertEqual(self.post(first, "/v1/bugs"), 400)
+        self.assertEqual(self.post(dict(self.bug, publicKey=first["publicKey"]), "/v1/bugs"), 400)
+        self.assertEqual(self.post(first), 200)
+
+    def test_split_outcomes_have_to_match_an_open_and_unsigned_data_cannot_supply_it(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        def batch(**counts):
+            return self.signed(key, devices=[dict(driver="PTP", role="MAIN", vid=0x04b0, pid=0x0452, counts=counts)])
+        self.assertEqual(self.post(self.usage), 200)
+        self.assertEqual(self.post(batch(CONNECTED=1)), 400)
+        self.assertEqual(self.post(batch(OPEN=1)), 200)
+        self.assertEqual(self.post(batch(FAILED=1)), 200)
+        self.assertEqual(self.post(batch(CONNECTED=1)), 400)
+        with patch.object(server, "MAX_DAILY_OPENS", 1):
+            self.assertEqual(self.post(batch(OPEN=1)), 400)
+        self.assertIn("04B0:0452\t1\t0\t1\t0\t1\t0\t1\t0.0%", self.cli("stats"))
+
+    def test_daily_limits_failed_attempts_and_expiration_are_transactional(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        mount = dict(driver="TCP", role="MOUNT", vid=0, pid=0, counts={"OPEN": 1})
+        today = server.day_at(int(server.time.time()))
+        for day in (today + 1, today - 8):
+            self.assertEqual(self.post(self.signed(key, day=day)), 400)
+        for counts in ({}, {"OPEN": -1}, {"OPEN": True}, {"OPEN": 1001}, {"OPEN": 1.0}, {"CAPTURED": 1},
+                       {"serial": 1}, {"LIVE_RESUMED": 1}, {"LOST": "2"}):
+            self.assertEqual(self.post(self.signed(key, devices=[dict(mount, counts=counts)])), 400)
+        self.assertEqual(self.post(self.signed(key, devices=[mount, mount])), 400)
+        first = self.signed(key, devices=[mount], day=today - 7)
+        with patch.object(server, "MAX_DAILY_ROWS", 1):
+            self.assertEqual(self.post(first), 429)
+        self.assertEqual(self.post(first), 200)
+        self.assertIn("TCP\t0000:0000\t1\t0\t0\t0\t1\t0\t0\t-", self.cli("stats"))
+        with patch.object(server, "MAX_INSTALL_BATCHES", 1):
+            self.assertEqual(self.post(first), 200)
+            self.assertEqual(self.post(self.signed(key, version="new", day=today - 7)), 429)
+        with patch.object(server, "MAX_INSTALL_DEVICES", 1):
+            self.assertEqual(self.post(self.signed(key, day=today - 7)), 429)
+        with patch("server.time.time", return_value=(today + 23) * server.DAY):
+            self.assertEqual(self.post(first), 200)  # Old receipt still valid.
+            self.cli("purge")
+        with closing(server.connect(self.path)) as db:
+            for table in ("activity", "daily_devices"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        self.assertEqual(self.post(self.signed(key)), 200)
+        self.cli("purge", "--clear-usage")
+        self.assertNotIn("04CB:02DD", self.cli("stats"))
 
     def test_transport(self):
         for expected, options in [

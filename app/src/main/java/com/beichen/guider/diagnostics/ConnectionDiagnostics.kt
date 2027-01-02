@@ -17,6 +17,7 @@ import com.beichen.guider.onstep.GotoMotion
 import com.beichen.guider.onstep.OnStepClient
 import com.beichen.guider.onstep.OnStepCmd
 import com.beichen.guider.polar.GotoFieldCheck
+import com.beichen.guider.polar.NinaPolarMath
 import com.beichen.guider.polar.astap.AstapDatabase
 
 /**
@@ -197,19 +198,31 @@ internal object ConnectionDiagnostics {
     }
 
     enum class PolarStage {
+        MOVE_START, MOVE_STOP, MOVE_CANCELLED, MOVE_FAILED,
         SETTLED, REPOSITION, CAPTURE_FAILED, SOLVE_FAILED, VERIFY_BLIND, ACCEPTED, GEOMETRY_REJECTED, COMPLETE,
     }
+
+    fun polarMotion(point: Int, stage: PolarStage, target: Double, travel: Double, gear: Int, ms: Long) =
+        emit("polar_point") {
+            "point=$point\tstage=$stage\ttarget_deg=$target\tmount_delta_deg=$travel\tguide_rate=$gear\tms=$ms"
+        }
 
     // 只存本轮的相对角度。不要透传极轴页的日志，其中有站点和绝对指向。
     fun polarPoint(
         point: Int, stage: PolarStage, manual: Boolean, targetDeg: Double,
         mountDeg: Double? = null, solvedRaDeg: Double? = null, separationDeg: Double? = null,
+        declination: NinaPolarMath.MountDeclination? = null,
     ) = emit("polar_point") {
         buildString {
             append("point=$point\tstage=$stage\tmanual=$manual\ttarget_deg=$targetDeg")
             mountDeg?.let { append("\tmount_delta_deg=$it") }
             solvedRaDeg?.let { append("\tsolved_ra_delta_deg=$it") }
             separationDeg?.let { append("\tsky_sep_deg=$it") }
+            if (stage == PolarStage.COMPLETE && declination != null) {
+                append("\tdec_spread_arcsec=%.3f".format(java.util.Locale.ROOT, declination.spreadArcsec))
+                append("\tdec_resolution_arcsec=${declination.resolutionArcsec}")
+                append("\tdec_warning=${declination.exceedsThreshold}")
+            }
         }
     }
 

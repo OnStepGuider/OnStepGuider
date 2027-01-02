@@ -157,6 +157,26 @@ internal fun GuiDriver.verifyBackgroundGuide(main: MainActivity, soak: Boolean, 
             }
             return
         }
+        step("导星中下滑回到应用首页，打开问题反馈，检查导星连续性")
+        check(dragWorkspace(main, .27f).last() > .25f)
+        expect("观测准备")
+        verifyFrames("应用首页", Lifecycle.State.RESUMED)
+        click("问题反馈")
+        expect("报告故障")
+        verifyFrames("问题反馈页", Lifecycle.State.RESUMED)
+        back()
+        gone("报告故障")
+        expect("观测准备")
+        check(dragWorkspace(main, .46f, y = .72f, dy = -.35f).last() < .75f)
+        gone("观测准备")
+        verifyFrames("回到原导星页", Lifecycle.State.RESUMED)
+        back()
+        expect("观测准备")
+        verifyFrames("系统返回到应用首页", Lifecycle.State.RESUMED)
+        tapSelectedTab("导星")
+        gone("观测准备")
+        verifyFrames("从首页点击回到导星", Lifecycle.State.RESUMED)
+
         inst.runOnMainSync { check(main.moveTaskToBack(true)) }
         verifyFrames("切到后台", Lifecycle.State.CREATED)
         // 与通知的启动意图相同，不能像 GuiDriver.launch 那样清空任务重新打开。

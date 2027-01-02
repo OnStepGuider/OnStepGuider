@@ -19,8 +19,8 @@ android {
         targetSdk = 36
         val propVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull()
         val propVersionName = project.findProperty("appVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 193
-        versionName = propVersionName ?: "0.2.7"
+        versionCode = propVersionCode ?: 194
+        versionName = propVersionName ?: "0.2.8"
         // 与 tools/cnb/versioning.py 共享。仅在明确放弃覆盖安装、重建两份清单时递增。
         resValue("integer", "update_generation", "0")
         val defaultChannel = if (versionName!!.startsWith("0.") || '-' in versionName!!) "beta" else "stable"

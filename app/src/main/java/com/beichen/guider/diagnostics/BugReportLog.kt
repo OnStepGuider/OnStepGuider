@@ -41,6 +41,7 @@ internal class BugReportLog(clock: () -> Long = { System.nanoTime() / 1_000_000L
             attempt exposure_ms tolerance_arcsec focal_mm pixel_um raw w h scale_factor bin solver database
             custom_catalog catalog_stars blind references outcome difference_arcsec detected matched confidence
             error_arcsec command_offset_arcsec rejected point manual target_deg mount_delta_deg solved_ra_delta_deg sky_sep_deg
+            dec_spread_arcsec dec_resolution_arcsec dec_warning
             mode exposure_us gain accepted width height format output bits estimate alignment hw_bin warning guide_bits
             shift mean median p99 max min16 max16 source main depth align hwBin exposureMs astroGain dark hot cold average hotPixels
             whitePoint focalMm pixelUm detectBin minSnr minHfd maxHfd limitPercent preferredPercent flatTop multi maxStars
@@ -159,7 +160,11 @@ internal class BugReportLog(clock: () -> Long = { System.nanoTime() / 1_000_000L
             "guide_state" -> return if ("to=STAR_LOST" in fields || "to=ERROR" in fields) BugCategory.GUIDING else null
             "frame_gap" -> return BugCategory.GUIDING
             "uvc_interrupted" -> return BugCategory.CAMERA
-            "health", "settings", "activity", "candidate", "astro_frame", "mount_status" -> return null
+            "polar_point" -> if ("dec_warning=true" in fields) return BugCategory.POLAR
+            "mount_status" -> return if (fields.split('\t').any {
+                it.removePrefix("error_code=").toIntOrNull()?.let { code -> code > 0 } == true
+            }) BugCategory.MOUNT else null
+            "health", "settings", "activity", "candidate", "astro_frame" -> return null
             "ptp_link" -> if ("phase=PTP_RESPONSE" in fields) return null
         }
         if (faults.none { fields.contains(it) } && "SDK_ERROR" !in fields) return null
@@ -201,6 +206,8 @@ internal class BugReportLog(clock: () -> Long = { System.nanoTime() / 1_000_000L
             val fault = trigger(row.event, row.fields) != null
             val priority = when {
                 row === focus -> 0
+                row.event == "polar_point" && ("stage=MOVE_" in row.fields || "stage=COMPLETE" in row.fields) -> 1
+                row.event == "mount_status" && fault -> 1
                 !config && offset <= 0 && row.event == "settings" -> { config = true; 0 }
                 nearby && seconds.add(row.elapsedMs / 1000) -> 1
                 seen.add(row.event) -> 1

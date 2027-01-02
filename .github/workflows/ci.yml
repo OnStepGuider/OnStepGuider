@@ -41,7 +41,9 @@ jobs:
         run: node --test tools/ci/sky_frame_budget.test.cjs
 
       - name: Test the self-hosted feedback receiver
-        run: python -B -m unittest discover -s tools/feedback -v
+        run: |
+          python -m pip install --only-binary :all: --require-hashes -r tools/feedback/requirements.txt
+          python -B -m unittest discover -s tools/feedback -v
 
       - uses: ./.github/actions/setup-android
 

@@ -67,6 +67,10 @@ internal object EquipmentUsage {
             (app as? GuiderApplication)?.crashes?.read() // 清理过期或未能完整写入的上次闪退记录。
             file = AtomicFile(File(app.noBackupFilesDir, "device-usage.json"))
             val saved = origin?.let { target ->
+                // 旧版只有已同意的用户才有队列文件。继续尊重之前的拒绝，旧同意不能自动升级。
+                if (prefs.usagePromptAnswered == "1:$target") {
+                    prefs.usagePromptAnswered = if (file.baseFile.exists()) null else UsageJournal.promptKey(target)
+                }
                 runCatching {
                     val data = file.openRead().use {
                         require(it.channel.size() <= UsageJournal.MAX_BYTES)
@@ -76,7 +80,10 @@ internal object EquipmentUsage {
                 }.getOrNull()
             }
             journal = saved
-            if (saved == null) file.delete() else persist(saved)
+            if (saved == null) {
+                if (file.baseFile.exists()) runCatching { UsageSigning.clear() }
+                file.delete()
+            } else persist(saved)
             publish()
         }
     }
@@ -89,6 +96,11 @@ internal object EquipmentUsage {
         enqueue {
             if (enabled && journal == null) {
                 val fresh = UsageJournal(target, version, api)
+                if (runCatching { UsageSigning.clear(); UsageSigning.create(fresh.install) }.isFailure) {
+                    publish("无法创建统计签名密钥，未开启统计")
+                    return@enqueue
+                }
+                fresh.foreground(System.currentTimeMillis())
                 persist(fresh)
                 journal = fresh
                 paused = false
@@ -96,6 +108,10 @@ internal object EquipmentUsage {
                 journal = null
                 file.delete()
                 check(!file.baseFile.exists())
+                if (runCatching { UsageSigning.clear() }.isFailure) {
+                    publish("已关闭统计，系统密钥清理失败")
+                    return@enqueue
+                }
             }
             retryDelay = MIN_BACKOFF
             nextAttempt = 0
@@ -112,15 +128,36 @@ internal object EquipmentUsage {
     fun mount(transport: String, stage: Stage) = record(transport, "MOUNT", 0, 0, stage)
     fun systemCamera(stage: Stage) = record("CAMERA2", "GUIDE", 0, 0, stage)
 
+    fun fujiLiveResume(vid: Int, pid: Int, restored: Boolean) {
+        val metric = if (restored) UsageMetric.LIVE_RESUMED else UsageMetric.LIVE_RESUME_FAILED
+        track(EquipmentKey("PTP", "MAIN", vid, pid), metric)
+    }
+
+    // 在 init 后排队，防止冷启动时 onResume 早于本机授权恢复。跨夜检查不会重复写盘。
+    fun foreground() {
+        if (!initialized || origin == null || paused) return
+        enqueue {
+            val current = journal ?: return@enqueue
+            if (!paused && current.foreground(System.currentTimeMillis())) {
+                persist(current)
+                publish()
+            }
+        }
+    }
+
     private fun record(driver: String, role: String, vid: Int, pid: Int, stage: Stage) {
         // 即使没有参加统计，手动报错仍可附上内存中的阶段变化，不附型号编号。
         val key = EquipmentKey(driver, role, vid, pid)
         BugReportLog.current?.device(key, stage)
+        track(key, UsageMetric.valueOf(stage.name))
+    }
+
+    private fun track(key: EquipmentKey, metric: UsageMetric) {
         if (paused) return
         val current = journal ?: return
         enqueue {
             if (journal !== current) return@enqueue
-            if (current.record(key, stage, System.currentTimeMillis())) {
+            if (current.record(key, metric, System.currentTimeMillis())) {
                 persist(current)
                 publish()
             }
@@ -141,7 +178,13 @@ internal object EquipmentUsage {
             }
             sending = true
             val delivery = try {
-                withContext(Dispatchers.IO) { service.deliver(packet) { !paused && journal === current } }
+                val signed = runCatching { UsageSigning.sign(packet) }.getOrNull()
+                if (signed == null) {
+                    nextAttempt = SystemClock.elapsedRealtime() + MIN_BACKOFF
+                    publish("本机统计签名不可用，未上传。若持续失败，可关闭后重新开启")
+                    return@enqueue
+                }
+                withContext(Dispatchers.IO) { service.deliver(signed) { !paused && journal === current } }
             } finally {
                 sending = false
             }
@@ -209,6 +252,7 @@ internal object EquipmentUsage {
             } catch (_: Exception) {
                 journal = null
                 if (::file.isInitialized) runCatching { file.delete() }
+                runCatching { UsageSigning.clear() }
                 publish("本机存储异常，已停止统计，请检查存储空间")
             }
         }

@@ -61,6 +61,8 @@ class PolarAlignController(
         val geometry: PolarCorrectionGeometry? = null,
         /** 暂停并等待用户确认移动或在当前点重拍。 */
         val action: Action? = null,
+        val canJog: Boolean = false,
+        val jogging: SweepDirection? = null,
         val frameSeq: Long? = null,
         val resumePlan: PolarResumePlan? = null,
         val declinationWarning: String? = null,
@@ -118,7 +120,11 @@ class PolarAlignController(
     private val sweep = PolarSweep(client::polarCommand, client::fire, log = onLog)
     private var measurement: PolarMeasurement? = null
     private var job: Job? = null
-    @Volatile private var permission: CompletableDeferred<Unit>? = null
+    private class Press(val direction: SweepDirection, val released: CompletableDeferred<Unit> = CompletableDeferred())
+    private class Prompt(val canJog: Boolean, val input: CompletableDeferred<Press?> = CompletableDeferred())
+    @Volatile private var permission: Prompt? = null
+    @Volatile private var press: Press? = null
+    private var manualAxis: PolarSweep? = null
     private val points = ArrayList<PolarAlignSolver.SkyPoint>()
     private val timedPoints = ArrayList<NinaPolarMath.SolvePoint>()
     private var lastFrameSeq: Long? = null
@@ -147,18 +153,48 @@ class PolarAlignController(
                     resumePlan = measurement?.resumePlan(sampleSession.samples.value)))
             } finally {
                 permission = null
+                manualAxis = null
+                press = null
             }
         }
     }
 
-    fun advance() { permission?.complete(Unit) }
+    fun advance() { permission?.input?.complete(null) }
+
+    fun beginJog(toward: SweepDirection) {
+        val prompt = permission?.takeIf { it.canJog } ?: return
+        if (press != null) return
+        val request = Press(toward)
+        press = request
+        if (!prompt.input.complete(request)) press = null
+    }
+
+    fun endJog(toward: SweepDirection? = null) {
+        press?.takeIf { toward == null || it.direction == toward }?.released?.complete(Unit)
+    }
 
     private suspend fun prompt(i: Int, action: Action, message: String) {
-        val pending = CompletableDeferred<Unit>()
-        permission = pending
-        emit(State(Phase.MEASURING, i, message = message, action = action))
-        pending.await()
-        permission = null
+        val run = measurement
+        val axis = manualAxis?.takeIf { manual && action == Action.NEXT_POINT && i in 1..2 && run?.mountName != null }
+        var text = message
+        while (true) {
+            val pending = Prompt(axis != null)
+            permission = pending
+            val state = State(Phase.MEASURING, i, message = text, action = action, canJog = axis != null)
+            emit(state)
+            val request = pending.input.await()
+            permission = null
+            if (request == null) return
+            val moving = state.copy(jogging = request.direction)
+            emit(moving)
+            checkNotNull(axis).jog(request.direction, pointSpacingDeg, request.released, atBoundary = { ra ->
+                val delta = checkNotNull(run).travelTo(i, ra, direction)
+                text = "赤经轴${direction.label} %.2f° / %.1f°".format(delta, pointSpacingDeg)
+                emit(moving.copy(message = text))
+                if (request.direction == direction) delta >= pointSpacingDeg else delta <= 0.0
+            }, onStopping = { emit(moving.copy(message = "正在确认赤经轴停稳…")) })
+            press = null
+        }
     }
 
     private suspend fun readSite() {
@@ -225,7 +261,7 @@ class PolarAlignController(
         if (blindAll) onLog("起点指向未知或不支持，首点将全天盲解（不依赖赤道仪当前读数）")
         onLog("站点 %.4f° / %.4f°，${direction.label}，间距 $pointSpacingDeg°".format(latitudeDeg, longitudeDeg))
         val mount = client.linkName.takeIf { !demo && (!manual || client.isReady()) }
-        if (manual && !demo) onLog(if (mount != null) "手动采点 · 读取架台行程，不发送移动指令" else "手动采点 · 未连接架台，用照片解算估计行程")
+        if (manual && !demo) onLog(if (mount != null) "手动采点 · 可按住方向键转动赤经轴，松手停轴" else "手动采点 · 未连接架台，用照片解算估计行程")
         val run = PolarMeasurement(PolarAlignSolver.SkyPoint(startRa, startDec), blindAll, site, mount)
         measurement = run
         measure(run, startIndex = 0, moveFirst = false)
@@ -258,6 +294,25 @@ class PolarAlignController(
 
     private suspend fun measure(run: PolarMeasurement, startIndex: Int, moveFirst: Boolean) {
         val site = run.site
+        // 一轮转轴绑定同一条连接。即使同名设备重连，排队的继续移动也不能发给它。
+        val mount = client.CommandSession()
+        val axis = PolarSweep(
+            read = { command ->
+                try { mount.cmd(command, 3000L) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+            },
+            send = { command ->
+                if (command.startsWith(":M")) {
+                    check(cameraReady?.invoke() ?: (frameProvider != null || FrameHub.isCameraFresh())) {
+                        "相机已停止出帧，取消转轴"
+                    }
+                }
+                mount.write(command)
+            },
+            log = onLog,
+        )
+        manualAxis = axis.takeIf { manual && !demo && run.mountName != null }
         for (i in startIndex..2) {
             currentCoroutineContext().ensureActive()
             val moveNeeded = i > startIndex || moveFirst
@@ -271,10 +326,22 @@ class PolarAlignController(
                 run.invalidatePosition()
                 check(client.isReady() && client.linkName == run.mountName) { "架台连接已变化，请重新测量" }
                 emit(State(Phase.MEASURING, i, message = "准备沿赤经轴${direction.label}移动…"))
-                move = sweep.move(direction, pointSpacingDeg, gear, onStopping = {
-                    emit(State(Phase.MEASURING, i, message = "正在确认赤经轴停转和恒星跟踪…"))
-                }) { moved ->
-                    emit(State(Phase.MEASURING, i, message = "赤经轴${direction.label} %.1f° / %.1f°".format(moved, pointSpacingDeg)))
+                var travel = 0.0
+                val began = System.nanoTime()
+                fun note(stage: PolarStage) = ConnectionDiagnostics.polarMotion(
+                    i + 1, stage, pointSpacingDeg, travel, gear, (System.nanoTime() - began) / 1_000_000L)
+                note(PolarStage.MOVE_START)
+                try {
+                    move = axis.move(direction, pointSpacingDeg, gear, onStopping = {
+                        note(PolarStage.MOVE_STOP)
+                        emit(State(Phase.MEASURING, i, message = "正在确认赤经轴停转和恒星跟踪…"))
+                    }) { moved ->
+                        travel = moved
+                        emit(State(Phase.MEASURING, i, message = "赤经轴${direction.label} %.1f° / %.1f°".format(moved, pointSpacingDeg)))
+                    }
+                } catch (e: Exception) {
+                    note(if (e is CancellationException) PolarStage.MOVE_CANCELLED else PolarStage.MOVE_FAILED)
+                    throw e
                 }
             }
             val hint = if (i > 0 && run.useSolvedHint && !demo) {
@@ -296,11 +363,13 @@ class PolarAlignController(
             recordPoint(i, PolarStage.GEOMETRY_REJECTED)
             error("第 $i、${i + 1} 点的星场角距超过架台行程，无法确定极轴。请核对赤纬锁紧情况和星场匹配后重测。")
         }
-        val det = checkNotNull(NinaPolarMath.determine(timedPoints, site, refraction, correctForRefraction)) {
+        val det = checkNotNull(NinaPolarMath.determine(
+            timedPoints, site, refraction, correctForRefraction, mountDeclination = run.mountDeclination(),
+        )) {
             recordPoint(2, PolarStage.GEOMETRY_REJECTED)
             "三点已解析，但视场重复、过近或接近共线，无法确定极轴。请检查相机是否返回新图，并换离转轴更远的天区重测。"
         }
-        recordPoint(2, PolarStage.COMPLETE)
+        recordPoint(2, PolarStage.COMPLETE, declination = det.mountDeclination)
         ninaDetermination = det
         val third = checkNotNull(sampleSession.samples.value[2].result)
         referenceStar = third.referenceStar(null)
@@ -316,7 +385,7 @@ class PolarAlignController(
             det.initialErrorLarge -> "初始误差超过 2°，建议先粗调再重测"
             else -> null
         }
-        val decWarning = run.declinationWarning()
+        val decWarning = det.mountDeclination?.warningText()
         decWarning?.let(onLog)
         val canCorrect = !det.initialErrorHuge && !field.nearEastWest && field.altitudeDeg < 89
         val geometry = if (canCorrect) overlay(third, det, det.initial, site) else null
@@ -333,13 +402,15 @@ class PolarAlignController(
 
     private fun recordPoint(
         index: Int, stage: PolarStage, mountTravel: Double? = null, center: PolarAlignSolver.SkyPoint? = null,
+        declination: NinaPolarMath.MountDeclination? = null,
     ) {
         if (demo || !ConnectionDiagnostics.active) return
         val previous = points.getOrNull(index - 1)
         val pair = previous != null && center != null
         ConnectionDiagnostics.polarPoint(index + 1, stage, manual, pointSpacingDeg, mountTravel,
             if (pair) direction.distance(previous.raDeg, center.raDeg) else null,
-            if (pair) PlateSolveMath.separationDeg(previous.raDeg, previous.decDeg, center.raDeg, center.decDeg) else null)
+            if (pair) PlateSolveMath.separationDeg(previous.raDeg, previous.decDeg, center.raDeg, center.decDeg) else null,
+            declination)
     }
 
     private suspend fun requestReposition(
@@ -382,7 +453,7 @@ class PolarAlignController(
             }
             val mountTravel = if (index > 0 && mountPosition != null)
                 run.travelTo(index, mountPosition, direction) else null
-            // 自动转轴已在 settled 内核对指令起点和停稳终点。手动只读，不替用户转动或开跟踪。
+            // 手动采点仍按上一点的实际位置核对总行程，不自动补转或开跟踪。
             if (manual && mountTravel != null && !PolarSweep.Move.withinTarget(mountTravel, pointSpacingDeg)) {
                 requestReposition(index, run, mountTravel)
                 continue

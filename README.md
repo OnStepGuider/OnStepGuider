@@ -59,7 +59,7 @@ Android 7.0 及以上 · 64 位 ARM 系统（`arm64-v8a`）· 连接 USB 设备�
 
 首页右上角可直接打开「问题反馈」，旁边的四格图标是「工具中心」。在首页**左右滑动**可切换底部选中的导星、赤道仪或主相机，**向上滑动**进入选中的工作区。也可以直接点底栏进入。工作区和首页的选中项保持同步，返回首页后可上滑回到刚才的页面。
 
-从首页进入导星、赤道仪或主相机后，在页面上**单指下滑**即可返回首页。页面跟随手指移动，短滑松手会回弹。列表优先滚动，滑到边界后再滑一次即可切页。设备已连接或正在观测时禁用返回首页手势。星图仍需点按进入，点右上角的 **×** 或用系统返回键退出，保留之前的工作区选择。
+在导星、赤道仪或主相机页面**单指下滑**或按系统返回键，即可回到首页。页面跟随手指移动，短滑松手会回弹。列表优先滚动，滑到边界后再滑一次即可切页。导星过程中可回首页点「问题反馈」，查看日志并确认提交。回首页和打开反馈页面会保留设备连接和导星任务。星图仍需点按进入，点右上角的 **×** 或用系统返回键退出，保留之前的工作区选择。
 
 内置亮星表可离线解算。如果拍摄视场较小，建议出发前[按视场大小下载 ASTAP 星库](https://github.com/OnStepGuider/OnStepGuider/wiki/Three-Point-Polar-Alignment#怎么选星库)。
 
@@ -216,7 +216,9 @@ App 默认附上近 15 分钟内的相关记录，优先保留故障前 30 秒�
 
 **设备使用统计默认关闭。** 配有接收服务的版本会在首次正常进入首页时询问。点「不开启」或按系统返回键，下次启动不会重复询问。随时可在「问题反馈」中更改选择，报告故障无需开启统计。
 
-同意后，App 在前台空闲时汇总发送应用版本、Android API、连接方式、驱动、设备用途、USB 型号编号和连接或拍摄结果。关闭会清除本机待发数据。不会自动发送照片、日志、位置、序列号或故障描述。[查看收集范围、保留期限与部署说明](tools/feedback/README.md)
+同意后，App 用本机生成的随机密钥签名，发送公钥作为安装编号。即使未连接设备，也会统计活跃日期、应用版本和 Android API。连接设备后，另按日汇总驱动、用途、USB 型号编号、连接方式、连接与拍摄结果、异常断联和富士拍后取景恢复次数。前台空闲时才发送，不自动提交照片、日志、位置、序列号或故障描述。
+
+服务端按公钥摘要去重，保留最近 30 个自然日的新版统计。关闭会删除本机统计密钥和待发记录。旧版已同意的用户需重新选择，之前拒绝的用户保持关闭。手动故障报告不附带安装编号。[查看统计口径和部署说明](tools/feedback/README.md)
 
 - **常见问题**　[亮星选不上](https://github.com/OnStepGuider/OnStepGuider/wiki/Autoguiding-and-Cameras#亮星为什么选不上) · [导星时丢星](https://github.com/OnStepGuider/OnStepGuider/wiki/Autoguiding-and-Cameras#丢星后怎么办) · [采集位深](https://github.com/OnStepGuider/OnStepGuider/wiki/Autoguiding-and-Cameras#采集位深怎么选) · [暗场与坏点](https://github.com/OnStepGuider/OnStepGuider/wiki/Autoguiding-and-Cameras#拍暗场和修补坏点) · [照片保存位置](https://github.com/OnStepGuider/OnStepGuider/wiki/Main-Camera-DSLR#照片去哪儿找)
 - **设备反馈**　[申请适配或分享实测](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml) · [报告故障](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=equipment.yml) · [导出现场记录](https://github.com/OnStepGuider/OnStepGuider/wiki/Troubleshooting#需要附记录时)

@@ -81,6 +81,16 @@ internal fun GuiDriver.verifyUvcMain(main: MainActivity) {
         click("录像")
         expect("停止录像")
         waitFor("录像计时") { camera.state.value.elapsed > 0 }
+        val beforeHome = camera.state.value.elapsed
+        back()
+        expect("观测准备")
+        waitFor("停留在应用首页时继续录像") {
+            camera.state.value.capture == UvcCapture.RECORDING && camera.state.value.elapsed > beforeHome
+        }
+        tapSelectedTab("主相机")
+        gone("观测准备")
+        expect("停止录像")
+        check(main.mainUvc === camera)
         snapshot()
         step("录像进行中打开工作台，检查切页保护和录像进度")
         click(if (has("@btnTools")) "@btnTools" else "更多")

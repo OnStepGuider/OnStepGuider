@@ -261,6 +261,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         }
 
         fun shot(success: Boolean) = record(if (success) Stage.CAPTURED else Stage.CAPTURE_FAILED)
+        fun liveResume(restored: Boolean) = EquipmentUsage.fujiLiveResume(vid, pid, restored)
     }
 
     private var activeUsage: CameraUsage? = null
@@ -672,7 +673,7 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         // 单反走独立 USB PTP 链路，不轮询 OnStep；切页时保持 PtpCameraLink、保活心跳、定时与连拍不断开。
     }
 
-    override val blocksHomeGesture get() = mainCameraInUse || storageOpen || focusOpen || keypadReq != null ||
+    override val blocksHomeGesture get() = connecting || awaitingPermission || storageOpen || focusOpen || keypadReq != null ||
         deviceChooser != null || shutterWarnSec != null || isoWarnVal != null || photoDialogOpen ||
         folderDialogOpen || diagDialogText != null || panel != PreviewPanel.FULL
 
@@ -3924,8 +3925,10 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
         previewHint = "正在开启实时取景…"
         previewFault = null
         val owner = polarSession
+        val resumeUsage = activeUsage.takeIf { resumingFuji }
         liveJob = lifecycleScope.launch {
             var opened = false
+            var receivedFirstFrame = false
             try {
                 // 切换画面来源可能发生在 USB 启动命令尚未返回时，取消也要关闭已开启的取景。
                 val started = withContext(Dispatchers.IO) {
@@ -3995,6 +3998,8 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                                 missingFrames = 0
                                 if (frames == 0) {
                                     awaitingFujiFrame = false
+                                    receivedFirstFrame = true
+                                    resumeUsage?.liveResume(true)
                                     if (resumingFuji) log("富士实时取景已恢复，收到新画面")
                                 }
                                 frames++
@@ -4031,6 +4036,11 @@ class DslrControlFragment : Fragment(), BeichenTabPage {
                 previewHint = "实时预览中断：${t.message ?: "USB 可能已断开"}"
                 previewFault = previewHint
             } finally {
+                // 只统计拍后自动恢复。用户取消、切换机身、连接丢失不算取景失败。
+                if (resumeUsage != null && !receivedFirstFrame && isActive &&
+                    activeUsage === resumeUsage && polarSession === owner && ptp.isConnected) {
+                    resumeUsage.liveResume(false)
+                }
                 // 机身对应驱动负责退出取景，避免重复关闭。
                 owner?.live?.value = null
                 if (opened && polarSession === owner) withContext(NonCancellable + Dispatchers.IO) {

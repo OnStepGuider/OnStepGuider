@@ -8,12 +8,63 @@ import com.beichen.guider.diagnostics.ConnectionDiagnostics.CameraState
 import com.beichen.guider.diagnostics.ConnectionDiagnostics.PolarStage
 import com.beichen.guider.diagnostics.EquipmentUsage.Stage
 import com.beichen.guider.guide.GuideDiagnostics
+import com.beichen.guider.polar.NinaPolarMath
 import org.junit.Assert.*
 import org.junit.Test
 
 class BugReportLogTest {
     private var now = 0L
     private val log = BugReportLog { now }
+
+    @Test fun polarWarningKeepsTheRelativeSpreadWithoutAbsolutePointing() {
+        val previous = BugReportLog.current
+        try {
+            BugReportLog.current = log
+            ConnectionDiagnostics.polarPoint(3, PolarStage.COMPLETE, true, 15.0)
+            assertFalse(log.snapshot(BugCategory.POLAR).contains("dec_"))
+            ConnectionDiagnostics.polarPoint(3, PolarStage.COMPLETE, false, 15.0,
+                declination = NinaPolarMath.MountDeclination(19.0, 60.0))
+            assertTrue(log.snapshot(BugCategory.POLAR).contains("dec_resolution_arcsec=60.0 dec_warning=false"))
+            now += FaultTimeline.BEFORE_MS + 1
+            ConnectionDiagnostics.polarPoint(3, PolarStage.COMPLETE, false, 15.0,
+                declination = NinaPolarMath.MountDeclination(18.99999999998, 1.0))
+            repeat(BugReportLog.CAPACITY + 10) {
+                now += 50
+                log.record("mount_status", "tracking=true\terror_code=0")
+            }
+            val complete = log.snapshot(BugCategory.POLAR).lines().single { "stage=COMPLETE" in it }
+            assertTrue(complete, complete.endsWith("dec_spread_arcsec=19.000 dec_resolution_arcsec=1.0 dec_warning=true anchor=true"))
+            assertFalse(complete.contains("ra=") || complete.contains("dec="))
+        } finally {
+            BugReportLog.current = previous
+        }
+    }
+
+    @Test fun polarMovementAndNonzeroMountStatusSurviveTheReportLineLimit() {
+        val previous = BugReportLog.current
+        try {
+            BugReportLog.current = log
+            ConnectionDiagnostics.polarPoint(1, PolarStage.SOLVE_FAILED, false, 15.0)
+            now += 12_000
+            ConnectionDiagnostics.polarMotion(2, PolarStage.MOVE_START, 15.0, 0.0, 7, 0)
+            now += 10_000
+            log.record("mount_status", "tracking=true\terror_code=3")
+            ConnectionDiagnostics.polarMotion(2, PolarStage.MOVE_STOP, 15.0, 2.0, 7, 10000)
+            ConnectionDiagnostics.polarMotion(2, PolarStage.MOVE_FAILED, 15.0, 2.0, 7, 10400)
+            repeat(250) { now += 1100; log.record("mount_status", "tracking=true\terror_code=0") }
+            for (category in listOf(BugCategory.POLAR, BugCategory.OTHER)) {
+                val trace = log.snapshot(category)
+                assertTrue(trace.contains("stage=MOVE_START"))
+                assertTrue(trace.contains("stage=MOVE_STOP"))
+                assertTrue(trace.contains("stage=MOVE_FAILED"))
+                assertTrue(trace.contains("mount_delta_deg=2.0 guide_rate=7 ms=10400"))
+                assertTrue(trace.contains("error_code=3"))
+                assertEquals(BugReportLog.MAX_LINES, trace.lines().size)
+            }
+        } finally {
+            BugReportLog.current = previous
+        }
+    }
 
     @Test fun sharedEventsAreAvailableWithoutDeveloperModeAndStaySeparateFromTheManualRecorder() {
         val developer = DiagnosticJournal({ now })

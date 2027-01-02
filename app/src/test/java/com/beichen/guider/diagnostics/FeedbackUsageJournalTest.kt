@@ -10,6 +10,9 @@ class FeedbackUsageJournalTest {
     private val now = 1_700_000_000_000L
     private val camera = EquipmentKey("UVC", "GUIDE", 1, 0)
     private val journal = UsageJournal(origin, "0.2.2", 35)
+    private val UsageBatch.devices get() = counts.mapValues { (_, metrics) ->
+        metrics.keys.mapNotNull { it.stage }.toSet()
+    }
 
     private fun restore(data: ByteArray, time: Long = now) = UsageJournal.restore(origin, "0.2.3", 36, data, time)
 
@@ -32,14 +35,14 @@ class FeedbackUsageJournalTest {
         assertFalse(idle.enabled)
     }
 
-    @Test fun countsEachDeviceRoleAndStageOncePerProcessEvenAfterAcknowledgement() {
+    @Test fun separatesRunningSessionPreviewFromAttemptCounters() {
         val main = camera.copy(role = "MAIN")
         assertFalse(journal.record(camera.copy(driver = "serial"), Stage.OPEN, now))
         assertFalse(journal.record(EquipmentKey("BLE", "MOUNT"), Stage.CAPTURED, now))
         assertTrue(journal.seen.isEmpty())
         assertEquals(0, journal.pending)
+        assertFalse(journal.record(camera, Stage.CONNECTED, now))
         assertTrue(journal.record(camera, Stage.OPEN, now))
-        assertFalse(journal.record(camera, Stage.OPEN, now))
         assertTrue(journal.record(camera, Stage.CONNECTED, now))
         assertTrue(journal.record(main, Stage.OPEN, now))
         val expected = mapOf(camera to setOf(Stage.OPEN, Stage.CONNECTED), main to setOf(Stage.OPEN))
@@ -53,8 +56,11 @@ class FeedbackUsageJournalTest {
 
         val fresh = checkNotNull(restore(journal.encode()))
         assertTrue(fresh.seen.isEmpty())
+        assertFalse(fresh.record(camera, Stage.CONNECTED, now))
+        assertTrue(fresh.record(camera, Stage.OPEN, now))
         assertTrue(fresh.record(camera, Stage.CONNECTED, now))
         assertNotEquals(batch.id, fresh.next(now)?.id)
+        assertEquals(batch.install, fresh.next(now)?.install)
     }
 
     @Test fun retriesKeepTheirOriginalIdVersionAndDataWhileNewEventsRemainSeparate() {
@@ -124,16 +130,16 @@ class FeedbackUsageJournalTest {
     @Test fun neverRestoresBugTextAsAnAutomaticRetry() {
         journal.record(camera, Stage.OPEN, now)
         val packet = checkNotNull(journal.next(now))
-        val report = packet.copy(category = BugCategory.CAMERA, description = "private report")
+        val report = FeedbackPacket("0.2.2", 35, packet.devices, BugCategory.CAMERA, "private report")
         val data = JSONObject(journal.encode().decodeToString())
         data.getJSONArray("pending").getJSONObject(0).put("packet", report.json())
         assertNull(restore(data.toString().toByteArray()))
     }
 
-    @Test fun rejectsExtraFieldsDuplicateDevicesAndDuplicateOrUnknownStagesOnRestore() {
+    @Test fun rejectsExtraFieldsDuplicateDevicesAndInvalidCountersOnRestore() {
         journal.record(camera, Stage.OPEN, now)
         val encoded = journal.encode().decodeToString()
-        for (corruption in listOf("serial", "duplicate device", "duplicate stage", "unknown stage")) {
+        for (corruption in listOf("serial", "duplicate device", "negative count", "unknown stage", "wrong key")) {
             val data = JSONObject(encoded)
             val packet = data.getJSONArray("pending").getJSONObject(0).getJSONObject("packet")
             val devices = packet.getJSONArray("devices")
@@ -141,8 +147,9 @@ class FeedbackUsageJournalTest {
             when (corruption) {
                 "serial" -> device.put("serial", "private")
                 "duplicate device" -> devices.put(device)
-                "duplicate stage" -> device.getJSONArray("stages").put("OPEN")
-                "unknown stage" -> device.getJSONArray("stages").put("UNKNOWN")
+                "negative count" -> device.getJSONObject("counts").put("OPEN", -1)
+                "unknown stage" -> device.getJSONObject("counts").put("UNKNOWN", 1)
+                "wrong key" -> packet.put("install", java.util.UUID.randomUUID().toString())
             }
             assertNull(corruption, restore(data.toString().toByteArray()))
         }
@@ -151,14 +158,14 @@ class FeedbackUsageJournalTest {
     @Test fun restoresOnlyIntegerMetadataAndDeviceIdsWithoutCoercion() {
         journal.record(camera, Stage.OPEN, now)
         val encoded = journal.encode().decodeToString()
-        for (field in listOf("consent", "created", "schema", "api", "vid", "pid")) {
+        for (field in listOf("consent", "created", "schema", "api", "day", "vid", "pid")) {
             val data = JSONObject(encoded)
             val entry = data.getJSONArray("pending").getJSONObject(0)
             val packet = entry.getJSONObject("packet")
             val target = when (field) {
                 "consent" -> data
                 "created" -> entry
-                "schema", "api" -> packet
+                "schema", "api", "day" -> packet
                 else -> packet.getJSONArray("devices").getJSONObject(0)
             }
             val value = target.getLong(field)
@@ -176,11 +183,69 @@ class FeedbackUsageJournalTest {
             assertNull(UsageJournal.restore(other, "0.2.2", 35, bytes, now))
         }
         val data = JSONObject(bytes.decodeToString())
-        assertNull(restore(data.put("consent", 2).toString().toByteArray()))
+        assertNull(restore(data.put("consent", 1).toString().toByteArray()))
         assertNull(restore(bytes.copyOf(bytes.size / 2)))
         assertNull(restore(bytes + " ".repeat(256 * 1024).toByteArray()))
-        val pending = data.put("consent", 1).getJSONArray("pending")
+        val pending = data.put("consent", 2).getJSONArray("pending")
         repeat(UsageJournal.CAPACITY) { pending.put(pending.getJSONObject(0)) }
         assertNull(restore(data.toString().toByteArray()))
+    }
+
+    @Test fun foregroundOncePerBeijingDayAndVersionEvenAfterRestartWithoutEquipment() {
+        val midnight = 1_704_038_400_000L // 2024-01-01 00:00 UTC+8
+        val start = midnight - 1
+        assertTrue(journal.foreground(start))
+        assertFalse(journal.foreground(start))
+        val batch = checkNotNull(journal.next(start))
+        assertTrue(batch.counts.isEmpty())
+        journal.acknowledge(batch.id)
+        val restart = checkNotNull(UsageJournal.restore(origin, "0.2.2", 35, journal.encode(), start))
+        assertFalse(restart.foreground(start))
+        assertTrue(restart.foreground(midnight))
+        val next = checkNotNull(restart.next(midnight))
+        assertEquals(batch.day + 1, next.day)
+        assertEquals(batch.install, next.install)
+        restart.acknowledge(next.id)
+        val upgrade = checkNotNull(restore(restart.encode(), midnight))
+        assertTrue(upgrade.foreground(midnight))
+        assertEquals(batch.install, upgrade.next(midnight)?.install)
+        assertNotEquals(batch.install, UsageJournal(origin, "0.2.3", 36).install)
+        val legacy = JSONObject().put("origin", origin).put("consent", 1).put("pending", org.json.JSONArray())
+        assertNull(restore(legacy.toString().toByteArray()))
+        assertNotEquals("1:$origin", UsageJournal.promptKey(origin))
+    }
+
+    @Test fun reconnectsCountOncePerOutcomeAndKeepCancelledAttemptsUnresolved() {
+        for (stage in listOf(Stage.OPEN, Stage.OPEN, Stage.FAILED, Stage.OPEN, Stage.CONNECTED,
+            Stage.CAPTURED, Stage.CAPTURED, Stage.LOST, Stage.OPEN, Stage.CONNECTED)) {
+            assertTrue(journal.record(camera, stage, now))
+            if (stage == Stage.CONNECTED || stage == Stage.FAILED) {
+                assertFalse(journal.record(camera, Stage.CONNECTED, now))
+                assertFalse(journal.record(camera, Stage.FAILED, now))
+            }
+            if (stage == Stage.LOST) assertFalse(journal.record(camera, Stage.LOST, now))
+        }
+        val counts = journal.next(now)!!.counts.getValue(camera)
+        assertEquals(mapOf(UsageMetric.OPEN to 4, UsageMetric.CONNECTED to 2, UsageMetric.FAILED to 1,
+            UsageMetric.LOST to 1, UsageMetric.CAPTURED to 2), counts)
+        assertEquals(5, journal.seen.getValue(camera).size)
+    }
+
+    @Test fun midnightDoesNotSplitAnAttemptAndLiveFailureIsNotLinkLost() {
+        val midnight = 1_704_038_400_000L
+        val fuji = EquipmentKey("PTP", "MAIN", 0x04cb, 0x02dd)
+        journal.record(fuji, Stage.OPEN, midnight - 1)
+        val start = journal.next(midnight - 1)!!
+        journal.acknowledge(start.id)
+        journal.record(fuji, Stage.CONNECTED, midnight)
+        val result = journal.next(midnight)!!
+        assertEquals(start.day, result.day)
+        journal.acknowledge(result.id)
+        assertFalse(journal.record(camera, UsageMetric.LIVE_RESUMED, midnight))
+        assertTrue(journal.record(fuji, UsageMetric.LIVE_RESUME_FAILED, midnight))
+        val live = journal.next(midnight)!!
+        assertEquals(start.day + 1, live.day)
+        assertEquals(mapOf(UsageMetric.LIVE_RESUME_FAILED to 1), live.counts[fuji])
+        assertEquals(setOf(Stage.OPEN, Stage.CONNECTED), journal.seen[fuji])
     }
 }

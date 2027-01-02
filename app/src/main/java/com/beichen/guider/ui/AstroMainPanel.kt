@@ -265,7 +265,7 @@ internal fun AstroMainPanel(
         }
     }
     @Composable fun controls(mod: Modifier) {
-        Column(mod.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(mod.workspaceVerticalScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("主相机 · $name", Modifier.tourTarget("camera.connect"),
                 fontWeight = FontWeight.SemiBold, color = c.textPrimary, fontSize = 15.sp)
             Text("仅手机 · ${camera.detail}", color = c.textSecondary, fontSize = 12.sp)

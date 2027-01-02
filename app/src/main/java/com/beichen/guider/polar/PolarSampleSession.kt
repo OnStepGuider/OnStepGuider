@@ -43,7 +43,7 @@ internal class PolarMeasurement(
     private var positionedPoint = -1
     private var confirmed = false
     private val positions = arrayOfNulls<PolarAlignSolver.SkyPoint>(3)
-    private var decResolution = 1.0
+    private val decResolutions = DoubleArray(3)
     var useSolvedHint = blindFirst
 
     fun invalidatePosition() { confirmed = false }
@@ -52,13 +52,17 @@ internal class PolarMeasurement(
         positionedPoint = index
         positions[index] = mount
         confirmed = true
-        decResolution = maxOf(decResolution, resolution)
+        decResolutions[index] = resolution
     }
 
     /** 重拍同一点仍从上一个已完成点算起，不能拿本次失败的读数当起点。 */
     fun travelTo(index: Int, current: PolarAlignSolver.SkyPoint, direction: SweepDirection): Double {
+        return travelTo(index, current.raDeg, direction)
+    }
+
+    fun travelTo(index: Int, raDeg: Double, direction: SweepDirection): Double {
         val previous = checkNotNull(positions[index - 1]) { "缺少上一点的架台读数，请重新测量" }
-        return direction.distance(previous.raDeg, current.raDeg)
+        return direction.distance(previous.raDeg, raDeg)
     }
 
     /** 三点齐全后再检查有无超出机械行程的星场跳变。 */
@@ -79,15 +83,17 @@ internal class PolarMeasurement(
             abs(current.decDeg - saved.decDeg) <= 0.05) { "架台指向与暂停时不符，请重新测量" }
     }
 
-    fun declinationWarning(): String? {
-        // 只比较架台回读的赤纬。存在极轴误差时，星图解出的赤纬本来就可能随转轴而变。
-        val readings = positions.mapNotNull { it?.decDeg }
-        if (readings.size != 3) return null
-        val spread = NinaPolarMath.declinationSpreadArcsec(readings)
-        if (spread <= maxOf(2.0, decResolution) + 1e-6) return null
-        return "三点间架台赤纬变化 %.1f″，请检查赤纬锁紧情况，必要时重测。".format(spread)
+    fun mountDeclination(): NinaPolarMath.MountDeclination? {
+        if (mountName == null || decResolutions.any { !it.isFinite() || it <= 0.0 }) return null
+        val readings = positions.map { it?.decDeg ?: return null }
+        if (readings.any { it !in -90.0..90.0 }) return null
+        return NinaPolarMath.MountDeclination((readings.max() - readings.min()) * 3600.0, decResolutions.max())
     }
 }
+
+internal fun NinaPolarMath.MountDeclination.warningText(): String? =
+    if (exceedsThreshold) "三点间架台赤纬读数相差 %.1f″，可能影响对极轴精度。".format(java.util.Locale.ROOT, spreadArcsec)
+    else null
 
 class PolarSampleSession {
     companion object {

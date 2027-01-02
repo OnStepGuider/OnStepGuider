@@ -8,7 +8,7 @@
 **一台手机、一个扩展坞、几根数据线**，接上导星相机和主相机，就能边导星边拍摄。<br>
 三点极轴对准 · 离线星图与 GOTO · 多星导星 · 长曝光连拍
 
-**[下载测试版 APK · 国内 CNB](https://cnb.cool/OnStepGuider/beta/-/releases)** · **[GitHub 下载](https://github.com/OnStepGuider/OnStepGuider/releases)** · [官网与设备查询](https://onstepguider.github.io/#devices) · [版本记录](https://github.com/OnStepGuider/OnStepGuider/wiki/Changelog)
+**[下载测试版 APK · 国内 CNB](https://cnb.cool/OnStepGuider/beta/-/releases)** · **[GitHub 下载](https://github.com/OnStepGuider/OnStepGuider/releases)** · [官网与设备查询](https://onstepguider.github.io/devices.html) · [版本记录](https://github.com/OnStepGuider/OnStepGuider/wiki/Changelog)
 
 支持大部分符合以下要求的旧安卓设备。<br>
 Android 7.0 及以上 · 64 位 ARM 系统（`arm64-v8a`）· 连接 USB 设备需要 OTG
@@ -31,7 +31,7 @@ Android 7.0 及以上 · 64 位 ARM 系统（`arm64-v8a`）· 连接 USB 设备�
 | 图谱 1200KPF | 尼康 D5100 单反 | 三点极轴对准、单反遥控拍摄、导星 | **0426** |
 | — | 佳能 EOS R10 微单 | 测试通过，尚无分项记录 | **0426** |
 | — | 富士 X-T3 微单 | 自动对焦下可遥控拍摄并回传 JPEG，手动对焦修复待复测 | **╄→遺莣Dê** |
-| — | 索尼 A7M4 | 实测可用，尚无分项记录 | **tifisht** |
+| — | 索尼 A7M4 | USB PC Remote 连接与拍摄 | **tifisht** |
 | — | 尼康 D610 单反 | 实测可用，尚无分项记录 | **泡面不放辣就好了** |
 
 以下现场截图由 **0426** 提供，点击可查看原图。
@@ -111,6 +111,8 @@ App 查询赤道仪的转动状态时没有收到应答，已请求停止转向�
 
 ## 设备支持
 
+[按品牌、型号和用途查询兼容性](https://onstepguider.github.io/devices.html) · [提交设备实测](https://github.com/OnStepGuider/OnStepGuider/issues/new?template=device_support.yml)
+
 - **双相机**　手机通过 OTG 连接扩展坞，导星相机和主相机各接一根 USB 数据线。建议选带独立供电、至少有两个 USB 数据口的扩展坞。
 - **赤道仪**　OnStep / OnStepX 支持 Wi-Fi TCP、蓝牙和 USB 串口。连接蓝牙时点「搜索附近设备」，选中赤道仪即可，应用自动选择 SPP 或 BLE。用串口时再留一个数据口。三点极轴自动转轴需要固定速率，使用自定义速率时请手动采点。
 - **单相机**　赤道仪用无线连接、相机供电充足时，手机可通过 OTG 直连相机，省去扩展坞。
@@ -120,14 +122,15 @@ App 查询赤道仪的转动状态时没有收到应答，已请求停止转向�
 | ZWO 振旺 ASI | 支持 | FITS 单拍、连拍 | 待实测 |
 | Player One 玩家一号 | 支持 | FITS 单拍、连拍 | 待实测 |
 | ToupTek 图谱及部分贴牌机型 | 支持 | FITS 单拍、连拍 | **GPCMOS01200KPF** 导星已实测，主相机拍摄待实测 |
-| QHY5-II、QHY5L-II（实验性） | 8 位采集 | 8 位采集，保存 FITS | 待实测 |
+| QHY5-II、QHY5L-II（实验性） | 8 位采集 | 8 位采集，保存 FITS | **QHY5L-II-M** 有导星取帧失败和主相机拍摄失败反馈 |
 | UVC 免驱摄像头 | 支持多帧降噪 | JPEG 照片、无声 MP4 录像 | 已有导星试用反馈，具体型号及拍摄功能待核实 |
 | Android 系统相机（Camera2） | 支持 | — | 待实测 |
 | 尼康单反 | — | USB PTP，部分机型支持自动 B 门，FReLIT RAW14 直读仅适用于 D5100 | **D5100** 已实测三点极轴对准、遥控拍摄。**D610** 实测可用，具体功能待逐项确认 |
+| 尼康 Z5 微单 | — | USB PTP | 已实测拍照回传 JPEG，有连接中断反馈，长时间稳定性待复测 |
 | 尼康 Z30 微单（实验性） | — | USB MTP/PTP，按机身返回的能力识别 | 已加入专项识别，连接、拍照回传、取景和 B 门待实机复测 |
 | [佳能 EOS 单反、EOS R 微单](docs/CANON_EOS.md)（实验性） | — | USB 遥控、存卡与 JPEG 回传。取景和 B 门取决于机身 | **EOS R10** 用户反馈实测通过，具体功能待逐项确认 |
-| [富士 X 系列、GFX](docs/FUJIFILM_USB.md)（实验性） | — | USB 联机拍摄、JPEG 回传、三点极轴。快门、ISO、取景和 B 门按机身能力开放 | **X-T3** 用户反馈自动对焦下能拍摄并回传 JPEG，手动对焦修复待实机复测 |
-| 索尼 Alpha 微单（实验性） | — | USB PC Remote | **A7M4** 实测可用，具体功能待逐项确认 |
+| [富士 X 系列、GFX](docs/FUJIFILM_USB.md)（实验性） | — | USB 联机拍摄、JPEG 回传、三点极轴。快门、ISO、取景和 B 门按机身能力开放 | **X-T3** 用户反馈自动对焦下能拍摄并回传 JPEG，手动对焦和拍照后恢复取景待实机复测 |
+| 索尼 Alpha 微单（实验性） | — | USB PC Remote | **A7M4** 已实测连接和拍摄，取景、B 门和回传待分项确认 |
 
 实测结果仅适用于表中注明的机型和功能。其余机型和功能均待实测，项目暂未收录相应的实机记录。
 

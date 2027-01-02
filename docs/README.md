@@ -71,5 +71,6 @@ macOS / Linux 在仓库根目录执行 `python3 -B tools/ci/verify.py quick`。�
 
 本地直接打开 [index.html](index.html) 即可预览，无需构建。首次发布时，在仓库的 **Settings → Pages** 选择 **Deploy from a branch**，分支设为 `master`，目录选 `/docs`。[GitHub Pages 发布源说明](https://docs.github.com/zh/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
 
+- [设备支持页](devices.html)按品牌维护型号、用途、验证状态与实测范围。保留型号的链接锚点，同步首页速查和[独立官网](https://github.com/OnStepGuider/onstepguider.github.io)的页面、脚本和样式，并在官网更新站点地图。
 - 更新版本时同步修改 `index.html` 的版本号、Release 链接和相机实测范围。截图与说明在 [site.js](site.js) 中维护，演示星场和仿真画面需保留标注。
 - 首屏使用 [M42 猎户座大星云观测照片](https://www.eso.org/public/images/eso1723a/)（ESO/G. Beccari，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)），通过 CSS 裁切并叠色。照片仅作背景，署名和许可链接保留在图旁。
